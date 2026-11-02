@@ -185,6 +185,59 @@ Read `docs/architecture.rst` for the full picture; the key load-bearing pieces:
   offline referee's business alone: they cannot reach the wire, and the workarounds that used to live
   at the boundary are ported into `tools/cst_referee.py`.
 
+## Running anything on this host
+
+- **Every qemu, validator, `cst_decode` and build invocation goes through Slurm**, partition `ludd`
+  (one node, 144 CPUs): `srun -p ludd -c <N> -t <limit> -J <name> -- <cmd>` for short steps,
+  `sbatch` for longer ones, builds as `srun -p ludd -c 16 -- make -j16`. **Never pass `--mem`**: the
+  node is configured with RealMemory=1, so a memory request can never be satisfied. Queueing behind
+  the maintainer's own job arrays is expected; never bypass Slurm to avoid it.
+- **Every run carries its own caps**: `ulimit -v` (state the number; 16 GiB per job by default)
+  and a `timeout`. Agent shells run outside the maintainer's limit wrapper, so host limits do not
+  reach them. Total RAM across concurrent jobs stays under 300 GiB. Cells are bounded; never trace an
+  unbounded run.
+- **Host load stays at or below 50% of the 144 cores** (load average 72). Every build gets an
+  explicit `-j` (default 12 per agent); never `-j$(nproc)`. Check `uptime` before heavy work.
+- **All reads and writes stay on `/mnt/md0`**: outputs, scratch, logs, and intermediate files alike.
+  Never `/tmp`, the home directory, or the session scratchpad / `$CLAUDE_JOB_DIR/tmp`, all of which
+  live on the SSD. Run outputs go under `/mnt/md0/QEMU/cst_runs/<name>`; scratch goes under
+  `/mnt/md0/QEMU/cst_runs/scratch/`. Set `TMPDIR` there for tools that honour it. The disk budget is
+  4 TiB, separate from the RAM budget above.
+- **Compress traces at generation**: pass `compress="zstd -T0 -3 -q -c"` on every trace-producing
+  run.
+- **Guest environment is part of the input.** The length of guest-visible env/argv strings
+  (HOME, TMPDIR, PWD, the plugin option string) moves the qemu-user guest stack and changes the
+  trace. Pin `env -i` verbatim across compared arms, use equal-length option strings, and pass
+  harness-only settings as flags, never as environment.
+- **Agents never run above Opus.** Every Workflow `agent()` call carries an explicit
+  `model: 'claude-opus-5-5'` (or a lower tier). Grep the script for `agent(` before launch.
+- **Private papers never reach the repo.** The maintainer's unpublished papers and anything
+  derived from them stay local. Before any push, screen commit diffs and messages with
+  `git log -p origin/<branch>..HEAD | grep -ciwE '<private-paper names>'` and require 0. The names
+  themselves are never written into a tracked file.
+- **No upstream QEMU pull requests.** Fixes to upstream defects stay on this fork.
+
+## Standards of evidence
+
+- **A check without a subject must fail.** The most common way this project has produced a wrong
+  answer is a check that reported success without verifying anything: a gate that matched nothing, a
+  pipeline whose exit code was the `tail`'s, `timeout` exit 124 read as a verdict, a log read while
+  still being written. Prove an instrument can fire before trusting its zero.
+- **State is asserted only from the same turn's tool output.** A time, a tip sha, a branch position,
+  or a file's existence is written only if that turn ran the `date`/`rev-parse`/`ls`/`stat` that
+  shows it. Never reconstruct one from memory.
+- **Fix at source.** A hang, livelock or stall is fixed where it arises, never wrapped in a watchdog,
+  deadline or detect-and-handle layer in the product. Timeouts that find bugs belong in the harness.
+- **No fabricated events.** No interrupt, timer or kick is ever synthesized; a replay must be of a
+  recorded real event.
+- **A finding is fixed, not parked.** A defect found in passing is fixed or becomes a tracked item;
+  there is no "residue".
+- **Derive before asking.** Answer a design question from the purpose statement and the standing
+  rulings in `rebuild/docs/01_intent.md`; ask only for an unconstrained preference.
+- **A milestone is one full step.** Close it decisively; fold small gaps into the step and decide
+  snags with one resolution rather than spinning on them.
+- **Docs use a documentarian voice**: describe how the tool works, not what changed this session.
+
 ## Repository layout (the parts that matter here)
 
 | Path | What lives there |
@@ -201,6 +254,11 @@ Read `docs/architecture.rst` for the full picture; the key load-bearing pieces:
 
 Active dev branch: **`champsim-trace`** (PRs against `master`, which is the QEMU base). The user's fork
 lives at `github.com/maccoymerrell/qemu`.
+
+**The rebuild** lives on branch **`tracer-rebuild`**, with its design documents under
+`rebuild/docs/` (`01_intent.md` is the design of record and its rulings bind every agent).
+`champsim-trace` is the golden reference the rebuild is checked against: a flawed reference,
+consulted to ground the plan, never an oracle.
 
 ### The branch is the only source of truth — work ratchets onto it
 

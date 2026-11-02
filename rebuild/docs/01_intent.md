@@ -76,10 +76,11 @@ emits. `[rule, 2026-11-01]`
   instruction is *derived from QEMU's own behaviour and narrow exposure*, never
   re-derived by a parallel decoder reading the same bytes. `[rule][arch: qdep,
   vocabulary]`
-- **The golden tracer is a flawed reference**, not an oracle. Byte-identity to
-  it is a *check*, not the goal. Where the golden deviates from reality, the
-  rebuild does the correct thing and the deviation is adjudicated a golden bug.
-  `[rule, 2026-10-31]`
+- **The golden tracer is a flawed reference**, not an oracle and not an
+  acceptance target. It is read to ground the plan. Where it deviates from
+  reality, the rebuild does the correct thing and the deviation is recorded as a
+  golden bug. Matching the golden's bytes is never a goal and never a gate.
+  `[rule, 2026-10-31][rule, 2026-11-01]`
 - **The one carve-out from "model reality":** never bake in microarchitectural
   *policy*. The wrong path is a single, execution-resolved direction — no branch
   predictor, no BTB, no replacement policy. Those belong to the consumer's
@@ -188,6 +189,11 @@ deferrable. `[rule][concepts: system-mode][arch: system-mode]`
   KPTI][limits: kernel-strand]`
 - **The wrong path crosses the privilege boundary** under the same MMU rules a
   real speculative fetch obeys. `[concepts]`
+- **Every MIPS model is valid.** No model allowlist and no "in-scope target":
+  admission is content-gated on every model, and a per-model difference is
+  stated only as the QEMU or guest-image fact it is. MIPS Release 6 models are
+  out of the rebuild's scope until the rebuild succeeds. `[rule, 2026-08-21][rule,
+  2026-10-28]`
 
 ### 3.7 User interaction — the shape, and why it is shaped so
 The user picks exactly one **window mode**, and the shape is justified by what a
@@ -208,6 +214,10 @@ researcher actually captures. `[quickstart: segmentation]`
 - A system run must be able to **end**: an END marker, a guest shutdown, a
   dead-latch backstop, or a stall ceiling. A run that cannot end is refused.
   `[quickstart: stall_ceiling_any]`
+- **END kills the tracer**, regardless of simpoints, just as a program ending in
+  user mode would. A detected correct-path END finalizes and terminates. An END
+  that closes no window is a trace-invalidating defect, not a benign no-op.
+  `[rule, 2026-08-02]`
 
 ### 3.8 Time transparency
 The tracer is an instrument on the vCPU thread, **not part of the machine**. Its
@@ -245,7 +255,20 @@ in-process: `cst_decode` (disassembly dump), `cst_audit` (byte-budget
 breakdown), `cst_visualize` (metric charts); the Capstone/LLVM-backed referee;
 and the seed-driven multi-ISA validator that is the primary regression suite.
 **Comparison is external** — reference decoders run offline over recorded bytes.
-`[index][quickstart][rule: external comparison]`
+`[index][quickstart][rule: external comparison]` The external sources are
+reality models: Capstone and LLVM for decode, PIN and Spike for the correct path,
+and **gem5 as the only arbiter of wrong-path content** (which wrong-path value is
+correct, instruction by instruction). gem5's own speculation differs from a fixed
+`wpdepth` walk, so it is never a comparison of the wrong-path instruction stream.
+`[rule, 2026-10-29]`
+
+### 3.12 Cost to the user is part of correctness
+A tracer that takes hours for a meaningful region is unusable: **20M instructions
+in a few minutes or less**, measured on every battery, with run and close
+reported separately. The body **streams to disk** as records are produced and is
+never buffered whole in memory. Real traces reach hundreds of GiB. Size, decode
+cost and decode memory are judged the same way. `[rule, 2026-09-25][rule,
+2026-09-26][rule, 2026-10-15]`
 
 ## 4. Binding principles (carry these, lose nothing)
 
@@ -265,10 +288,10 @@ and the seed-driven multi-ISA validator that is the primary regression suite.
    `[rule, 2026-11-01]`
 6. **No information loss.** Real information a microarchitecture needs is never
    dropped; no pessimistic discount stands in for a real edge. `[rule: R12.1]`
-7. **The wire is the spec,** matched to the golden's output except where a golden
-   deviation is adjudicated a bug; the wire never fabricates a value it did not
-   observe (an unresolved branch is declared unresolved, never guessed).
-   `[rule: wire-parity][format]`
+7. **The trace never fabricates a value it did not observe.** A fact the tracer
+   could not see is declared absent or unresolved, never guessed. The
+   information a trace carries is set by the purpose statement and by reality,
+   not by the golden's output. `[purpose][rule, 2026-11-01][format]`
 8. **Do not read the golden tracer's code while writing — drilled.** This is the
    rule the rebuild exists to enforce, so it is stated plainly, and more than
    once. **Two phases, one boundary:**
@@ -287,6 +310,20 @@ and the seed-driven multi-ISA validator that is the primary regression suite.
    the monster; copying its code re-imports exactly what this rebuild is built to
    leave behind. The boundary is on the golden *code*, never on the *docs* or the
    *intent*. `[rule, 2026-10-29][rule: seal-scope 2026-10-29]`
+
+## 4a. Superseded rulings — these are dead, do not apply them
+
+A ruling replaced by a later one is listed here with what replaced it. If an
+agent, a reviewer, or an old document cites one of these, it is citing a dead
+rule. Reject the citation and apply the replacement.
+
+| Dead ruling | Replaced by |
+| --- | --- |
+| "Wire parity is the spec": the golden's output defines the trace, and every wave carries an old-vs-rebuild wire comparison (2026-10-15) | The golden never overrides correctness (2026-10-31); reality is the ground and the golden is a flawed reference (2026-11-01). Matching the golden's bytes is neither a goal nor a gate (§1, §4.7). The maintainer's own trace-format changes (2026-11-01: low branch field IDs, initial field values in templates, lazy wrong-path layer, database backends) confirm the trace is not pinned to the golden's layout |
+| Address-space identity by page-table root / ASID / pid | Content-at-vaddr is the only identity (§3.6) |
+| Single-address-space scope | Multi-ASID: every record carries `(thread_id, asid)` (§3.6) |
+| Any MIPS model allowlist ("P5600 only", "in-scope target") | All MIPS models valid (§3.6) |
+| The earlier rebuild plans (`rebuild_plan/`, the clean-rebuild/champsim-rebuild/qemu-rebuild branches) | Deleted 2026-11-01. This layered design is the only plan |
 
 ## 5. Receipts and open reconciliations
 

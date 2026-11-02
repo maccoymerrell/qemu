@@ -391,8 +391,8 @@ can own it.
   only source. Encoding logic lives **only** inside backends, and a backend never
   feeds anything back into capture. Two kinds of backend are planned:
   - the **custom `.cst` backend**, which implements the wire layout as revised by
-    testers (a), (b), and (c). It is **retained**: the existing consumers read it,
-    and the old-vs-rebuild comparison leg needs it.
+    testers (a), (b), and (c). It is **retained** because the existing consumers
+    read it.
   - a **database/columnar backend**, assessed so that size and read efficiency
     become a library's job: SQLite for streaming plus indexed random access, or
     Parquet/Arrow for per-column compression and predicate pushdown.
@@ -414,17 +414,6 @@ can own it.
 - **The asynchronous writer** (the producer is decoupled from the disk sink)
   stays, whatever the backend, because a blocking sink must not distort guest
   timing. **KEEP** `[arch]`.
-
-**Consequence for the wire-parity leg, derived and flagged.** Testers (a), (b),
-and (c) are changes to the `.cst` layout that the maintainer directed. So for
-those changes the rebuild's `.cst` **cannot** be byte-identical to the golden's.
-The old-vs-rebuild leg therefore has to compare at the level of **decoded
-records**: the same instructions, operands, values, addresses, edges, and
-contexts. The (a)/(b)/(c) layout changes are the adjudicated deltas, along with
-every golden bug adjudicated in the lessons doc. This follows from the
-maintainer's own tester list together with `[§4.7]` (byte-identity is a check,
-not the goal). The acceptance manifest is the maintainer's to edit, so this
-consequence is **flagged to the maintainer, not applied** to it.
 
 ---
 

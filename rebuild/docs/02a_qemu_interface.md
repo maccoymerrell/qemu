@@ -541,12 +541,11 @@ fetched, including page 2 of a straddling instruction.
     - Where the core describes its page tables architecturally (the HTW registers PWBase, PWField
       and PWSize), the query walks them, through E.5's HTW-aware debug translation, as well as the
       CP0 TLB.
-    - Where it does not (the classic cores without HTW, such as malta's 24Kf and 34Kf), the address
-      space's mappings exist only in kernel software, in a format the architecture does not define.
-      There the CP0 TLB is the only architectural mapping state, and a miss is genuinely
-      undetermined. This document does not settle that case; it is flagged for the maintainer
-      (02 §6). Until a word, a miss there stops the walk as "would fault", marked as this bound in
-      the stop record.
+    - Where it does not (cores without a hardware walker, such as malta's 24Kf and 34Kf), the walk
+      after a miss is the OS's refill handler. A wrong-path fetch that misses the CP0 TLB would trap
+      into the kernel, so it would fault, and a context switch into the kernel is inbound anyway.
+      There the CP0 TLB is the only architectural mapping state, and it is the criterion `[ruling
+      2026-11-02]`. It is the architectural CP0 TLB, never QEMU's softmmu TLB.
 - ACCURACY: Every byte fetched is covered. **A fetch that would fault produces no instruction**, and
   placeholder bytes are never instruction bytes. The query has no side effects: it installs no TLB
   entry.

@@ -1102,10 +1102,11 @@ All from `[R5 §6]`.
   space's mappings, "which pages are code pages, effectively which would 'fault'", and never the TLB
   `[ruling 2026-11-01T21:43]`.
   - On MIPS cores that describe their page tables architecturally (HTW), the query walks them.
-  - On the classic cores without HTW (malta's 24Kf and 34Kf), the mappings exist only in kernel
-    software, in a format the architecture does not define. There the CP0 TLB is the only
-    architectural mapping state, and a miss is undetermined. That case is flagged in §6. Until a
-    word, a miss stops the walk, marked with that bound (02a W.2).
+  - On cores without a hardware walker (malta's 24Kf and 34Kf), the walk after a miss is the OS's own
+    refill handler. A wrong-path fetch that misses the CP0 TLB therefore traps into the kernel and
+    cannot proceed, so it would fault: that is stop 3. A context switch into the kernel is inbound
+    anyway. There the CP0 TLB is the only architectural mapping state, and it is the criterion
+    `[ruling 2026-11-02]`.
 - **The direction is execution-resolved** (Directions, below). For an indirect branch, the most common
   *wrong* target is an alternative the program itself has executed, not a guess `[ruling 2026-11-02]`.
 - **Undecodable bytes are an instruction QEMU decodes as illegal.** They are recorded as ILLEGAL,
@@ -2206,16 +2207,8 @@ against golden bytes.
 - **Wrong-path writes forward**: written data reaches every younger wrong-path reader,
   and only the effect waits for a commit that never comes (§3.4).
 
-**Open for the maintainer** (it is not derivable from reality alone):
-- **MIPS cores without a hardware page-table walker** (02a W.2). The address space's mappings live
-  only in kernel software, in a format the architecture does not define, so "is this a code page?"
-  cannot be answered from architectural state beyond the CP0 TLB. The candidates:
-  - treat a TLB miss there as "would fault", which makes wrong-path length depend on TLB replacement
-    state;
-  - read the guest kernel's page tables in its known (Linux) format, the way thread identity is
-    already Linux-aware by ruling 7.
-
-  This document takes the first, marked as a bound, pending a word.
+- **MIPS cores without a hardware walker are supported**, and their CP0 TLB is the fetch criterion:
+  a miss traps to the OS's refill handler (§F, 02a W.2).
 
 **In the authoritative docs** (not carried forward) `[R1 §5.5][R3 §5.2][R5 §8][R6 §9][R9a §5][R9b §5E]`:
 - `qemu_modifications.rst`: version 12 (it is 25); the live description of the removed Capstone

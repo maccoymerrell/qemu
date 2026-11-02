@@ -325,6 +325,8 @@ rule. Reject the citation and apply the replacement.
 | Address-space identity by page-table root / ASID / pid | Content-at-vaddr is the only identity (§3.6) |
 | Single-address-space scope | Multi-ASID: every record carries `(thread_id, asid)` (§3.6) |
 | Any MIPS model allowlist ("P5600 only", "in-scope target") | All MIPS models valid (§3.6) |
+| "Linux-specific thread-pointer tracking: KEEP what exists" (2026-10-28 record, item 7), and every Linux-specific identity source (`curtask_off`, task-derived identity) | Any tie to Linux is prohibited (2026-11-02). Thread identity is derived from architectural state every OS must go through |
+| "MIPS cores without a hardware page walker: KEEP REFUSING them" (2026-10-28, item 3) | They are supported; on them the CP0 TLB is the wrong-path fetch criterion, because a miss traps to the OS's refill handler (2026-11-02) |
 | The earlier rebuild plans (`rebuild_plan/`, the clean-rebuild/champsim-rebuild/qemu-rebuild branches) | Deleted 2026-11-01. This layered design is the only plan |
 
 ## 5. Receipts and open reconciliations

@@ -416,7 +416,8 @@ Weights and today's state:
 **E.3 The thread pointer at every privilege, and the user SP at endpoints.** These are derived in the
 plugin from T.1, T.2, R.1 and T.10, plus one added field in E.1.
 - REALITY: The hardware has no notion of a thread `[R11 §3, §4]`. Architecturally, it offers:
-  - the psABI thread pointer (`FS` base, `TPIDR_EL0`, riscv `tp`, MIPS `UserLocal`);
+  - the dedicated per-thread registers (`FS`/`GS` base, `TPIDR_EL0`, MIPS `UserLocal`); riscv has
+    none, since its psABI `tp` is the general register `x4`;
   - the user SP, at exception entry from user and at the return to user.
 
   No architectural event marks an in-kernel thread switch. Thread-pointer writes are often inline,
@@ -871,9 +872,12 @@ The rules that keep it:
 - REALITY: The excursion is one guest instant, and nothing else may touch the CPU inside it (W.16).
   Every agent that would is QEMU code that holds the BQL: device code raising or lowering lines,
   every VIRTUAL timer callback, the CPU's own timers included (`vclock_agency_consume`, `[src
-  system/cpu-timers.c:590-596]`), the PMU and trigger timers, RNMI, the monitor, and DVPE. The MIPS
-  MT move-to/from-thread helpers, which reach another VPE's state, take the BQL too. So the BQL is
-  the closed CPU.
+  system/cpu-timers.c:590-596]`), the PMU and trigger timers, RNMI, and the monitor. MIPS MT's
+  cross-VPE writers do not take it today. They are made to: move-to/from-thread, the sibling Count
+  re-arm of a peer's `mtc0 Count` (`mips_count_rearm_siblings`, `[src
+  target/mips/system/cp0_timer.c:277-314]`), and DVPE's `mips_vpe_sleep`, which writes `halted`
+  unlocked `[src target/mips/tcg/system/cp0_helper.c:75-94]`. So the BQL is the closed CPU. In user
+  mode no other agent writes a CPU's state, and the hold is a no-op.
 - INTENT: The ruling holds x86's hold: "KEEP for now, POST-REBUILD follow-up" `[ruling 2026-10-28]`.
   The derivation above extends the same hold to the other three targets, because their excursions
   need it for correctness.
@@ -913,8 +917,8 @@ for it in `tb_gen_code`. With a plugin `tb_gen_code` costs 63.5 µs per block ag
 modified `[ruling 2026-11-02: "Why make modifications we don't need?"]`.
 - REALITY: The tracer is not part of the machine. A guest's timers measure guest time per guest
   instruction.
-- INTENT: "correct-path instrumentation and the entire wrong-path excursion run with the guest virtual
-  clock frozen"; "A wrong path consumes exactly zero guest time" `[§3.8]`.
+- INTENT: "Its host wall-clock cost is never charged to guest time"; "A wrong path consumes exactly
+  zero guest time" `[§3.8]`.
 - CORRECTNESS:
   - **Under `-icount`** with a fixed shift, this holds by construction: the instrument retires
     nothing.
@@ -934,6 +938,9 @@ modified `[ruling 2026-11-02: "Why make modifications we don't need?"]`.
     callback `[src accel/tcg/plugin-gen.c:128-135]`, the translation-time callback, the op exposure,
     and the bracket.
   - The wrong path reads time at its bracket's open.
+  - **A vCPU waiting for the BQL that an excursion holds is inside the instrument**, and counts in k.
+    The BQL acquire path stamps such a wait. Without it the serialized excursions would run the clock
+    about 96× fast at N = 4.
 - ACCURACY: There is no lag and no absorption point. The cost per callback (a host clock read and an
   atomic) is measured in Layer 3 against the rate bar.
 - TODAY:
@@ -1055,9 +1062,7 @@ system mode without icount.
 - CHANGE: **ADD.**
 
 **Both guest clocks are supported** `[ruling 2026-11-02]`: the host-derived virtual clock with agency
-(Tm.1, Tm.7) and `-icount` (Tm.3). Every Tm need holds on each, and validation runs both. Under
-MTTCG, `cpu_ticks_enabled` is machine-global, so a freeze stops guest time for peers that are really
-executing. That consequence is stated `[R9b §3 item 8]`.
+(Tm.1, Tm.7) and `-icount` (Tm.3). Every Tm need holds on each, and validation runs both.
 
 **Tm.10 Comparator status and its interrupt line move together.** These are ISTATUS, Sstc STIP,
 MTIP and MIPS TI.
@@ -1070,8 +1075,8 @@ MTIP and MIPS TI.
   - **on the correct path**, a read of comparator status first runs the device's own recalc at the
     read instant (`gt_recalc_timer`, the riscv timecmp update, the MIPS Count/Compare check), which
     sets status and line together;
-  - **on the wrong path**, it is read in place. W.16 keeps the timer callbacks out, and the clock is
-    frozen for the excursion, so it is the value at the instant.
+  - **on the wrong path**, it is read in place. No timer callback runs inside the bracket (W.15), and
+    the wrong path reads time at the bracket's open, so it is the value at the instant.
 - **The status function is each architecture's own.**
   - Arm ISTATUS and riscv STIP/MTIP are level comparisons (counter ≥ compare).
   - MIPS TI is a **latch**, not a comparison. It sets when Count *equals* Compare, Count being a
@@ -1387,5 +1392,5 @@ on the right returns.
 4. **The W.5 lowering point** relative to op exposure; the W.13 reserve size; the W.6 effect choke
    points per target; the helpers that must take the BQL conditionally (W.14).
 5. **The Tm.1 instrument-time rule: its trampoline, its reader, its cost per callback, and its error under unequal MTTCG load;** the Tm.3 budget list;
-   the Tm.9 replay protocol; the W.16 bracket lock.
+   the Tm.9 replay protocol; the MIPS MT writers made to take the BQL (W.15).
 6. **The version namespace and its build-time check.**

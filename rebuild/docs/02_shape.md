@@ -650,8 +650,9 @@ the vocabulary table schema, the coverage census, and the extent encoding.
       - Facts are stored at their actual counts, never at fixed maximum widths.
       - When the store crosses a stated byte cap, the plugin requests a deferred flush (02a W22), as
         the recorded cure did.
-    - Every flush runs through `async_safe_run_on_cpu`, at a point where no TB is live, never from
-      translation. In serial context (`-icount`) a flush requested from translation once reset the
+    - Every flush runs where no TB is live, never from translation: through `async_safe_run_on_cpu`,
+      or, for the one flush W.13 runs when a launch cannot reserve its code space, synchronously at
+      the launch point inside an exclusive section (02a W.13). In serial context (`-icount`) a flush requested from translation once reset the
       code region under the in-flight translation `[memory project_rearchitecture]`.
     - Every reference to a template happens while a translation containing it is live: a
       correct-path or wrong-path execution, or a translate-on-demand mint (G), which writes its
@@ -978,7 +979,7 @@ and its outcome. Retirement delivery removes the cause.
   gets false register dependencies, a wrong branch history and corrupted per-thread state. That is
   #137's 59,470 `tid=0` records `[R11 §1.2 F, §4.3]`. A split (one thread under two ids) costs a
   fresh REGFILE, a mapping decision, and the dependency edges across it. So the record never joins where the architecture tells
-  threads apart. Where it does not, the join is reported loudly once it becomes provable.
+  threads apart. Where it does not, the tracer alerts loudly at the condition (E rule 3).
 - **The async window belongs to the thread that was interrupted.** The interrupted thread's block is
   emitted at delivery, with the departure PC as its successor. The handler runs on that task's
   kernel stack. If it preempts, the task resumes later, possibly on another CPU, inside that same
@@ -995,7 +996,7 @@ and its outcome. Retirement delivery removes the cause.
 - **An async interrupt that lands mid-block is a range split**, like a fault. The interrupted block's
   successor is its architectural resume point.
 - **Program order is strict within a `thread_id`.** No global order is promised. Two concurrent
-  threads never share a strand, except in the silent cases of E rule 3, which end in a reported join.
+  threads never share a strand, except in the silent cases of E rule 3, which are alerted.
 - **The content gate's "unreadable" is not "mismatch".** A debug read is not subject to PAN or SUM.
   `[R5 §3]`
 
@@ -1061,14 +1062,27 @@ and its outcome. Retirement delivery removes the cause.
   fast-forward delivery). A segment assigns its own wire ids and decides when each strand's REGFILE is
   emitted, so every segment stays stand-alone.
 
-  **The key.** A thread is named by `(v, root)`. Here *v* is the value of the thread pointer: FS base on
-  x86, `TPIDR_EL0`, riscv `x4`, MIPS `UserLocal`. GS base is never read: SWAPGS writes a per-CPU value.
-  The root is the translation base without ASID or PCID bits (x86 CR3 masked, aarch64 TTBR0 BADDR,
-  riscv `satp.PPN`, MIPS `PWBase` where an HTW exists), sampled at the user endpoints. The root only
-  tells threads apart. It never decides what is traced; that is the content gate's job (§6).
-  - **A degenerate value names no thread.** A value is degenerate if it is 0, or once it has been seen
-    naming two threads within one root, at either privilege.
-  - Where the value is degenerate, a thread at user privilege is named by its **exact user SP at the
+  **The key.** A thread is named by `(v, root)`.
+  - **The thread pointer *v*.** It is the psABI's register for the process's mode, read at the OS's
+    privilege, never at firmware privilege (riscv M-mode's `mscratch` swap is OpenSBI's per-hart
+    value):
+    - x86: FS base for a 64-bit process, and GS base at user privilege for a 32-bit compat process.
+      The kernel's GS base is never read, since SWAPGS writes a per-CPU value.
+    - aarch64 `TPIDR_EL0`, riscv `x4`, MIPS `UserLocal`.
+  - **The root** is the translation base without ASID or PCID bits: x86 CR3 masked, aarch64 TTBR0
+    BADDR, riscv `satp.PPN`, MIPS `PWBase` where an HTW exists. It is sampled at the user endpoints.
+    It only tells threads apart; what is traced is decided by the content gate alone (§6).
+  - **MIPS without HTW has no architectural root.** That covers the 34Kf, the I6400, I6500, I7200
+    and every core but the P5600. There, fork children and static-image twins that share a thread
+    pointer cannot be told apart. They are a silent class, and "no architectural root" is reported
+    once at install.
+  - **Degeneracy belongs to the key.** A key is degenerate if its value is 0, or once either of two
+    things is observed:
+    - a provable join on a strand that key named (rule 3);
+    - two open entries from user under one key, at different user SPs, both resumed.
+
+    A degenerate key names no thread at any privilege and never binds.
+  - **Where the key is degenerate,** a thread at user privilege is named by its **exact user SP at the
     endpoints**. An entry from user at SP *s* is resumed by the later return to user at *s*, within
     the same root. An open entry closes at the next entry from user at the same SP and root.
     Kernel-interior SP is never a signal.
@@ -1077,19 +1091,26 @@ and its outcome. Retirement delivery removes the cause.
   1. **User privilege.** The key names the thread. A user-privilege write of the thread pointer
      rebinds the current thread to the new value: no kernel was entered, so no thread switched.
   2. **Kernel privilege.**
-     - **Entry.** A span opened by T's entry from user is T's, up to the first kernel-privilege
-       thread-pointer write.
-     - **At that write,** the value names a thread by `(v, the root at that instant)`. If it names
-       none (unbound, degenerate, or bound only under another root), the span becomes a fresh strand
-       until the return: a split, never a join. The instant root is only a lookup key. It never
-       re-keys the current strand.
-     - **Return.** A return to user names the thread it resumes. Where an open entry at the same SP
-       and root exists, that entry wins over a new, unbound value. If the returning strand's value is
-       unbound and not degenerate, it is bound to the resumed thread. So each thread's first span
-       after a switch is a split, and later spans keep its id. That covers riscv's entry swap of
-       `x4`, and a thread's own TLS setup (`arch_prctl`, `set_thread_area`).
+     - **Entry.** A span opened by T's entry from user is T's.
+     - **Every kernel-privilege write** of the thread pointer re-names the strand, looking the value up
+       under the root at that instant:
+       - a degenerate value carries no information, so the naming stays as it was;
+       - a value bound to a thread names that thread;
+       - an unbound, non-degenerate value starts a fresh strand: a split, never a join.
+
+       The instant root is only a lookup key and never re-keys the current strand. An OS that writes
+       the thread pointer before the root misses the lookup, and that too is a split.
+     - **Return.** A return to user names the thread it resumes. Where an open entry at the same SP and
+       root exists, that entry wins. The value that the resumed thread's own user value replaced, at
+       the return path's last kernel-privilege write, is bound to the resumed thread if it is unbound
+       and not degenerate. On riscv that is the kernel's `x4` value, so a thread's syscalls keep its
+       id after its first one. On x86, aarch64 and MIPS no kernel value exists, and nothing binds.
+       One misbinding remains possible, and it ends in a provable join.
      - **Departure from rev-3.** Kernel-privilege binding extends rev-3, whose strand is "foreign
        until the next endpoint" `[DB:thread_identity_note.md]`, recorded as a reading (§6).
+     - **Splits are counted by class:** an unbound kernel value; a constant kernel root (aarch64
+       software PAN); a kernel thread whose value is unbound. A fresh strand ends at the return, and
+       its frames end with it.
   3. **One join class, reported loudly.** A **provable join** is either:
      - a return to user that resumes a thread other than the one the current strand was attributed
        to, by entry or by a bound value;
@@ -1099,7 +1120,10 @@ and its outcome. Retirement delivery removes the cause.
      in the statistics with one stderr line per segment, and flagged in the segment end record:
      the ruled alert `[ruling 2026-08-18T01:05Z]`. The architecturally silent cases:
      - a switch with no thread-pointer write (equal values, or a MIPS core without UserLocal);
-     - a vfork child, whose user and kernel records stay under the parent until `exec` or `_exit`.
+     - a vfork child, whose user and kernel records stay under the parent until `exec` or `_exit`;
+     - on MIPS without HTW, fork children and static twins (no root);
+     - a reused stack and TLS block, whose new thread can look live on two vCPUs while the old
+       thread's last kernel tail still runs (a false join, stated as a bound).
 
      A silent switch does not always end in a provable join. #137's shape is a TLS-less process plus
      a kernel thread on its root: the kernel thread never returns to user, so nothing ever proves the
@@ -1127,7 +1151,8 @@ and its outcome. Retirement delivery removes the cause.
 
   **The wire.** Each tracer strand gets its own wire `thread_id` in the segment, so two strands never
   share an id. Order is strict within `thread_id`. The asid is a carried label: the real ASID where the
-  ISA has one, `ABSENT` on x86, where TCG has no PCID `[src target/i386/tcg/tcg-cpu.c:127-141]`. It is
+  ISA has one, and the masked root where it has none (x86 CR3, since TCG advertises no PCID `[src
+  target/i386/tcg/tcg-cpu.c:127-141]`). A consumer keys memory by `(asid, vaddr)`. It is
   in no key. A fresh strand or a kernel thread has no user endpoint, so its key carries no root.
 
   **Thread end** is not architecturally observable in system mode. A value reused by a later thread
@@ -1977,14 +2002,19 @@ agree with the architectural registers after an excursion (§6).
    so there is no exclusion and no mask (02a W.1).
 
    **The proof is a whole-machine diff, hunted exhaustively, never by hand list** `[R8 H3, H22][memory
-   feedback_enumerated_zeros]`. After an excursion, only real events may have changed the machine.
+   feedback_enumerated_zeros]`. After an excursion, only real events may have changed the machine. Its
+   zero is defined on **one vCPU with no iothread running without the BQL**. There the held BQL admits
+   no real event, so the expected diff is exactly empty. The subjects whose raw state an excursion
+   changes by design (the clock offsets in `timers_state`, the jump cache) are compared by their
+   derived values instead: the clock and tick values, each timer's deadline, and jump-cache
+   consistency.
    - **Subjects:**
      - `CPUArchState`;
      - `CPUState`, minus its request fields, each exclusion named;
      - guest RAM, by dirty log or hash;
      - the VMState serialization of every device;
-     - `timers_state` and every armed `QEMUTimer` deadline;
-     - the softmmu TLB and jump cache;
+     - the derived clock and tick values, and every armed `QEMUTimer` deadline;
+     - the softmmu TLB, and jump-cache consistency;
      - entropy and tag state.
    - **Sync checks:** derived pairs such as hflags against CR/EFER, `cc_*` against EFLAGS, and TLB
      entries against PTEs.
@@ -2023,26 +2053,26 @@ commits.
   for every target. Today only x86 arms it, so riscv `mcycle` reads host cycles `[src
   target/riscv/csr.c:1280-1294][src system/cpu-timers.c:45-51]`. The RTC runs on the virtual clock.
   riscv `minstret` counts retired instructions, from R.4, where today it reads ticks.
-- **No guest time passes on the wrong path.** "NO TIME SHOULD BE PROGRESSING ON WRONGPATH … we should
-  be able to spend as much time in a wrong-path as we want, and it should cause NO issues" `[ruling
-  2026-08-13, R10 D4]`.
-  - During any vCPU's excursion the machine's virtual clock is frozen outright, as one machine-wide
-    reference on every exit route `[R10 §6.1 P3, H4]`. With the BQL held (rule 1) excursions already
-    serialize, and nothing waiting on one is charged guest time.
-  - Under MTTCG that freeze also stops peers' guest time while they run. That is the ruled shape and
-    a stated cost. `-icount` is the exact alternative.
-- **Correct-path instrument time is never guest time.** That covers plugin callbacks and the plugin's
-  share of translation. QEMU's base translation time is not modified (§6).
-  - With `-icount` and a fixed shift, this holds by construction.
-  - On the virtual clock, the clock advances at **(N−k)/N**. N is the number of vCPUs able to execute,
-    and k is the number of them inside correct-path instrumentation.
-    - One vCPU: the clock stands still exactly while it instruments.
-    - MTTCG: guest time per guest instruction stays right when load is equal, and the error under
-      unequal load is reported. A machine-wide freeze for every callback would shrink it about 1000×
-      at four vCPUs.
-  - Two parts of the cost are stated bounds, with a measured axis: the execution of inline plugin
-    ops in host code, and the backend compile of injected ops. The axis is guest timer-tick and
-    interrupt counts on the virtual clock against an uninstrumented `-icount` baseline. A
+- **Instrument time is never guest time, and no guest time passes on the wrong path.** "NO TIME
+  SHOULD BE PROGRESSING ON WRONGPATH … we should be able to spend as much time in a wrong-path as we
+  want, and it should cause NO issues" `[ruling 2026-08-13, R10 D4]`.
+  - **One rule.** On the virtual clock, the clock advances at **(N−k)/N**. N is the number of vCPUs
+    able to execute, and k is the number of them not doing guest work: in an excursion, in
+    correct-path instrumentation, or blocked behind an excursion. "Blocked behind" is a state test,
+    not a list of wait points: a vCPU in N that is not executing guest code while an excursion is
+    open.
+  - **One vCPU.** The clock stands still for the whole excursion: exactly D4's freeze, the tested P3
+    shape `[R10 §6.1 P3, H4]`. It also stands still while the vCPU instruments.
+  - **MTTCG.** Guest time per guest instruction stays right when load is equal, and the error under
+    unequal load is reported. A literal machine-wide freeze would meet D4's first clause and break its
+    second: excursions are about 97% of host time, so peers' guest time would nearly stop. One core
+    speculating does not stop the others' clocks. This reading is recorded in §6.
+  - **The wrong path reads time at its bracket's open,** so for the excursing vCPU no time passes.
+  - **With `-icount` and a fixed shift,** all of this holds by construction.
+  - **QEMU's base translation time is not modified** (§6).
+  - **Two parts of the cost are declared, counted deviations until measured**: the execution of
+    inline plugin ops in host code, and the backend compile of injected ops. The axis is guest timer-tick and
+    interrupt counts on the virtual clock, against an uninstrumented `-icount` baseline. A
     callback-only exclusion was once only a threshold shift `[memory project_hang_class_never_closed]`.
 - **Under MTTCG, device work and VIRTUAL timer processing wait while any vCPU is in an excursion,**
   because both need the BQL. That is a stated consequence, part of the hold's measured cost. A
@@ -2303,11 +2333,12 @@ against golden bytes.
   so no resync exists. Layer 1 has been corrected to that meaning, as §3.3 was.
 
 **Readings this document takes**: derived here, not ruled, and open to the maintainer's correction:
-- **§3.8's "correct-path instrumentation … run with the guest virtual clock frozen"**, under MTTCG. The
-  wrong-path excursion freezes the machine clock literally, by ruling D4 (§3.4). For correct-path
-  instrumentation a literal machine-wide freeze would charge every vCPU's instrument time to every
-  other's, shrinking guest time per instruction about 1000× at four vCPUs. So the clock advances at
-  (N−k)/N, which is exact on one vCPU. Layer 1 is worded to that.
+- **Ruling D4 and §3.8 under MTTCG** (§3.4). On one vCPU the excursion freezes the clock literally.
+  Under MTTCG a literal machine-wide freeze would break D4's own second clause ("it should cause NO
+  issues"), because peers' guest time would nearly stop. So the one rule is (N−k)/N, with excursions,
+  correct-path instrumentation and vCPUs blocked behind an excursion in k. The wrong path reads
+  time at its bracket's open. No ruling addresses MTTCG peers directly; this is this document's
+  reading.
 - **Kernel-privilege binding extends rev-3** (E rule 2). Rev-3's strand is "foreign until the next
   endpoint". riscv's trap-entry swap of `x4` needs the binding, or every riscv syscall body splits.
 - **01 §3.6's "No page-table root, ASID, or process id is ever stored or compared as an identity"**

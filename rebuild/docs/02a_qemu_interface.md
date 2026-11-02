@@ -107,6 +107,11 @@ may access. Effects are stated **relative to the call's arguments**, as in "poin
   and mips have none. `note_vec_operand` states gvec operands at each site `[R1 §4.3][R9a §5.1]`.
 - CHANGE: **RESHAPE** into the plugin-side table for all four ISAs. `note_vec_operand` becomes its
   argument-relative rows.
+  - **QEMU exposes the helper set at install:** names and TCG call flags, covered by the §3 version
+    contract.
+  - **A build check** ensures the table covers the set.
+  - **A helper with no row at run time** gets the call-flag upper bound, declared as a bound, and a
+    must-be-0 counter records it.
 
 **T.3 State the decode rule that accepted the bytes, on every decode path.**
 - REALITY: Rule identity exists only at the decode site.
@@ -668,17 +673,26 @@ overflow.
   loads: "load-store forwarding is important … its written data must be forwarded to any future
   wrong-path instruction that may read that data" `[ruling 2026-11-02]`.
 - INTENT: Zero effect `[§3.5]`.
-- CORRECTNESS: One route, on every host and in both modes.
+- CORRECTNESS: One route, on every host and in both modes. Golden's `~CF_PARALLEL` is kept (W.9)
+  because the parallel atomic helpers would bypass the store buffer.
 - ACCURACY: Applied at A. Store-to-load forwarding is exact, so the D1/D2 holes are closed.
 - TODAY: Two routings exist. `CF_FORCE_SLOW` works only in the i386 backend. `TLB_FORCE_SLOW` works
   only in softmmu, and needs a full TLB flush per excursion, a capability gate, and `_exit(1)` for
   user-mode WP on non-x86 hosts `[R9b §4.2]`. Past the hard cap, stores are silently not forwarded.
   Tag memory goes ungated beyond its own gates.
-- CHANGE: **RESHAPE** into one lowering in generic code generation. It is a **pass over the op list
-  after exposure (T.1)**, so the reader sees the guest memops and not their sandbox form. Precedent:
-  upstream's post-translation plugin injection pass over the op list (`plugin_gen_inject`). The
-  memop helper lowering in `tcg-op-ldst.c` happens at emission, so it is a precedent for the helper
-  form only, not for the placement.
+- CHANGE: **RESHAPE** into one sandbox at QEMU's memory choke point.
+  - **Where it sits:** in `do_ld*_mmu`/`do_st*_mmu`, in both modes. That is where every access lands,
+    a helper's own C accesses included (FXSAVE/XSAVE, MOPS, the aarch64 SETG slow path through
+    `cpu_st16_mmu`), and it is where the golden intercepts `[src accel/tcg/cputlb.c:3247-3604][src
+    accel/tcg/user-exec.c:1330-1434]`.
+  - **Host pointers:** under speculation `probe_access` and `tlb_vaddr_to_host` return no host
+    pointer, so no helper writes RAM directly.
+  - **The op pass:** after exposure (T.1), a pass only moves guest `qemu_ld`/`qemu_st` onto the
+    generic `helper_ld*`/`helper_st*_mmu` calls. So the reader sees the guest memops, never their
+    sandbox form.
+  - **The sandbox's own reads** use host atomics where the host has them for that size, and
+    otherwise read bytewise and flag the access non-atomic. The value stays `OBSERVED`. They never
+    reach the atomicity predicate or `cpu_loop_exit_atomic`.
 
 **W.6 On the wrong path a write is made, and its effect on the machine is not.** Registers are written
 in place, so younger wrong-path reads see them, and W.1 restores them. Memory writes go to the W.5
@@ -805,9 +819,8 @@ translations must persist across excursions. A separate wrong-path region that r
 to thrash, "UNUSABLY SLOW" `[memory project_specmode_codecache]`. They also carry:
 - **no `CF_PARALLEL`**, as golden does `[src accel/tcg/cpu-exec.c:764, 881]`. The atomicity
   predicate `cpu_in_serial_context()` is **left alone**, because `tb_flush` reads it too. Every
-  wrong-path memory access is lowered into the W.5 sandbox, which makes its own read of RAM. That
-  read is atomic where the host can make it so, and otherwise the value is `TAINTED`, since another
-  vCPU's store may tear it. So no wrong-path access ever reaches `cpu_loop_exit_atomic`. T.1's
+  wrong-path memory access goes through the W.5 sandbox at `do_ld*`/`do_st*_mmu`, which makes its
+  own read. So no wrong-path access ever reaches `cpu_loop_exit_atomic`. T.1's
   derived facts are invariant to `CF_PARALLEL`, verified by the oracle, so the CP and WP templates
   agree `[R8 R-W1-3][git:1295a52507]`;
 - `CF_NOIRQ` and no icount billing (Tm.3). A kick that lands stays set and is served after the
@@ -858,25 +871,30 @@ speculation.
 - CHANGE: **KEEP.**
 
 **W.13 Code-buffer capacity, by construction.**
-- **The bound.** One excursion runs at most `wpdepth` wrong-path TBs, since every step charges at
-  least one unit. QEMU bounds one TB's host code at `UINT16_MAX` bytes `[src tcg/tcg.c:6481]`. So one
-  excursion needs at most R = `wpdepth` × 64 KiB of code space: 4 MiB at the default 64.
-- **The reservation.** An excursion reserves R atomically at launch, before its bracket opens. If the
-  reservation fails, the launching vCPU runs a synchronous flush at the launch point, inside an
-  exclusive section as `cpu_exec_step_atomic` does, and then reserves.
-- **The check.** A code buffer smaller than R plus the correct path's working set is refused at
-  install, with the size named.
+- **R is sized from the buffer.** It is a stated fraction of the code buffer. Each wrong-path TB's
+  total footprint (body, slow-path stubs, constant pool, relocations, search data, descriptor and
+  alignment `[src tcg/tcg.c:6481-6498][src accel/tcg/translate-all.c:436]`) is capped at
+  R/`wpdepth`, through QEMU's existing `-2` arm that halves the TB and retries. One excursion runs at
+  most `wpdepth` wrong-path TBs, so it fits in R.
+- **The reservation is enforced in the allocator.** An excursion reserves R atomically at launch,
+  before its bracket opens, through `tcg_tb_alloc`/`tcg_region_alloc`, for MTTCG regions and for
+  user mode's single region alike. If the reservation fails, the launching vCPU runs a synchronous
+  flush at the launch point, inside an exclusive section as `cpu_exec_step_atomic` does, and then
+  reserves. That is the one flush that does not go through `async_safe_run_on_cpu`. It runs where no
+  TB is live (W.4).
+- **The install check** refuses a buffer that, less one region per vCPU thread, is smaller than R,
+  and names both sizes. A validator flush-stress cell uses the smallest admissible `-tb-size`.
 
 So an excursion always fits, and a wrong path is never cut for buffer reasons.
 - REALITY: Host capacity is not a fetch reason.
 - INTENT: The walk never stops for a host-instrument limit `[§3.5]`.
 - CORRECTNESS: The reservation is atomic, so any number of peers launching at once cannot overcommit.
-  The flush runs only at a launch point, where no TB is live. That matches the recorded approach of
-  a reserve for the in-flight chain and a deferred flush `[memory project_specmode_codecache]`.
+  That matches the recorded approach, a small reserve for the in-flight chain `[memory
+  project_specmode_codecache]`.
 - ACCURACY: A "must be 0" overflow counter proves the bound.
 - TODAY: A shared reserve of up to 2 MiB, cut when exhausted, 299 times a run under chaining. That
   is golden bug F12, not fixed in golden `[R9b W21]`.
-- CHANGE: **RESHAPE** to the atomic reservation.
+- CHANGE: **RESHAPE** to the enforced reservation.
 
 **W.14 Lock order.**
 The order is:
@@ -896,15 +914,19 @@ The rules that keep it:
   - relock both pages in order;
   - restart the translation through its `-3` arm.
 
-  Page 0 stays locked across the code read and `tb_link_page` on the restarted pass, so SMC
-  invalidation can never fall between them. Then the excursion (the BQL, then page locks for its
+  The page-1 physical address and host pointer the unlocked lookup found are carried across the
+  restart, so the restarted pass does no lookup and takes no BQL under the page locks (each pass
+  resets `host_addr[1]` today `[src accel/tcg/translator.c:142]`). Page 0 stays locked across the
+  code read and `tb_link_page` on the restarted pass, so SMC invalidation can never fall between
+  them. Then the excursion (the BQL, then page locks for its
   own translations) and a peer's translation can never form a cycle.
 - **User mode** has no BQL hold. Its translation lock is `mmap_lock`, which comes before page locks.
   User-mode debug reads also take it, and a plugin callback under it takes only leaf locks.
 - **No plugin callback acquires the BQL.** A callback dispatched with the BQL held takes only leaf
   locks. That covers the whole wrong path, E.1/E.9/R.1 inside `do_interrupt`/`cpu_exec_interrupt`
   `[src v10.0.8 accel/tcg/cpu-exec.c:745, 802]`, E.6 work items and reset. Devio events run on the
-  device's thread: the main loop under the BQL, or a dataplane iothread without it. They also take
+  device's thread: the main loop under the BQL, a dataplane iothread without it, or, under record/replay
+  (ioeventfd off), the vCPU thread. They also take
   only leaf locks.
 - **A QEMU helper the wrong path reaches never re-takes the BQL.** The `ARM_CP_IO` accessors, the
   riscv `mip` updaters and the x86 CR8 path take it when it is not already held. That is the
@@ -986,19 +1008,18 @@ modified `[ruling 2026-11-02: "Why make modifications we don't need?"]`.
 - INTENT: "Its host wall-clock cost is never charged to guest time"; "A wrong path consumes exactly
   zero guest time" `[§3.8]`.
 - CORRECTNESS:
-  - **The excursion freezes the machine clock outright**, one machine-wide reference on every exit
-    route: "NO TIME SHOULD BE PROGRESSING ON WRONGPATH" `[ruling 2026-08-13, R10 D4, H4, P3]`. Under
-    MTTCG that stops peers' guest time while they run, which is the ruled shape and a stated cost.
-    Excursions serialize on the BQL (W.15), so nothing waiting on one needs separate accounting.
-  - **Under `-icount`** with a fixed shift, the rest holds by construction: the instrument retires
+  - **One rule.** On the virtual clock the clock advances at **(N−k)/N**. N is the number of vCPUs able
+    to execute (not halted or stopped; 1 under single-threaded TCG). k is the number of them not
+    doing guest work: in an excursion, in correct-path instrumentation, or blocked behind an
+    excursion (a state test: in N, not executing guest code, while an excursion is open).
+    - On one vCPU the clock stands still for the whole excursion, which is ruling D4's freeze `[ruling
+      2026-08-13, R10 D4, H4, P3]`, and while the vCPU instruments.
+    - Under MTTCG a literal machine-wide freeze would break D4's second clause ("it should cause NO
+      issues"), since peers' guest time would nearly stop. That reading is recorded in 02 §6.
+  - **Under `-icount`** with a fixed shift, this holds by construction: the instrument retires
     nothing.
-  - **On the virtual clock, correct-path instrument time** advances the clock at **(N−k)/N**. N is the number of vCPUs able to
-    execute (not halted or stopped; 1 under single-threaded TCG), and k is the number of them inside
-    correct-path instrumentation.
-    - On one vCPU that is an exact freeze.
-    - Under MTTCG it keeps guest time per guest instruction right when load is equal, and the error
-      under unequal load is reported. A machine-wide freeze would shrink guest time per instruction
-      about 1000× at f = 0.9 and N = 4.
+  - **No double subtraction.** A callback fired by a wrong-path TB is already inside the excursion's
+    k, and is not counted again.
   - **Accrual.** Each vCPU accrues its own instrument time divided by the N in force, splitting an
     interval where N changes. The clock reads raw time minus the sum of all accruals, open intervals
     included up to the reading instant. That is the integral of (N−k)/N, so it is monotone, and a
@@ -1007,7 +1028,10 @@ modified `[ruling 2026-11-02: "Why make modifications we don't need?"]`.
   - **QEMU stamps every instrument entry and exit at its choke points**, not by an enumeration:
     - the trampoline around each emitted callback `[src accel/tcg/plugin-gen.c:128-135]`;
     - the `plugins/core.c` dispatcher, through which every other QEMU-to-plugin call passes;
-    - the op exposure and `plugin_gen_inject`.
+    - the op exposure and `plugin_gen_inject`;
+    - the bracket, and `cpu_exec_start`/`cpu_exec_end` for the blocked state.
+
+    A rate change updates the clock offsets consistently under the clock's seqlock.
 
     A stamp counts only on a vCPU thread, and only for a vCPU counted in N. A call on a non-vCPU
     thread (devio, lifecycle) withholds no vCPU's guest time. A halted vCPU running an E.6 item is
@@ -1027,8 +1051,8 @@ modified `[ruling 2026-11-02: "Why make modifications we don't need?"]`.
   - Translation-time work takes the BQL through `vclock_pause` `[src cpu-exec.c:2896-2898]`.
   - An attempt that excluded base translation was reverted `[git:81f5d4da58, faf1e1aff7]`.
   - The correct-path bracket edge leaks up to 2.13 ms per window `[ledger #117]`.
-- CHANGE: **KEEP** the excursion's machine-wide freeze. **ADD** the correct-path rule, replacing
-  `vclock_pause`. The processing stall is replaced by the BQL hold (W.15).
+- CHANGE: **RESHAPE** both freezes and `vclock_pause` into the one rule. The processing stall is
+  replaced by the BQL hold (W.15).
 
 **Tm.2 One time base.**
 - REALITY: One machine has one time base per domain, and one freeze must stop all of it.
@@ -1255,6 +1279,7 @@ are in that need's entry in §1, and the reason in this table is the INTENT-side
 | Determinism pins | KEEP (Tm.6, L.4) | |
 | ELF build attributes (`include/elf.h` +41; `linux-user/plugin-api.c` include; `champsim_tracer_elf_attrs.h`) | REMOVE | No consumer, and the wrong source: the ISA is the CPU model QEMU emulates `[R9a §5.3]` |
 | Behavioural oracle (`accel/tcg/oracle.c`, `CF_ORACLE`, `tests/oracle/*`, `--enable-oracle`) | KEEP, as **validation apparatus** | It verifies the T.2 declarations and the T.1 derivation. It is not a tracer input. Its tests are in no build system today; the validation layer wires them |
+| The `cst_capture` meson option and the comparison capture it builds `[git:d8fe8a425d]` | KEEP, as validation apparatus | The referee scores QEMU's classification from this capture. It is never built into a release |
 | MSA register-name overflow `[git:e5038f35bd]` | KEEP | Upstream defect (§4) |
 | Unimplemented-opcode length, MDMX reserved, EXTRQ /0 `[git:082a999443, 06c6cf6186, acb8e9b3e0]` | ADD → T.12 | Fixed only on `refs/arc3/monster-tip` (a ref, not a branch), not on `champsim-trace`. Carried |
 | Capstone residue in docs | REMOVE (docs) | The code was retired at `[git:053215a43a, ad93fb6e5f]` |
@@ -1273,7 +1298,7 @@ are in that need's entry in §1, and the reason in this table is the INTENT-side
 | W3 `qemu_plugin_exec_inline_insn` | REMOVE | Zero consumers |
 | W4 `spec_mode_begin/_end`, `in_spec_mode` | RESHAPE → W.16 | Folded into the one bracket |
 | W5 spec store buffer and forwarding | KEEP (W.5) | Sized by construction. The soft-budget **stop** goes |
-| W6 atomic shadow | KEEP (W.5) | The wrong path's atomics read and forward through the sandbox; with `CF_PARALLEL` cleared (W.9) they are serial, which is exact for a path that writes no shared memory |
+| W6 atomic shadow | KEEP (W.5) | The wrong path's atomics read and forward through the sandbox. Their reads are atomic where the host can make them so, and are otherwise flagged non-atomic |
 | W7 `CF_FORCE_SLOW` | RESHAPE → W.5 | |
 | W8 `TLB_FORCE_SLOW`, entry flush, `spec_mode_supported`, `_exit(1)` | REMOVE | They existed only because W7 was per host backend |
 | W9 TLB-install log, victim-promotion denial, large-page save | REMOVE → W.6 | A TLB install by the wrong path is an effect, gated. The wrong path's fetch and data walks use non-installing fills (W.2), so nothing needs logging. Never a full flush at excursion end `[ruling 2026-08-13]` |
@@ -1285,7 +1310,7 @@ are in that need's entry in §1, and the reason in this table is the INTENT-side
 | W14 x86 `raise_interrupt2` gate | KEEP (W.12) | |
 | W15 halt / SVM / SMM aborts | RESHAPE → W.3 | Reported as a commit-time redirect; the walk continues |
 | W16 wrong-path syscall barrier and counter | KEEP (W.10) | |
-| Wrong-path `~CF_PARALLEL` `[src accel/tcg/cpu-exec.c:764, 881]` | KEEP (W.9) | `EXCP_ATOMIC` cannot be served under the held BQL |
+| Wrong-path `~CF_PARALLEL` `[src accel/tcg/cpu-exec.c:764, 881]` | KEEP (W.9) | The parallel atomic helpers would bypass the store buffer |
 | MIPS MT cross-VPE writers (`mtt*`/`mft*`, `mips_count_rearm_siblings`, `helper_dvpe`/`mips_vpe_sleep`) | ADD → W.15 | They take the BQL, so they land after a sibling's excursion |
 | W17–W20 device/global gates, Arm regime freeze, MTRR/MCE/PMSA gates, A/D suppression, MIPS TLB-write gates; x86 RDRAND / MTE IRG / `stgm` gates `[src target/i386/tcg/int_helper.c:447ff][src target/arm/tcg/mte_helper.c:234ff]` | RESHAPE → W.6 | One rule per writer class, with whole-state verification. The existing gates are its first enumeration. Inline system-register writes, x86 CR3 and RISC-V `satp` become covered |
 | W21 code-buffer spec reserve and deferred flush | RESHAPE → W.13 | Sized by construction; never cuts |

@@ -127,8 +127,10 @@ when a wide value cannot be. `[concepts][limits: mem-value-width]` Software
 prefetch, addressed cache-line ops, and TLB-shootdowns carry a *synthesized* EA
 so a prefetcher model sees them alongside the real demand stream. `[concepts:
 prefetcher][arch: synthetic EA]` An instruction with unbounded, register-sized
-memory fan-out (x86 `REP`, AArch64 FEAT_MOPS) is rendered **one access per body
-entry** (a synthetic 1-insn self-loop), so no slot table is ever overrun.
+memory fan-out (x86 `REP`, AArch64 FEAT_MOPS) is rendered **one iteration per body
+entry** (a synthetic 1-insn self-loop), so no slot table is ever overrun. For many
+instructions an iteration is just a load or a store; an AArch64 MOPS copy iteration
+has both a load and a store.
 `[arch: self-loop][limits: bulk-memory]`
 
 ### 3.4 Dataflow dependencies and vector lanes

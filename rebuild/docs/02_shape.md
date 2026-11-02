@@ -34,7 +34,8 @@ goal.*
 - *`[ruling …]` is a maintainer ruling.*
 - *`[real]` is a physical fact of the hardware or system.*
 - *`[memory …]` is a file in the archived session memory; `[DB:…]` a design note under
-  `cst_runs/p1/design_b/`; `[ledger #n]` the archived task ledger.*
+  `cst_runs/p1/design_b/`; `[ledger #n]` the archived task ledger; `[ledger 38a]`, `[ledger 63]` and `[ledger verdict37]` are
+entries of the livelock ledger, `memory project_livelock_theory_ledger`.*
 - *`[docs …]` is a golden documentation file; `[review …]` an adversarial review report.*
 
 *The QEMU side of every need below is specified in `02a_qemu_interface.md`.*
@@ -179,8 +180,9 @@ Each part below follows the same pattern:
 
 **CORRECTNESS.** The position clock counts **correct-path retired** instructions: never wrong-path
 instructions, and never dispatched instructions that did not retire `[R6 §3.1]`. In system mode it
-counts only the marked program's user-privilege instructions: its pinned space, which is the
-content-gated contexts (the trace set), at user privilege `[R8 §2.5]`. It is in the same unit as the BBV that produced the schedule. Positioning must not depend on the wrong path `[ruling R-1016-C]`.
+counts the user-privilege instructions of every content-gated context, cumulatively: "multiple
+marker programs → totals CUMULATIVE across all tagged processes' user insns (kernel/non-tagged don't
+advance it)" `[memory project_multiasid_plan decision 4, 2026-07-13]`. It is in the same unit as the BBV that produced the schedule. Positioning must not depend on the wrong path `[ruling R-1016-C]`.
 
 **ACCURACY.**
 - A window opens at the instruction whose retirement crosses its start, and closes at the instruction
@@ -195,12 +197,13 @@ content-gated contexts (the trace set), at user privilege `[R8 §2.5]`. It is in
   message naming the problem `[R6 §5.3]`. The option surface is listed in §4.
 - **The position clock.** A per-program counter of correct-path retired instructions, fed by the
   retirement delivery (D) or by QEMU's exact retired count during fast-forward (02a §R.4). In system
-  mode the count set is the **marked program's** user-privilege instructions: the content-gated
-  contexts at user privilege `[R8 binding: "count set = pinned space AND user privilege; the trace set
-  = the pinned space"]`. The BBV producer counts the same set. When more than
-  one counting address-space label is live in a positioned window (fork children, concurrent
-  instances), that is warned loudly and counted by label (on x86 the label is the masked root, E),
-diagnostic only, never compared as an identity. Positioning, absolute from the anchor
+  mode the count set is the user-privilege instructions of every content-gated context, cumulative
+  across them (decision 4). The BBV producer counts the same set. "SimPoints are SINGLE-PROGRAM-ONLY
+  — invalid with >1 marker program" (decision 4): when more than one gated address-space label is
+  live in a SimPoint window (fork children, concurrent instances), the segment is marked invalid in
+  its end record and warned loudly, with counts by label (on x86 the label is the masked root, E).
+  The label is diagnostic only, never compared as an identity. Icount and range windows count
+  cumulatively and stay valid. Positioning, absolute from the anchor
   and monotone across segments, is a separate thing from each window's budget `[git:c360fdec50]`.
 - **Multi-threaded programs.** The position is defined **once, for both modes**: the total retired
   user instructions of the traced program across all its threads. It is deterministic for a single
@@ -209,8 +212,14 @@ diagnostic only, never compared as an identity. Positioning, absolute from the a
   same retirement count and emits one interval stream per program. Simpoint offsets therefore land by
   construction, not by imitating a producer's TB-entry billing. That meets the binding requirement
   that "simpoint positioning must match the bbv generator" `[R8 §2.2]`. The producer records its unit
-  with the interval stream, and a schedule from another producer (upstream `libbbv`, which bills TB
-  entries) is refused at install unless it states the same unit.
+  with the interval stream.
+- **The tick.** In the rebuild's unit a REP or MOPS instruction ticks once, at its first iteration,
+  however many iterations it runs, in R.4's fast-forward count and in D's retirement count alike.
+  Upstream `libbbv` bills TB executions instead: a chunked REP of N iterations bills
+  1 + floor((N−2)/65536) `[memory project_handoff_2026_07_29]`, the unit golden's clock was refined
+  to `[R8 §2.2]`. So existing `libbbv` schedules keep working, `bbv_unit=libbbv` selects that unit,
+  and the header records which unit positioned the segment. A schedule's unit is never guessed. A
+  witness compares the fast-forward count with the in-window count over a REP-heavy region.
 - **Segments.** A segment is one stand-alone trace: its own header, dictionary, encoder state, context
   maps and register baseline. **Several segments may be open at once.** When regions overlap (cluster
   k+1's warm-up begins before k ends), every open segment covering an instruction receives its records.
@@ -224,7 +233,10 @@ diagnostic only, never compared as an identity. Positioning, absolute from the a
   the segment's own counts (F). Two open segments can therefore decide differently at one branch.
   The wrong path then runs **one excursion per distinct decision** and routes each chain only to the
   segments whose decision it is. An excursion takes no guest time and its state is restored, so
-  running several changes nothing else. Where all open segments decide alike, one excursion serves
+  running several changes nothing else in the guest's state. Host-anchored device latency is the
+  exception (§3.4): an I/O completion lands after fewer guest instructions as excursions fill host
+  time, so the alone-versus-one-of-N identity is exact under `-icount` with replay and in user mode,
+  and measured elsewhere. Where all open segments decide alike, one excursion serves
   them all. A non-indirect branch has the same wrong side in every segment, so only a `wpprune`
   decision can split it.
 - **Routing.** The segment router routes every record in the record model (H) to the segments that
@@ -244,6 +256,10 @@ diagnostic only, never compared as an identity. Positioning, absolute from the a
 - **Install-time check.** It verifies that a *live* terminator exists for the chosen policy.
 - **Ending in user mode.** When the last user-mode window ends before the program, the run ends with a
   distinct, documented exit status.
+- **`cst_attach`** injects the marker by writing it and releasing the guest, on every ISA. x86's
+  single-step injection put each instruction in its own TB, so the never-split, translate-time
+  detection could never see the sequence `[memory project_sysmode_marker_attach]`. An x86
+  `cst_attach` cell covers it.
 - **Markers.** START/END are detected at translation of a never-split sequence: one scan, with no wait
   for execution, as the maintainer set it `[memory project_latch_reduction]`.
   - Detection counts only on **correct-path translations**. Wrong-path and translate-on-demand
@@ -259,6 +275,10 @@ diagnostic only, never compared as an identity. Positioning, absolute from the a
   - END terminates the run regardless of outstanding simpoints.
   - END always wins, even in an ungated context.
   - END is non-reentrant.
+  - In a user-mode window that is not a marker window (icount, symbol, simpoint), marker bytes are
+    just instructions and close nothing `[memory project_marker_detection, 2026-08-01]`. In a marker
+    window, an END that closes no window is a hard failure, never a benign no-op `[memory
+    feedback_end_marker_kills_tracer]`.
 - **Policies.**
   - `policy=latch`: every address space that maps the latched marker bytes is traced.
   - `policy=trace-all`: the first START opens whole-system capture.
@@ -312,14 +332,22 @@ emission was deferred):
   peer ordered flushes);
 - the coarse/exact fast-forward split with foreign-instruction compensation.
 
-The `;` separator is dropped: it is pre-release back-compat with no consumers `[R6 §7]`.
+The `;` separator is kept: "No features should have been dropped" `[ruling 2026-10-16]`, and it
+costs one parser alternative.
 
 **LAYER 3.** Specify:
 - the segment router;
 - concurrent-segment lifetime;
-- the install-time terminator-liveness check;
+- the install-time terminator-liveness check, and the refusals the user surface needs: a composed
+  schedule under qemu-user, a composed schedule with trace-all, a marker on an ISA with no marker
+  encoding `[R6 §5.3]`;
+- symbol mode's detection point (today a TB head only `[R6 §3.1]`), so a symbol inside a TB is found;
+- the SMP-4 END/shutdown residual (L#74), with a cell;
+- a fast-forward acceptance figure;
 - the BBV producer's interval format;
-- the exit-status value.
+- the exit-status value;
+- the contracts the seal carries forward: the stats-log label text and the profile stride step
+  `[memory feedback_seal_scope]`.
 
 ### B. Instruction facts — *what an instruction is*
 
@@ -374,7 +402,11 @@ encoding and static mode state (x86 CS mode and REX/VEX; SVE VL; RVV vtype; MIPS
 - **A QEMU representation is not the architecture.** Three examples:
   - x86 lazy flags are written by every ALU op: "you are describing a QEMU optimization behavior, not
     reality" `[ruling 2026-07-28]`.
-  - A TCG partial-write merge read is not an architectural read `[R1 §3 item 1]`.
+  - A TCG partial-write merge read is not an architectural read, unless the instruction itself takes
+    the old value as a source: MIPS `MTHC1` reads `ValueFPR(fs)_31..0` `[R1 §3 item 1, R7.1][git:87a1dd26de]`.
+    The deposit op is the same either way, so the vocabulary row of the decode rule states the
+    exception. The extent distinguishes preserved bytes from bytes the architecture leaves undefined
+    (MTC1's upper half).
   - The TB-epilogue PC write belongs to no instruction.
 - **Ops are read before `tcg_optimize`.** Dead-store elimination deletes real writes, and a `movcond`
   write is a real write whether or not the condition fires.
@@ -427,9 +459,15 @@ emulation steps, and the **plugin derives** `[ruling 2026-09-24]`. Facts split i
      CONFIRMED" `[ruling 2026-10-28 item 4]`.
    - **The register and env effects** (which guest registers and env fields a helper reads and
      writes, including register operands passed by pointer, whose env offset T.1 shows) live in
-     **one plugin-side effect table keyed by (ISA, helper)**, on all four ISAs. That is the same
-     pattern as the vocabulary table, and it keeps derivation out of the translators `[ruling
-     2026-09-24]`.
+     **one plugin-side effect table keyed by (ISA, helper)**, on all four ISAs. That keeps derivation
+     out of the translators `[ruling 2026-09-24]`. The same ruling asks for instruction information
+     "from its behavior itself, rather than static decode tables", and 2026-07-28's "we instrument
+     the helpers" points at observing them. The table is kept as a reading, owed to the maintainer
+     (§6), for one reason: a template's static facts are fixed at translation, before any execution,
+     and a helper body is C, not ops, so no behaviour is observable then. Runtime observation, once
+     per distinct encoding `[memory project_behavioral_oracle]`, sees only what one execution did,
+     never a write whose condition was false; it verifies the table and never supplies a template
+     fact.
    - **A helper with no row** has `UNRESOLVED` effects, beyond what its TCG call flags say of TCG
      globals, which is all they bound: `gvec_add8` is flagged no-read/no-write-globals and writes a
      vector register through a pointer. A must-be-0 counter records it.
@@ -450,9 +488,9 @@ emulation steps, and the **plugin derives** `[ruling 2026-09-24]`. Facts split i
 2. **Exposed by QEMU as narrow statements of fact**, because no op carries them:
    - the decode rule that accepted the bytes;
    - folded immediates and displacements;
-   - folded lane selectors;
    - whether contiguous lowered accesses are one architectural access or many;
-   - no-access effective-address parts;
+   - no-access effective-address parts, including a part folded into the displacement (RIP-relative
+     prefetch), since a no-access op emits no address ops to read it from `[R1 F31]`;
    - vector element size and operand width where expansion loses them;
    - the delay-slot and branch-likely properties;
    - the static branch target;
@@ -466,13 +504,19 @@ emulation steps, and the **plugin derives** `[ruling 2026-09-24]`. Facts split i
 
 **Classification** (generic opcode, branch class, atomic and conditional flags) comes from **one
 plugin-side vocabulary table keyed by (ISA, decode rule)**. QEMU states the rule; the plugin says what
-it means. Where one rule carries two roles (`b`/`b.cond`, `jr $ra`, riscv `jal`/`jalr` hints,
+it means. Where one rule covers several classes (aarch64 `SYS`, which covers TLBI, AT, DC ZVA and the
+system-register moves), QEMU also states the sub-identity that separates them, the system-register
+encoding, as a T.4 fact. The table stays small: a class derived from the op shape where the shape
+decides it, plus overrides, within the approved generic-table contract `[memory
+feedback_rebuild_classification_from_qemu]`. Where one rule carries two roles (`b`/`b.cond`, `jr $ra`, riscv `jal`/`jalr` hints,
 BLEZ/BGTZ `[R1 L11]`), the row refines the branch class from op-derived facts: a link write makes a
 call, and an indirect read of the return-address register with no link write makes a return. Where
 both happen, as in a riscv `jalr` whose rd and rs1 are both link registers and differ, it is a return
 then a call (pop, then push), as the ISA's return-address-stack hints define. riscv `j` against `jal`
 (F52) is owed. Profile counts launder a wrong role, so validation runs the entry-stream check that
-does catch one: a call's fall-through must be the next entry after its return `[R1 L11]`. The table refuses a rule it cannot read, and the build refuses a reachable rule with no
+does catch one: an unconditional direct terminator followed by its own fall-through PC is a
+misclassified conditional (999k of 6.4M successor pairs before the golden fix, 0 after) `[R1 L11][memory
+project_branch_taxonomy_hardening]`. The table refuses a rule it cannot read, and the build refuses a reachable rule with no
 row. The vocabulary must express everything reality distinguishes:
 - exception return, distinct from return;
 - conditional trap, distinct from syscall;
@@ -498,13 +542,15 @@ silently published as the all-to-all default.
   produced its own bugs `[R1 §5.4 R9-R11]`.
 - **The aliasing policy is 01 §3.4 alone:**
   - control registers are split from sticky status (FPCR/FPSR, frm/fflags, x87 control vs
-    status/tag, MXCSR);
+    status/tag, MXCSR). That departs from the earlier option-B mapping (`fpcr`/`fpsr` → `REG_FCSR`)
+    `[memory project_closeout_sequence]`; 01 §3.4 governs;
   - `vstart`, `vxrm` and `vxsat` come off `vl`/`vtype`;
   - `vlenb` and FIR get no edge;
-  - MIPS fcc is per code, or published as a merge;
+  - MIPS fcc is per code, each write a single-bit extent write;
   - one ID per physical register (MSA W = F);
   - the lost registers are filled (MXCSR, CP0, UserLocal, MSACSR, S/M-mode CSRs, SVE P0–P15 and
-    FFR, SME, aarch64
+    FFR, SME, the AC-21 shadow-stack pointer in its reserved slots, emitted where a target uses it
+    `[ruling 2026-10-28 AC-21]`, aarch64
     sysregs).
 - **The budget.** Today at most 109 of the 251 allocated IDs are used (255 generic IDs is the
   declared bound, `[§3.10]`). Filling the lost registers at one ID per physical register has not been
@@ -513,11 +559,14 @@ silently published as the all-to-all default.
   today's tables and this policy `[R1 §5.4]` are requirements, and validation checks the generated
   table against the policy.
 
-**Lanes.** The four dynamic per-slot masks (src, dst, load, store) are computed at retirement from the
-stated kind and shape. A non-elementwise operation is never published as lane-parallel because gvec
+**Lanes.** The four dynamic per-slot masks (src, dst, load, store) are computed at retirement. The
+kind says only where to read; each mask is computed from the operand and access layout of that
+execution. A lane selector folded into an env offset is read from the ops, since a vector register's
+env offset is invertible to register and element `[memory project_behavioral_oracle]`. A non-elementwise operation is never published as lane-parallel because gvec
 expansion implied UNIFORM `[src include/exec/insn-dataflow.h:1171-1179]`. The active-lane gate (SVE predicate, RVV
-`vl`/`v0`) is either exposed at execution or kept as a chosen bound: 01 §3.10 lists the SVE predicate
-value and RVV vstart/tail as bounds.
+`vl`/`v0`) is a source register value, read at retirement, and the lane masks are computed from it.
+01 §3.10's bounds (the SVE predicate *value* and RVV vstart/tail) concern what the record carries as
+a value, not the mask computation.
 
 **Access shape.** The static access rows are the architectural accesses. Helper-internal accesses are
 included (state areas, LDn/STn element fans, block zero, MOPS, RVV unit-stride), each with the
@@ -535,11 +584,15 @@ Ordering is a natural requirement of memops for a memory-model simulator. It is 
 
 **Coverage.** Every decode path of every target states a rule. The holes owed today `[R1 §4.6][R9a
 §5.1]`:
-- **MIPS:** MSA (180/180 patterns with no word); TX79, VR54xx, Octeon, Loongson, LCSR; microMIPS,
-  MIPS16e, nanoMIPS and MXU (zero statements); **DSP has no rule at all**, so whole CP TBs are refused
-  today. Release 6 is out of the rebuild's scope until the rebuild succeeds `[§3.6][ruling 8]`;
+- **MIPS:** MSA (180/180 patterns with no word) and LCSR, which state a rule but no word; microMIPS,
+  MIPS16e and MXU, which state no rule; **DSP has no rule at all**, so whole CP TBs are refused today;
+  the 25 switch-side rows `[R1 §4.6]`. TX79, VR54xx, Octeon and Loongson are 64-bit only and
+  unreachable on the in-scope 32-bit target. Release 6, and nanoMIPS with it (its only model, the
+  I7200, is R6), is out of the rebuild's scope until the rebuild succeeds `[§3.6][ruling 8]`;
 - **aarch64:** SYS/MRS/MSR/TLBI/ZVA and CPY*;
-- **x86:** `multi0F`, 3DNow, RSM, UD.
+- **riscv:** Zicbop `prefetch.*`, decoded as `ori x0` with no prefetch rule `[memory
+  project_rebuild_writing_program]`;
+- **x86:** `multi0F`, 3DNow, RSM, UD, and the x87 tail outside `x86_df_x87()`.
 
 Coverage is measured, not assumed.
 
@@ -670,8 +723,9 @@ the vocabulary table schema, the coverage census, and the extent encoding.
   - **Tail discovery is bounded.** A run of fetchable bytes with no transfer in it can be arbitrarily
     long: a zeroed page decodes as a slide on x86 and aarch64, and with translation off the whole
     physical map is fetchable. So discovery stops at a stated bound on the template length, a chosen
-    bound that Layer 3 fixes and the header records. It leaves the same "content known through
-    instruction k" mark. It never drops what was fetched, and it never claims a run-ender it did not
+    bound that Layer 3 fixes and the header records. It leaves the "content known through
+    instruction k" mark with its own reason, discovery bound reached, distinct from a tail whose fetch
+    would fault, so the template says why it stops `[R3 §3.1]`. It never drops what was fetched, and it never claims a run-ender it did not
     see. Discovery is a static read, so the bound changes no executed extent. The bound applies only
     to bytes never executed: an executed extent always extends the template, whatever its length.
     A real block once reached 15,007 instructions on mipsel and refuted a 2,048 cap `[memory
@@ -691,9 +745,14 @@ the vocabulary table schema, the coverage census, and the extent encoding.
       times its own size: at 3,272 B per instruction that was runaway A of #91, 2.4M templates and
       8.9 GiB `[memory project_heap_runaway_solved]`.
       - Facts are stored at their actual counts, never at fixed maximum widths.
-      - When the store crosses a stated byte cap (`CST_SPEC_FLUSH_BUDGET`, as today), the plugin
-        requests a deferred flush (02a W22), as the recorded cure did. A planted positive control
-        shows the cap firing `[memory project_heap_runaway_solved]`.
+      - When the store crosses a stated byte cap, the plugin requests a deferred flush (02a W22),
+        always on the async arm, issued outside any bracket. The cap is a plugin option,
+        `facts_cap=`, recorded in the header. Golden's `CST_SPEC_FLUSH_BUDGET` is an environment
+        variable, and qemu-user hands the environment to the guest, where its length moves the stack
+        and the trace `[memory feedback_guest_env_pinning]`.
+      - #91's recorded cure was the nop-slide cap and spec-born reclaim; the reclaim at the cap was
+        never exercised (reclaims=0) `[memory project_heap_runaway_solved]`. A planted positive
+        control with a lowered cap exercises it.
     - Every flush runs where no TB is live and never from translation: the byte cap's deferred flush
       through `async_safe_run_on_cpu` (02a W22), and a failed code reservation's flush in place,
       inside an exclusive section at the launch point (02a W.13).
@@ -724,8 +783,11 @@ the vocabulary table schema, the coverage census, and the extent encoding.
     - **Witness:** a forced extra `tb_flush`, or a different `-tb-size`, gives a byte-identical
       trace `[R3 §5.3]`.
     - With paging off and in riscv M-mode, the wrong path walks garbage, so its templates grow across
-      excursions `[git:8ba1c29954]`. These bounds are what replace the paging-off gate, and
-      8ba1c29954's paging-off boot is the acceptance subject for §7 item 13.
+      excursions `[R9b §1.1]`. These bounds are what replace the paging-off gate. The
+      acceptance subject for §7 item 13 is a windowed cell whose window contains translation-off
+      execution: riscv M-mode firmware work called from the gated program. A whole-run boot cell is
+      outside the windowed contract `[memory
+      feedback_windowed_sysmode_and_minting]`.
 
   Wrong-path wandering legitimately mints many templates: 2.4M one-instruction templates at fresh PCs
   reached 8.9 GiB when full facts were retained for the run `[memory
@@ -747,8 +809,9 @@ the vocabulary table schema, the coverage census, and the extent encoding.
   - **Declared field slots**: which memop, destination and lane-mask slots each instruction can
     populate. These are known at translation.
   - **Initial values, per tester (b)** (§3.3). Each slot's initial value is the value its first
-    reference observed, on whichever path, **with that value's state** (`OBSERVED`, `TAINTED`,
-    `ABSENT`). A template minted unexecuted (G) has every initial value `ABSENT`. This serves tester
+    reference observed, on whichever path, **with that value's state**, `OBSERVED` or `ABSENT`. An
+    initial value is an observed value, never an invented default `[R7 C8]`; a first value that is
+    `TAINTED` makes the initial value `ABSENT`, and the tainted value rides in the entry. A template minted unexecuted (G) has every initial value `ABSENT`. This serves tester
     (c): a wrong-path-only template, which most of them are, gets its values from the template,
     not from per-entry state.
     - The decoded correct-path content does not change. A correct-path entry decodes to the same
@@ -811,10 +874,11 @@ All from `[R3 §5.3]`.
 *Failures not repeated:*
 - **The WP loop dedup**, the maintainer's named golden bug, **not fixed in golden**
   `[src champsim_tracer_wp.cc:298-349,1893-1904]`.
-- **Placeholder-byte templates**: 60.8% of an x86 wp16 dictionary, **not in golden**; fixed only off
-  branch at `[git:9b55be35aa]`.
+- **Placeholder-byte templates**: 60.8% of an x86 wp16 dictionary, a live golden bug, **not fixed in
+  golden** `[R3 G17]`.
 - The WP first-fetch poison refusing real code (**not fixed**).
-- MIPS WP TBs crossing pages under a borrowed `CF_SINGLE_STEP` (**not in golden**).
+- MIPS WP TBs crossing pages under a borrowed `CF_SINGLE_STEP`, a live golden bug (**not fixed in
+  golden**) `[R3 G19]`.
 - Two suspected defects (unverified):
   - a spec translation never versions, so WP-seeded confirmation names stale bytes;
   - a nullified branch-likely slot is published as executed.
@@ -907,8 +971,9 @@ facts retired so far in this invocation.
   (02a R.1).
 - **Each `Access` delivered by QEMU** carries the instruction's identity and **the static access row it
   realizes**. Attribution is therefore exact, not positional.
-- **Value states.** A value wider than the read-back bound is `ABSENT`, never zero (01 §3.10 keeps the
-  bound). A failed read-back is `ABSENT`. A physical page with no translation is `ABSENT`, never the
+- **Value states.** A value is delivered up to `MO_128` and read back from 16 to 64 bytes, as content
+  rather than datum (01 §3.10 keeps both bounds; 02a R.2). Past 64 bytes it is `ABSENT`, never zero. A
+  failed read-back is `ABSENT`. A physical page with no translation is `ABSENT`, never the
   last translation.
 - **The invocation is emitted the moment the block is left.** That moment is one of:
   - the terminator retires;
@@ -919,7 +984,9 @@ facts retired so far in this invocation.
     never guessed.
 
   A block whose terminator retired always has its outcome, so "unresolved" occurs only when execution
-  genuinely stopped before the terminator was observed.
+  genuinely stopped before the terminator was observed. An instruction in flight at a close (a guest
+  power-off mid-block) did not retire: its accesses are not recorded as retired memops, and they are
+  counted.
 - **REP and MOPS iterations** arrive as **per-iteration retirements**, each with coherent registers
   (§3.2).
 - **Capture follows the context verdict.** Per-instruction delivery and excursion launch are armed
@@ -1045,8 +1112,9 @@ and its outcome. Retirement delivery removes the cause.
   threads apart. Where it does not, the tracer alerts loudly at the condition (E rule 3).
 - **The async window belongs to the thread that was interrupted.** The interrupted thread's block is
   emitted at delivery, with the departure PC as its successor. The handler borrows that task's
-  kernel stack `[R5 §1.4]`. If it preempts, the task is switched back in later, possibly on another
-  CPU, still in the handler, whose return brings it to its departure PC `[R5 §1.6]`. That tail is still the interrupt's work, not the task's, so the window is a
+  kernel stack `[R5 §1.4]`. If the handler switches tasks, the interrupted task resumes at its
+  departure PC later, possibly on another CPU `[R5 §1.6]`; until the handler's return pops its frame,
+  what runs on that task's kernel stack is still the handler. That tail is still the interrupt's work, not the task's, so the window is a
   frame on the task's nesting and is still open when the task returns.
 
 **ACCURACY.**
@@ -1059,7 +1127,8 @@ and its outcome. Retirement delivery removes the cause.
 - **An async interrupt that lands mid-block is a range split**, like a fault. The interrupted block's
   successor is its architectural resume point.
 - **Program order is strict within a `thread_id`.** No global order is promised. Two concurrent
-  threads never share a strand, except in the silent cases of E rule 3, which are alerted.
+  threads never share a strand, except in the silent cases of E rule 3. Those with a detectable
+  condition are alerted; the rest are stated bounds.
 - **The content gate's "unreadable" is not "mismatch".** A debug read is not subject to PAN or SUM.
   `[R5 §3]`
 
@@ -1101,13 +1170,20 @@ and its outcome. Retirement delivery removes the cause.
   - It closes at the exception return that pops that frame (02a E.2).
   - A context switch inside the handler suspends it. When the thread is switched back in, the rest of
     its handler stays excluded until that return. No PC, thread-pointer or root comparison is made.
-  - An abandoned window leaves the successor `UNRESOLVED`.
+  - A window abandoned without its popping return (the thread never resumes, or an OS discards the
+    frame) leaves the interrupted block's successor `UNRESOLVED`, and the frame ends with the strand.
+- **`interrupts=1`** traces the async window instead of excluding it: the handler's records belong
+  to the interrupted thread, one frame deeper, and follow its departure record (E.9).
+- **`faults=0`** excludes synchronous handlers the way the async window is excluded, from the entry
+  to the return that pops its frame, with the excluded instructions counted and a REGFILE at the
+  close.
 - **Context records:** THREAD_SWITCH, ASID_SWITCH (the label on first sighting), REGFILE, THREAD_END,
   and DEVIO START/STOP (`devio=1`).
   - **REGFILE** carries a thread's initial registers at its first appearance in a segment. It is
-    also emitted wherever a strand's registers change with no retiring instruction to carry the
-    destination values: user-mode signal delivery and `sigreturn`, and the return that closes an
-    excluded window. There it carries the registers whose value differs from the strand's last
+    also emitted wherever a strand's registers change with no retiring instruction of its own to
+    carry the destination values: user-mode signal delivery and `sigreturn`; the return that closes
+    an excluded window, async or (under `faults=0`) synchronous; and a MIPS MT peer's `mttgpr` or
+    `mttc0` into this VPE on the correct path. There it carries the registers whose value differs from the strand's last
     recorded state. Source values are reconstructed from REGFILE plus destination values, which
     loses nothing only if every write is observed `[R7 §3.6]`.
   - **The owner is the thread whose store published the request**: for virtio, the `avail->idx`
@@ -1126,10 +1202,12 @@ and its outcome. Retirement delivery removes the cause.
     2026-08-21][DB:thread_identity_note.md]`;
   - "If kernel code runs on a separate thread, then it should be treated as a separate thread. If it
     runs via taking over control of a thread, the thread id should not change" `[ruling 2026-07-30,
-    memory project_handoff_2026_07_30]`. Kernel work in a gated space is traced, and a kworker is its
-    own thread `[ruling 2026-08-21]`; the 2026-09-24 session records the question as already ruled;
-  - "If the OS (or the binary) does not identify threads via the arch regs … we must alert loudly"
-    `[ruling 2026-08-18T01:05Z]`;
+    memory project_handoff_2026_07_30]`, so a kworker is its own thread. Kernel work in a gated space,
+    kworkers included, is traced `[ruling 2026-08-21]`; the 2026-09-24 session records the question as
+    already ruled;
+  - "If the OS (or the binary) does not identify threads via the arch regs, and we can't determine
+    any other way to isolate a thread OS-agnostically, then we must alert loudly" `[ruling
+    2026-08-18T01:05Z]`;
   - no Linux convention `[ruling 2026-11-02]`.
 
   Values are read value-blind and never interpreted. **Identity tracking runs for the whole run**,
@@ -1148,7 +1226,7 @@ and its outcome. Retirement delivery removes the cause.
   - **The root** is the translation base without ASID or PCID bits: x86 CR3 masked, aarch64 TTBR0
     BADDR, riscv `satp.PPN`, MIPS `PWBase` where an HTW exists. It is sampled at the user endpoints.
     It only tells threads apart; what is traced is decided by the content gate alone (§6).
-  - **MIPS without HTW** (the 34Kf, the I6400, I6500, I7200 and every core but the P5600) has no
+  - **MIPS without HTW** (the in-scope 24Kf and 34Kf; only the P5600 has one) has no
     translation base; CP0 Context holds no page-table base on the 24K/34K `[memory
     project_handoff_prepush]`. What the architecture uses to tell concurrently live address spaces
     apart is the EntryHi ASID (MMID where present), the tag the TLB matches on. So that is the root
@@ -1184,25 +1262,26 @@ and its outcome. Retirement delivery removes the cause.
        the thread pointer before the root misses the lookup, and that too is a split.
      - **Return.** A return to user names the thread it resumes. Where an open entry at the same SP and
        root exists, that entry wins.
-     - **riscv binds one kernel value.** Its trap entry swaps `x4` with `sscratch`, so the kernel's
-       first write of `x4` is whatever `sscratch` held. At every return to user, the value then in
-       `sscratch` is bound to the resumed thread if it is unbound and not degenerate. So the next
-       entry's swap names that thread, and a thread's syscalls keep its id after its first one: the
-       kernel taking over the thread does not change its id `[ruling 2026-07-30]`. The binding is
-       value-blind and architectural `[R11 §3]`. No other ISA binds a kernel value: their
-       kernel-privilege writes are switch-ins of user values, which rule 1's bindings already name.
-       An OS that keeps a per-hart value in `sscratch` makes the second thread's entry name the first;
-       that is a provable join, which demotes the key (degeneracy), so it happens once per key and is
-       reported.
-     - **riscv's nested trap** swaps in `sscratch` = 0 and re-reads the kernel value one or two
-       instructions later. Those instructions are a fresh strand, counted as their own split class
-       with their instruction count.
-     - **Departure from rev-3.** Kernel-privilege binding extends rev-3, whose strand is "foreign
-       until the next endpoint" `[DB:thread_identity_note.md]`, recorded as a reading (§6).
+     - **riscv's trap scratch moves are not switch evidence.** A write of `x4` whose source is
+       `sscratch` (the trap entry's `csrrw` swap, and its re-read) moves a value between the two
+       places the privileged architecture gives a trap handler; T.1's ops show the source. It names
+       nothing, so the span stays the entering thread's: the kernel taking over a thread does not
+       change its id `[ruling 2026-07-30]`, and a nested trap's zero swap opens no strand. No kernel
+       value is ever bound to a thread on any ISA, so nothing depends on what an OS keeps in `x4` or
+       `sscratch` `[01 §4a: task-derived identity is dead]`. A thread pointer written by any other
+       instruction at kernel privilege (a context switch's load) is switch evidence as above.
+     - **Departure from rev-3.** A kernel-privilege write of a bound value names its thread at once,
+       where rev-3's strand stays "foreign until the next endpoint" `[DB:thread_identity_note.md]`.
+       That is recorded as a reading (§6).
+     - **An unmatched return.** Under a degenerate key, a return to user whose SP matches no open
+       entry (a signal handler's frame, for one) starts a fresh strand.
      - **Splits are counted by class:** an unbound kernel value; a degenerate kernel value; a kernel
-       thread whose value is unbound or degenerate; a constant kernel root (aarch64 software PAN);
-       riscv's nested-trap window; and, on MIPS without HTW, an ASID change of a live thread. A fresh
-       strand ends at the return, and its frames end with it.
+       thread whose value is unbound or degenerate; a constant kernel root (aarch64 software PAN); an
+       unmatched return; and, on MIPS without HTW, an ASID change of a live thread. A fresh strand
+       ends at the return, and its frames end with it.
+     - **A REGFILE** is emitted at any return to user whose SP matches no open entry of the thread it
+       names, so a thread reached by clone, exec or a reused value never has its source values
+       reconstructed from another program's registers.
   3. **One join class, reported loudly.** A **provable join** is either:
      - a return to user that resumes a thread other than the one the current strand was attributed
        to, by entry or by a bound value;
@@ -1212,7 +1291,10 @@ and its outcome. Retirement delivery removes the cause.
      in the statistics with one stderr line per segment, and flagged in the segment end record:
      the ruled alert `[ruling 2026-08-18T01:05Z]`. The architecturally silent cases:
      - a switch with no thread-pointer write (equal values, or a MIPS core without UserLocal);
-     - a vfork child, whose user and kernel records stay under the parent until `exec` or `_exit`;
+     - a vfork child, whose user and kernel records stay under the parent until `_exit`, or until
+       `exec`, whose return to user under the new root matches no open entry and starts a fresh
+       strand. Nothing architectural marks the shared span; it is a stated bound, owed to the
+       maintainer (§6) `[DB:DECISIONS.md M7]`;
      - on MIPS without HTW, fork children and static twins that an ASID reused after rollover puts
        under one root;
      - a reused stack and TLS block, whose new thread can look live on two vCPUs while the old
@@ -1221,8 +1303,8 @@ and its outcome. Retirement delivery removes the cause.
      A silent switch does not always end in a provable join. #137's shape is a TLS-less process plus
      a kernel thread on its root: the kernel thread never returns to user, so nothing ever proves the
      join `[DB:continuity_identity_plan.md §0][R11 §1.2 F]`. So the alert fires **at the condition,
-     not at the proof**, as rev-3 and the ruling require ("Silent stand-down is the #137 bug and is
-     dead"):
+     not at the proof**, as the ruling requires; rev-3's own words are "Silent stand-down is the #137
+     bug and is dead" `[DB:thread_identity_note.md]`:
      - a gated thread whose thread pointer is degenerate at a user endpoint;
      - a CPU model with no per-thread register (MIPS without Config3.ULRI), reported once at install;
      - a MIPS guest without HTW that runs every process under one ASID.
@@ -1240,6 +1322,9 @@ and its outcome. Retirement delivery removes the cause.
     stack untouched.
   - A return that stays at kernel privilege pops the current strand's top frame.
   - A fresh strand has no entry, so its `fault_depth` is `ABSENT` until its return.
+  - **Firmware work** (riscv M-mode SBI calls, aarch64 EL3, x86 SMM) entered from a traced context is
+    traced as that strand's work, one frame deeper, with its privilege in the record. The thread
+    pointer is never read there (the key).
   - When a thread whose async window is open is resumed into a fresh or silent strand, its handler
     tail can run outside the window. Those instructions are counted as "async tail traced" (J).
 
@@ -1267,8 +1352,8 @@ and its outcome. Retirement delivery removes the cause.
   `eret`, riscv `mnret`, MIPS `deret`, and user-mode `sigreturn`.
 - **The thread-pointer commit,** derived from op exposure plus retirement. No new event (02a E.3).
 - **Complete address-space-change coverage:** riscv `vsatp`, `hgatp` and V-mode transitions; MIPS
-  `tlbr`, `tlbwi`, `tlbwr`, `mttc0` and MMID; aarch64 TTBR1 and TCR.A1, with the label reporting the
-  real ASID.
+  `tlbr`, `tlbwi`, `tlbwr`, `mttc0` and MMID; aarch64 TTBR1, TCR.A1 and the EL2 regime writes, with the
+  label reporting the real ASID.
 - Debug reads through a context without PAN or SUM.
 - Run-on-a-specific-vCPU.
 - Devio ownership from the publishing store (02a E.8).
@@ -1345,6 +1430,10 @@ All from `[R5 §6]`.
     likewise seen by younger reads of it. Only the effect waits for commit.
   - Loads from present pages read memory and forward from older stores.
   - A load from an absent or unreadable page produces **no architectural value**.
+  - A store that would fault never executes: it writes nothing into the store buffer, it is marked
+    as a faulting store, and a younger load of its bytes reads memory as it is. The consumer squashes
+    its memory dependents `[memory project_handoff_prepush: "faulted store never executes, marked,
+    consumer squashes memory-dependents — maintainer confirmed"]`.
   - MMIO loads are never performed speculatively.
   - Syscalls, traps, halts and exception returns are commit-time redirects. The frontend fetches past
     them.
@@ -1375,8 +1464,11 @@ All from `[R5 §6]`.
   `[ruling 2026-11-01T21:43][ruling 2026-10-15: "TLB misses in system mode should NOT prevent
   speculative ifetch"]`.
   - On MIPS cores that describe their page tables architecturally (HTW), the query walks them.
-  - On cores without a hardware walker (malta's 24Kf and 34Kf), the walk after a miss is the OS's own
-    refill handler. A wrong-path fetch that misses the CP0 TLB therefore traps into the kernel and
+  - On every MIPS core the segment and privilege decide first: kseg0 and kseg1 never take a
+    translation fault in kernel mode, and a user-mode fetch of a kernel-segment address, or an odd PC
+    without MIPS16 or microMIPS, is an Address Error (02a W.2).
+  - On cores without a hardware walker (malta's 24Kf and 34Kf), the walk after a miss in a mapped
+    segment is the OS's own refill handler. A wrong-path fetch that misses the CP0 TLB therefore traps into the kernel and
     cannot proceed, so it would fault: that is stop 3. A context switch into the kernel is inbound
     anyway. There the CP0 TLB is the only architectural mapping state, and it is the criterion
     `[ruling 2026-11-02]`.
@@ -1477,14 +1569,19 @@ All from `[R5 §6]`.
   - the instruction is a commit-time redirect (a syscall, a trap that fires, an exception return).
     It is not mispredicted: it redirects at commit, by the exception mechanism. How far a frontend
     fetches past a serializing redirect before commit is the core's own policy, which 01 §1 leaves to
-    the consumer's simulator. Golden launches none there either `[R4 §3.1]`. On the wrong path such
-    an instruction is fetched and falls through (below);
+    the consumer's simulator. **This departs from golden**, which launches the fall-through after a
+    taken syscall-class terminator (`resolve_wrong_target` returns the fall-through for every taken
+    non-indirect terminator `[src champsim_tracer.cc:7064-7078]`) and treats a correct-path exception
+    return as a return, under the target-history rule. R4 §3.1 reads golden otherwise, and is wrong
+    there. On the wrong path such an instruction is fetched and falls through (below);
   - the wrong side would be the stream actually taken, for example a fall-through equal to the
     actual target;
   - the record is a REP or MOPS iteration, or its exit. The frontend fetches the instruction once.
     Its iterations are issued from the count register by the back end (the string microcode, or the
     MOPS sequence's own iteration), not by fetch. The self-loop is how the iterations are rendered
     (§3.2), not a fetch decision.
+- **A fetched prefix is never dropped.** A wrong-path MIPS branch whose slot cannot be fetched is
+  recorded as a partial extent ending at the branch, with the fetch-fault stop reason: "No stop drops a fetched prefix" `[R4 §7]`.
 - **Steps.** QEMU executes the excursion one contained step at a time. Each step returns a
   **structured outcome**:
   - instructions retired;
@@ -1567,7 +1664,8 @@ All from `[R4 §5.4]`.
 - back-end faults never stop a wrong path `[ruling 2026-07-12]`;
 - commit-time redirects fall through `[ruling 2026-09-25]`;
 - a cold QEMU TLB is not a fetch fault `[git:ab762d639c]`;
-- zero time, and the restore is the suspect;
+- zero time, and a WP-only stall is a containment defect: a restore, or an interposition on another
+  agent `[memory project_livelock_theory_ledger:2077-2080]`;
 - never flush the TLB at excursion end;
 - WP content is load-invariant;
 - the CP-only target pool;
@@ -1645,7 +1743,10 @@ would execute in. A second decoder never supplies it.
   successors through translate-on-demand into the same dictionary (C).
 - **Bound:** a per-segment budget, with counters (checks, mints, depth mints, unmapped skips, budget
   hits).
-- **Wire flag:** none. These templates are ordinary dictionary entries with zero executions.
+- **Wire flag:** none. These templates are ordinary dictionary entries with zero executions. They
+  take ids from their own range and never count toward the retire bound (C), so the body is
+  byte-identical with the option on or off and only the templates differ, as golden documents
+  `[docs architecture.rst:1613-1615]`. That is setting invariance `[R8 §2.2]`.
 
 **QEMU NEEDS.** Translate-on-demand and the fetchability query, both from a callback, in a stated
 mode (02a §T.5, §W.2).
@@ -1701,8 +1802,9 @@ backend feeds anything back into capture.
   - **Segment header.** It holds:
     - the ISA and feature flags;
     - per-path capture flags (memory and register data, separately for CP and WP);
-    - the window facts (`start_insn`, `warmup_insns`, `total_target_insns`, `simpoint_weight`, and
-      the warm-up boundary index);
+    - the window facts (`start_insn`, `warmup_insns`, `total_target_insns`, `simpoint_weight`). The
+      warm-up boundary index depends on executed ranges and REP fan-out, so it is not known at open:
+      it rides in the segment end record;
     - **`wpdepth` as a field**;
     - the guest clock configuration: virtual clock with agency, or `-icount` with its shift and sleep
       mode, and whether record/replay is on. It states whether the bytes are load-invariant by
@@ -1727,7 +1829,7 @@ backend feeds anything back into capture.
     chain ends with the excursion's single stop reason (budget, user fetch fault, or system fetch
     fault). An empty chain means the first fetch would fault.
   - **Fault record.** The cause class and the attempted access of a faulting attempt.
-  - **Segment end.** Counts, the **close reason**, the provable-join and condition-alert flags and
+  - **Segment end.** Counts, the warm-up boundary index, the **close reason**, the provable-join and condition-alert flags and
     the identity counters (E), and a truncation guard.
 - **Order** is strict within a `thread_id`. Records carry a global production sequence, which
   is a witness and **not** a happens-before claim.
@@ -1770,8 +1872,10 @@ A backend never changes what the trace says.
   - **The custom `.cst` backend.** It is retained because the existing consumers read it. It encodes
     keyed deltas against the last value at the same static instruction, which is where today's size
     comes from `[R7 §8.5]`. It carries a validity state on every cell, so `ABSENT` is native. It
-    implements testers (a), (b) and (c) (§3.3). IFRAMEs are this backend's optional self-check
-    (`iframe_rate`), and they re-encode observed values only. The FID layout puts the hottest
+    implements testers (a), (b) and (c) (§3.3). IFRAMEs are this backend's seek points (a
+    consumer skipping to the warm-up boundary starts at one `[R8 §5, git:9be3b92820]`) and its optional
+    self-check (`iframe_rate`), and they re-encode observed values only; the validity state removes
+    their register-synthesis role. The FID layout puts the hottest
     per-entry facts lowest: branch direction and target, block range, flags and depth, then
     N_LOADS/N_STORES/METAFLAGS, then slot-0 families. Readers resolve FIDs by name, so renumbering is
     free for readers.
@@ -1838,6 +1942,13 @@ reports success without verifying anything `[R8 H21]`.
 - **Per segment:** a statistics report, mirrored to `<base>.stats.log`.
 - **Identity witnesses:** E's identity-counter list. Its provable-join and condition-alert flags also
   ride in the segment end record.
+- **Identity validation** `[DB:thread_identity_note.md][DB:continuity_identity_plan.md]`: the
+  multi-thread oracle on true-`clone` fixtures, glibc and `-nostdlib`, checking the thread-to-id
+  bijection with falsifiers both ways; and a planted join (two threads forced under one key) that
+  the provable-join counter must catch.
+- **Where witnesses live.** A must-be-0 counter QEMU keeps is reported through the plugin API; every
+  planted control exists only in test builds, so shipped source carries no instrumentation `[memory
+  project_livelock_theory_ledger:131]`.
 - **Must-be-0 witnesses** that can fire:
   - WP host syscalls blocked;
   - marker residency lost;
@@ -1847,7 +1958,16 @@ reports success without verifying anything `[R8 H21]`.
   - chains attached to a branch that did not retire (such a chain is discarded and counted, F);
   - unclassified reachable rules;
   - provenance gaps;
-  - truncated stores beyond the sandbox cap.
+  - truncated stores beyond the sandbox cap;
+  - declared against delivered counts and widths, per instruction: a delivered access, register or
+    lane beyond what the template declared `[R1 F43]`;
+  - an END that closes no window, a hard failure (A).
+- **Measured, with a subject:**
+  - the per-segment kernel-to-user instruction ratio, which shows an escaped wedge `[memory
+    project_hang_class_never_closed]`;
+  - the PAN one-in-sixteen debug-read re-measure `[R5 F5][ledger #400]`;
+  - a fireable instrument for the MIPS MT peer-write rows (§5.2): a peer's `mttc0 Cause` and
+    `mttgpr` into a VPE inside its excursion, with a planted write as control.
 - **Measured, not must-be-0: peer timing under MTTCG** (owed, §6). `-smp ≥2` on the virtual clock,
   `wp=0` against `wp=64`, measuring peers' worst user stall in timer-period units and their
   interrupts per instruction, with a planted positive control.
@@ -1874,12 +1994,17 @@ reinterprets an absence as a value.
 - `cst_decode`, `cst_audit` and `cst_visualize` are ported; they are not dev tools `[ruling
   R-1016-D]`.
 - They read through one streaming reader API per backend.
+- A reference to an id that is undefined, or retired and not re-sent, is refused loudly; golden once
+  let dangling template references pass unflagged `[memory project_prepush_smp_fault_churn]`.
 - `cst_audit`'s question becomes per-family or per-column size under the backend in use.
 - **The validator reads records through a streaming, Python-readable reader**, which retires the
   legacy-text bridge: 27 lines per instruction, and a 487 GiB OOM `[R7 §4.8]`. Until that reader
   exists, `_cst_decode_runner.py` is kept in sync with `--format=legacy` (CLAUDE.md).
-- **The referee** (Capstone, offline) scores QEMU's classification from a capture corpus, never the
-  wire.
+- **The referee** (Capstone, offline) scores QEMU's classification from a capture corpus; Capstone
+  never reaches the wire. Every wire-changing step's acceptance compares the trace's decoded facts
+  against the references (LLVM MC, XED, iced, Capstone) and its execution facts against PIN, Spike
+  and gem5, over the changed populations; a broken reference is repaired, never accepted `[memory
+  feedback_external_truth_standing_gate]`.
 - **The external references** are Capstone, LLVM, PIN, Spike and gem5, each in its own role `[§3.11]`.
   The validation layer specifies them.
 
@@ -1985,7 +2110,7 @@ accesses, and the registers are each iteration's own.
   | STOS | 1 store |
   | LODS | 1 load |
   | SCAS | 1 load |
-  | INS | 1 store (system mode only) |
+  | INS | 1 store (system mode only); golden shows two, the dummy restartable write included (02a R.7) |
   | OUTS | 1 load (system mode only) |
   | MOPS SET* | 1 store per record (one unit) |
   | MOPS CPY*/CPYF* | 1 load + 1 store per record: the unit read and the same unit written `[ruling 2026-11-02, maintainer: "AARCH64 MOPs copy will have both a load and store for each entry"]` |
@@ -1997,8 +2122,7 @@ accesses, and the registers are each iteration's own.
   SETP/SETM/SETE). Each is fetched and retired as its own instruction, and each one that moves bytes
   is rendered as its own self-loop, so an instruction that moves N units yields N records. MOPS
   defines no architectural element, so the unit is the implementation's piece. It is naturally
-  aligned and at most 16 B, so each unit's data fits the read-back value bound (`MO_128`, 01
-  §3.10). On genuine MMIO the device really does see per-byte accesses, so the unit there is
+  aligned and at most 16 B, QEMU's own piece size. On genuine MMIO the device really does see per-byte accesses, so the unit there is
   the byte `[git:7594901a7e]`.
 
   This **changes** the golden. In golden, a CPY record carries one access, and loads and stores
@@ -2101,14 +2225,21 @@ agree with the architectural registers after an excursion (§6).
 
    In user mode no other agent writes a CPU's state, so no lock is needed there.
 
-   An iothread's AioContext timerlist runs without the BQL. The bracket therefore also holds the
-   processing stall of `[git:e33fdc7e58]`: the virtual clock is not evaluated at its four read sites,
-   so no VIRTUAL callback is entered on any thread. Removing the stall under the BQL is untested, and
-   it is not removed on argument `[R10 §7.2]` (02a W.16).
+   **No processing stall is held.** Under the vCPU agency the vCPUs are the only consumers of
+   VIRTUAL deadlines (02a Tm.7), and the main loop's VIRTUAL callbacks need the BQL, so a timer due
+   during a bracket waits for its close and is delivered then. A stall would also hide due deadlines
+   from peers' slice-breakout checks, which then run up to a slice past them: a machine-wide stall
+   keyed to the excursion was measured RED for exactly that `[memory
+   project_livelock_theory_ledger:445-452]`. The hold alone admitted 0 in-excursion callbacks on x86,
+   against 219 without it `[memory project_livelock_theory_ledger:470-477]`; on the other targets the
+   must-be-0 witness below is that measurement, and a target where it fires gets the stall
+   `[git:e33fdc7e58]` back, for the bracket only.
 
    So the wrong path is the only writer and reader of its CPU's state, and every real event lands
    after the instant. x86's ruled hold `[ruling 2026-10-28]` is that same lock, extended to the
-   other targets because their correctness needs it.
+   other targets. It is required by this design's choice of a total restore (rule 3), not by reality:
+   R10 states the hold is "not load-bearing for correctness once P4 holds" and asks that it be
+   stated as a ruling `[R10 §6.2, §8.4 item 6]`. §8.4 item 6 is therefore carried, reshaped (§6).
 2. **A wrong-path write is made; its effect is not.**
    - Registers, all of them, are written in place, so younger wrong-path reads see them: the ruled
      forwarding `[ruling 2026-11-02]`.
@@ -2145,8 +2276,9 @@ agree with the architectural registers after an excursion (§6).
      - the softmmu TLB, jump-cache consistency, and TB linkage (each jump list against the TBs it
        points to) `[memory feedback_enumerated_zeros]`;
      - entropy and tag state.
-   - **Sync checks:** derived pairs such as hflags against CR/EFER, `cc_*` against EFLAGS, and TLB
-     entries against PTEs.
+   - **Sync checks:** derived pairs such as hflags against CR/EFER, `cc_*` against EFLAGS, TLB
+     entries against PTEs, and each `CPUTLBEntry` addend against its RAMBlock mapping `[memory
+     feedback_enumerated_zeros]`.
    - **A planted positive control** for each subject.
    - **Stated blind spots:** plugin globals, TLS and the TCG context.
 
@@ -2172,7 +2304,7 @@ commits.
 **What follows, by construction:**
 - **No timer resync.** A wrong-path compare write is restored, its re-arm is gated, and the CPU's
   timer callbacks wait for the close. That removes the re-phase the resync caused on MIPS and RISC-V
-  (`[git:a53b5951c0, d3deb654f9]`, on no branch; **not fixed in golden**).
+  `[R10 H19]`, **not fixed in golden**.
 - **No interrupt replay, no line reconcile, no carry.** No device write to the CPU happens inside the
   bracket, so none is rolled back.
 - **No event is fabricated or lost.** A raise waits for the BQL and lands after the instant.
@@ -2190,27 +2322,47 @@ commits.
     correct-path instrumentation, or blocked behind an excursion. "Blocked behind" is a state test,
     not a list of wait points: a vCPU in N that is not executing guest code while an excursion is
     open.
-  - **One vCPU.** The clock stands still for the whole excursion: exactly D4's freeze, the tested P3
-    shape `[R10 §6.1 P3, H4]`. It also stands still while the vCPU instruments.
-  - **MTTCG.** Guest time per guest instruction stays right when load is equal, and the error under
-    unequal load is reported. A literal machine-wide freeze would meet D4's first clause and break its
-    second: excursions are about 97% of host time, so peers' guest time would nearly stop. One core
-    speculating does not stop the others' clocks. This reading is recorded in §6.
-  - **The wrong path reads time at its bracket's open,** so for the excursing vCPU no time passes.
-  - **With `-icount` and a fixed shift,** all of this holds by construction.
+  - **One vCPU.** The clock stands still for the whole excursion, which is D4's freeze, and while the
+    vCPU instruments. That is the machine-wide shape H4 and P3 tested `[R10 H4, §6.1 P3]`, since one
+    vCPU is the whole machine. **CLKEQ witness:** the clock advances by 0 across the excursion,
+    sampled at the requesting TB's return and at the first correct-path dispatch after, not inside
+    the bracket, where the record found the witness blind; the calibrated widening plant is its
+    positive control `[memory project_livelock_theory_ledger:327-339]`. The wait for the BQL before
+    the bracket opens is instrument time, in k.
+  - **MTTCG.** One global clock cannot meet both of D4's clauses. Under (N−k)/N the excursing vCPU's
+    own clock advances by (N−1)/N of the excursion's host time while it retires nothing, which
+    breaks the first clause for that vCPU. A machine-wide freeze keeps the first clause and breaks the
+    second: excursions are about 97% of host time, so peers' guest time would nearly stop. The tested
+    record (H4, P3, `e457f63b9a`) is the machine-wide freeze. The design states (N−k)/N as its
+    reading, and the choice is owed to the maintainer (§6). Measured on `-smp ≥2`, `wp=0` against
+    `wp=64`: each vCPU's clock advance across its own excursions, and its arrivals within 64
+    instructions of its exits.
+  - **The wrong path reads time at its bracket's open,** so its own reads see no time pass.
+  - **With `-icount`, a fixed shift and `sleep=off`,** all of this holds by construction: the
+    instrument retires nothing. With `sleep=on` an idle guest's clock advances by host real time.
   - **QEMU's base translation time is not modified** (§6).
-  - **Four parts of the cost are declared, counted deviations until measured**: the execution of
-    inline plugin ops in host code; the backend compile of injected ops; correct-path retranslation
-    driven by the wrong path's cache pressure; and, under MTTCG, the (N−k)/N error under unequal
-    load. The axis is guest timer-tick and interrupt counts on the virtual clock, against an
-    uninstrumented `-icount` baseline. A callback-only exclusion was once only a threshold shift
-    `[memory project_hang_class_never_closed]`. None of them can be frozen by this design, so each
-    is a decision owed to the maintainer, not a footnote `[memory project_livelock_theory_ledger
-    entry 38a]` (§6).
-  - **The fixed per-TB cost** the fork adds is measured against the recorded reopening threshold of
-    about 28 ns per TB (02a Tm.1).
+  - **Five parts are declared, counted deviations until measured**:
+    - the execution of inline plugin ops in host code;
+    - the backend compile of injected ops;
+    - correct-path retranslation the wrong path causes: its two flush routes (a failed code
+      reservation, 02a W.13, and the facts cap the wrong path fills, C) are counted as WP-caused
+      flushes, and the shared-cache pressure route measured `tb_flush` = 0 in 18 of 18 runs where it
+      was tested `[memory project_livelock_theory_ledger:361-362]`;
+    - under MTTCG, the (N−k)/N error under unequal load;
+    - host-anchored device latency: a disk or network completion of host time *h* lands after fewer
+      guest instructions when instrument time fills *h*, even on one vCPU with the clock frozen `[R10
+      C-io][memory project_livelock_theory_ledger:1381-1383]`.
+
+    The axis is guest timer-tick and interrupt counts, with an instrumented and an uninstrumented arm
+    on the same clock, interleaved `[memory feedback_guest_env_pinning]`. A callback-only exclusion was
+    once only a threshold shift `[memory project_hang_class_never_closed]`. None of them can be frozen
+    by this design, so each is a decision owed to the maintainer, not a footnote `[memory
+    project_livelock_theory_ledger entry 38a]` (§6).
+  - **The fixed per-TB cost** the fork adds is measured against the rate bar only. Cost is never
+    offered as a cause or co-cause of a guest stall `[memory project_livelock_theory_ledger:1918-1921][memory
+    feedback_time_is_never_the_cause]`.
 - **Under MTTCG, device work and VIRTUAL timer processing wait while any vCPU is in an excursion,**
-  because the main loop needs the BQL and the stall covers every timerlist. That is guest-visible
+  because both need the BQL. That is guest-visible
   for peers. Excursions are about 97% of host time and serialize on the BQL, so with two or more
   busy vCPUs a bracket is open almost continuously. Peers' clocks advance at (N−k)/N meanwhile, but
   their timer callbacks are not entered and device bottom halves do not run, so with `wp` on their
@@ -2219,18 +2371,22 @@ commits.
   rejected for. It is owed to the maintainer (§6), and J measures it. The measured 30–46×
   suppression of bottom halves under the hold is for one x86 vCPU only `[ledger verdict37]`.
 - **One agent evaluates VIRTUAL events: the vCPU** (system mode, virtual clock). That cured #106 on x86
-  by intervention, and the class (#48) stays open `[git:34e55de9fc][R10 H36]`. No VIRTUAL callback
-  is entered inside a bracket: the main loop's need the BQL, and the stall covers every timerlist
-  (rule 1). A must-be-0 witness, per target, counts VIRTUAL callbacks entered and CPU interrupt-line
-  changes inside a bracket, with a planted positive control `[R10 H15]` (02a W.16).
+  by intervention: a fix of that mechanism, and the class (#48) stays open `[git:34e55de9fc][R10
+  H36]`. No VIRTUAL callback is entered inside a bracket: the vCPUs are the only consumers, and the
+  main loop's callbacks need the BQL (rule 1). A must-be-0 witness, per target, counts VIRTUAL
+  callbacks entered and CPU interrupt-line changes inside a bracket, on any thread, with a planted
+  positive control (a callback forced into a bracket); R10's H15 A/B measured 188 such callbacks
+  without the stall and 0 with it `[R10 H15]` (02a W.16).
 - **The wrong path consumes no guest budget.** Wrong-path TBs are `CF_NOIRQ` and unbilled, so a kick
   stays set and is served after the excursion. Debug triggers and PMU counting are effects (rule 2).
 - **Host deadlines agree with the compare registers.** No re-arm is relative to now, and no device
   re-arms at now (02a Tm.8).
 - **Comparator status and its line move together on the correct path.** QEMU stores the status
   lazily, so a guest can read "counter past compare, status clear" for up to a slice. A
-  correct-path read therefore runs the device's own recalc first, so status and line agree (02a
-  Tm.10) `[R10 C-status]`. Delivery keeps the agency bound of up to 65,535 instructions.
+  correct-path read therefore sets status and line from counter ≥ compare (the MIPS latch on MIPS)
+  at the read instant, and never re-arms a timer: a re-arm relative to now re-phases the timer
+  `[R10 H19, P6]`. An idempotence witness checks that an armed deadline is unchanged across a status
+  read (02a Tm.10) `[R10 C-status]`. Delivery keeps the agency bound of up to 65,535 instructions.
 - **Both guest clocks are supported** `[ruling 2026-11-02]`.
   - **The virtual clock with agency** keeps MTTCG.
   - **`-icount`** runs single-threaded.
@@ -2238,8 +2394,8 @@ commits.
       `[src accel/tcg/icount-common.c:170-206]`.
     - `sleep=on` is accepted and recorded in the header. `sleep=off` is a determinism pin (§3.6).
   - Validation runs both.
-- **Upstream defects a frozen clock exposes are fixed on the fork:** the MIPS GIC clamp and the RISC-V
-  itrigger. The timer re-arm bound is kept pending the maintainer's word (§6). The MIPS Compare-behind-Count rescue fabricates an interrupt,
+- **Upstream defects a frozen clock exposes are fixed on the fork:** the MIPS GIC clamp. The RISC-V
+  itrigger defects, reached only under `-icount`, are fixed too (02a §4). The timer re-arm bound is kept pending the maintainer's word (§6). The MIPS Compare-behind-Count rescue fabricates an interrupt,
   and it is a declared, counted deviation until measured (§6, 02a Tm.8).
 - **The tracer runs under record/replay** (02a Tm.9).
 
@@ -2271,7 +2427,10 @@ synchronization edges exist `[R5 §1.7]`.
 
 **ACCURACY.** Each record's position in its strand is exact.
 
-- Capture runs per vCPU at retirement.
+- Capture runs per vCPU at retirement. Per-vCPU state is keyed by `cpu_index`, never held in
+  `thread_local`: round-robin TCG runs every vCPU on one thread, and cross-step TLS once corrupted a
+  57,269-entry tail `[memory project_handoff_2026_07_30]`. The static-TLS guard of `[git:9f7079cf7f]`
+  stays.
 - Strand order is guaranteed: a thread runs on one CPU at a time, and migration passes through the
   kernel.
 - Records carry a global production sequence as a witness.
@@ -2319,6 +2478,9 @@ supported is owed to the maintainer (§6). The header records the clock regime (
   - equal-length option strings;
   - in system mode, `-icount shift=N,sleep=off` with record/replay for the deterministic battery
     (§3.4).
+- **The subject of system-mode determinism** is the canonical correct-path user slice; raw boot bytes
+  differ by design `[ruling 2026-10-28, gate clarification (a)]`. The idle-versus-hog A/B compares
+  that slice.
 - **The guest environment is part of the input.** Harness-only settings are flags.
 - **The tracer works under QEMU record/replay.** Today it crashes there `[ledger #139]`.
 - **The rate bar:** 20M instructions in a few minutes, with run and close reported separately. The
@@ -2353,7 +2515,7 @@ Every option is accounted for `[R6 §5]`. The categories mean:
 | `outfile=` | `champsim_tracer_out` | P | Where the trace goes | Kept. Simpoint and composed names are documented. |
 | `compress=` | unset | P | Traces reach hundreds of GiB | Kept, per member (I). |
 | `wp=`, `wpdepth=` (>0) | 1, 64 | R | The wrong path, and its depth as a modelling choice `[§3.5][§3.8]` | Kept. |
-| `wpprune=0/1/2` | 0 | P | The wrong path dominates run cost `[R7 §1.3, §9.4 PERF_NOTES]` | Kept as a cost knob that omits coverage and changes no fact. Counts are per segment (F). |
+| `wpprune=0/1/2` | 0 | P | The wrong path dominates run cost `[R7 §9.4 PERF_NOTES]` | Kept as a cost knob that omits coverage and changes no fact. Counts are per segment (F). |
 | `memdata=`, `regdata=` | 0, 0 | R | Data values cost size; the purpose lists them as natural requirements | Kept. |
 | `wp_memdata=`, `wp_regdata=` | inherit | P | Wrong-path values cost the most size | Kept. The per-path gate is in the header (H). |
 | `faults=`, `interrupts=` | 1, 0 | R | Synchronous kernel work is first-class; async interrupts are excluded by default `[§3.6]` | Kept. |
@@ -2368,7 +2530,7 @@ Every option is accounted for `[R6 §5]`. The categories mean:
 | `latch_idle_insns=` | 0 | P | An architectural idle backstop | Kept. |
 | `stall_ceiling=`, `stall_ceiling_any=` | 256M, 2e9 | W, R | A system run must be able to end `[§3.7]` | Kept. The ceilings are bounds, not guarantees on an idle guest (about 37 h). |
 | `program=`, `comment=` | unset | P | Provenance in the header | Kept. |
-| `;` separator in `trace_window` | — | — | Pre-release back-compat with no consumers | **Dropped.** |
+| `;` separator in `trace_window` | — | — | Pre-release back-compat | Kept (A): no feature is dropped `[ruling 2026-10-16]`. |
 | Install refusals (unknown key, bad value, cross-mode key, half composition, windowless system run, no live terminator, empty simpoint file, vocabulary/regmap defects) | — | R | Nothing is reinterpreted; a refusal names the problem | Kept, with targeted messages. The terminator check covers liveness per policy. |
 | Runtime exit 90 (no thread identity), exit 88 (RT gate, diagnostic) | — | — | 90 refused a run that could not name threads | **Both removed.** Where the architecture cannot name a thread, the alert fires at the condition, and a provable join is reported too (E rule 3). Exiting mid-run would leave segments with no close reason |
 | The user-mode end-of-windows exit status | — | P | The last window ended before the program (A) | Kept, distinct and documented. |
@@ -2378,15 +2540,18 @@ Every option is accounted for `[R6 §5]`. The categories mean:
 | The SimPoint workflow (`tools/simpoint_sweep.sh`) | — | P | The defining use case `[§3.7]` | Kept. The rebuild's BBV producer, which counts the tracer's retired unit (A), replaces upstream `libbbv.so` in the sweep. |
 | Simpoint `.weights` sibling auto-load (`<base>.weights` / `<file>.weights`); malformed lines skipped; an empty schedule refused | — | P | SimPoint output comes in two files | Kept, and skipped lines are now counted. |
 | Reproducibility flags and recipe | — | P | Bit-determinism with the pins on `[§3.9]` | Kept. Record/replay must work. |
-| Production environment knobs: `CST_SPEC_FLUSH_BUDGET`, `CST_DECODE_THREADS` (tools) | — | — | The first is the facts store's byte cap, the #91 cure `[memory project_rearchitecture]` | The first is **kept** as the cap's setting (C). Diagnostic knobs are Layer 3 instruments, each with its reason. |
+| Production environment knobs: `CST_SPEC_FLUSH_BUDGET`, `CST_DECODE_THREADS` (tools) | — | — | The first is the facts store's byte cap `[memory project_rearchitecture]` | The first **becomes the plugin option `facts_cap=`** (C): an environment variable reaches a qemu-user guest's stack. `CST_DECODE_THREADS` is a tool setting and reaches no guest. Diagnostic knobs are Layer 3 instruments, each with its reason. |
 
 ---
 
 ## 5. Everything already learned
 
-### 5.1 Previous-rebuild corrections folded in
+### 5.1 Standing rulings and lessons folded in
 
-Each correction below is applied in the part named. Receipts are in `[R8 §2]`.
+Each item below is a maintainer ruling or a recorded lesson, applied in the part named. Receipts are in
+`[R8 §2]`. Nothing here is taken from the discarded rebuilds, whose content would invalidate the plan
+`[ruling 2026-10-28 item 10]`: where one of their commits fixed a defect, the defect is cited, never
+the fix.
 
 | Correction | Where |
 | --- | --- |
@@ -2400,9 +2565,9 @@ Each correction below is applied in the part named. Receipts are in `[R8 §2]`.
 | The QEMU-side WP assertion suite is required | validation |
 | REP/MOPS: per-iteration registers, architectural count, no setting changes structure | §3.2 |
 | Branch target and direction are QEMU's; calls and conditional calls are distinct | B, D |
-| Zero Capstone; the intended architecture (derivation in the plugin); x86 lazy flags; IR upper bound / state-diff lower bound; helpers instrumented; no information loss; the lane-mask model; refiner precision only for a real optimisation; ruling 15; ruling 11; GAP B; FINDING-B (constant temps need identity); max_dep_loads is template-static | B |
+| Zero Capstone; the intended architecture (derivation in the plugin); x86 lazy flags; IR upper bound / state-diff lower bound; helpers instrumented; no information loss; the lane-mask model; refiner precision only for a real optimisation; ruling 15; ruling 11; GAP B | B |
 | Content-at-vaddr identity; scope of a latch; kernel in a gated space; thread semantics; marker contract; never-split detection; END kills and closes its block; windowed-only system mode; termination by shutdown handler; KPTI off; async excluded and sync kept; no fabricated events; the freeze model; vCPU as the sole VIRTUAL consumer; debug reads ignore PAN/SUM; faults in program order; SimPoint in one pass; window modes; markers replicate user mode; usability | A, E, §3.4 |
-| Load-invariant capture (exact under `-icount` with a fixed shift; on the virtual clock the ruled idle-vs-hog byte-identity A/B, whose negative result is owed to the maintainer, §6); icount as a determinism foundation; time is never the cause; a WP-only stall is a restore defect; environment bytes are inputs; the deterministic tick; streaming body; rate bar; consumer costs; streaming decode | §3.4, §3.6, I, K |
+| Load-invariant capture (exact under `-icount` with a fixed shift, `sleep=off`, and replay or no asynchronous host input; on the virtual clock the ruled idle-vs-hog byte-identity A/B, whose negative result is owed to the maintainer, §6); icount as a determinism foundation; time is never the cause; a WP-only stall is a containment defect (a restore, or an interposition on another agent); environment bytes are inputs; the deterministic tick; streaming body; rate bar; consumer costs; streaming decode | §3.4, §3.6, I, K |
 | Process lessons: the coverage map enumerates header flags, field families and record kinds; a check with no subject must fail; prove instruments can fire; corpora need calls/returns and self-loop exits; a pass on one corpus is an existence claim about that corpus only | validation (stated here so it is not lost) |
 
 ### 5.2 Golden bugs and their status
@@ -2418,26 +2583,28 @@ design requires. Receipts are in `[R8 §1][R1–R9b]`.
 | WP indirect-target history never reset across segments (F15) | not fixed | the history (most common wrong target) is kept, with a per-segment lifetime (F) |
 | **GAP B** (strongest candidate for "the one more") | not fixed | FLAGS ← load data only |
 | WP first-fetch poison refusing real code | not fixed | three stops only |
-| Placeholder-byte instruction fetch | not fixed (fixed off branch `9b55be35aa`) | a fetch that would fault yields nothing |
-| WP `CF_SINGLE_STEP` page-discipline loss | not fixed (off branch `7c9f44eb03`) | one-iteration meaning |
-| WP store-forwarding holes D1/D2; faulting WP store unmarked; `cflags_next_tb` leak; `vclock_ns` under icount; WP syscall reaching the host by an omission route | not fixed (off branch) | containment rule (§3.4) |
-| Unconditional excursion-exit timer resync re-arms relative to now and re-phases MIPS and RISC-V timer interrupts | not fixed (fixes on no branch: `a53b5951c0`, `d3deb654f9`) | no resync exists (§3.4) |
+| Placeholder-byte instruction fetch | not fixed `[R3 G17]` | a fetch that would fault yields nothing |
+| WP `CF_SINGLE_STEP` page-discipline loss | not fixed `[R3 G19]` | one-iteration meaning |
+| WP store-forwarding holes D1/D2; `cflags_next_tb` leak; WP syscall reaching the host by an omission route | not fixed (off branch) | containment rule (§3.4); the syscall witness fires on the omission route, with a planted omission as its positive control (02a W.10) |
+| Faulting WP store unmarked | not fixed | marked, writes nothing, younger loads read memory (F) |
+| `vclock_ns` under icount | not fixed | the API is removed (02a §2.4 T3) |
+| Unconditional excursion-exit timer resync re-arms relative to now and re-phases MIPS and RISC-V timer interrupts | not fixed `[R10 H19]` | no resync exists (§3.4) |
 | aarch64 wrong-path reads of `ARM_CP_IO` registers (CNTVCT, CNTV_CTL, CNTV_CVAL, ICC_*) return a fabricated 0, both modes | not fixed (found by `[R10 §8.2]`) | counters read frozen, CPU-held timer state in place, device-held state (ICC_*) and side-effecting reads `ABSENT` (§3.4) |
 | x86 wrong-path port-I/O, x2APIC-MSR and MMIO reads return 0 | not fixed (by design in golden) | port, MMIO and x2APIC-MSR reads `ABSENT` (§3.4) |
-| A MIPS peer's `mttc0 Cause` IPI during this VPE's excursion is erased by the restore; a peer's `mttgpr`/`mttc0` into this VPE is rolled back | not fixed, latent (no traced MT SMP cell) | the move-to-thread helpers take the BQL, which the excursion holds, so they land after it (§3.4, 02a W.15) |
+| A MIPS peer's `mttc0 Cause` IPI during this VPE's excursion is erased by the restore; a peer's `mttgpr`/`mttc0` into this VPE is rolled back | not fixed, latent (no traced MT SMP cell; a fireable instrument for both rows is owed in J) | the move-to-thread helpers take the BQL, which the excursion holds, so they land after it (§3.4, 02a W.15) |
 | A real DVPE aimed at a sibling that is in an excursion is dropped | not fixed (found by `[review r7]`) | DVPE takes the BQL, which the excursion holds, so it lands after it (§3.4) |
 | #106 capstone: 19 unadjudicated stall-gate FAILs; class #48 | open | measured on both clocks, never called closed `[R10 H36]` |
 | aarch64 no-icount stall (4/21, gt-timer-park signature) | open | no rollback exists to park (§3.4); measured |
 | mipsel malta freeze (~1%) | open | measured |
 | riscv `vstimer` gate (item 14b) | blocked (no guest reaches it) | owed |
-| Version-floor `_exit(1)` with an old-API plugin co-loaded; shutdown/reset callbacks with id 0; `-pid` missing kill(-pgrp)/PRIO_PGRP | not in golden (fixed only at R:273c1f9599) | carried in 02a L.2, L.1, L.4 |
-| SMP-4 END/shutdown residual (L#74) | open | owed (A) |
-| The wrong-path walk is truncated by the correct path's remaining icount slice | not fixed (`ade04795e1`, on no branch, leaked time and was held) `[ledger #504, #507]` | wrong-path TBs are never billed, so the CP slice is untouched (02a Tm.3) |
-| Translation time charged to the guest clock | not fixed (`81f5d4da58` reverted at `faf1e1aff7`, and refuted) | the plugin's share is excluded; base translation is still charged, by ruling (§3.4, 02a Tm.1) |
+| Version-floor `_exit(1)` with an old-API plugin co-loaded; shutdown/reset callbacks with id 0; `-pid` missing kill(-pgrp)/PRIO_PGRP | not fixed in golden `[R8 N9]` | carried in 02a L.2, L.1, L.4 |
+| SMP-4 END/shutdown residual (L#74) | open | owed (A, Layer 3) |
+| The wrong-path walk is truncated by the correct path's remaining icount slice | not fixed `[ledger #504, #507]` | wrong-path TBs are never billed, so the CP slice is untouched (02a Tm.3) |
+| Translation time charged to the guest clock | not fixed (`81f5d4da58` reverted at `faf1e1aff7`; refuted as the stall's cause, open as a transparency item) | the plugin's share is excluded; base translation is still charged, by ruling (§3.4, 02a Tm.1) |
 | The correct-path bracket edge leaks up to 2.13 ms per window | open `[ledger #117]` | instrument time is excluded by the (N−k)/N rule (§3.4, 02a Tm.1) |
 | Spec reserve truncation under chaining; WP FRSTOR assert | not fixed (off branch) | an atomic per-excursion reservation; launch after the TB returns; slow path |
 | icount slice coupling (positioning depends on WP) | open | positioning from the CP retired count |
-| `rdsspq` value 0 fabricated | not fixed | `ABSENT` |
+| `rdsspq` value 0 fabricated | not fixed | SSP is its source, in its reserved ID slot, with value `ABSENT` (B) |
 | MIPS DSP has no rule (TB poisoned) | not fixed | coverage owed |
 | mipsel marker capture loses the process after the first context switch | not fixed | gate evaluated in the incoming address space |
 | WP MIPS syscall REG_PC = its own pc | not fixed | the successor |
@@ -2464,8 +2631,8 @@ design requires. Receipts are in `[R8 §1][R1–R9b]`.
 | Entropy and tag-memory state outside the snapshot on the wrong path (RDRAND, IRG, `stgm`) | gated in golden, but as one-off patches | the commit-time rule (§3.4); value `ABSENT` |
 | Page-boundary wrong-path memop drop and shape, 4–5 instances in a shared engine `[R8 §2.1, M9]` | open; a binding hazard | one sandbox route at `do_ld*`/`do_st*_mmu` for every access, page-split as the correct path's (02a W.5); a page-straddling wrong-path access cell in validation |
 | Per-translation fact variance on MIPS wrong-path retranslation `[R3 G26][ledger #502]` | open | T.1's must-be-0 counter covers any two translations of one content key whose facts differ (02a T.1) |
-| Trace finalization aborts with `corrupted double-linked list` after a clean power-down under `-icount`, with `wp=0` too `[memory project_sysmode_riscv_wp_leak]` | not fixed | the tar member path goes with the container decision (I); the case is a validation cell |
-| `thread_stats` registry overflow at main-thread finalize `[memory project_sysmode_validator]` | not fixed | owed: Layer 3 sizes the statistics registry by strand, with a cell |
+| Trace finalization aborts with `corrupted double-linked list` after a clean power-down under `-icount`, with `wp=0` too `[memory project_sysmode_riscv_wp_leak]` | not fixed | its recorded class is C++ lifetimes racing teardown: an aggregate first touched at `plugin_exit` on the main thread `[memory feedback_plugin_cpp_lifetimes]`. Process-wide aggregates get process lifetime and are never destructed, and no `thread_local` is first touched at finalize; the case is a validation cell |
+| `thread_stats` registry overflow at main-thread finalize `[memory project_sysmode_validator]`; riscv SIGABRT #66 `[memory project_round6_unverified]` | not fixed | the same lifetime rule (above), with a cell for each |
 | `x86_update_hflags()` and `cpu_x86_load_seg_cache()` disagree on HF_SS32 for a null SS in long mode `[memory project_wedge_mechanism]` | upstream, not fixed | owed (02a §4) |
 | The guest-poweroff direct route dispatches shutdown with the BQL held `[git:13c24d8c4e][R10 H38]` | open | owed (02a L.1, W.14) |
 
@@ -2501,41 +2668,70 @@ against golden bytes.
   issues"), because peers' guest time would nearly stop. So the one rule is (N−k)/N, with excursions,
   correct-path instrumentation and vCPUs blocked behind an excursion in k. The wrong path reads
   time at its bracket's open. No ruling addresses MTTCG peers directly; this is this document's
-  reading. For a peer's clock value it agrees with the 2026-08-15 ruling "Freezing the clock would
-  only EVER apply to spec mode" `[memory project_livelock_theory_ledger:440]`. For a peer's timer
-  processing it does not: the hold and the stall delay it during every other vCPU's bracket (§3.4),
-  and that is owed.
-- **Kernel-privilege binding extends rev-3** (E rule 2). Rev-3's strand is "foreign until the next
-  endpoint". riscv's trap-entry swap of `x4` with `sscratch` needs the binding at return, or every
-  riscv syscall body splits, and a thread the kernel takes over would change its id against the
-  2026-07-30 ruling. Rev-3's value-blind switch evidence is kept: every kernel-privilege write,
-  zero included, is a switch.
+  reading, and it breaks D4's first clause for the excursing vCPU (§3.4). It is owed (below).
+- **Three departures from rev-3** (E). Rev-3 is a one-page design: the thread-pointer value first,
+  the endpoint user-SP region for the degenerate case, spans ended by value-blind writes or return
+  endpoints, and one capability check with a loud refusal `[memory feedback_latch_process_semantics]`.
+  Its value-blind switch evidence is kept: every kernel-privilege write, zero included, is a switch,
+  except riscv's trap scratch moves, which T.1 shows are not writes of a thread's value. The
+  departures:
+  - a kernel-privilege write of a bound value names its thread at once, where rev-3's strand stays
+    "foreign until the next endpoint";
+  - the degenerate case uses the exact user SP, not an SP region, because two live threads cannot
+    share one stack slot and a region is a heuristic `[R11 §1.2 H row 2]`;
+  - the capability refusal is an alert at the condition, because the 2026-08-18 ruling asks for an
+    alert and tracing continues under the kworker ruling.
 - **Wrong-path reads of device-held state are `ABSENT`** (§3.4), the device-load rule applied to
   system registers backed by a device, as R10 states for x2APIC and LAPIC reads.
 - **01 §3.6's "No page-table root, ASID, or process id is ever stored or compared as an identity"**
   is about **address-space identity**: what is traced is decided by content-at-vaddr alone. E's
-  strand key uses the translation root, sampled at the user endpoints, only to keep the threads of concurrently live
-  processes apart (a fork child, two static-image twins), which the architecture can tell apart in no
-  other way. It never decides what is traced.
+  strand key uses the translation root, sampled at the user endpoints, only to keep the threads of
+  concurrently live processes apart (a fork child, two static-image twins), which the architecture
+  can tell apart in no other way. It never decides what is traced. The 2026-08-21 record lists
+  "root-equality as a cached identity layer" among the killed mechanisms, in the context of the gate,
+  and quotes the maintainer that root-equality "risks all the things we are trying to avoid"
+  `[memory project_latch_reduction:26-30, 49-53]`. Whether that extends to separating threads is
+  owed to the maintainer (below).
 - **The 2026-10-28 ruling "x86 BQL hold during wrong-path excursions: KEEP for now, POST-REBUILD
-  follow-up"** is extended here to every target (§3.4): the hold is what closes the CPU, on every target,
-  for correctness. Its cost is measured in Layer 3.
+  follow-up"** is extended here to every target (§3.4): the hold is what closes the CPU for a total
+  restore. R10 holds the contrary, that the hold is not load-bearing for correctness once its P4
+  holds `[R10 §6.2, §8.4 item 6]`; the extension rests on the total-restore choice. Its cost is
+  measured in Layer 3.
 
 **Decisions owed to the maintainer** (recorded, not asked mid-work; each is a choice the rulings do
 not settle):
 - **The unfreezable components** of guest time (§3.4): inline-op execution, the backend compile of
   injected ops, wrong-path-driven correct-path retranslation, and the (N−k)/N error under unequal
   MTTCG load. Ledger entry 38a requires each to be an explicit maintainer decision.
-- **Peers' timer processing under MTTCG** (§3.4): the BQL hold and the stall delay every peer's
-  VIRTUAL callbacks and device work while any bracket is open. The choices include a per-vCPU
+- **The clock under MTTCG** (§3.4): (N−k)/N breaks D4's first clause for the excursing vCPU; a
+  machine-wide freeze breaks its second for peers. Options: either of those, a peer stall for the
+  excursion, or `-icount` for MTTCG with the wrong path on.
+- **Peers' timer processing under MTTCG** (§3.4): the BQL hold delays every peer's VIRTUAL callbacks
+  and device work while any bracket is open. The choices include a per-vCPU
   timer path that does not need the BQL, `-icount` for MTTCG with the wrong path on, or the
   measured delay as a stated bound.
+- **`-icount` in delivered captures** (§3.4, §3.6): the 2026-07-29 ruling says "icount is not
+  canonical … Golden recipes may use it; delivered captures never"; the 2026-11-02 ruling supports
+  both clocks. Whether the later ruling licenses `-icount` captures, or limits them to validation, is
+  owed.
+- **`latch_timeout`** (A): a wall-clock deadline in the product, which the 2026-08-12 fix-at-source
+  ruling forbids, and a golden user feature, which the 2026-10-16 "no features should have been
+  dropped" ruling keeps. It is kept as an opt-in close with its own reason (WALLCLOCK) pending that
+  decision.
 - **Load invariance on the virtual clock** (§3.6): if the ruled idle-versus-hog A/B comes back
   negative, the residual is QEMU's base emulation speed reaching a host-derived clock, and host I/O
   whose guest-instruction latency scales with the instrument factor on either clock. The 2026-07-29
   ruling calls such a change a major bug, and the 2026-11-02 ruling supports that clock.
 - **The `timerlist_run_timers` re-arm bound** (02a Tm.8, §4): kept pending the maintainer's word
   `[memory feedback_fix_at_source]`.
+- **The root in the thread key** (E): without it, fork children and static twins that share a
+  thread pointer and a stack address join silently; with it, roots are compared, which the 2026-08-21
+  record killed for the gate, while decision 2 of 2026-07-13 keyed registers by `(asid, thread)`
+  because "thread_ptr can collide across processes" `[memory project_multiasid_plan]`.
+- **The vfork join** (E rule 3), which design_b put to the maintainer `[DB:DECISIONS.md M7]`.
+- **The helper register-effect table** (B): a static plugin table, against the 2026-09-24 words
+  "rather than static decode tables", because a template's facts are fixed before any helper runs;
+  runtime observation verifies it.
 
 **Rulings folded in, 2026-11-02:**
 - **Both guest clocks are supported**: the virtual clock with agency, and `-icount`
@@ -2614,4 +2810,4 @@ with the part that owns it:
     guest-readable clock, counter and timer path, each with one per-excursion row and a planted
     control. Any component that cannot be frozen goes to the maintainer `[memory
     project_livelock_theory_ledger entry 38a]`; four are already owed (§6).
-17. **The fixed per-TB cost** against the recorded threshold of about 28 ns per TB (02a Tm.1).
+17. **The fixed per-TB cost**, measured against the rate bar (02a Tm.1).

@@ -14,7 +14,8 @@ stale or lost). Evidence is in `research/R9a_qemu_data_path.md`, `research/R9b_q
 and the dossiers cited per need. The golden is evidence, never the template.*
 
 *Receipts: `[§n]` Layer 1; `[02 X]` a part of `02_shape.md`; `[R9a §n]`, `[R9b Wn/Tn/Sn/Ln]`
-research entries; `[git:sha]` a commit; `[src file:line]` a source line; `[hdr]`
+research entries; `[git:sha]` a commit; `[src file:line]` a source line in the golden fork
+`champsim-trace`, or in upstream where marked `v10.0.8`; `[hdr]`
 `include/qemu/qemu-plugin.h`; `[qm]` `qemu_modifications.rst`; `[ruling …]` a maintainer ruling;
 `[ledger #n]` the archived task ledger.*
 
@@ -72,16 +73,19 @@ touches 245 files, +45,266/−3,687.
 
 **T.1 Expose the pre-optimisation op stream.** For each instruction, QEMU exposes its ops in order,
 each op's outputs and inputs, the identity of every temp, and the instruction boundaries. It adds two
-**ownership marks**: where the TB's exit sequence begins (the PC write and the `goto_tb`/`exit_tb`
-code; a rewind is the same mark), so those writes belong to no instruction. The mark brackets only
-the exit sequence: WFI/WFE/YIELD helper calls, i386's deferred flags spill and `gen_eob()`'s RF and
-interrupt-shadow maintenance, and MIPS's hflags spill stay with the last instruction, because they
-are its real effects `[src include/exec/insn-dataflow.h:1105-1120]`; and, on MIPS, where the delayed-branch code is emitted, so the transfer
-belongs to the branch and not its slot `[R1 F49, F50][R3 G21]`. Atomic RMW rows and their provenance come
+kinds of **ownership bracket**, each a begin and an end, any number per `tb_stop`:
+- **Exit brackets** enclose each exit sequence (a PC write and the `goto_tb`/`exit_tb` code that
+  carries it; a rewind likewise), so those ops belong to no instruction. They enclose nothing else:
+  aarch64's WFI/WFE/YIELD helper calls, i386's deferred flags spill and `gen_eob()`'s RF and
+  interrupt-shadow maintenance, and MIPS's hflags spill sit between or after them and stay with the
+  last instruction, because they are its real effects `[src include/exec/insn-dataflow.h:1105-1120]`.
+- **Lender brackets**, on MIPS, enclose the delayed-branch code emitted after the slot, so the
+  transfer belongs to the branch and not its slot `[R1 F49, F50][R3 G21]`. Atomic RMW rows and their provenance come
 from T.4's atomicity statement and the architectural access row, never from the lowering, which
 differs between the parallel and serial regimes `[R8 R-W1-3]`. A must-be-0 counter catches any content
 key whose facts differ between two of its translations, in either regime or on retranslation
-`[R3 G26]`. "Identity"
+`[R3 G26]`. Its denominator, the keys translated more than once, is reported with it; with none, the
+check reports itself unexercised. "Identity"
 means which guest register a global temp is, and an id for each constant temp, so that a link-address
 constant can be bound to its consumer.
 - REALITY: The machine's own register reads and writes and its dependency structure are exactly what
@@ -96,24 +100,27 @@ constant can be bound to its consumer.
 - CHANGE: **RESHAPE.** QEMU exposes the ops, and the plugin derives sets, provenance and transfer
   shape.
 
-**T.2 Helper effects: the access envelope QEMU-side, the register effects plugin-side.** QEMU exposes
-each helper call's identity and argument list, which T.1's helper-call boundaries already carry, and,
-per helper, its **static access envelope**: which memory it may access, stated **relative to the
-call's arguments**, as in "pointer argument *i* covers `oprsz`/`maxsz` bytes, read / write / RMW", so
-a gvec helper's out-of-line operands are expressed. The envelope is declared with the helper, next to
-R.7's architectural access shape `[ruling 2026-10-28 item 4: "Helper access envelopes: option (a),
-QEMU-side, CONFIRMED"]`. The plugin holds the register-effect table: which guest registers and env
-fields a helper reads and writes.
+**T.2 Helper effects: the guest-memory envelope QEMU-side, the register effects plugin-side.** QEMU
+exposes each helper call's identity and argument list, which T.1's helper-call boundaries already
+carry, and, per helper, its **static guest-memory access envelope**: which guest memory it may access,
+relative to its guest-address arguments, next to R.7's architectural access shape `[ruling 2026-10-28
+item 4: "Helper access envelopes: option (a), QEMU-side, CONFIRMED"]`. The plugin holds the
+**register-effect table**: which guest registers and env fields a helper reads and writes. A
+register operand passed by pointer is a row of that table, stated relative to the argument ("pointer
+argument *i* covers `oprsz`/`maxsz` bytes, read / write / RMW"); T.1 shows the env offset the pointer
+was built from, so the plugin names the register. That is how a gvec helper's out-of-line operands
+are expressed.
 - REALITY: A helper is part of the instruction's behaviour, but its body is C, not ops. TCG knows
   only its argument list and the coarse no-read/no-write-globals call flags `[src
   include/tcg/tcg.h:245-248]`; the tracer treats a helper with no row as opaque `[R1 §4.3 item 7]`.
 - INTENT: "we instrument the helpers. no objections." `[ruling 2026-07-28]`. Derivation lives in the
   plugin: "helper notes" inside the translators are "on the WRONG side of the boundary" `[ruling
   2026-09-24, §0]`. The vocabulary table (T.3) follows the same pattern.
-- CORRECTNESS: Both declarations are verified, not trusted, between two bounds (02 B): the upper
-  bound from the rebuild's own T.1 exposure and the call flags, the lower bound from a runtime state
-  diff of the helper's real execution, with the diff's limits stated and every row neither bound
-  resolves counted as unverified. Golden's IR oracle is golden's own derivation and is not the
+- CORRECTNESS: Both declarations are verified, not trusted (02 B). The check has a lower bound only:
+  a runtime state diff of the helper's real execution, with its limits stated. The TCG call flags
+  bound TCG globals and nothing else: `gvec_add8` is `TCG_CALL_NO_RWG` and writes a vector register
+  through a pointer `[src v10.0.8 accel/tcg/tcg-runtime.h:130]`. Every row the diff cannot confirm is
+  counted as unverified. Golden's IR oracle is golden's own derivation and is not the
   verifier `[memory feedback_no_reference_code_when_writing, 2026-10-31]`. A state diff cannot be the
   tracer's own source: about 233 ns per armed instruction, after 300–475× in-window before
   optimisation `[memory project_behavioral_oracle]`. Argument-relative rows keep NEON and RVV
@@ -122,14 +129,14 @@ fields a helper reads and writes.
   identity.
 - TODAY: Hand-adjudicated helper-usage tables exist for i386 and arm (1,252 lines), inside QEMU. riscv
   and mips have none. `note_vec_operand` states gvec operands at each site `[R1 §4.3][R9a §5.1]`.
-- CHANGE: **RESHAPE.** The register effects become the plugin-side table for all four ISAs. The
-  access envelopes stay QEMU-side, declared per helper; `note_vec_operand` becomes their
-  argument-relative rows.
+- CHANGE: **RESHAPE.** The register effects become the plugin-side table for all four ISAs, and
+  `note_vec_operand` becomes its argument-relative pointer rows. The guest-memory envelopes stay
+  QEMU-side, declared per helper.
   - **QEMU exposes the helper set at install:** names and TCG call flags, covered by the §3 version
     contract.
   - **A build check** ensures the table covers the set.
-  - **A helper with no row at run time** gets the call-flag upper bound, declared as a bound, and a
-    must-be-0 counter records it.
+  - **A helper with no row at run time** has its effects `UNRESOLVED`, beyond what its call flags say
+    of TCG globals, and a must-be-0 counter records it.
 
 **T.3 State the decode rule that accepted the bytes, on every decode path.**
 - REALITY: Rule identity exists only at the decode site.
@@ -167,20 +174,25 @@ Weights and today's state:
 - TODAY: 28 statement verbs at 378+ per-target sites `[R9a §5.1]`.
 - CHANGE: **RESHAPE** (§2.1 lists what goes).
 
-**T.5 Translate on demand, in a stated decode mode,** entered holding no plugin lock. The translation
-is never inserted into the TB hash. A full buffer declines instead of flushing, and
-the declines are counted.
+**T.5 Translate on demand, decode-only, in a stated decode mode,** entered holding no plugin lock. It
+runs the translator loop and T.1's exposure with the descriptor outside the code buffer, and no
+`tcg_gen_code`: the translation is never executed and never inserted into the TB hash, so it needs
+no host code and uses no buffer space. It therefore has no decline, and its output never depends on
+host code size or `-tb-size` (02 C's flush witness).
 - REALITY: The decoded shape of code the guest has not reached.
 - INTENT: Never-executed coverage, and tails of runs `[02 C, G]`.
 - CORRECTNESS: QEMU's own decode, in the mode the target address would execute in.
-- ACCURACY: The translation is translate-only, with no execution. A decline is counted and declared,
-  never silent. **It has no side effect on the guest:** its code fetch uses the W.2 walk with a
+- ACCURACY: The translation is decode-only, with no execution. **It has no side effect on the
+  guest:** its code fetch uses the W.2 walk with a
   non-installing fill, so it sets no page-table Accessed bit and installs no TLB entry. A real core
   that has not fetched a page has not marked it accessed.
 - TODAY: `qemu_plugin_translate_at` and `decode_only_nobuf` (v24) `[git:9936716463]`. They use the
   current vCPU mode `[hdr:2273-2276]`, and their fetch goes through the ordinary fill, which can
   write A bits.
-- CHANGE: **KEEP**, add the mode parameter, and route the fetch through W.2.
+- CHANGE: **RESHAPE.** Golden's `translate_at` keeps and hashes the block `[hdr:2268-2270]`; here only
+  the decode-only, no-buffer form remains, with the mode parameter and the fetch through W.2. Its W.2
+  walk takes the BQL only when it is not already held, so a T.5 call from a callback dispatched under
+  the BQL cannot deadlock.
 
 **T.6 Never split a registered byte sequence across TBs.**
 - REALITY: A marker is a property of bytes `[git:b6a76f51cc]`.
@@ -214,10 +226,14 @@ ERET/DERET.
 - ACCURACY: Stated at T. An annulled slot must never look executed. The translator **always ends the TB
   between a branch-likely and its slot**, whatever the settings: a TB start is an interrupt-check
   point, so a break only under `wp=1` would let the setting change correct-path structure `[R8 binding
-  2026-07-29]`. The excursion for a taken likely
-  branch then launches (W.4) before the slot has run or stored anything, which is the state the
-  not-taken side needs `[02 F]`. QEMU already starts TBs inside a delay slot (the branch state rides
-  in hflags and `btarget`), so this needs no new translation state.
+  2026-07-29]`. The branch's own TB carries the **not-taken arm**: the `bcond == 0` exit to `pc + 8`,
+  which today the slot's decode emits after the slot's `insn_start` and plugin callbacks `[src v10.0.8
+  target/mips/tcg/translate.c:15013-15020]`. Moved to the branch's TB, an annulled slot is never
+  entered, so it never looks executed, and the not-taken retirement rides that arm. The slot's TB
+  starts only when the branch is taken. The excursion for a taken likely branch launches (W.4)
+  before the slot has run or stored anything, which is the state the not-taken side needs `[02 F]`.
+  QEMU already starts TBs inside a delay slot (the branch state rides in hflags and `btarget`), so
+  this needs no new translation state.
 - TODAY: Not exposed. The plugin string-matches rule names `[R1 U4]`. QEMU emits a not-taken
   branch-likely exit *after* the slot's plugin callbacks `[src target/mips/tcg/translate.c:15892-15899]`.
 - CHANGE: **ADD**, with the unconditional TB break above. R6 forbidden slots are deferred with R6.
@@ -294,7 +310,7 @@ Weights and today's state:
 | Path | Point |
 | --- | --- |
 | Instruction followed by another in the same TB | the next instruction's pre-execution point, which is exact and already exists |
-| MIPS delayed branch | Both retirements are delivered on the exit arm after the slot, in true order [branch, slot] `[git:8ea8880799][R1 L14]`. The branch's committed destination values are taken at the slot's pre-execution point, before the slot can overwrite them `[git:d71bb9fcaa]`; its direction, successor and REG_PC on the exit arm. A fault in the slot re-executes the branch with it, so neither retires. For a branch-likely the slot starts a new TB (T.8), so the **excursion request** rides the exit arm of the branch's own TB, with the direction from `bcond`, and the excursion launches before the slot runs; the retirement still follows the slot |
+| MIPS delayed branch | Both retirements are delivered on the exit arm after the slot, in true order [branch, slot] `[git:8ea8880799][R1 L14]`. The branch's committed destination values are taken at the slot's pre-execution point, before the slot can overwrite them `[git:d71bb9fcaa]`; its direction, successor and REG_PC on the exit arm. A fault in the slot re-executes the branch with it, so neither retires. For a branch-likely the slot starts a new TB (T.8). Not taken, the branch retires on its own TB's not-taken arm, and the slot never runs. Taken, the **excursion request** rides the branch TB's taken arm, and the excursion launches before the slot runs; the retirement follows the slot. If the branch then re-executes instead (an interrupt at the TB boundary, or a fault in the slot, E.1), it never retired: the plugin holds the chain for the branch's retirement and discards it, so one chain is emitted per retired branch |
 | Instruction ending the TB | on **each exit arm**, before `goto_tb` / `exit_tb` / `lookup_and_goto_ptr`, through a translator hook the targets call per exit. The successor is a translation-time constant for direct exits and the PC for indirect ones. Common code at `tcg_gen_goto_tb` knows neither the arm nor the next PC `[review 2026-11-02 round 2, finding 2]`. Under `!CF_PCREL` the PC must be materialized before `goto_tb`, and MIPS today has only the after-ordering. Precedent: `59f8101261`'s per-arm stamp. |
 | Helper completes the instruction, then `cpu_loop_exit` (hlt, mwait, pause, WFI, WFE, YIELD, RISC-V WFI, MIPS WAIT, single-step) | in the helper, before the exit |
 | User-mode syscall | after `cpu_loop` writes the result and before `process_pending_signals`. Today `syscall_ret_cb` fires before the writeback. |
@@ -329,7 +345,7 @@ Weights and today's state:
 
 **R.3 Per-iteration REP/MOPS retirement,** with coherent registers and the architectural count.
 - REALITY: These instructions are interruptible, and "the register file will be changing
-  per-iteration" `[ruling AC-22]`.
+  per-iteration" `[ruling AC-22, quoted at R2 §5.2; memory project_rulings_2026_10_28]`.
 - INTENT: One iteration per body entry `[§3.3][02 §3.2]`.
 - CORRECTNESS: The count comes from the count register `[git:ffc26a76b8]`. **MOPS:** QEMU writes the
   registers only at step boundaries, so each unit commits Xd, Xn, Xs and NZCV before its delivery.
@@ -345,7 +361,7 @@ Weights and today's state:
 **R.4 An exact retired-instruction count, correct path only,** cheap enough for fast-forward, and
 attributable per context and per privilege. It can be read at every context switch (E.3, E.4) and at
 every exception entry and return (E.1, E.2), so the system-mode clock counts only user-privilege
-instructions of the marked program's pinned address space `[02 A][R8 §2.5: "count set = pinned space
+instructions of the content-gated contexts, the marked program's pinned space `[02 A][R8 §2.5: "count set = pinned space
 AND user privilege"]`.
 - REALITY: The program's position is the instructions it retired.
 - INTENT: SimPoint positioning `[§3.7]`, independent of the wrong path `[ruling R-1016-C]`.
@@ -591,7 +607,7 @@ nesting (E.1).
 - the LL/SC monitors and the softfloat status;
 - QEMU's emulation state held there: `cc_op`, the hflags caches, MIPS `btarget`/`bcond`, the exception
   staging fields;
-- and, from `CPUState`, only `cflags_next_tb`.
+- and, from `CPUState`, `cflags_next_tb` and the fields the wrong path can write (below).
 
 Architectural state that QEMU keeps **outside** `CPUArchState` has one of two rules:
 - a derived cache of it is rebuilt from `env` at the close (riscv `pmu_event_ctr_map` from
@@ -771,10 +787,10 @@ The effect classes:
 Two writes need their own rule:
 - **What QEMU's TLB or translations cache is not written on the wrong path.** The criterion is every
   write QEMU makes effective by flushing its TLB or its translations (riscv `write_misa` calls
-  `tb_flush`, `[src target/riscv/csr.c:2209]`), plus the MIPS CP0 TLB itself. A flush QEMU makes
-  only to install a watchpoint does not count: debug-register writes are made in place, and their
-  watchpoint objects are the effect (TLBWI/TLBWR, stored outside `CPUArchState`
-  `[src target/mips/cpu.h:1230]`). That covers:
+  `tb_flush`, `[src target/riscv/csr.c:2209]`), plus the MIPS CP0 TLB itself (written by TLBWI/TLBWR,
+  stored outside `CPUArchState` `[src target/mips/cpu.h:1230]`). A flush QEMU makes only to install a
+  watchpoint does not count: debug-register writes are made in place, and their watchpoint objects
+  are the effect. That covers:
   - the translation regime (x86 CR0/CR3/CR4/EFER; aarch64 TTBRn/TCR/SCTLR/HCR/VTTBR/VTCR/SCR_EL3;
     riscv `satp`, `mstatus` MPRV/MPP/SUM/MXR, `mnstatus.MNPV` and the H-extension registers);
   - x86 PKRU (`helper_wrpkru` flushes);
@@ -918,20 +934,29 @@ speculation.
 **W.13 Code-buffer capacity, by construction.**
 - **R is sized from the buffer.** It is a stated fraction of the code buffer. Each wrong-path TB's
   total footprint (body, slow-path stubs, constant pool, relocations, search data, descriptor and
-  alignment `[src tcg/tcg.c:6481-6498][src accel/tcg/translate-all.c:436]`) is capped at
-  R/`wpdepth`, through QEMU's existing `-2` arm that halves the TB and retries. One excursion runs at
-  most `wpdepth` wrong-path TBs, so it fits in R.
+  alignment `[src tcg/tcg.c:6481-6498][src accel/tcg/translate-all.c:436]`) is capped at C =
+  max(R/`wpdepth`, Cmin), through QEMU's existing `-2` arm that halves the TB and retries. Cmin is the
+  largest footprint of one guest instruction, measured per target and stated, so a one-instruction
+  TB always fits and never reaches the arm's `assert(max_insns > 1)` `[src v10.0.8
+  accel/tcg/translate-all.c:391-392]`. One excursion runs at most `wpdepth` wrong-path TBs, so it
+  fits in `wpdepth`·C.
 - **The reservation is enforced in the allocator.** An excursion reserves R atomically at launch,
   before its bracket opens, through `tcg_tb_alloc`/`tcg_region_alloc`, for MTTCG regions and for
-  user mode's single region alike. If the reservation fails, the launching vCPU calls `tb_flush`. In
-  serial context that runs synchronously, and at the launch point no TB is live (W.4), so the vCPU
-  then reserves and launches. Under MTTCG `tb_flush` queues itself through `async_safe_run_on_cpu`,
-  and an exclusive section cannot start while this vCPU is running `[src cpus-common.c:196-197]`. So
-  the vCPU holds the excursion request across the `cpu_exec` exit, the flush runs, and the excursion
-  launches at re-entry, before `cpu_handle_exception`/`cpu_handle_interrupt`, from the unchanged
-  state: nothing the vCPU executes lies between.
-- **The install check** refuses a buffer that, less one region per vCPU thread, is smaller than R,
-  and names both sizes. A validator flush-stress cell uses the smallest admissible `-tb-size`.
+  user mode's single region alike. If the reservation fails, the launching vCPU flushes **in place**,
+  at the launch point and before the bracket, with the BQL not held: `cpu_exec_end`, then
+  `start_exclusive`, `do_tb_flush` and the reservation, then `end_exclusive` and `cpu_exec_start`.
+  That is `cpu_exec_step_atomic`'s own exclusive pattern `[src v10.0.8 accel/tcg/cpu-exec.c:562-614]`,
+  and `start_exclusive`'s `!running` assert holds after `cpu_exec_end` `[src v10.0.8
+  cpu-common.c:197]`. One form serves serial context, MTTCG and user mode. Nothing runs between the
+  branch and the launch: no exit is taken, so no interrupt, signal or queued work lands there, and
+  the reservation is made inside the exclusive section, so no peer takes the space back. `last_tb` is
+  cleared after the flush, so no freed TB is chained.
+- **The install check** refuses a buffer that cannot hold `wpdepth`·C beside the correct path's
+  working space, and names the sizes. Under MTTCG that is (regions − (`max_cpus` − 1)) × region
+  size ≥ `wpdepth`·C, since every peer may hold a region. With one region (user mode, and every
+  serial or `-icount` system run `[src v10.0.8 tcg/region.c, tcg_n_regions]`) it is buffer ≥
+  `wpdepth`·C plus a stated margin. A validator flush-stress cell uses the smallest admissible
+  `-tb-size`.
 
 So an excursion always fits, and a wrong path is never cut for buffer reasons.
 - REALITY: Host capacity is not a fetch reason.
@@ -956,7 +981,7 @@ The rules that keep it:
   callback taking the BQL under page locks.
 - **No translation holds a page lock while it may take the BQL.** A code fill whose page walk
   touches MMIO takes the BQL, and today the page-1 fill runs with page 0 locked `[src
-  accel/tcg/translator.c:299]`. The fix is upstream's own `tb_lock_page1` pattern:
+  v10.0.8 accel/tcg/translator.c:299]`. The fix is upstream's own `tb_lock_page1` pattern:
   - drop page 0;
   - look up page 1 with no page lock held;
   - relock both pages in order;
@@ -964,7 +989,7 @@ The rules that keep it:
 
   The page-1 physical address and host pointer the unlocked lookup found are carried across the
   restart, so the restarted pass does no lookup and takes no BQL under the page locks (each pass
-  resets `host_addr[1]` today `[src accel/tcg/translator.c:142]`). Page 0 stays locked across the
+  resets `host_addr[1]` today `[src v10.0.8 accel/tcg/translator.c:142]`). Page 0 stays locked across the
   code read and `tb_link_page` on the restarted pass, so SMC invalidation can never fall between
   them. Then the excursion (the BQL, then page locks for its
   own translations) and a peer's translation can never form a cycle.
@@ -988,7 +1013,7 @@ The rules that keep it:
   target/arm/tcg/op_helper.c:1001-1076][src target/riscv/cpu_helper.c:808]`.
 - **The guest-poweroff route** records its shutdown in the device write and dispatches it after the
   write completes, since "releasing it mid-handler would publish a half-updated device"
-  `[git:13c24d8c4e]`. That route is owed (L.1).
+  `[git:13c24d8c4e]`. Its status is kept in L.1.
 
 - REALITY: Host locking is the instrument's concern, never the guest's. Contention is not a fetch
   reason, so it can never cut a wrong path `[ruling 2026-11-01T21:43]`.
@@ -1031,8 +1056,11 @@ The rules that keep it:
 - TODAY: x86 only `[src cpu-exec.c:2580-2677]`.
 - CHANGE: **RESHAPE** to every target. The hold can go after the rebuild only for a mechanism that the
   whole-state diff test proves closes the CPU as well. The MIPS sibling Count re-arm takes the BQL
-  across both the shared Count base store and the re-arm. Its cost under MTTCG (device work and peer MMIO wait while any
-  vCPU is in an excursion) is a measured Layer-3 item against the rate bar.
+  across both the shared Count base store and the re-arm. Its cost under MTTCG (device work and peer
+  MMIO wait while any vCPU is in an excursion) is a measured Layer-3 item against the rate bar. It is
+  also guest-visible: peers' VIRTUAL timer callbacks wait for every excursion (on the main loop for
+  the BQL, on iothreads for the stall), so with `wp` on their timer interrupts arrive later in guest
+  time. That is part of the owed (N−k)/N decision (02 §6).
 
 **W.16 One bracket per excursion.**
 - It opens before the snapshot, with the BQL taken (W.15), and closes after the restore and the
@@ -1047,7 +1075,8 @@ The rules that keep it:
   evaluated at its four read sites (`timerlist_expired`, `timerlist_deadline_ns`,
   `qemu_clock_deadline_ns_all`, `timerlist_run_timers`), so no VIRTUAL callback is entered on any
   thread, inside the BQL or outside it. Armed timers stay armed, and are evaluated once after the
-  release. The BQL alone would leave an iothread timerlist running; removing the stall under the
+  release. The release notifies the main loop when the stall hid a deadline, through the primitive's
+  Dekker handshake, so a reader that hid one is never left parked on an infinite poll. The BQL alone would leave an iothread timerlist running; removing the stall under the
   BQL is untested and is not done on argument `[R10 §7.2]`. Its spec-mode scope is
   `[git:63a6e21ca4]`.
 - CORRECTNESS: With W.15 holding the BQL, device code never reads wrong-path state (`[src
@@ -1101,25 +1130,31 @@ translation time is not modified `[ruling 2026-11-02: "Why make modifications we
     - the trampoline around each emitted callback `[src accel/tcg/plugin-gen.c:128-135]`;
     - the `plugins/core.c` dispatcher, through which every other QEMU-to-plugin call passes;
     - the op exposure and `plugin_gen_inject`;
-    - the bracket, and `cpu_exec_start`/`cpu_exec_end` for the blocked state.
+    - for the blocked state, the bracket; `cpu_exec_start`/`cpu_exec_end`; and, on a vCPU thread
+      while an excursion is open, the BQL's contended acquisition path and `exclusive_idle`. A peer
+      blocked behind an excursion waits for the BQL inside `cpu_exec` (an MMIO access `[src v10.0.8
+      accel/tcg/cputlb.c:1986, 2007, 2527]`, `cpu_handle_interrupt`, the `ARM_CP_IO` helpers), so
+      those waits are where "blocked behind" is stamped.
 
     A rate change updates the clock offsets consistently under the clock's seqlock.
 
     A stamp counts only on a vCPU thread, and only for a vCPU counted in N. A call on a non-vCPU
-    thread (devio, lifecycle) withholds no vCPU's guest time. A halted vCPU running an E.6 item is
+    thread (devio on the main loop or an iothread) withholds no vCPU's guest time; lifecycle
+    callbacks run on a vCPU (L.1) and count as that vCPU's instrument time. A halted vCPU running an E.6 item is
     not in N, so it is not in k either, and the clock can never run backward. The backend's compile
     of the injected ops is interleaved with QEMU's own compile and cannot be separated. It is a
-    **declared, counted deviation until measured**, against 01 §3.8, as Tm.8's rescue is.
+    **declared, counted deviation until measured**, against 01 §3.8, and a decision owed to the
+    maintainer (02 §6).
   - The wrong path reads time at its bracket's open.
-  - The execution of inline plugin ops in host code is a stated bound too. Its measured axis is guest
+  - The execution of inline plugin ops in host code is a stated bound too, owed likewise. Its measured axis is guest
     timer-tick and interrupt counts on the virtual clock against an uninstrumented `-icount` baseline:
     a callback-only exclusion was once only a threshold shift `[memory
     project_hang_class_never_closed]`.
   - **Correct-path retranslation caused by the wrong path** is a third: wrong-path TBs share the code
     cache, and base translation time is guest time, so the wrong path's cache pressure reaches the
     correct path's clock `[memory
-    project_livelock_theory_ledger:347-348, 361-362]`. It is declared, counted, and measured on the
-    same axis.
+    project_livelock_theory_ledger:347-348, 361-362]`. It is declared, counted, measured on the
+    same axis, and owed likewise.
 - ACCURACY: There is no lag and no absorption point. The cost per callback (a host clock read and an
   atomic) is measured in Layer 3 against the rate bar. **Acceptance condition:** the fixed per-TB
   cost the fork adds (R.1's exit-arm delivery, the stamps, inline ops) is measured against the
@@ -1286,7 +1321,8 @@ with the origin and whether a guest instruction is in flight.
 - TODAY: `register_vm_shutdown_cb` (v16, reshaped at v20/v21) and `register_vm_reset_cb` (v22)
   `[R9b L1, L2]`. Dispatch drops the BQL on every route except the guest-poweroff direct route, which
   `[git:13c24d8c4e]` marks as the open case.
-- CHANGE: **KEEP**, and close the poweroff route (W.14).
+- CHANGE: **KEEP**, and close the poweroff route: **owed**. It records its shutdown in the device
+  write and dispatches after the write completes (W.14).
 
 **L.2 One enforced version contract** (§3).
 - REALITY: A plugin and the QEMU it loads into are built separately. A stale plugin reads shifted
@@ -1348,7 +1384,7 @@ are in that need's entry in §1, and the reason in this table is the INTENT-side
 | Dataflow statement ABI (`qemu-plugin-dataflow.h`, 23 exports, DATAFLOW_VERSION 8) | RESHAPE → T.1–T.4 | Its lessons are kept: size-versioned structs, no arrays in structs, refuse rather than truncate, exact counts past caps. Its defects: the `abi_ok` handshake is never called; `EA_EXT_BITOFF` was added without a bump; DATAFLOW_VERSION 1 names two ABIs; `reg_kills` has zero consumers and `insn_df_const` zero producers; the 5th immediate is dropped silently; stale comments |
 | Statement verbs that compensate for a reader inside QEMU: `window_*`, `borrow_*`, `note_preserve_read`, `block_stop`, `note_split_access` + `note_element_accesses`, the wide-field and fan pools, `INSN_DF_EA_EXT_FOLDED` | REMOVE | With ops exposed and derivation in the plugin, the plugin sees the lowering. The ownership facts of `window_*`, `borrow_*` and `block_stop` are carried by T.1's two boundary marks; the rest by T.4/T.8 or derived plugin-side |
 | Decodetree `!word=`; `insn-df-words.tsv` ×2; `scripts/insn-df-words.py`, `mips-df-ident.py`; `insn-dataflow-words.h` | RESHAPE → T.3 | QEMU states rule identity only |
-| Helper-usage TSVs (i386, arm), `declare_helper_usage`, `note_vec_operand`, and their scripts (`scripts/insn-df-usage.py`, `scripts/insn-df-arm-fpst-rows.py`) | RESHAPE → T.2 | Register and env effects move into the plugin-side table for all four ISAs. Access envelopes stay QEMU-side, argument-relative, declared per helper (ruling 2026-10-28 item 4). Both are checked between two bounds |
+| Helper-usage TSVs (i386, arm), `declare_helper_usage`, `note_vec_operand`, and their scripts (`scripts/insn-df-usage.py`, `scripts/insn-df-arm-fpst-rows.py`) | RESHAPE → T.2 | Register and env effects, pointer operands included, move into the plugin-side table for all four ISAs. Guest-memory access envelopes stay QEMU-side, declared per helper (ruling 2026-10-28 item 4). Both are checked against a runtime lower bound |
 | `declare_regfile`; `scripts/cst-regmap.py`; regmap/gdbmap TSVs; MIPS gdb XML | RESHAPE → T.10 | One identity. The both-direction refusal is kept |
 | Static branch-target plumbing | KEEP (T.7) + fix | EIP mask; MIPS never-taken targets; `BLTZAL $0` |
 | Conditional-direction stamp (v25) | RESHAPE → R.1 | It becomes the retirement record. Coverage for MIPS branch-likely and nanoMIPS is owed (R6 compact is deferred). The never-cleared slot goes |
@@ -1362,11 +1398,11 @@ are in that need's entry in §1, and the reason in this table is the INTENT-side
 | User-mode `probe_access` → NULL under memory callbacks `[git:c9d01eb874]` | KEEP | Upstream defect |
 | x86 lazy flags readable | KEEP (R.5) | Upstream defect. The flags *write* path's lazy-state loss is noted for any wrong-path register write |
 | No `CF_PCREL` under plugins | KEEP (T.11) | |
-| `translate_at`, `decode_only_nobuf` | KEEP (T.5) | |
+| `translate_at`, `decode_only_nobuf` | RESHAPE (T.5) | Only the decode-only, no-buffer form remains: a never-executed translation needs no host code, so it has no decline |
 | Memory-value API returning `VALUE_INVALID` past 16 B | KEEP | The declared bound; the record marks the value `ABSENT` |
 | Determinism pins | KEEP (Tm.6, L.4) | |
 | ELF build attributes (`include/elf.h` +48; `linux-user/plugin-api.c` include; `champsim_tracer_elf_attrs.h`) | REMOVE | No consumer, and the wrong source: the ISA is the CPU model QEMU emulates `[R9a §5.3]` |
-| Behavioural oracle (`accel/tcg/oracle.c`, `CF_ORACLE`, `tests/oracle/*`, `--enable-oracle`) | RESHAPE, as **black-box validation apparatus** | Only its runtime state diff is used: a lower bound on a helper's effects, an observation of real execution, with its stated limits. Its IR derivation is golden's derivation, sealed during writing, and is not the verifier; the upper bound is T.1's own exposure `[memory feedback_no_reference_code_when_writing]`. It is not a tracer input. Its tests are in no build system today; the validation layer wires them |
+| Behavioural oracle (`accel/tcg/oracle.c`, `CF_ORACLE`, `tests/oracle/*`, `--enable-oracle`) | RESHAPE, as **black-box validation apparatus** | Only its runtime state diff is used: a lower bound on a helper's effects, an observation of real execution, with its stated limits. Its IR derivation is golden's derivation, sealed during writing, and is not the verifier `[memory feedback_no_reference_code_when_writing]`. It is not a tracer input. Its tests are in no build system today; the validation layer wires them |
 | The `cst_capture` meson option and the comparison capture it builds `[git:d8fe8a425d]` | KEEP, as validation apparatus | The referee scores QEMU's classification from this capture. It is never built into a release |
 | MSA register-name overflow `[git:e5038f35bd]` | KEEP | Upstream defect (§4) |
 | Unimplemented-opcode length, MDMX reserved, EXTRQ /0 `[git:082a999443, 06c6cf6186, acb8e9b3e0]` | ADD → T.12 | Fixed only on `refs/arc3/monster-tip` (a ref, not a branch), not on `champsim-trace`. Carried |
@@ -1403,7 +1439,7 @@ are in that need's entry in §1, and the reason in this table is the INTENT-side
 | W17–W20 device/global gates, Arm regime freeze, MTRR/MCE/PMSA gates, A/D suppression, MIPS TLB-write gates; x86 RDRAND / MTE IRG / `stgm` gates `[src target/i386/tcg/int_helper.c:447ff][src target/arm/tcg/mte_helper.c:234ff]` | RESHAPE → W.6 | One rule per writer class, with whole-state verification. The existing gates are its first enumeration. Inline system-register writes, x86 CR3 and RISC-V `satp` become covered |
 | W21 code-buffer spec reserve and deferred flush | RESHAPE → W.13 | Sized by construction; never cuts |
 | W22 `qemu_plugin_request_tb_flush` + `tb_flush_deferred` | KEEP | The facts store is bounded in bytes, and a deferred flush request at its cap was half of #91's cure `[memory project_heap_runaway_solved]`. The deferred, async-safe arm keeps a flush out of an in-flight translation `[memory project_rearchitecture]` (02 C) |
-| W23 `translate_at` | KEEP (T.5) | |
+| W23 `translate_at` | RESHAPE (T.5) | Decode-only, no buffer, no decline |
 | W24 x86 BQL hold across every excursion | RESHAPE → W.15 | Held on every target as the closed CPU |
 | W25 `paging_enabled` launch gate | REMOVE | Reality continues to the budget with translation off. The gate's real cause was garbage templates growing across excursions, which hit `bad_alloc` at SeaBIOS `[git:8ba1c29954]`. That cause is bounded by keys-only retention, streaming, the facts store's byte bound and template retirement (02 C). `paging_enabled` stays as state (E.7) |
 | W26 `vaddr_is_kernel` | REMOVE | It was a VA-range proxy for a stop, wrong on MIPS and on x86 without SMEP. Template sharing is by content |
@@ -1594,8 +1630,8 @@ on the right returns.
    accessors, riscv `mip` updaters, x86 CR8, FERR `fpu_helper.c:47`, x2APIC `misc_helper.c:462, 663`,
    the aarch64 ERET el-change hooks, `mips_vpe_wake`); the W.7 return gates; the E.1/E.2 sites with their cause classes; the E.3
    thread-pointer registers and the instructions that write them; the E.4 address-space writers.
-3. **Formats:** T.1 op exposure; T.2 access envelopes and helper register effects (and the two-bound
-   check that verifies them);
+3. **Formats:** T.1 op exposure and its brackets; T.2 guest-memory envelopes and helper register
+   effects (and the lower-bound check that verifies them);
    the T.4 statement set, generic sites first.
 4. **The W.5 lowering point** relative to op exposure; the W.13 reserve size; the W.6 effect choke
    points per target; the helpers that must take the BQL conditionally (W.14).

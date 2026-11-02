@@ -976,8 +976,8 @@ The rules that keep it:
 
 ### Tm — guest time  (serves `[02 §3.4]`)
 
-**Tm.1 Instrument time is never guest time.** That covers the excursion, plugin callbacks (in-TB
-and per-instruction), and the plugin's share of translation: its callbacks and the op exposure done
+**Tm.1 Instrument time is never guest time.** That covers the excursion, and correct-path
+instrumentation: plugin callbacks (in-TB and per-instruction) and the plugin's share of translation, its callbacks and the op exposure done
 for it in `tb_gen_code`. With a plugin `tb_gen_code` costs 63.5 µs per block against 13.2 µs unplugged
 `[git:81f5d4da58]`, and the difference is the tracer's. QEMU's base translation time is not
 modified `[ruling 2026-11-02: "Why make modifications we don't need?"]`.
@@ -986,12 +986,16 @@ modified `[ruling 2026-11-02: "Why make modifications we don't need?"]`.
 - INTENT: "Its host wall-clock cost is never charged to guest time"; "A wrong path consumes exactly
   zero guest time" `[§3.8]`.
 - CORRECTNESS:
-  - **Under `-icount`** with a fixed shift, this holds by construction: the instrument retires
+  - **The excursion freezes the machine clock outright**, one machine-wide reference on every exit
+    route: "NO TIME SHOULD BE PROGRESSING ON WRONGPATH" `[ruling 2026-08-13, R10 D4, H4, P3]`. Under
+    MTTCG that stops peers' guest time while they run, which is the ruled shape and a stated cost.
+    Excursions serialize on the BQL (W.15), so nothing waiting on one needs separate accounting.
+  - **Under `-icount`** with a fixed shift, the rest holds by construction: the instrument retires
     nothing.
-  - **On the virtual clock** the clock advances at **(N−k)/N**. N is the number of vCPUs able to
+  - **On the virtual clock, correct-path instrument time** advances the clock at **(N−k)/N**. N is the number of vCPUs able to
     execute (not halted or stopped; 1 under single-threaded TCG), and k is the number of them inside
-    the instrument.
-    - On one vCPU that is an exact freeze, the tested shape `[R10 §6.1 P3]`.
+    correct-path instrumentation.
+    - On one vCPU that is an exact freeze.
     - Under MTTCG it keeps guest time per guest instruction right when load is equal, and the error
       under unequal load is reported. A machine-wide freeze would shrink guest time per instruction
       about 1000× at f = 0.9 and N = 4.
@@ -1003,8 +1007,7 @@ modified `[ruling 2026-11-02: "Why make modifications we don't need?"]`.
   - **QEMU stamps every instrument entry and exit at its choke points**, not by an enumeration:
     - the trampoline around each emitted callback `[src accel/tcg/plugin-gen.c:128-135]`;
     - the `plugins/core.c` dispatcher, through which every other QEMU-to-plugin call passes;
-    - the op exposure and `plugin_gen_inject`;
-    - the bracket.
+    - the op exposure and `plugin_gen_inject`.
 
     A stamp counts only on a vCPU thread, and only for a vCPU counted in N. A call on a non-vCPU
     thread (devio, lifecycle) withholds no vCPU's guest time. A halted vCPU running an E.6 item is
@@ -1012,11 +1015,10 @@ modified `[ruling 2026-11-02: "Why make modifications we don't need?"]`.
     of the injected ops is interleaved with QEMU's own compile and cannot be separated. It is a
     **declared, counted deviation until measured**, against 01 §3.8, as Tm.8's rescue is.
   - The wrong path reads time at its bracket's open.
-  - **While an excursion is open, a vCPU in N that is not executing guest code counts in k.** That is
-    a state test, not a list of wait points. It covers the contended BQL, `start_exclusive`,
-    `exclusive_idle` and `run_on_cpu` without naming them. QEMU stamps the state at the bracket's open
-    and close and at `cpu_exec_start`/`cpu_exec_end`, against one "an excursion is open" count. Without
-    it the serialized excursions would run the clock about 96× fast at N = 4.
+  - The execution of inline plugin ops in host code is a stated bound too. Its measured axis is guest
+    timer-tick and interrupt counts on the virtual clock against an uninstrumented `-icount` baseline:
+    a callback-only exclusion was once only a threshold shift `[memory
+    project_hang_class_never_closed]`.
 - ACCURACY: There is no lag and no absorption point. The cost per callback (a host clock read and an
   atomic) is measured in Layer 3 against the rate bar.
 - TODAY:
@@ -1025,8 +1027,8 @@ modified `[ruling 2026-11-02: "Why make modifications we don't need?"]`.
   - Translation-time work takes the BQL through `vclock_pause` `[src cpu-exec.c:2896-2898]`.
   - An attempt that excluded base translation was reverted `[git:81f5d4da58, faf1e1aff7]`.
   - The correct-path bracket edge leaks up to 2.13 ms per window `[ledger #117]`.
-- CHANGE: **RESHAPE** both freezes into the one rule. The processing stall is replaced by W.16's
-  closed CPU.
+- CHANGE: **KEEP** the excursion's machine-wide freeze. **ADD** the correct-path rule, replacing
+  `vclock_pause`. The processing stall is replaced by the BQL hold (W.15).
 
 **Tm.2 One time base.**
 - REALITY: One machine has one time base per domain, and one freeze must stop all of it.
@@ -1234,7 +1236,7 @@ are in that need's entry in §1, and the reason in this table is the INTENT-side
 | Dataflow statement ABI (`qemu-plugin-dataflow.h`, 23 exports, DATAFLOW_VERSION 8) | RESHAPE → T.1–T.4 | Its lessons are kept: size-versioned structs, no arrays in structs, refuse rather than truncate, exact counts past caps. Its defects: the `abi_ok` handshake is never called; `EA_EXT_BITOFF` was added without a bump; DATAFLOW_VERSION 1 names two ABIs; `reg_kills` has zero consumers and `insn_df_const` zero producers; the 5th immediate is dropped silently; stale comments |
 | Statement verbs that compensate for a reader inside QEMU: `window_*`, `borrow_*`, `note_preserve_read`, `block_stop`, `note_split_access` + `note_element_accesses`, the wide-field and fan pools, `INSN_DF_EA_EXT_FOLDED` | REMOVE | With ops exposed and derivation in the plugin, the plugin sees the lowering. The facts they protected are carried by T.4/T.8 or derived plugin-side |
 | Decodetree `!word=`; `insn-df-words.tsv` ×2; `scripts/insn-df-words.py`, `mips-df-ident.py`; `insn-dataflow-words.h` | RESHAPE → T.3 | QEMU states rule identity only |
-| Helper-usage TSVs (i386, arm), `declare_helper_usage`, and their scripts (`scripts/insn-df-usage.py`, `scripts/insn-df-arm-fpst-rows.py`) | RESHAPE → T.2 | Per-helper declarations for all four ISAs, oracle-verified |
+| Helper-usage TSVs (i386, arm), `declare_helper_usage`, `note_vec_operand`, and their scripts (`scripts/insn-df-usage.py`, `scripts/insn-df-arm-fpst-rows.py`) | RESHAPE → T.2 | Moved into the plugin-side, argument-relative effect table for all four ISAs, oracle-verified. QEMU exposes helper identity only |
 | `declare_regfile`; `scripts/cst-regmap.py`; regmap/gdbmap TSVs; MIPS gdb XML | RESHAPE → T.10 | One identity. The both-direction refusal is kept |
 | Static branch-target plumbing | KEEP (T.7) + fix | EIP mask; MIPS never-taken targets; `BLTZAL $0` |
 | Conditional-direction stamp (v25) | RESHAPE → R.1 | It becomes the retirement record. Coverage for MIPS branch-likely and nanoMIPS is owed (R6 compact is deferred). The never-cleared slot goes |

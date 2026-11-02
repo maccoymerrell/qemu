@@ -891,19 +891,31 @@ and its outcome. Retirement delivery removes the cause.
 ### E. Context — *where and whose* (system mode is pervasive)
 
 **REALITY.**
-- **Threads are software facts.** The kernel publishes the current task through a per-ISA register it
-  reloads in `switch_to`:
-  - x86: `FS.base`, or the per-CPU `current_task` at a link-time offset;
-  - aarch64: `TPIDR_EL0` and `SP_EL0`;
-  - riscv: `tp`, swapped with `sscratch` on every trap;
-  - mips: `UserLocal`, or `$28`.
+- **Threads are software facts.** The hardware has no notion of a thread `[R11 §3, §4]`. What the
+  architecture does provide, on any OS:
+  - **The psABI thread pointer** (`FS` base, `TPIDR_EL0`, riscv `tp`, MIPS `UserLocal`). Every OS
+    that gives threads distinct TLS loads it per thread before that thread's user code runs. It is
+    0 for TLS-less threads, it is shared by two processes of one static image, and user code can
+    write it on aarch64, riscv and x86 with FSGSBASE `[R11 H3, H4, H8]`.
+  - **The user stack pointer at the true endpoints** of a kernel excursion: entry from user, and
+    return to user. Two live threads cannot share a user stack `[R11 §1.2 H]`.
+  - **Exception entry and return.** Kernel work entered from user is the entering thread's work,
+    up to the first in-kernel switch.
+  - **No architectural event marks an in-kernel switch.** It is stores, an SP move and a branch. So
+    from the switch to the incoming thread's next return to user, and for the whole life of a kernel
+    thread, no architectural state is required to name the running thread `[R11 §4.2]`.
+
+  Which registers a given OS uses to point at its current task (Linux's `SP_EL0`, `$28`, per-CPU
+  `current_task`) is that OS's convention, not architecture. The tracer uses none of them `[ruling
+  2026-11-02: "any tying to Linux has been prohibited"]`.
 - **Threads migrate**, and **program order is per thread**.
 - **Address spaces** are created, replaced, freed and reused. That includes fork with copy-on-write,
   exec, root and ASID reuse, and KPTI. MIPS has a software TLB.
 - **Kernel execution** is either synchronous on behalf of the thread (at depth ≥1; it may block and
-  resume elsewhere), asynchronous on behalf of no one, or a kernel thread (possibly on a borrowed
-  `active_mm`).
-- **Nesting** is per task, because each task has its own kernel stack.
+  resume elsewhere), asynchronous on behalf of no one, or a kernel thread (possibly running on
+  a user process's address space).
+- **Nesting is per thread.** An exception's return context belongs to the execution that took it,
+  and a switch suspends it with that thread.
 - **Exceptions re-execute, advance, divert** (fixups, emulation) **or are rewritten** by a signal.
 - **Async interrupts** land at any instruction boundary.
 - **Across CPUs there is no total order.** Only per-thread order, coherence, and synchronisation edges
@@ -925,6 +937,11 @@ and its outcome. Retirement delivery removes the cause.
 **CORRECTNESS.**
 - **Identity is the content gate's verdict**, never a root, ASID or pid comparison.
 - **`thread_id` is a guest thread.** It is never a vCPU.
+- **Never a join.** Two threads under one id braid two programs into one strand. The consumer then
+  gets false register dependencies, a wrong branch history and corrupted per-thread state. That is
+  #137's 59,470 `tid=0` records `[R11 §1.2 F, §4.3]`. A split (one thread under two ids) costs only
+  a fresh REGFILE and a mapping decision. So where the architecture cannot tell two threads apart,
+  the record never claims they are one.
 - **The async window belongs to the thread that was interrupted.** The interrupted thread's block is
   emitted at delivery, with the departure PC as its successor. The handler runs on that task's
   kernel stack. If it preempts, the task resumes later, possibly on another CPU, inside that same
@@ -962,7 +979,7 @@ and its outcome. Retirement delivery removes the cause.
     context. The read runs on the owning vCPU's thread.
   - A context that delivered the marker bytes at translation is admitted at translation.
   - Scope: every address space mapping the latched bytes. That includes concurrent instances,
-    successors, fork children, and kernel code in a gated space, including borrowed-mm kworkers
+    successors, fork children, and kernel code in a gated space, including kernel threads running on a gated address space,
     traced as their own thread.
   - The marker-page residency contract stands (mlock). Software-TLB MIPS needs no refusal
     `[ruling 3', 2026-10-28]`.
@@ -984,10 +1001,42 @@ and its outcome. Retirement delivery removes the cause.
   - Golden's positional fallback, `attr=pos`, is "a guess otherwise" by its own documentation
     `[docs quickstart.rst:979-992]`. It is not carried, and neither is golden's `ioeventfd=off` /
     no-iothread recipe, which existed only because golden saw the doorbell on one QEMU path.
-- **Thread-identity sources** stay as today's per-ISA, Linux-aware rules until the rebuild succeeds
-  `[ruling 7, 2026-10-28]`. These are x86 `curtask_off=`, the endpoint identity for TLS-less tasks,
-  and riscv task-derived identity. User mode uses `cpu_index` per `clone`, plus THREAD_END on reuse.
-  MIPS MT is one TC per VPE, and per-TC identity is not invented.
+- **Thread identity, from architectural state only** `[R11][rulings 2026-08-17, 2026-08-21 RULING 2,
+  2026-11-02]`. These are the means already established, minus every OS convention:
+  - **User code, TLS-ful:** the thread pointer's value. A thread is minted at the first sighting of
+    a value within an address-space label, so the record's `(thread_id, asid)` pair separates two
+    processes of one static image, which share a value `[git:75f8e8f987]`. The label is a label.
+    It keys a strand at the instant and is never compared as an address-space identity.
+  - **User code, TLS-less (thread pointer 0, or not distinct):** the user stack region, read only at
+    the true endpoints of kernel excursions and at a thread's first user sighting (the rev-3
+    endpoint fallback `[git:b6a76f51cc]`). Kernel-interior SP is never a signal (the endpoint
+    principle).
+  - **Kernel work entered from user** belongs to the entering thread **until the first event at which
+    a switch may have happened**: the retirement of a write to any architectural per-thread register
+    (the thread pointer, aarch64 `SP_EL0`/`TPIDR_EL1`/`TPIDRRO_EL0`, riscv `sscratch`, MIPS KScratch,
+    x86 GS base and `KERNEL_GS_BASE`), or to the address-space root (02a E.3, E.4). The value written
+    is never interpreted, because what it means is the OS's choice. Retagging is per instruction,
+    never per TB.
+  - **From that event to the next return to user**, the span's owner is `UNRESOLVED`, never guessed.
+    So are kernel threads, which never return to user. These spans are still traced. RULING 3
+    traces kernel work in a gated space, kworkers included,
+    and the instructions are recorded. Only the owner is unresolved. That is the conflict flagged in
+    §6: RULING 3 also says a kworker "is its own thread", and naming it needs OS knowledge.
+  - **The stated costs.**
+    - An OS that writes one of those registers at every kernel entry leaves almost all its kernel work
+      `UNRESOLVED`. riscv Linux swaps `tp` with `sscratch` on every trap.
+    - An OS that switches threads in the kernel without writing any of them, such as a one-stack
+      kernel, leaves the incoming thread's kernel work under the previous id. No architectural state
+      shows that at the moment.
+    - Where a join becomes observable it is reported loudly: one id running on two vCPUs at once is
+      provable `[ruling 2026-08-17: "we must alert loudly"]`.
+    - These costs are why §6 flags the case.
+  - **User mode** uses `cpu_index` per `clone`, plus THREAD_END on reuse, which needs no
+    architecture.
+  - **MIPS MT** is one TC per VPE, and per-TC identity is not invented.
+  - **The refusal (exit 90)** fires when a thread cannot be separated at its user endpoints: the
+    thread pointer is degenerate, and two live user stacks fall in one region. It is tested by
+    observation during warm-up, never assumed.
 
 **QEMU NEEDS** (02a §E), all synchronous at the instant, with context sampled then:
 - **Exception entry with cause class** (re-execute, advance or async), handler PC, fault address,
@@ -1016,7 +1065,6 @@ and its outcome. Retirement delivery removes the cause.
 - THREAD_END;
 - the SYSTEM bit;
 - `faults=`, `interrupts=`, `fault_depth`;
-- `curtask_off`;
 - devio;
 - `physaddr=1`;
 - the migration warning;
@@ -2123,7 +2171,7 @@ Every option is accounted for `[R6 §5]`. The categories mean:
 | `smc_revisions=` | 1024 | W (detector) | A runaway revision count is a bug signal | Kept; content identity keeps every revision correct past it (C). |
 | `histogram=` | 0 | P | Run statistics for the researcher | Kept. |
 | `iframe_rate=` | 100000 | W | A self-check of the delta encoding | Kept as a custom-backend self-check only. |
-| `curtask_off=` | unset | W | x86-64 kernels without a TLS-carried task pointer | Kept until the rebuild succeeds `[ruling 7]`. |
+| `curtask_off=` | — | — | It read Linux's per-CPU `current_task` at a per-image offset | **Removed.** Any tie to Linux is prohibited (2026-11-02, 01 §4a) |
 | `latch_timeout=` | 0 | W | A wall-clock backstop for a guest that never ends | Kept, opt-in only, recorded as its own close reason. |
 | `latch_idle_insns=` | 0 | P | An architectural idle backstop | Kept. |
 | `stall_ceiling=`, `stall_ceiling_any=` | 256M, 2e9 | W, R | A system run must be able to end `[§3.7]` | Kept. The ceilings are bounds, not guarantees on an idle guest (about 37 h). |
@@ -2269,6 +2317,23 @@ against golden bytes.
   - That decision is yours. If it is taken, the MIPS rescue above is measured for removal.
   - Until then: plugin time is excluded, base translation time is not, and the rescue is a declared,
     counted deviation.
+
+- **Kernel spans no architectural state can name** (E) `[R11 §5.5]`. Three binding rulings meet:
+  - "never guessed" and "Two concurrently executing threads never share a `thread_id`";
+  - RULING 3 (2026-08-21): kernel work in a gated space is traced, and a kworker "is its own
+    thread";
+  - "any tying to Linux has been prohibited".
+
+  After an in-kernel switch, and for a kernel thread, the architecture names no thread until the
+  next return to user, which a kernel thread never makes. This document traces those instructions
+  with an `UNRESOLVED` owner, counted and reported. The alternatives:
+  - mint a fresh, unjoined strand at each kernel entry or thread-pointer write, which splits but
+    never joins;
+  - treat a gated kernel span with no nameable owner as a loud refusal, under 2026-08-17 "we must
+    alert loudly".
+
+  Which one serves the consumer is the maintainer's call. 01 §3.6's "read from the guest kernel's own
+  per-thread pointer" also needs the maintainer's wording, since that phrase leans on OS convention.
 
 **In the authoritative docs** (not carried forward) `[R1 §5.5][R3 §5.2][R5 §8][R6 §9][R9a §5][R9b §5E]`:
 - `qemu_modifications.rst`: version 12 (it is 25); the live description of the removed Capstone

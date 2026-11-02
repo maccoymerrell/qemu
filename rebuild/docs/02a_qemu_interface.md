@@ -401,21 +401,34 @@ Weights and today's state:
   `[R5 F24]`.
 - CHANGE: **RESHAPE**, and cover every return.
 
-**E.3 The thread-pointer commit** — derived in the plugin; no new QEMU event.
-- REALITY: The kernel writes the per-thread register in `switch_to`: x86 `FS.base` (`wrfsbase` or an
-  MSR), aarch64 `TPIDR_EL0`/`SP_EL0`, riscv `tp` swapped with `sscratch`, MIPS `UserLocal`/`$28`.
-  Several of these are inline stores with no single choke point `[review 02a B9]`.
-- INTENT: A strand retags at a kernel task switch `[§3.6]`.
-- CORRECTNESS: The commit is the retirement of the instruction that writes that register. T.1 (the
-  ops writing it) and T.2 (helper or cpreg writes) identify it, and R.1 delivers it. Where the
-  per-thread pointer is **memory**, as x86-64's per-CPU `current_task` at `gs:curtask_off`, the
-  commit is the retirement of the store to that declared per-CPU address, identified by R.2's access
-  delivery.
+**E.3 Writes to the architectural per-thread registers, and the user SP at endpoints**: derived in
+the plugin, with no new QEMU event.
+- REALITY: The hardware has no notion of a thread `[R11 §3, §4]`. Architecturally, it offers:
+  - the psABI thread pointer (`FS` base, `TPIDR_EL0`, riscv `tp`, MIPS `UserLocal`);
+  - the registers an OS may use to keep per-thread state (aarch64 `SP_EL0`/`TPIDR_EL1`/`TPIDRRO_EL0`,
+    riscv `sscratch`, MIPS KScratch, x86 GS base and `KERNEL_GS_BASE`);
+  - the user SP, at exception entry from user and at the return to user.
+
+  No architectural event marks an in-kernel thread switch. Several of these writes are inline, with
+  no single choke point `[review 02a B9]`.
+- INTENT: Thread identity from architectural state only `[01 §4a][ruling 2026-11-02]`; never a join
+  `[02 E]`.
+- CORRECTNESS: The plugin needs three things:
+  - **the retirement of every write to those registers**, identified by T.1 (the ops writing them)
+    and T.2 (helper or cpreg writes), and delivered by R.1;
+  - **their values at the instant**, through T.10's register identity;
+  - **the user SP at the E.1 entry from user and at the E.2 return to user.**
+
+  The plugin never interprets a value as "the current task". No OS structure, no per-image offset,
+  and no memory location is read as identity.
 - ACCURACY: Taken at the retirement instant, so attribution is never quantized to a TB.
-- TODAY: Polled per TB through `get_thread_ptr`/`thread_ptr_tracks_current`, plus
-  `set_current_task_offset` for x86-64 `[R9b S3]`.
-- CHANGE: **RESHAPE** to derived-at-retirement. **KEEP** the per-ISA sources, which are Linux-aware by
-  ruling 7 until the rebuild succeeds.
+- TODAY: Polled per TB through `get_thread_ptr`/`thread_ptr_tracks_current`. The per-ISA hooks fall
+  back to Linux's `current` conventions: `SP_EL0` "iff it holds a kernel VA", `$28`, riscv
+  task-derived identity, and `set_current_task_offset` (`curtask_off`) for x86-64 `[git:2039b02485,
+  dce04fe6e9][R11 §1.2 D, §2]`.
+- CHANGE: **RESHAPE** to derived-at-retirement. **REMOVE** every Linux-specific source:
+  `set_current_task_offset`/`curtask_off`, the kernel-VA tests, and the `current` fallbacks. They are
+  a tie to Linux, which is prohibited (01 §4a).
 
 **E.4 Complete address-space-change coverage,** synchronous, with the label reporting the real ASID.
 - REALITY: Every OS switches address space through privileged writes.
@@ -1313,7 +1326,7 @@ are in that need's entry in §1, and the reason in this table is the INTENT-side
 | --- | --- | --- |
 | S1 `get_plugin_state` | KEEP (E.7) | |
 | S2 ASID-write events and callback | KEEP + gaps (E.4) | |
-| S3 thread identity | KEEP the sources; the commit is derived (E.3) | |
+| S3 thread identity: `get_thread_ptr`, `thread_ptr_tracks_current`, `set_current_task_offset` (`curtask_off`), and the per-ISA Linux `current` fallbacks | RESHAPE → E.3; REMOVE the Linux-specific sources | Identity from architectural state only (01 §4a, 2026-11-02) |
 | S4 per-vCPU fault stack, and `plugin_fault_depth` / `qemu_plugin_fault_depth()` `[src include/hw/core/cpu.h:967-978, 1106-1111]` | RESHAPE → E.1, E.2 | Depth is per guest thread and kept in the plugin from synchronous entry and return events; a per-vCPU counter is the wrong unit `[02 E]` |
 | S5 async window | RESHAPE → E.9 | The root discriminator and the reset API go |
 | S6 event queue + `pending_slot` + `stats` | REMOVE (shape) | Synchronous delivery |

@@ -25,3 +25,4 @@ dossier and a Layer 2 document disagree, the Layer 2 document records the decisi
 | `R9a_qemu_data_path.md` | QEMU modifications: data-path family, version contract |
 | `R9b_qemu_wp_time_system.md` | QEMU modifications: wrong-path, time, system, lifecycle families |
 | `R10_time_and_interrupts.md` | time and interrupts across a wrong-path excursion: the required end state, the load-bearing properties P1–P13, the candidate simplifications weighed, golden bugs |
+| `R11_thread_identity.md` | thread identity from architectural state alone: the ruling history and every failed attempt, per-ISA signals, where events run out, constraints and hard cases |

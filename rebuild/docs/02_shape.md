@@ -1207,9 +1207,10 @@ All from `[R5 §6]`.
   - Otherwise, a read with a side effect is not performed; its value is `ABSENT`. Examples are an
     interrupt acknowledge or claim (ICC_IAR, PLIC claim), a UART receive, and a counter read that QEMU
     expires lazily (MIPS Count). Such a read is an effect (§3.4).
-  - A pure counter or status read (CNTVCT, `time`, RDTSC, ISTATUS) returns the **frozen**
-    architectural value. Guest time does not move on the wrong path, so that is the value, not a
-    placeholder.
+  - A pure read (one with no side effect) returns the register's **current** architectural value.
+    For a time-derived value (CNTVCT, `time`, RDTSC, ISTATUS) that is the frozen time: guest time does
+    not move on the wrong path. A status bit a device or peer can change (`mip`, `Cause.IP`, a GIC
+    pending bit) reads live, because those changes are real events.
   - An entropy read (RDRAND, RNDR, IRG, riscv `seed`) does not advance the pool; its value is
     `ABSENT`.
   - The destinations of a syscall or a skipped faulting instruction are `NOT-PRODUCED`.
@@ -1836,8 +1837,11 @@ outside the snapshot, so an IPI it raises survives untouched.
    the store buffer or the register shadow. It is `OBSERVED` (a wrong-path value), or `TAINTED` if
    the written data was. A device address is no exception: a load that an older wrong-path store
    fully covers is forwarded, and the device is never touched.
-2. **Otherwise, a pure counter or status read** returns the **frozen** architectural value. It is
-   never a fabricated 0 `[R10 C-read]`.
+2. **Otherwise, a pure read** returns the register's **current** architectural value: the frozen
+   time for a time-derived value, and the live value for a bit a device or peer can change during the
+   excursion. It is never a fabricated 0 `[R10 C-read]`. Where a shadowed register also has
+   device-driven bits, the bits the wrong-path write set are forwarded and the device-driven bits
+   read live.
 3. **Otherwise, a side-effecting read or a device read** is not performed, and its value is `ABSENT`.
 
 A partial overlap merges the forwarded bytes with the rest of the read's source. Where that source is

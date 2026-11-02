@@ -600,8 +600,11 @@ performed.**
   re-arm, no TLB change, no flush, no device action.
 - **Reads.** Every wrong-path read of a commit-time register looks in the shadow first.
   - Found: it returns the forwarded value, with no effect.
-  - Not found: a pure read is performed and returns the frozen value. A read with a side effect is
-    not performed (`ABSENT`).
+  - Partly found (a register with both software-written and device-driven bits, such as `mip`):
+    the bits the wrong-path write set come from the shadow, and the device-driven bits are read live.
+  - Not found: a pure read is performed and returns the current value. That is the frozen time for
+    a time-derived register, and the live value for a bit a device or peer can change. A read with a
+    side effect is not performed (`ABSENT`).
 - **Lifetime.** The shadow is discarded at the bracket's close (W.16). It is sized by `wpdepth` ×
   the most such registers one instruction writes, so it cannot overflow.
 - **Every access goes through a helper.** In the wrong-path translation (its own cflags, W.9),
@@ -658,8 +661,8 @@ Weights and today's state:
 - CHANGE: **RESHAPE**, and **ADD** the register shadow. Interrupt replay (T13) and the unconditional
   resync (T6) are removed: nothing
   the wrong path can change requires them. That removal also removes the MIPS and RISC-V timer
-  re-phase, which is not fixed in golden `[git:a53b5951c0, d3deb654f9]`. **Pure** counter and status
-  reads are performed and return the frozen value. The `ARM_CP_IO`-wide read suppression, which
+  re-phase, which is not fixed in golden `[git:a53b5951c0, d3deb654f9]`. **Pure** reads are performed and
+  return the current value (the frozen time for time-derived registers). The `ARM_CP_IO`-wide read suppression, which
   returns a fabricated 0 for CNTVCT and the rest, is removed for a per-register purity fact: QEMU
   states, per system register, whether a read has a side effect `[R10 C-read]`. The x86 device-read
   0s become `ABSENT` `[src target/i386/tcg/misc_helper.c:52-58, 651-662]`.

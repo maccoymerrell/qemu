@@ -1323,7 +1323,7 @@ the fork, with no upstream pull requests `[ledger #179]`.
 | `timerlist_run_timers` has no re-arm progress bound | `[git:4f01146454, 78cec2d8b6, ae3255a211, df63f5ddde, 5a5d5d8ef4]` |
 | RISC-V itrigger (four defects) | `[git:346910c7c5, aad4c7800d]` |
 | MIPS MT: the VPE that disabled the processor is disabled | `[git:bf7a505c97]` |
-| Malta shares one MVPControl context across CPUs (15/32 pristine boots wedge); `--disable-plugins` build break | `[git:cf2d71ace6]`. Its non-atomic RMW residual is closed by `[git:e7df2be670]` (row below) |
+| Malta shares one MVPControl context across CPUs (15/32 pristine boots wedge); `--disable-plugins` build break | `[git:cf2d71ace6]`. Its non-atomic RMW residual is closed by `[git:e7df2be670]` (row above) |
 | A six-character MSA register name overflows | `[git:e5038f35bd]` |
 | An unimplemented x86 opcode has no length; MIPS MDMX is a silent nop; EXTRQ /0 decodes wrong | `[git:082a999443, 06c6cf6186, acb8e9b3e0]` — **not on `champsim-trace`**; carried (T.12) |
 | x86 FLDENV passes `MMU_DATA_STORE` (a spurious #PF on a read-only page) | **not fixed** — owed `[src target/i386/tcg/fpu_helper.c:2562]` |

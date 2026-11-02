@@ -225,9 +225,10 @@ researcher actually captures. `[quickstart: segmentation]`
 
 ### 3.8 Time transparency
 The tracer is an instrument on the vCPU thread, **not part of the machine**. Its
-host wall-clock cost is never charged to guest time: correct-path
-instrumentation and the entire wrong-path excursion add no guest time per guest
-instruction (on one vCPU the guest virtual clock is frozen while they run), and on exit every architectural clock, timer and interrupt line
+host wall-clock cost is never charged to guest time: the entire wrong-path
+excursion runs with the guest virtual clock frozen, correct-path instrumentation
+adds no guest time per guest instruction (on one vCPU the clock is frozen while it
+runs), and on exit every architectural clock, timer and interrupt line
 agrees with the architectural registers, and nothing the excursion did has
 changed them. A wrong path consumes **exactly zero guest time**, so
 speculation depth is a modelling choice, not a budget. **Time is never offered

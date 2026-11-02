@@ -571,6 +571,8 @@ setting `icount_decr.u16.high`, not `exit_request`, which would leave `cpu_exec`
 - MMIO and port loads: forwarded when older wrong-path stores cover them, otherwise not performed
   (`ABSENT`, with uncovered bytes of a partial overlap `ABSENT`). A device never sees a wrong-path
   access;
+- instruction fetch, which **never** forwards from the store buffer: a store is not visible to fetch
+  before it commits, so a wrong-path fetch decodes memory as it is;
 - MTE allocation-tag memory, routed through the sandbox or gated.
 
 The store buffer is sized by `wpdepth` × the maximum store bytes per instruction, so it cannot
@@ -611,9 +613,9 @@ performed.**
     value goes to the shadow;
   - MIPS `mtc0 Compare`: Compare goes to the shadow, and neither the timer re-arm nor the
     timer-interrupt clear happens.
-- **A speculative TLB write** is in the shadow for an explicit read (`tlbr`). A real TLB write takes
-  effect at commit, so younger wrong-path fetches and accesses translate through the architectural
-  mappings.
+- **A speculative TLB or translation-regime write** (x86 CR3, riscv `satp`, aarch64 TTBRn/TCR, the
+  MIPS ASID) is in the shadow for an explicit read only. A real one takes effect at commit, so
+  younger wrong-path fetches and accesses translate through the architectural mappings.
 
 The gate sits **at the writing helper**, and it is decided by
 **where the write comes from**. A shared funnel that a device also drives (an interrupt-line or

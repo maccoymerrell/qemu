@@ -1844,9 +1844,15 @@ A partial overlap merges the forwarded bytes with the rest of the read's source.
 case 3, the bytes not covered are `ABSENT`. The deterministic user-mode tick is a pure counter: a
 wrong-path read returns its frozen value and does not advance it.
 
-A real TLB write takes effect at commit, so younger wrong-path fetches and accesses translate through
-the architectural mappings, not through a speculative TLB write. Only an explicit read of the TLB
-(`tlbr`) sees the shadowed entry.
+What forwarding does not reach, by the same derivation:
+- **Translation.** A TLB write, and a write to any translation-regime register (x86 CR3, riscv
+  `satp`, aarch64 TTBRn/TCR, the MIPS ASID), takes effect at commit. So younger wrong-path fetches
+  and accesses translate through the architectural mappings. Only an explicit read of that register
+  (`tlbr`, `csrr satp`) sees the shadowed value.
+- **Instruction fetch.** A store is not visible to fetch until it commits and the fetch path is made
+  coherent with it. So a wrong-path fetch reads memory, never the store buffer, and a wrong-path store
+  into code never changes the bytes a younger wrong-path fetch decodes (C: the bytes named are the
+  bytes fetched).
 
 **What follows, by construction:**
 - **Nothing a timer depends on is rolled back.** Compare registers are never written in place (a

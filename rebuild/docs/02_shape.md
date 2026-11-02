@@ -1968,8 +1968,9 @@ What forwarding does not reach, by the same derivation:
   construction. On the virtual clock the derivation is about **guest time per guest instruction**,
   which is what a guest's timers measure.
   - **Excursions** freeze the clock outright, as above. The rest of this rule is about correct-path
-    instrument time: plugin callbacks and translation-time plugin work, which golden charges to the
-    guest today.
+    instrument time (plugin callbacks and translation-time plugin work, which golden charges to the
+    guest today) and QEMU's own translation time. Translation is emulator work that silicon does not
+    do, and charging it to the guest is what pushed MIPS Compare writes behind Count (02a Tm.8).
   - **One vCPU.** The clock stands still exactly while that vCPU is inside the instrument. That is
     exact.
   - **MTTCG.** One machine clock serves N running vCPUs. Freezing it whenever *any* vCPU
@@ -2015,7 +2016,9 @@ What forwarding does not reach, by the same derivation:
 
   Interrupt *delivery* keeps the agency bound above, which is stated (02a Tm.10).
 - **Upstream device defects that a frozen clock exposes are fixed on the fork** and labelled as such:
-  the MIPS GIC clamp, the R4K Count/Compare fixes, the timer re-arm bound, the RISC-V itrigger.
+  the MIPS GIC clamp, the timer re-arm bound, the RISC-V itrigger. The MIPS Compare-behind-Count
+  rescue is not one of them: it fabricates an interrupt, and it is a declared, counted deviation
+  (§6, 02a Tm.8).
 - **The tracer runs under record/replay** (02a Tm.9).
 
 **Not carried** (each existed only to repair a rollback, or for a missing origin fact) `[R10 §8.4]`:
@@ -2248,6 +2251,18 @@ against golden bytes.
 
 - **MIPS cores without a hardware walker are supported**, and their CP0 TLB is the fetch criterion:
   a miss traps to the OS's refill handler (§F, 02a W.2).
+
+**Open for the maintainer:**
+- **The MIPS Compare-behind-Count rescue** `[git:fb1cbca1bb, 1746348e32]`.
+  - It cures a wedge seen on pristine upstream SMP boots by re-arming the timer 2^24 ticks out. When
+    that fires it sets TI with Count ≠ Compare, which is a fabricated interrupt, against the standing
+    "No fabricated events".
+  - Its cause is emulator time charged to the guest. This design removes that on both clocks: QEMU's
+    translation time and instrument time are excluded (02a Tm.4), and `-icount` excludes them by
+    construction.
+  - So the rescue may become unreachable. This document keeps it as a declared, counted deviation
+    until a measurement shows that. Whether to keep it as a deviation, or to remove it once
+    measured, is the maintainer's call: two standing rules meet here.
 
 **In the authoritative docs** (not carried forward) `[R1 §5.5][R3 §5.2][R5 §8][R6 §9][R9a §5][R9b §5E]`:
 - `qemu_modifications.rst`: version 12 (it is 25); the live description of the removed Capstone

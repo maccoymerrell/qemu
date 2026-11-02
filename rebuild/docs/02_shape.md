@@ -1001,42 +1001,39 @@ and its outcome. Retirement delivery removes the cause.
   - Golden's positional fallback, `attr=pos`, is "a guess otherwise" by its own documentation
     `[docs quickstart.rst:979-992]`. It is not carried, and neither is golden's `ioeventfd=off` /
     no-iothread recipe, which existed only because golden saw the doorbell on one QEMU path.
-- **Thread identity, from architectural state only** `[R11][rulings 2026-08-17, 2026-08-21 RULING 2,
-  2026-11-02]`. These are the means already established, minus every OS convention:
-  - **User code, TLS-ful:** the thread pointer's value. A thread is minted at the first sighting of
-    a value within an address-space label, so the record's `(thread_id, asid)` pair separates two
-    processes of one static image, which share a value `[git:75f8e8f987]`. The label is a label.
-    It keys a strand at the instant and is never compared as an address-space identity.
-  - **User code, TLS-less (thread pointer 0, or not distinct):** the user stack region, read only at
-    the true endpoints of kernel excursions and at a thread's first user sighting (the rev-3
-    endpoint fallback `[git:b6a76f51cc]`). Kernel-interior SP is never a signal (the endpoint
-    principle).
-  - **Kernel work entered from user** belongs to the entering thread **until the first event at which
-    a switch may have happened**: the retirement of a write to any architectural per-thread register
-    (the thread pointer, aarch64 `SP_EL0`/`TPIDR_EL1`/`TPIDRRO_EL0`, riscv `sscratch`, MIPS KScratch,
-    x86 GS base and `KERNEL_GS_BASE`), or to the address-space root (02a E.3, E.4). The value written
-    is never interpreted, because what it means is the OS's choice. Retagging is per instruction,
-    never per TB.
-  - **From that event to the next return to user**, the span's owner is `UNRESOLVED`, never guessed.
-    So are kernel threads, which never return to user. These spans are still traced. RULING 3
-    traces kernel work in a gated space, kworkers included,
-    and the instructions are recorded. Only the owner is unresolved. That is the conflict flagged in
-    §6: RULING 3 also says a kworker "is its own thread", and naming it needs OS knowledge.
-  - **The stated costs.**
-    - An OS that writes one of those registers at every kernel entry leaves almost all its kernel work
-      `UNRESOLVED`. riscv Linux swaps `tp` with `sscratch` on every trap.
-    - An OS that switches threads in the kernel without writing any of them, such as a one-stack
-      kernel, leaves the incoming thread's kernel work under the previous id. No architectural state
-      shows that at the moment.
-    - Where a join becomes observable it is reported loudly: one id running on two vCPUs at once is
-      provable `[ruling 2026-08-17: "we must alert loudly"]`.
-    - These costs are why §6 flags the case.
+- **Thread identity, from architectural state only.** This is ruled: "use the ISA way of identifying
+  each thread. Do not rely on fungible signals or OS-specific interpretation" `[ruling 2026-08-06]`;
+  "threads can be identified through the previously established means" `[ruling 2026-08-21]`, which
+  are the thread pointer and the rev-3 endpoint fallback; kworkers are their own threads and are
+  traced in a gated space `[ruling 2026-08-21, reaffirmed 2026-09-24]`; "If the OS (or the binary)
+  does not identify threads via the arch regs, and we can't determine any other way to isolate a
+  thread OS-agnostically, then we must alert loudly" `[ruling 2026-08-18]`. With every Linux
+  convention removed `[ruling 2026-11-02]`, that is:
+  - **The thread pointer's value, at every privilege**, read value-blind: a value names a thread, and
+    what the OS keeps there is never interpreted. A thread is minted at the first sighting of a
+    value within an address-space label, so the record's `(thread_id, asid)` pair separates two
+    processes of one static image, which share a value `[git:75f8e8f987]`. The label keys a strand at
+    the instant and is never compared as an address-space identity.
+  - **Kernel work keeps the entering thread's id.** At an exception entry from user, a
+    kernel-privilege value never seen before is bound to the entering thread. A value already bound
+    names its thread, which is how an in-kernel switch retags. A kernel thread's value names that
+    kernel thread, so a kworker is its own thread. Retagging happens at the retirement of the write
+    (02a E.3), per instruction, never per TB.
+  - **A degenerate value names no thread.** A value of 0, or one seen on two vCPUs at once, is never
+    bound to a thread, so no join is ever made on it (the golden's D1 join came from binding 0 `[R11
+    §1.2 H]`).
+  - **TLS-less user code** is identified by the user stack region, read only at the true endpoints
+    of kernel excursions and at a thread's first user sighting (rev-3). Kernel-interior SP is never a
+    signal (the endpoint principle).
+  - **Where neither identifies a thread, the tracer alerts loudly.** That is a gated span whose
+    thread pointer is degenerate and that no endpoint names.
+    - During warm-up it is tested by observation, and a guest whose threads cannot be separated is
+      refused at window open (exit 90), naming the reason.
+    - Afterwards each occurrence is counted and reported on stderr and in the statistics. Its
+      records carry an `UNRESOLVED` owner, never a guessed one.
   - **User mode** uses `cpu_index` per `clone`, plus THREAD_END on reuse, which needs no
     architecture.
   - **MIPS MT** is one TC per VPE, and per-TC identity is not invented.
-  - **The refusal (exit 90)** fires when a thread cannot be separated at its user endpoints: the
-    thread pointer is degenerate, and two live user stacks fall in one region. It is tested by
-    observation during warm-up, never assumed.
 
 **QEMU NEEDS** (02a §E), all synchronous at the instant, with context sampled then:
 - **Exception entry with cause class** (re-execute, advance or async), handler PC, fault address,
@@ -2017,7 +2014,7 @@ What forwarding does not reach, by the same derivation:
   which is what a guest's timers measure.
   - **Excursions** freeze the clock outright, as above. The rest of this rule is about correct-path
     instrument time: plugin callbacks, and the plugin's share of translation, which golden charges
-    to the guest today. QEMU's own base translation time is a separate, flagged decision (§6).
+    to the guest today. QEMU's own base translation time is not modified (§6).
   - **One vCPU.** The clock stands still exactly while that vCPU is inside the instrument. That is
     exact.
   - **MTTCG.** One machine clock serves N running vCPUs. Freezing it whenever *any* vCPU
@@ -2299,41 +2296,13 @@ against golden bytes.
 - **MIPS cores without a hardware walker are supported**, and their CP0 TLB is the fetch criterion:
   a miss traps to the OS's refill handler (§F, 02a W.2).
 
-**Open for the maintainer:**
-- **The MIPS Compare-behind-Count rescue** `[git:fb1cbca1bb, 1746348e32]`.
-  - It cures a wedge seen on pristine upstream SMP boots by re-arming the timer 2^24 ticks out. When
-    that fires it sets TI with Count ≠ Compare, which is a fabricated interrupt, against the standing
-    "No fabricated events".
-  - Its cause is emulator time charged to the guest: under cold TCG, translation inside the guest's
-    read-Count-write-Compare window. `-icount` removes that by construction.
-- **QEMU's base translation time on the virtual clock** (02a Tm.4).
-  - Excluding it, so that guest time runs only inside translated guest code, is the reality: silicon
-    does no translation.
-  - It was landed and reverted `[git:81f5d4da58, faf1e1aff7]`. The revert's reasons were that it was
-    offered as the cause of a stall, which tracer cost never is, and that it silently changed
-    system-mode trace content.
-  - The revert names the legitimate route: "on its own argument, as emulation hygiene, with its own
-    trace-content decision taken deliberately".
-  - That decision is yours. If it is taken, the MIPS rescue above is measured for removal.
-  - Until then: plugin time is excluded, base translation time is not, and the rescue is a declared,
-    counted deviation.
-
-- **Kernel spans no architectural state can name** (E) `[R11 §5.5]`. Three binding rulings meet:
-  - "never guessed" and "Two concurrently executing threads never share a `thread_id`";
-  - RULING 3 (2026-08-21): kernel work in a gated space is traced, and a kworker "is its own
-    thread";
-  - "any tying to Linux has been prohibited".
-
-  After an in-kernel switch, and for a kernel thread, the architecture names no thread until the
-  next return to user, which a kernel thread never makes. This document traces those instructions
-  with an `UNRESOLVED` owner, counted and reported. The alternatives:
-  - mint a fresh, unjoined strand at each kernel entry or thread-pointer write, which splits but
-    never joins;
-  - treat a gated kernel span with no nameable owner as a loud refusal, under 2026-08-17 "we must
-    alert loudly".
-
-  Which one serves the consumer is the maintainer's call. 01 §3.6's "read from the guest kernel's own
-  per-thread pointer" also needs the maintainer's wording, since that phrase leans on OS convention.
+- **QEMU's base translation time is not modified.** "Why make modifications we don't need?" Only the
+  plugin's own time is excluded from guest time (02a Tm.4), and `-icount` is the exact clock.
+- **The MIPS Compare-behind-Count rescue** `[git:fb1cbca1bb, 1746348e32]` stays a **declared, counted
+  deviation until measured**. It fabricates an interrupt to cure a wedge whose cause is emulator time
+  charged to the guest. It is removed once a measurement shows that cause gone (02a Tm.8).
+- **Thread identity** follows the standing rulings (2026-08-06, 08-17, 08-18, 08-21, 09-24), with every
+  Linux convention removed (E).
 
 **In the authoritative docs** (not carried forward) `[R1 §5.5][R3 §5.2][R5 §8][R6 §9][R9a §5][R9b §5E]`:
 - `qemu_modifications.rst`: version 12 (it is 25); the live description of the removed Capstone

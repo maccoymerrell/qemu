@@ -401,12 +401,10 @@ Weights and today's state:
   `[R5 F24]`.
 - CHANGE: **RESHAPE**, and cover every return.
 
-**E.3 Writes to the architectural per-thread registers, and the user SP at endpoints**: derived in
+**E.3 The thread pointer at every privilege, and the user SP at endpoints**: derived in
 the plugin, with no new QEMU event.
 - REALITY: The hardware has no notion of a thread `[R11 §3, §4]`. Architecturally, it offers:
   - the psABI thread pointer (`FS` base, `TPIDR_EL0`, riscv `tp`, MIPS `UserLocal`);
-  - the registers an OS may use to keep per-thread state (aarch64 `SP_EL0`/`TPIDR_EL1`/`TPIDRRO_EL0`,
-    riscv `sscratch`, MIPS KScratch, x86 GS base and `KERNEL_GS_BASE`);
   - the user SP, at exception entry from user and at the return to user.
 
   No architectural event marks an in-kernel thread switch. Several of these writes are inline, with
@@ -414,13 +412,16 @@ the plugin, with no new QEMU event.
 - INTENT: Thread identity from architectural state only `[01 §4a][ruling 2026-11-02]`; never a join
   `[02 E]`.
 - CORRECTNESS: The plugin needs three things:
-  - **the retirement of every write to those registers**, identified by T.1 (the ops writing them)
-    and T.2 (helper or cpreg writes), and delivered by R.1;
-  - **their values at the instant**, through T.10's register identity;
-  - **the user SP at the E.1 entry from user and at the E.2 return to user.**
+  - **the thread pointer's value at every privilege, and the retirement of every write to it**,
+    identified by T.1 (the ops writing it) and T.2 (helper or cpreg writes), delivered by R.1, and read
+    through T.10's register identity;
+  - **the user SP at the E.1 entry from user and at the E.2 return to user**, the rev-3 endpoints;
+  - **the entry event itself**, so that a kernel-privilege value first seen at an entry from user can
+    be bound to the entering thread.
 
-  The plugin never interprets a value as "the current task". No OS structure, no per-image offset,
-  and no memory location is read as identity.
+  The plugin reads values value-blind. It never interprets one as "the current task", never binds a
+  degenerate value (0, or one live on two vCPUs at once), and reads no OS structure, per-image offset
+  or memory location as identity `[02 E]`.
 - ACCURACY: Taken at the retirement instant, so attribution is never quantized to a TB.
 - TODAY: Polled per TB through `get_thread_ptr`/`thread_ptr_tracks_current`. The per-ISA hooks fall
   back to Linux's `current` conventions: `SP_EL0` "iff it holds a kernel VA", `$28`, riscv
@@ -1074,13 +1075,9 @@ frozen" `[§3.8]`.
   `[git:81f5d4da58, faf1e1aff7]`. The correct-path bracket edge leaks up to 2.13 ms per window
   `[ledger #117]`.
 - CHANGE: **ADD** the rule. **RESHAPE** the translation-time `vclock_pause` into it.
-- **QEMU's base translation time is not decided here.** Excluding it, so that guest time runs only
-  inside translated guest code, was landed once and reverted `[git:81f5d4da58, faf1e1aff7]`. It had
-  been offered as the cause of a stall, and tracer cost is never a cause. The revert also says it is
-  legitimate "on its own argument, as emulation hygiene, with its own trace-content decision taken
-  deliberately", because it changes the guest's interrupt and scheduling interleaving. That decision
-  is the maintainer's (02 §6). It is the same lever that would make the MIPS Compare rescue (Tm.8)
-  unreachable.
+- **QEMU's base translation time is not modified** `[ruling 2026-11-02: "Why make modifications we
+  don't need?"]`. Excluding it was landed once and reverted `[git:81f5d4da58, faf1e1aff7]`. `-icount`
+  is the exact clock.
 
 **Tm.5 Every guest clock source is on the one base.**
 - REALITY: Every clock the guest can read belongs to the machine and moves together. A real RTC and a
@@ -1140,12 +1137,10 @@ system mode without icount.
   - Its own message names the cause: under cold TCG "the guest's read-Count-write-Compare window
     costs more virtual time than the clockevent's minimum delta". That is emulator work charged to
     guest time, a window of a few cycles on silicon. It wedged pristine upstream SMP boots.
-  - `-icount` removes that cause by construction. On the virtual clock, removing it means excluding
-    QEMU's base translation time from guest time, which is a trace-content decision for the
-    maintainer (Tm.4).
-  - Whether the rescue can then go is measured, not argued. Until then it is kept as a **declared,
-    counted deviation**, reported in the run's statistics. It is flagged for the maintainer
-    (02 §6).
+  - `-icount` removes that cause by construction. On the virtual clock QEMU's base translation time
+    is not modified (Tm.4).
+  - Ruled: a **declared, counted deviation until measured** `[ruling 2026-11-02]`, reported in the
+    run's statistics. It is removed once a measurement shows the cause gone.
 - ACCURACY: At device evaluation.
 - CHANGE: **KEEP**, with their tests.
 
@@ -1362,7 +1357,7 @@ are in that need's entry in §1, and the reason in this table is the INTENT-side
 | T13 interrupt replay, the device-owned masks, the line carries and the exit reconciles | REMOVE → W.1, W.6 | Pending bits are outside the snapshot and device raises are never suppressed |
 | riscv `wfi` ends its TB `[git:07149706e6]` | REMOVE | Its reason was the idle resync reading the virtual clock inside a helper under icount, and the resync goes. `wfi` retires in its helper (R.1) |
 | MIPS Count and Cause upstream fixes `[git:053a0cc9b4 (with `machine.c`), 5b9ecaec94]`; their corrected comments `[git:f5747e0d43]` | KEEP (Tm.8, §4) | Upstream defects. The `cpu-exec.c` comment of f5747e0d43 goes with the resync |
-| The MIPS Compare-behind-Count rescue `[git:1746348e32, fb1cbca1bb]` | KEEP, as a declared, counted deviation (Tm.8) | It fabricates an interrupt. It cures a wedge whose cause is emulator time charged to the guest. Removing that cause on the virtual clock is a maintainer decision (Tm.4, 02 §6) |
+| The MIPS Compare-behind-Count rescue `[git:1746348e32, fb1cbca1bb]` | KEEP, as a declared, counted deviation (Tm.8) | It fabricates an interrupt. It cures a wedge whose cause is emulator time charged to the guest. Ruled: kept until a measurement shows the cause gone (02 §6) |
 | x86 IGNNE written on vCPU 0 by any vCPU's x87 load `[git:d8531a8492]` | KEEP (§4) | Upstream defect; it also kept the write off a peer on the wrong path |
 | L1 shutdown, L2 reset | KEEP (L.1) | |
 | L3 per-entry-point version gates | REMOVE → §3 | |

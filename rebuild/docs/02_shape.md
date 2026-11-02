@@ -1968,9 +1968,8 @@ What forwarding does not reach, by the same derivation:
   construction. On the virtual clock the derivation is about **guest time per guest instruction**,
   which is what a guest's timers measure.
   - **Excursions** freeze the clock outright, as above. The rest of this rule is about correct-path
-    instrument time (plugin callbacks and translation-time plugin work, which golden charges to the
-    guest today) and QEMU's own translation time. Translation is emulator work that silicon does not
-    do, and charging it to the guest is what pushed MIPS Compare writes behind Count (02a Tm.8).
+    instrument time: plugin callbacks, and the plugin's share of translation, which golden charges
+    to the guest today. QEMU's own base translation time is a separate, flagged decision (§6).
   - **One vCPU.** The clock stands still exactly while that vCPU is inside the instrument. That is
     exact.
   - **MTTCG.** One machine clock serves N running vCPUs. Freezing it whenever *any* vCPU
@@ -2257,12 +2256,19 @@ against golden bytes.
   - It cures a wedge seen on pristine upstream SMP boots by re-arming the timer 2^24 ticks out. When
     that fires it sets TI with Count ≠ Compare, which is a fabricated interrupt, against the standing
     "No fabricated events".
-  - Its cause is emulator time charged to the guest. This design removes that on both clocks: QEMU's
-    translation time and instrument time are excluded (02a Tm.4), and `-icount` excludes them by
-    construction.
-  - So the rescue may become unreachable. This document keeps it as a declared, counted deviation
-    until a measurement shows that. Whether to keep it as a deviation, or to remove it once
-    measured, is the maintainer's call: two standing rules meet here.
+  - Its cause is emulator time charged to the guest: under cold TCG, translation inside the guest's
+    read-Count-write-Compare window. `-icount` removes that by construction.
+- **QEMU's base translation time on the virtual clock** (02a Tm.4).
+  - Excluding it, so that guest time runs only inside translated guest code, is the reality: silicon
+    does no translation.
+  - It was landed and reverted `[git:81f5d4da58, faf1e1aff7]`. The revert's reasons were that it was
+    offered as the cause of a stall, which tracer cost never is, and that it silently changed
+    system-mode trace content.
+  - The revert names the legitimate route: "on its own argument, as emulation hygiene, with its own
+    trace-content decision taken deliberately".
+  - That decision is yours. If it is taken, the MIPS rescue above is measured for removal.
+  - Until then: plugin time is excluded, base translation time is not, and the rescue is a declared,
+    counted deviation.
 
 **In the authoritative docs** (not carried forward) `[R1 §5.5][R3 §5.2][R5 §8][R6 §9][R9a §5][R9b §5E]`:
 - `qemu_modifications.rst`: version 12 (it is 25); the live description of the removed Capstone

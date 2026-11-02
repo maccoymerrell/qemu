@@ -1015,10 +1015,11 @@ inside the bracket.
 - TODAY: Billed, then frozen and restored `[src include/qemu/cst_bqslice.h]`.
 - CHANGE: **RESHAPE** to no billing. `IcountFreeze` and the slice save/restore go.
 
-**Tm.4 Correct-path instrument time, and QEMU's own translation time, are never guest time.** That
-covers plugin callbacks (in-TB and per-instruction), translation-time plugin work, and
-`tb_gen_code` itself while a plugin is loaded. Translation is emulator work that silicon does not
-do, and charging it to the guest is what pushed MIPS Compare writes behind Count (Tm.8). Excursions are Tm.1's. The text being served:
+**Tm.4 Correct-path instrument time is never guest time.** That covers plugin callbacks (in-TB and
+per-instruction) and the plugin's share of translation: its translation callbacks, and the op
+exposure done for it inside `tb_gen_code`. With a plugin, `tb_gen_code` cost 63.5 µs per block,
+against 13.2 µs unplugged `[git:81f5d4da58]`. The difference is the tracer's. QEMU's own base
+translation time is a separate question (below). Excursions are Tm.1's. The text being served:
 "correct-path instrumentation and the entire wrong-path excursion run with the guest virtual clock
 frozen" `[§3.8]`.
 - REALITY: The tracer is not part of the machine. A guest's timers measure guest time per guest
@@ -1049,7 +1050,7 @@ frozen" `[§3.8]`.
       exit around the plugin's function `[src accel/tcg/plugin-gen.c:128-135]`;
     - translation-time callbacks are called from QEMU code (`plugin_gen_tb_end` → the plugin's
       translation callback), which stamps them;
-    - `tb_gen_code` stamps its own entry and exit.
+    - the op exposure done for the plugin inside `tb_gen_code` stamps its own entry and exit.
 
     The plugin does not stamp itself. On one vCPU this reduces to raw time minus that vCPU's
     instrument time, which is exact.
@@ -1060,6 +1061,13 @@ frozen" `[§3.8]`.
   `[git:81f5d4da58, faf1e1aff7]`. The correct-path bracket edge leaks up to 2.13 ms per window
   `[ledger #117]`.
 - CHANGE: **ADD** the rule. **RESHAPE** the translation-time `vclock_pause` into it.
+- **QEMU's base translation time is not decided here.** Excluding it, so that guest time runs only
+  inside translated guest code, was landed once and reverted `[git:81f5d4da58, faf1e1aff7]`. It had
+  been offered as the cause of a stall, and tracer cost is never a cause. The revert also says it is
+  legitimate "on its own argument, as emulation hygiene, with its own trace-content decision taken
+  deliberately", because it changes the guest's interrupt and scheduling interleaving. That decision
+  is the maintainer's (02 §6). It is the same lever that would make the MIPS Compare rescue (Tm.8)
+  unreachable.
 
 **Tm.5 Every guest clock source is on the one base.**
 - REALITY: Every clock the guest can read belongs to the machine and moves together. A real RTC and a
@@ -1119,8 +1127,9 @@ system mode without icount.
   - Its own message names the cause: under cold TCG "the guest's read-Count-write-Compare window
     costs more virtual time than the clockevent's minimum delta". That is emulator work charged to
     guest time, a window of a few cycles on silicon. It wedged pristine upstream SMP boots.
-  - The design removes that cause where it can: emulator translation time is excluded from guest
-    time like instrument time (Tm.4), and `-icount` excludes it by construction.
+  - `-icount` removes that cause by construction. On the virtual clock, removing it means excluding
+    QEMU's base translation time from guest time, which is a trace-content decision for the
+    maintainer (Tm.4).
   - Whether the rescue can then go is measured, not argued. Until then it is kept as a **declared,
     counted deviation**, reported in the run's statistics. It is flagged for the maintainer
     (02 §6).
@@ -1340,7 +1349,7 @@ are in that need's entry in §1, and the reason in this table is the INTENT-side
 | T13 interrupt replay, the device-owned masks, the line carries and the exit reconciles | REMOVE → W.1, W.6 | Pending bits are outside the snapshot and device raises are never suppressed |
 | riscv `wfi` ends its TB `[git:07149706e6]` | REMOVE | Its reason was the idle resync reading the virtual clock inside a helper under icount, and the resync goes. `wfi` retires in its helper (R.1) |
 | MIPS Count and Cause upstream fixes `[git:053a0cc9b4 (with `machine.c`), 5b9ecaec94]`; their corrected comments `[git:f5747e0d43]` | KEEP (Tm.8, §4) | Upstream defects. The `cpu-exec.c` comment of f5747e0d43 goes with the resync |
-| The MIPS Compare-behind-Count rescue `[git:1746348e32, fb1cbca1bb]` | KEEP, as a declared, counted deviation (Tm.8) | It fabricates an interrupt. It cures a wedge whose cause is emulator time charged to the guest, which Tm.4 now addresses. Removal is measured and flagged (02 §6) |
+| The MIPS Compare-behind-Count rescue `[git:1746348e32, fb1cbca1bb]` | KEEP, as a declared, counted deviation (Tm.8) | It fabricates an interrupt. It cures a wedge whose cause is emulator time charged to the guest. Removing that cause on the virtual clock is a maintainer decision (Tm.4, 02 §6) |
 | x86 IGNNE written on vCPU 0 by any vCPU's x87 load `[git:d8531a8492]` | KEEP (§4) | Upstream defect; it also kept the write off a peer on the wrong path |
 | L1 shutdown, L2 reset | KEEP (L.1) | |
 | L3 per-entry-point version gates | REMOVE → §3 | |

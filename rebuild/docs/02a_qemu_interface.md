@@ -389,17 +389,19 @@ Weights and today's state:
 - CORRECTNESS: The nesting follows the architecture's own return contexts.
   - **A frame is pushed only when the hardware creates a return context.** That is every exception
     entry on x86, aarch64 and riscv. On MIPS it is an entry with EXL clear: an exception taken with
-    EXL already set saves no EPC and creates no new return context. x86 `SYSCALL` (RCX/R11) and
-    `SYSENTER` create one, so their inline helpers deliver an E.1 entry.
+    EXL already set saves no EPC and creates no new return context. MIPS NMI/error and debug
+    entries push through ErrorEPC and DEPC, and pop at `ERET` and `DERET`. x86 `SYSCALL` (RCX/R11)
+    and `SYSENTER` are entries from user, so their inline helpers deliver an E.1 entry.
   - **A return pops the top frame when it consumes that frame's return context, last in, first out,
     whatever its target.**
     - On aarch64, riscv and MIPS the return context is a register (ELR, `sepc`/`mepc`, EPC), and
       every exception return consumes it.
-    - On x86, an `IRET` or `SYSRET` that lowers privilege pops the newest frame entered from that
-      privilege. That holds wherever the kernel copied its frame, on a trampoline stack or the task
-      stack `[R11 §1.2 G]`. An `IRET` that keeps privilege pops only when its stack pointer is at the
-      slot the hardware wrote for that frame. An `IRET` to self, which OSes use to serialize inside
-      handlers, built its own frame and pops nothing.
+    - On x86, an `IRET`, `SYSRET` or `SYSEXIT` that lowers privilege closes every frame down to and
+      including the newest one entered from that privilege. That holds wherever the kernel copied its
+      frames, on a trampoline stack or the task stack `[R11 §1.2 G]`. It also closes a kernel-mode
+      NMI frame the guest copied above it. An `IRET` that keeps privilege pops only when its stack
+      pointer is at the slot the hardware wrote for that frame. An `IRET` to self, which OSes use to
+      serialize inside handlers, built its own frame and pops nothing.
     - A return elsewhere still pops its frame: a fixup (the saved PC rewritten in place), emulation,
       a `SYSCALL` left by `IRET`, or an interrupt from user mode returning into a signal handler.
       Matching by target would leave such a frame open forever, and the thread's later code would
@@ -430,7 +432,8 @@ plugin from T.1, T.2, R.1 and T.10, plus one added field in E.1.
     before the stack switch. On aarch64 the user SP is in the banked SP_EL0, and on riscv and MIPS in
     the GPR, all readable at entry;
   - **the user SP at the E.2 return to user**, read after the return retires;
-  - **the entry event itself**, which opens a span and arms the "first write after entry" binding.
+  - **the entry event itself**, which opens a span (02 E rule 2), and the return, which can bind (02 E
+    rule 2) or prove a join (rule 3).
 
   The plugin reads values value-blind. It never interprets one as "the current task", never binds a
   degenerate value, and reads no OS structure, per-image offset or memory location as identity
@@ -481,25 +484,25 @@ would refill (MIPS HTW).
 
 **E.8 Disk-I/O ownership,** from the store that published each request.
 - REALITY: A request is published by one guest store in one thread.
-  - **virtio:** the store that writes the request's slot in the avail ring. The doorbell only says
-    "look". Under batching one doorbell releases slots published by several threads. Under
-    notification suppression there is no doorbell at all.
+  - **virtio:** the store that made the element available. That is the avail-ring slot in a split
+    ring, or the descriptor's avail flag in a packed ring. The doorbell only says "look": under
+    batching one doorbell releases elements published by several threads, and under notification
+    suppression there is none.
   - **IDE/AHCI:** the command-register write.
 - INTENT: The consumer models thread blocking on I/O `[02 E]`.
-- CORRECTNESS: QEMU states two device facts:
-  - each queue's avail-ring physical range, at queue setup;
-  - each request's consumed avail slot, with DEVIO START.
-
-  The plugin already sees every retired store with its physical address (R.2), so the owner is the
-  context of the last store to that slot. For IDE/AHCI the owner is the command write's context. No
-  doorbell is credited with another thread's request.
-- ACCURACY: Exact for every path that publishes through an observed store. A request with no observed
-  publishing store is `UNRESOLVED`, never positional.
-- TODAY: `register_devio_cb` credits the doorbell writer on the vCPU-context virtio path. Everything
-  else falls back to positional attribution, `attr=pos`, "a guess otherwise" by golden's own docs
-  `[docs quickstart.rst:979-992]`. Its v13 change inserted an argument rather than appending it.
-- CHANGE: **RESHAPE** to the two device facts above; positional attribution and doorbell crediting
-  removed.
+- CORRECTNESS: DEVIO START and STOP are delivered **per virtqueue element**, at `virtqueue_pop` and
+  `virtqueue_push`, each carrying the guest-physical address of the element's publishing write. The
+  block backend's merging of elements into one request does not matter here. The plugin already sees
+  every retired store with its physical address (R.2), so the owner is the context of the last store
+  to that address. For IDE/AHCI the owner is the command write's context.
+- ACCURACY: Exact wherever an observed store published the element. Otherwise the owner is
+  `UNRESOLVED`, never positional.
+- TODAY: `register_devio_cb` credits the doorbell writer on the vCPU-context virtio path, and
+  everything else falls back to positional attribution, `attr=pos`, "a guess otherwise" by golden's
+  own docs `[docs quickstart.rst:979-992]`. Its v13 change inserted an argument rather than appending
+  it.
+- CHANGE: **RESHAPE** to per-element events with the publishing address. Positional attribution and
+  doorbell crediting are removed.
 
 **E.9 Async delivery, recorded on the interrupted thread.** The delivery carries the departure PC
 and the context at that instant. The async window is a frame on the **interrupted guest thread's**
@@ -517,7 +520,7 @@ nesting (E.1).
 - CORRECTNESS: The window belongs to the thread that was interrupted, so the resumed thread's handler
   tail is never traced as synchronous work. The interrupted thread's block was already emitted at
   delivery, with the departure PC as its successor.
-- ACCURACY: Delivered at E, just outside the BQL that `cpu_exec_interrupt` holds (W.14).
+- ACCURACY: Delivered at E, with the BQL held, under W.14's leaf-lock rule.
 - TODAY: The window is per vCPU and inert unless the event queue is enabled. It closes at a main-loop
   lookup by PC match, with tp and root discriminators, and needs a reset API `[R9b S5]`. The root
   discriminator exists because two no-TLS processes running one static image share a thread-pointer
@@ -528,27 +531,30 @@ nesting (E.1).
 
 ### W — a contained, zero-effect wrong path  (serves `[02 F]`)
 
-**W.1 The speculative session, and what it snapshots: all CPU state.** That means:
+**W.1 The speculative session, and what it snapshots: all of `CPUArchState`.** That is:
 - the architectural registers, renamed and commit-time alike;
 - the LL/SC monitors and the softfloat status;
-- QEMU's emulation state: `cc_op`, the hflags caches, MIPS `btarget`/`bcond`, `cflags_next_tb`, and
-  the exception staging fields.
+- QEMU's emulation state held there: `cc_op`, the hflags caches, MIPS `btarget`/`bcond`, the exception
+  staging fields;
+- and, from `CPUState`, only `cflags_next_tb`.
 
-The wrong path writes registers in place (W.6), and the snapshot puts them back. Nothing in the CPU
-is written by anyone else during the excursion (W.16), so the restore is total, with no exclusion
-and no mask.
+`CPUState`'s request fields are **never** restored: `icount_decr`, `exit_request`,
+`interrupt_request` and the work queue. They carry kicks and requests from other agents, which are
+served after the excursion (W.4). The wrong path writes registers in place (W.6), and the snapshot
+puts them back. No other agent writes `CPUArchState` during the excursion (W.16), so the restore is
+total, with no mask.
 - REALITY: A squashed path leaves nothing behind. Every real event in the CPU lands after the
   excursion's instant (W.16).
 - INTENT: Zero architectural effect `[§3.5]`; no event lost `[ruling 2026-08-19]`.
 - CORRECTNESS: A whole-state diff test proves per field that after an excursion only real events
-  have changed the machine `[R8 H22]`. The golden rolled device-written bits back while devices
-  were still writing them, and that erased real interrupts and caused the aarch64 storm
-  `[git:9cd08d33aa][git:76a7eca0bd]`. W.16 removes the concurrent writer, which is the cause.
+  have changed the machine `[R8 H22]`. The golden restored device-written bits while the CPU's own
+  timer callback was still writing them, and that erased real interrupts and caused the aarch64
+  storm `[git:9cd08d33aa][git:76a7eca0bd]`. W.16 removes the concurrent writer, which is the cause.
 - ACCURACY: Taken at the branch's retirement, inside the bracket. For MIPS branch-likely the TB break
   (T.8) puts that point before the slot.
-- TODAY: On the four ISAs, a memcpy of `CPUArchState` up to `end_reset_fields`, taken while devices
-  may still write into it `[R9b W1]`.
-- CHANGE: **RESHAPE** to a total restore under W.16.
+- TODAY: On the four ISAs, a memcpy of `CPUArchState` up to `end_reset_fields`, taken while other
+  agents may still write into it `[R9b W1]`.
+- CHANGE: **RESHAPE** to a total restore of `CPUArchState`, under W.16.
 
 **W.2 A side-effect-free "would this instruction fetch fault" query,** per mode, covering every byte
 fetched, including page 2 of a straddling instruction.
@@ -668,11 +674,13 @@ The effect classes:
 - QEMU-internal side effects of pure reads: the lazy MIPS Count expiry in `cpu_mips_get_count`, the
   MIPS `Random` LCG step, and the deterministic tick's advance. The value is returned frozen;
 - instruction-count debug triggers (riscv `helper_itrigger_match`, which runs per instruction whatever
-  the TB's flags `[src target/riscv/debug.c:740-765]`), and PMU counting;
+  the TB's flags `[src target/riscv/debug.c:740-765]`), and PMU overflow interrupts. PMU counts are
+  CPU state that the restore undoes;
 - MIPS IOCSR/ITC;
 - **writes into another CPU or into state CPUs share**: MIPS MT `mtt*` into another VPE, DVPE/EVPE,
   and `mtc0 Count`, which writes the shared Count base and its sibling copies;
-- **writes into device state through a system register**: x86 CR8 → APIC TPR, the x2APIC MSRs,
+- **writes into device state through a system register** (the register part is made in place; the
+  device part is the effect): x86 CR8 → APIC TPR, the x2APIC MSRs,
   GICv3 `ICC_PMR`/`ICC_EOIR*`/`ICC_SGI*R`, and IMSIC indirect writes;
 - **architecturally side-effecting reads**: interrupt acknowledge and claim (ICC_IAR, a PLIC or IMSIC
   `*TOPEI` claim, the i8259 acknowledge) and device-register reads that pop or latch. They are not
@@ -680,15 +688,15 @@ The effect classes:
   hw/intc/riscv_imsic.c:206-221]`.
 
 Two writes need their own rule:
-- **Translation-regime state** is written in place, so an explicit read sees it. But the wrong path's
-  own fetches and accesses keep translating under the regime at the bracket's open: its W.2 walk and
-  its data translation read the regime state from the snapshot. A real core's younger instructions
-  were fetched under the architectural regime, and the regime changes only at commit. The TLB flush
-  the write would trigger is an effect and is not made. The translation-regime state is the state
-  the architecture's translation reads: x86 CR0, CR3, CR4 and EFER; aarch64 TTBRn, TCR, SCTLR.M and
-  HCR; riscv `satp` and `mstatus` MPRV/MPP/SUM/MXR; MIPS EntryHi.ASID and the Status mode bits.
-  Every other mode register, `vl`/`vtype` included, is renamed state, written in place and
-  effective for younger wrong-path instructions.
+- **Translation-regime state is not written on the wrong path.** That state is x86 CR0, CR3, CR4
+  and EFER; aarch64 TTBRn, TCR, SCTLR and HCR; riscv `satp` and `mstatus` MPRV/MPP/SUM/MXR; and MIPS
+  EntryHi.ASID and the Status mode bits.
+  - A real core serializes at these writes (x86 MOV to CR, WRMSR; an Arm context-synchronizing event
+    before the new regime applies), so no younger instruction executes under a speculative regime.
+  - On the wrong path the write is not made, and a younger read of the field is `ABSENT`. No
+    regime-parametric walker is needed.
+  - Every other mode register, `vl`/`vtype` included, is renamed state: written in place, and
+    effective for younger wrong-path instructions.
 - **Fault state written during fault detection**: x86 CR2 in `x86_cpu_tlb_fill`; MIPS BadVAddr,
   Context, XContext and EntryHi in `raise_mmu_exception` and on misalignment `[src
   target/mips/tcg/system/tlb_helper.c:529-603][src target/mips/tcg/ldst_helper.c:32-45]`. A real core
@@ -755,7 +763,8 @@ helpers that yield per unit under speculation.
 **W.9 Translate at most the remaining budget** on the wrong path. Wrong-path translations carry a
 **dedicated cflags bit**, so they never collide with a correct-path translation. That matters under
 `-icount` in particular, where the correct path mints exact-count TBs. They also carry:
-- `CF_NOIRQ` and no icount billing (W.16);
+- `CF_NOIRQ` and no icount billing (Tm.3). A kick that lands stays set and is served after the
+  excursion (W.4);
 - **`CF_NO_GOTO_TB | CF_NO_GOTO_PTR`**. A wrong-path TB never chains, and an indirect branch never
   resolves through `helper_lookup_tb_ptr`, which looks up with the current cflags and would land in
   a correct-path TB whose stores reach RAM `[src accel/tcg/cpu-exec.c:396-414][src
@@ -822,26 +831,24 @@ reasons. The flush is deferred until after the excursion.
 
 **W.14 Lock order, and wrong-path translation never blocks on, aborts on, or leaks page locks.**
 The order is:
-1. the BQL, wherever QEMU already holds it: device code, and x86's excursion by ruling (W.15);
-2. a CPU's bracket lock (W.16);
-3. page locks;
-4. the plugin's leaf locks. Nothing that holds a leaf lock acquires any other lock.
+1. the BQL, which every excursion holds (W.16);
+2. page locks;
+3. the plugin's leaf locks. Nothing that holds a leaf lock acquires any other lock.
 
-The rules that keep the order:
-- **No translation-time work takes the BQL.** The instrument time of translation is excluded by
-  Tm.1, which takes no lock.
-- **No plugin callback acquires the BQL.**
-- **A plugin callback that QEMU dispatches with the BQL held takes only leaf locks.** That covers
-  E.1, E.9 and R.1 inside `do_interrupt`/`cpu_exec_interrupt` `[src v10.0.8
-  accel/tcg/cpu-exec.c:745, 802]`, E.6 work items `[src cpu-common.c:361-375]`, devio start and stop
-  on the main loop, reset, and the x86 wrong path. The plugin's handler appends to its records under
-  a leaf lock and does nothing else. The deadlock of `[git:13c24d8c4e]` came from a callback under
-  the BQL taking a heavier lock.
-- **The guest-poweroff route** is the one exception that cannot dispatch under the BQL, since
-  "releasing it mid-handler would publish a half-updated device" `[git:13c24d8c4e]`. Its shutdown is
-  recorded in the device write and dispatched after the write completes. That route is owed (L.1).
-- **The excursion takes no BQL** outside x86's hold. It performs no device access (W.5), so a device
-  that waits on a CPU's bracket while holding the BQL can never deadlock it.
+The rules that keep it:
+- **No translation-time work takes the BQL.** The plugin's translation time is excluded by Tm.1,
+  which takes no lock. The inversion of `[git:2c260268b8]` came from a translation-time callback
+  taking the BQL under page locks.
+- **No plugin callback acquires the BQL.** A callback dispatched with the BQL held takes only leaf
+  locks. That covers the whole wrong path, E.1/E.9/R.1 inside `do_interrupt`/`cpu_exec_interrupt`
+  `[src v10.0.8 accel/tcg/cpu-exec.c:745, 802]`, E.6 work items, devio events and reset.
+- **A QEMU helper the wrong path reaches never re-takes the BQL.** The `ARM_CP_IO` accessors, the
+  riscv `mip` updaters and the x86 CR8 path take it when it is not already held. That is the
+  `BQL_LOCK_GUARD` form, and a small change where a helper locks unconditionally today `[src
+  target/arm/tcg/op_helper.c:1001-1076][src target/riscv/cpu_helper.c:883]`.
+- **The guest-poweroff route** records its shutdown in the device write and dispatches it after the
+  write completes, since "releasing it mid-handler would publish a half-updated device"
+  `[git:13c24d8c4e]`. That route is owed (L.1).
 
 - REALITY: Host locking is the instrument's concern, never the guest's. Contention is not a fetch
   reason, so it can never cut a wrong path `[ruling 2026-11-01T21:43]`.
@@ -860,53 +867,42 @@ The rules that keep the order:
 - CHANGE: **RESHAPE.** The trylock-abort is removed. The release-on-unwind is kept: any unwind out of
   translation releases what it holds.
 
-**W.15 The x86 BQL is held across every wrong-path excursion.**
-- REALITY: The hold is instrument locking. It serializes the iothread against the excursion and
-  suppresses bottom halves while held `[R10 §8.4 item 6]`.
-- INTENT: The ruling stands: "x86 BQL hold during wrong-path excursions: KEEP for now, POST-REBUILD
-  follow-up" `[ruling 2026-10-28, memory project_rulings_2026_10_28]`.
-- CORRECTNESS: It is kept as a ruling, not as a correctness requirement: its original reasons are paid
-  off `[git:620cc7a01c]`. Under the W.14 order it holds the BQL above the page locks, which is
-  consistent.
-- ACCURACY: It brackets exactly the excursion (W.16).
-- TODAY: Present `[src cpu-exec.c:2580-2677]`.
-- CHANGE: **KEEP**, until after the rebuild.
+**W.15 The BQL is held across every wrong-path excursion, on every target.**
+- REALITY: The excursion is one guest instant, and nothing else may touch the CPU inside it (W.16).
+  Every agent that would is QEMU code that holds the BQL: device code raising or lowering lines,
+  every VIRTUAL timer callback, the CPU's own timers included (`vclock_agency_consume`, `[src
+  system/cpu-timers.c:590-596]`), the PMU and trigger timers, RNMI, the monitor, and DVPE. The MIPS
+  MT move-to/from-thread helpers, which reach another VPE's state, take the BQL too. So the BQL is
+  the closed CPU.
+- INTENT: The ruling holds x86's hold: "KEEP for now, POST-REBUILD follow-up" `[ruling 2026-10-28]`.
+  The derivation above extends the same hold to the other three targets, because their excursions
+  need it for correctness.
+- CORRECTNESS: One existing lock replaces a per-CPU bracket lock, its funnel lists, its lock level,
+  the processing stall, the entry-race window, replay and the reconciles. With one vCPU this is
+  exactly the tested freeze and stall. Golden drops a real DVPE aimed at a sibling in an excursion;
+  that is a golden bug, not fixed in golden.
+- ACCURACY: For exactly the bracket (W.16).
+- TODAY: x86 only `[src cpu-exec.c:2580-2677]`.
+- CHANGE: **RESHAPE** to every target. Its cost under MTTCG (device work and peer MMIO wait while any
+  vCPU is in an excursion) is a measured Layer-3 item against the rate bar.
 
-**W.16 One bracket per excursion, and the CPU is closed for it.**
-- **The bracket.** It opens before the snapshot and closes after the restore and the discard of the
-  store buffer. Every exit route, normal or longjmp, runs the same close, and inside it the vCPU is
-  never non-speculative.
-- **The bracket lock.** A per-CPU lock, held by the CPU for its whole excursion. Every other agent
-  that reads or writes that CPU's architectural state takes it first, so it waits for the close:
-  - device code raising or lowering the CPU's lines and pending bits: the per-target funnels such
-    as `riscv_cpu_update_mip`, `riscv_cpu_interrupt`, `arm_cpu_set_irq`/`arm_cpu_update_virq`,
-    `cpu_mips_irq_request` and the x86 APIC delivery;
-  - the CPU's own timer callbacks (the Arm generic timers, the riscv `stimecmp`/`vstimecmp` timers,
-    the MIPS Count/Compare timer);
-  - peers' move-to and move-from-thread accesses (MIPS MT `mttgpr`, `mftgpr`, `mttc0`, `mftc0` and
-    the rest).
-
-  Setting `interrupt_request` or a kick touches no architectural state and does not wait.
-- REALITY: The excursion is one guest instant. Whatever else happens meanwhile happens, in guest
-  time, after it. A device raise or a timer firing lands in the CPU a few host microseconds later,
-  and the guest sees it exactly where it would have been, after the excursion `[R10 C-bracket,
-  C-mttcg]`.
+**W.16 One bracket per excursion.**
+- It opens before the snapshot, with the BQL taken (W.15), and closes after the restore and the
+  discard of the store buffer.
+- Every exit route, normal or longjmp, runs the same close.
+- Inside it the vCPU is never non-speculative.
+- REALITY: The excursion is one guest instant. Whatever else touches the CPU happens after it in
+  guest time, and the guest sees it exactly where it would have been `[R10 C-bracket]`.
 - INTENT: Zero time and zero effect `[§3.5][§3.8]`; no fabricated or lost events `[ruling
   2026-08-19]`; interrupts managed by the simplest interface `[ruling 2026-11-02]`.
-- CORRECTNESS: This one rule is what makes the total restore (W.1) and in-place writes (W.6) safe.
-  Device code never reads wrong-path state (`arm_cpu_update_virq` reads `hcr_el2`, and
-  `riscv_cpu_interrupt` reads `mie`/`mvip` `[src target/arm/cpu.c:968][src
-  target/riscv/cpu_helper.c:859-874]`). The restore erases nothing real. The CPU's own deadlines are
-  not processed against wrong-path state. With one vCPU this is the tested stall, since that vCPU
-  is the only agent processing VIRTUAL deadlines (Tm.7). Under MTTCG peers keep processing their
-  own. It replaces the machine-wide stall `[R10 H16]`, the entry-race window `[git:158d0e2c80,
-  b8bdfbe9e3]`, and every replay and reconcile.
+- CORRECTNESS: With W.15 holding the BQL, device code never reads wrong-path state (`[src
+  target/arm/cpu.c:968][src target/riscv/cpu_helper.c:859-874]`), and the total restore (W.1) erases
+  nothing real.
 - ACCURACY: Every excursion, every exit route.
 - TODAY: The open and close are spread across `spec_vtime_pause`/`_resume` and the kick deferral
-  `[src cpu-exec.c:963-979, 2808-2843]`, with a fault-skip gap. Devices write into the CPU during
-  the excursion, and replay repairs the result.
-- CHANGE: **RESHAPE** into one bracket. **ADD** the bracket lock at the funnels above. **REMOVE** the
-  kick deferral, the machine-wide stall, replay and the reconciles.
+  `[src cpu-exec.c:963-979, 2808-2843]`, with a fault-skip gap.
+- CHANGE: **RESHAPE** into one bracket. **REMOVE** the kick deferral, the machine-wide stall, replay
+  and the reconciles.
 
 ### Tm — guest time  (serves `[02 §3.4]`)
 
@@ -929,10 +925,11 @@ modified `[ruling 2026-11-02: "Why make modifications we don't need?"]`.
     - Under MTTCG it keeps guest time per guest instruction right when load is equal, and the error
       under unequal load is reported. A machine-wide freeze would shrink guest time per instruction
       about 1000× at f = 0.9 and N = 4.
-  - **Accrual.** Each vCPU accrues its own instrument time divided by the N in force as it accrues,
-    and the clock reads raw time minus the sum. So a change of N never moves the clock, and a
-    reader's atomic maximum keeps it monotone. Only the vCPU itself writes its own accrual, so the
-    hot path shares nothing.
+  - **Accrual.** Each vCPU accrues its own instrument time divided by the N in force, splitting an
+    interval where N changes. The clock reads raw time minus the sum of all accruals, open intervals
+    included up to the reading instant. That is the integral of (N−k)/N, so it is monotone, and a
+    change of N never moves it. Only the vCPU itself writes its own accrual, so the hot path shares
+    nothing.
   - **QEMU stamps every instrument entry and exit.** That means a new trampoline around each emitted
     callback `[src accel/tcg/plugin-gen.c:128-135]`, the translation-time callback, the op exposure,
     and the bracket.
@@ -964,7 +961,7 @@ modified `[ruling 2026-11-02: "Why make modifications we don't need?"]`.
   fact.
 
 **Tm.3 The wrong path consumes nothing from any guest budget, by construction.** Wrong-path TBs are
-translated without icount or slice billing and `CF_NOIRQ` (W.9, W.16). So they decrement neither
+translated without icount or slice billing and `CF_NOIRQ` (W.9). So they decrement neither
 `u16.low` nor the icount and poll no exit request. Instruction-count triggers and PMU counting are
 effects, and they are gated by W.6, not by the TB's flags.
 - REALITY: In icount mode, time is the count of retired instructions. Under agency, the slice is the
@@ -980,6 +977,8 @@ effects, and they are gated by W.6, not by the TB's flags.
   truncated by it.
 - TODAY: Billed, then frozen and restored `[src include/qemu/cst_bqslice.h]`.
 - CHANGE: **RESHAPE** to no billing. `IcountFreeze` and the slice save/restore go.
+
+**Tm.4** is merged into Tm.1.
 
 **Tm.5 Every guest clock source is on the one base.**
 - REALITY: Every clock the guest can read belongs to the machine and moves together. A real RTC and a
@@ -1192,7 +1191,7 @@ are in that need's entry in §1, and the reason in this table is the INTENT-side
 | W6 atomic shadow | KEEP (W.5) | Required as a guarantee. The wrong path keeps CP atomic semantics |
 | W7 `CF_FORCE_SLOW` | RESHAPE → W.5 | |
 | W8 `TLB_FORCE_SLOW`, entry flush, `spec_mode_supported`, `_exit(1)` | REMOVE | They existed only because W7 was per host backend |
-| W9 TLB-install log, victim-promotion denial, large-page save | RESHAPE | The obligation covers every entry the wrong path installs, **fetch or data**: the wrong path's own translations install code entries. No such entry may change correct-path behaviour. Layer 3 chooses non-installing fills or the log. Never a full flush at excursion end `[ruling 2026-08-13]` |
+| W9 TLB-install log, victim-promotion denial, large-page save | REMOVE → W.6 | A TLB install by the wrong path is an effect, gated. The wrong path's fetch and data walks use non-installing fills (W.2), so nothing needs logging. Never a full flush at excursion end `[ruling 2026-08-13]` |
 | W10 host-pointer denial | KEEP (W.5) | |
 | W10 MOPS 256-byte clamp `[git:12e6f61f33]` | REMOVE → W.8 | It truncates content and fabricates results |
 | W11 linux-user signal routing; sigbus code-fetch exemption | KEEP (W.11) | |
@@ -1205,7 +1204,7 @@ are in that need's entry in §1, and the reason in this table is the INTENT-side
 | W21 code-buffer spec reserve and deferred flush | RESHAPE → W.13 | Sized by construction; never cuts |
 | W22 `qemu_plugin_request_tb_flush` + `tb_flush_deferred` | REMOVE | It let the plugin force a flush to free its wrong-path-minted templates. The design's facts store is freed at QEMU's own flush, through upstream's flush callback, and is bounded by the code buffer `[02 C]`. The plugin never needs to request one |
 | W23 `translate_at` | KEEP (T.5) | |
-| W24 x86 BQL hold across every excursion | KEEP (W.15) | By ruling, until after the rebuild |
+| W24 x86 BQL hold across every excursion | RESHAPE → W.15 | Held on every target as the closed CPU |
 | W25 `paging_enabled` launch gate | REMOVE | Reality continues to the budget with translation off. The runaway it prevented came from run-on past the budget, which the wrong path does not have, and from unbounded tail discovery, which is bounded `[02 C]`. `paging_enabled` stays as state (E.7) |
 | W26 `vaddr_is_kernel` | REMOVE | It was a VA-range proxy for a stop, wrong on MIPS and on x86 without SMEP. Template sharing is by content |
 | W27 wrong-path kick deferral and re-arm | REMOVE → W.4, W.16 | Wrong-path TBs are `CF_NOIRQ`, so a kick stays set and `cpu_handle_interrupt` serves it after the excursion. The deferral existed only for the nested launch |
@@ -1254,7 +1253,7 @@ are in that need's entry in §1, and the reason in this table is the INTENT-side
 | T10 vclock agency | KEEP (Tm.7) | The cure of #106 `[git:34e55de9fc]` |
 | T11 det ticks | RESHAPE (Tm.6) | |
 | T12 RTC | KEEP (Tm.5) | |
-| T13 interrupt replay, the device-owned masks, the line carries and the exit reconciles | REMOVE → W.1, W.6 | Pending bits are outside the snapshot and device raises are never suppressed |
+| T13 interrupt replay, the device-owned masks, the line carries and the exit reconciles | REMOVE → W.15, W.16 | No device write reaches the CPU inside the bracket, so nothing needs replay |
 | riscv `wfi` ends its TB `[git:07149706e6]` | REMOVE | Its reason was the idle resync reading the virtual clock inside a helper under icount, and the resync goes. `wfi` retires in its helper (R.1) |
 | MIPS Count and Cause upstream fixes `[git:053a0cc9b4 (with `machine.c`), 5b9ecaec94]`; their corrected comments `[git:f5747e0d43]` | KEEP (Tm.8, §4) | Upstream defects. The `cpu-exec.c` comment of f5747e0d43 goes with the resync |
 | The MIPS Compare-behind-Count rescue `[git:1746348e32, fb1cbca1bb]` | KEEP, as a declared, counted deviation (Tm.8) | It fabricates an interrupt. It cures a wedge whose cause is emulator time charged to the guest. Ruled: kept until a measurement shows the cause gone (02 §6) |
@@ -1381,12 +1380,12 @@ on the right returns.
    extent sites; the user-mode fault and signal sites.
 2. **Per target:** the W.2 fetch-walker entry; the W.1 renamed-register list and its whole-state
    diff; the W.6 writer classes, including the inline system-register writes, the side-effecting
-   reads, the split instructions, and the per-system-register purity fact; the W.7 return gates; the E.1/E.2 sites with their cause classes; the E.3
+   reads; the W.7 return gates; the E.1/E.2 sites with their cause classes; the E.3
    thread-pointer registers and the instructions that write them; the E.4 address-space writers.
 3. **Formats:** T.1 op exposure; T.2 helper declarations (and the oracle check that verifies them);
    the T.4 statement set, generic sites first.
 4. **The W.5 lowering point** relative to op exposure; the W.13 reserve size; the W.6 effect choke
-   points per target; the W.1 mixed registers and their software-owned masks.
+   points per target; the helpers that must take the BQL conditionally (W.14).
 5. **The Tm.1 instrument-time rule: its trampoline, its reader, its cost per callback, and its error under unequal MTTCG load;** the Tm.3 budget list;
    the Tm.9 replay protocol; the W.16 bracket lock.
 6. **The version namespace and its build-time check.**

@@ -246,7 +246,8 @@ produced the schedule. Positioning must not depend on the wrong path `[ruling R-
 
 **QEMU NEEDS.**
 - The exact retired-instruction count, correct path only, cheap enough for fast-forward
-  (02a §R.4).
+  (02a §R.4), and during fast-forward the identity events too: E.1–E.4 and the thread-pointer
+  retirements (E).
 - Retirement delivery (02a §R.1).
 - Never-split code sequences (02a §T.6).
 - Shutdown and reset notification on a vCPU while the machine is readable (02a §L.1).
@@ -1013,63 +1014,60 @@ and its outcome. Retirement delivery removes the cause.
 
   Values are read value-blind and never interpreted. **Identity tracking runs for the whole run**,
   fast-forward included, so it is a function of guest execution only. The E.1–E.4 events and the
-  thread-pointer retirements are delivered during fast-forward for that, at their measured cost (§7).
-  A segment maps the run-wide ids onto its own id space and decides when each strand's REGFILE is
-  emitted, so every segment stays stand-alone. Three rules:
+  thread-pointer retirements are delivered during fast-forward for that (A, 02a R.4). A segment maps
+  the run-wide ids onto its own id space and decides when each strand's REGFILE is emitted, so every
+  segment stays stand-alone. Three rules:
   1. **User privilege.**
-     - A thread is its thread pointer's value. A user-privilege write of the thread pointer (aarch64
-       `msr tpidr_el0`, x86 FSGSBASE, riscv `x4`) rebinds the current thread to the new value: no
+     - A thread is its thread pointer's value: FS base on x86, `TPIDR_EL0`, riscv `x4`, MIPS
+       `UserLocal`. A user-privilege write of it rebinds the current thread to the new value: no
        kernel was entered, so no thread switched.
      - Where that value is 0, or not distinct, the thread is identified **by its exact user SP at the
        endpoints**. A thread entering the kernel at user SP *s* is the thread a later return to user
-       at *s* resumes. A return at an SP no open entry holds is a thread's first sighting. Between
-       endpoints a thread's user code stays on its vCPU, since only the kernel switches threads.
-     - "Not distinct" is observable: one value whose returns resume two different entry SPs that are
-       both still open.
-     - No granule and no region heuristic. Kernel-interior SP is never a signal.
+       at *s* resumes, within the same root. A return at an SP no open entry holds is a first
+       sighting.
+     - "Not distinct" is observable: one value whose returns resume two different open entry SPs.
+     - Kernel-interior SP is never a signal.
   2. **Kernel privilege.**
      - **Entry and return are exact and never overridden.** A span opened by T's exception entry from
        user is T's, and a return to user names the thread it resumes, by rule 1.
-     - **Switch evidence inside the kernel** is a kernel-privilege write of a **dedicated** per-thread
-       register: FS or GS base, `TPIDR_EL0`, or `UserLocal`. riscv has no dedicated register, since
-       `x4` is a general register, so on riscv an in-kernel switch has no evidence.
-     - At switch evidence:
-       - a bound value names its thread;
-       - an unbound value starts a fresh strand, a split never a join, until the next return to user.
-     - **Binding.** A return to user that resumes U, after a span whose only unbound non-degenerate
-       dedicated-register value other than U's own user value was V, binds V to U. So each thread's
-       first such span is a split, and later spans keep its id.
-     - Splits are counted (J) by class: first spans, clone children, switches to TLS-less threads or
-       kernel threads, and user-privilege rebinds.
-  3. **Provable joins are reported loudly.** Only a strand named by a **bound** value can be joined.
-     The case is a return to user, from such a strand, that resumes a different thread: the
-     instructions since that strand's last switch evidence were another thread's. One strand live on
-     two vCPUs at once is a join too. Each is counted, reported in the statistics with one stderr line
-     per segment, and flagged in the segment end record: the ruled alert. A fresh strand returning to
-     a thread is not a join, because it was never claimed to be anyone.
+     - **Inside the kernel, the thread pointer's value names the thread**, value-blind, as at user
+       privilege:
+       - a value bound to a thread names that thread;
+       - an unbound value starts a fresh strand, a split, never a join;
+       - a return to user that resumes U binds the span's one unbound value to U.
+     - **A value seen bound to two threads is demoted:** it names no thread again, and its spans
+       split. That is what keeps a per-CPU value from joining threads. x86 GS base is never read at
+       all: SWAPGS writes the per-CPU base at every entry and exit.
+     - Splits are counted by class (J).
+  3. **Provable joins are reported loudly.** A provable join is a return to user, from a strand named
+     by a bound value, that resumes a different thread, or one strand live on two vCPUs at once. Each
+     is counted, reported in the statistics with one stderr line per segment, and flagged in the
+     segment end record: the ruled alert.
+     - **The silent cases:** an in-kernel switch with no thread-pointer write (equal values, zero to
+       zero, or a MIPS core without UserLocal), and a vfork or `CLONE_VM` child that shares the
+       parent's pointer and stack while the parent waits. There the kernel record stays under the
+       entering thread. A return that then resumes a different thread is counted as an
+       **unattributable return**, not as a join.
 
-     The architecturally silent cases are a switch with no dedicated-register write: an equal-value
-     or zero-to-zero switch, every in-kernel switch on riscv, and a MIPS core without UserLocal. There
-     the record stays under the entering thread's id until the return proves otherwise. That return
-     is counted as a join.
+  **Nesting.** By architecture, depth is 0 at user privilege. An entry from user starts the entering
+  thread's stack empty. A return to user empties the stack of the thread it resumes, which rule 1
+  names exactly. So a silent switch can never strand a frame on another thread.
 
-  **Per-thread state is per strand.** The strand is `(thread_id, root)`, where *root* is the
-  translation base without ASID or PCID bits: x86 CR3 with the PCID and bit-63 bits masked, aarch64
-  TTBR0's BADDR, riscv `satp.PPN`, and the MIPS `EntryHi.ASID` (MIPS has no architectural root
-  without HTW). The nesting stack, async window and REGFILE flag belong to the strand.
+  **Per-thread state is per strand** `(thread_id, root)`. The root is the translation base without ASID
+  or PCID bits: x86 CR3 masked, aarch64 TTBR0 BADDR, riscv `satp.PPN`, MIPS `PWBase` where an HTW
+  exists. It is **sampled at the user endpoints**, so a root write inside the kernel (exec, a
+  cross-process switch) never re-keys a strand.
   - A fork child shares its parent's thread pointer and user SP, but not its root, so it is its own
     strand. So are two processes of one static image.
-  - The root is used only to keep concurrently live threads apart. It never decides what is traced,
-    which is the content gate's alone (01 §3.6, read in §6).
-  - The wire's `(thread_id, asid)` is that strand with the root rendered as the label.
-  - A MIPS ASID that changes on migration or rollover starts a new strand: a split, counted.
-  - With KPTI on, x86 kernel entries change CR3, so kernel spans split from their threads. KPTI off
-    is canonical.
+  - A MIPS core without HTW has no architectural root. There, fork children and static twins that
+    share a pointer and a stack are in the silent class.
+  - The root never decides what is traced. That is the content gate's alone (§6).
+  - The wire label is the real ASID (02a E.4, E.7), carried and never compared.
 
   **Thread end** is not architecturally observable in system mode. A value reused by a later thread
   (a reused stack and TLS block) continues the old id: a sequential join, stated as a bound. The
-  binding table holds one entry per bound value, and is bounded by the threads the run has seen (§7).
-  **User mode** uses `cpu_index` per `clone`, plus THREAD_END on reuse. **MIPS MT** is one TC per VPE.
+  binding table's size is reported per segment and measured in Layer 3 (§7). **User mode** uses
+  `cpu_index` per `clone`, plus THREAD_END on reuse. **MIPS MT** is one TC per VPE.
 
 **QEMU NEEDS** (02a §E), all synchronous at the instant, with context sampled then:
 - **Exception entry with cause class** (re-execute, advance or async), handler PC, fault address,
@@ -1302,8 +1300,8 @@ All from `[R5 §6]`.
   - Reads follow §3.4. Memory is forwarded from older wrong-path stores, and registers are read in
     place, so the wrong path sees its own writes. A device or port load is `ABSENT`.
     Time-derived values (CNTVCT, `time`, RDTSC, MIPS Count and Random) read frozen, with QEMU's
-    read-side updates suppressed. State a device or a peer drives is `ABSENT`. A side-effecting read
-    (ICC_IAR, a PLIC claim, a UART receive) is not made: `ABSENT`.
+    read-side updates suppressed. A pure read of device-held state is read in place. A side-effecting
+    read (ICC_IAR, a PLIC claim, a UART receive) is not made: `ABSENT`.
   - An entropy read (RDRAND, RNDR, IRG, riscv `seed`) does not advance the pool; its value is
     `ABSENT`.
   - The destinations of a syscall or a skipped faulting instruction are `NOT-PRODUCED`.
@@ -1914,9 +1912,11 @@ agree with the architectural registers after an excursion (§6).
 - **Time-derived values** (counters, `time`, the tick) read the value at the bracket's open. QEMU's
   read-side updates (the lazy MIPS Count expiry, the `Random` step, the tick advance) are
   suppressed.
-- **State held in a device, or in another CPU, read by a pure read** (`ICC_HPPIR*`, the x2APIC
-  IRR/ISR/PPR, `mtopi`, a MIPS MT move-from-thread) is read in place. The excursion holds the BQL, so
-  no device or peer changes it, and it is the value at the instant.
+- **State held in a device, read by a pure read** (`ICC_HPPIR*`, the x2APIC IRR/ISR/PPR, `mtopi`) is
+  read in place. The excursion holds the BQL, so no device changes it, and it is the value at the
+  instant.
+- **Another CPU's state** (a MIPS MT move-from-thread) is read live, like memory. A peer VPE runs its
+  own correct path without the BQL. That is outside the determinism pin (§3.6).
 - **A side-effecting read** is not made: `ABSENT`.
 
 Instruction fetch never forwards from the store buffer: a store is not visible to fetch before it
@@ -1946,9 +1946,16 @@ commits.
     the error under unequal load is reported. A machine-wide freeze would shrink guest time per
     instruction about 1000× at four vCPUs.
   - The wrong path reads time at the bracket's open.
-  - **A vCPU waiting for the BQL that an excursion holds is inside the instrument.** It counts in k,
-    because its wait is the tracer's cost, not guest work. Otherwise the serialized excursions would
-    run the clock about 96× fast at N = 4.
+  - **A vCPU blocked on an excursion is inside the instrument**, and counts in k: its wait is the
+    tracer's cost, not guest work. QEMU has two places where one vCPU blocks on another, and both
+    are stamped:
+    - the contended BQL;
+    - the exclusive-section wait, `start_exclusive`, which is reached from aarch64 broadcast TLBI,
+      `EXCP_ATOMIC` and `tb_flush` `[src cpu-common.c:207-225]`.
+
+    Otherwise the serialized excursions would run the clock about 96× fast at N = 4.
+  - **Under MTTCG, device work and VIRTUAL timer processing wait while any vCPU is in an excursion,**
+    because both need the BQL. That is a stated consequence, part of the hold's measured cost.
 - **One agent evaluates VIRTUAL events: the vCPU** (system mode, virtual clock), the cure for #106
   `[git:34e55de9fc]`. VIRTUAL timer callbacks run under the BQL, so none runs during an excursion.
   With one vCPU that is the tested stall `[git:e33fdc7e58]`.
@@ -2134,8 +2141,8 @@ design requires. Receipts are in `[R8 §1][R1–R9b]`.
 | WP `CF_SINGLE_STEP` page-discipline loss | not fixed (off branch `7c9f44eb03`) | one-iteration meaning |
 | WP store-forwarding holes D1/D2; faulting WP store unmarked; `cflags_next_tb` leak; `vclock_ns` under icount; WP syscall reaching the host by an omission route | not fixed (off branch) | containment rule (§3.4) |
 | Unconditional excursion-exit timer resync re-arms relative to now and re-phases MIPS and RISC-V timer interrupts | not fixed (fixes on no branch: `a53b5951c0`, `d3deb654f9`) | no resync exists (§3.4) |
-| aarch64 wrong-path reads of `ARM_CP_IO` registers (CNTVCT, CNTV_CTL, CNTV_CVAL, ICC_*) return a fabricated 0, both modes | not fixed (found by `[R10 §8.2]`) | pure reads frozen; side-effecting reads `ABSENT` (§3.4) |
-| x86 wrong-path port-I/O, x2APIC-MSR and MMIO reads return 0 | not fixed (by design in golden) | `ABSENT` (§3.4) |
+| aarch64 wrong-path reads of `ARM_CP_IO` registers (CNTVCT, CNTV_CTL, CNTV_CVAL, ICC_*) return a fabricated 0, both modes | not fixed (found by `[R10 §8.2]`) | pure reads frozen or in place; side-effecting reads `ABSENT` (§3.4) |
+| x86 wrong-path port-I/O, x2APIC-MSR and MMIO reads return 0 | not fixed (by design in golden) | port and MMIO loads `ABSENT`; pure x2APIC reads in place (§3.4) |
 | A MIPS peer's `mttc0 Cause` IPI during this VPE's excursion is erased by the restore; a peer's `mttgpr`/`mttc0` into this VPE is rolled back | not fixed, latent (no traced MT SMP cell) | the move-to-thread helpers take the BQL, which the excursion holds, so they land after it (§3.4, 02a W.15) |
 | A real DVPE aimed at a sibling that is in an excursion is dropped | not fixed (found by `[review r7]`) | DVPE takes the BQL, which the excursion holds, so it lands after it (§3.4) |
 | The wrong-path walk is truncated by the correct path's remaining icount slice | not fixed (`ade04795e1`, on no branch, leaked time and was held) `[ledger #504, #507]` | wrong-path TBs are never billed, so the CP slice is untouched (02a Tm.3) |
@@ -2194,19 +2201,21 @@ against golden bytes.
   back and resynchronize them". The design meets that meaning by construction (§3.4): a wrong-path
   timer write is restored, its re-arm is never made, and no timer callback runs inside the bracket,
   so no resync exists. Layer 1 has been corrected to that meaning, as §3.3 was.
-- **01 §3.6's "No page-table root, ASID, or process id is ever stored or compared as an identity"**
-  is about **address-space identity**: what is traced is decided by content-at-vaddr alone. E's
-  strand key uses the translation root at the instant only to keep the threads of concurrently live
-  processes apart (a fork child, two static-image twins), which the architecture can tell apart in no
-  other way. It never decides what is traced.
-- **The 2026-10-28 ruling "x86 BQL hold during wrong-path excursions: KEEP for now, POST-REBUILD
-  follow-up"** is extended to every target (§3.4): the hold is what closes the CPU, on every target,
-  for correctness. Its cost is measured in Layer 3.
 - **§3.8's "run with the guest virtual clock frozen"** serves its own first sentence, "Its host
   wall-clock cost is never charged to guest time". On one vCPU it is an exact freeze. Under MTTCG a
   literal machine-wide freeze would charge every vCPU's instrument time to every other's, shrinking
   guest time per instruction about 1000×. So the clock advances at (N−k)/N, and the wrong path reads
   time at its bracket's open (§3.4). Layer 1 is corrected to that meaning.
+
+**Readings this document takes**: derived here, not ruled, and open to the maintainer's correction:
+- **01 §3.6's "No page-table root, ASID, or process id is ever stored or compared as an identity"**
+  is about **address-space identity**: what is traced is decided by content-at-vaddr alone. E's
+  strand key uses the translation root, sampled at the user endpoints, only to keep the threads of concurrently live
+  processes apart (a fork child, two static-image twins), which the architecture can tell apart in no
+  other way. It never decides what is traced.
+- **The 2026-10-28 ruling "x86 BQL hold during wrong-path excursions: KEEP for now, POST-REBUILD
+  follow-up"** is extended here to every target (§3.4): the hold is what closes the CPU, on every target,
+  for correctness. Its cost is measured in Layer 3.
 
 **Rulings folded in, 2026-11-02:**
 - **Both guest clocks are supported**: the virtual clock with agency, and `-icount`

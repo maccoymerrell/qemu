@@ -186,7 +186,8 @@ deferrable. `[rule][concepts: system-mode][arch: system-mode]`
 - **Privilege and strand.** Every record carries `(thread_id, asid)` and a
   per-insn `SYSTEM` bit; `thread_id` is a **guest-thread identity, never a vCPU
   id**, stable across vCPU migration, read value-blind from the
-  architecture's per-thread pointer register, at every privilege, never through any OS's
+  architecture's per-thread pointer register at every privilege, or, where that is degenerate,
+  from the user stack pointer at the true endpoints of kernel excursions, never through any OS's
   conventions. KPTI-off is the canonical configuration (kernel shares the
   process's ASID). `[arch: multi-vCPU, single-address-space][concepts:
   KPTI][limits: kernel-strand]`

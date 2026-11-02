@@ -356,6 +356,7 @@ published.
 - the fault address;
 - the resume PC;
 - the **attempted access** (vaddr, size, direction and static row) when the cause is a memory fault;
+- the **user SP before any stack switch**, when the entry is from user (E.3);
 - the context at that instant.
 
 User mode delivers the same at signal queueing and delivery.
@@ -401,27 +402,30 @@ Weights and today's state:
   `[R5 F24]`.
 - CHANGE: **RESHAPE**, and cover every return.
 
-**E.3 The thread pointer at every privilege, and the user SP at endpoints**: derived in
-the plugin, with no new QEMU event.
+**E.3 The thread pointer at every privilege, and the user SP at endpoints.** These are derived in the
+plugin from T.1, T.2, R.1 and T.10, plus one added field in E.1.
 - REALITY: The hardware has no notion of a thread `[R11 §3, §4]`. Architecturally, it offers:
   - the psABI thread pointer (`FS` base, `TPIDR_EL0`, riscv `tp`, MIPS `UserLocal`);
   - the user SP, at exception entry from user and at the return to user.
 
-  No architectural event marks an in-kernel thread switch. Several of these writes are inline, with
-  no single choke point `[review 02a B9]`.
-- INTENT: Thread identity from architectural state only `[01 §4a][ruling 2026-11-02]`; never a join
-  `[02 E]`.
-- CORRECTNESS: The plugin needs three things:
+  No architectural event marks an in-kernel thread switch. Thread-pointer writes are often inline,
+  with no single choke point `[review 02a B9]`.
+- INTENT: Thread identity from architectural state only `[01 §4a][ruling 2026-11-02]`; never a join,
+  and a loud report where one becomes provable `[02 E][ruling 2026-08-18T01:05Z]`.
+- CORRECTNESS: The plugin needs four things:
   - **the thread pointer's value at every privilege, and the retirement of every write to it**,
     identified by T.1 (the ops writing it) and T.2 (helper or cpreg writes), delivered by R.1, and read
     through T.10's register identity;
-  - **the user SP at the E.1 entry from user and at the E.2 return to user**, the rev-3 endpoints;
-  - **the entry event itself**, so that a kernel-privilege value first seen at an entry from user can
-    be bound to the entering thread.
+  - **the user SP at the E.1 entry from user**. This is a new E.1 field. x86 loads RSP from the TSS
+    during delivery `[src target/i386/tcg/seg_helper.c:1009-1012]`, so QEMU captures the user SP
+    before the stack switch. On aarch64 the user SP is in the banked SP_EL0, and on riscv and MIPS in
+    the GPR, all readable at entry;
+  - **the user SP at the E.2 return to user**, read after the return retires;
+  - **the entry event itself**, which opens a span and arms the "first write after entry" binding.
 
   The plugin reads values value-blind. It never interprets one as "the current task", never binds a
-  degenerate value (0, or one live on two vCPUs at once), and reads no OS structure, per-image offset
-  or memory location as identity `[02 E]`.
+  degenerate value, and reads no OS structure, per-image offset or memory location as identity
+  `[02 E]`.
 - ACCURACY: Taken at the retirement instant, so attribution is never quantized to a TB.
 - TODAY: Polled per TB through `get_thread_ptr`/`thread_ptr_tracks_current`. The per-ISA hooks fall
   back to Linux's `current` conventions: `SP_EL0` "iff it holds a kernel VA", `$28`, riscv

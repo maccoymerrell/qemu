@@ -185,8 +185,9 @@ deferrable. `[rule][concepts: system-mode][arch: system-mode]`
   async-exclusion]`
 - **Privilege and strand.** Every record carries `(thread_id, asid)` and a
   per-insn `SYSTEM` bit; `thread_id` is a **guest-thread identity, never a vCPU
-  id**, stable across vCPU migration, read from the guest kernel's own
-  per-thread pointer. KPTI-off is the canonical configuration (kernel shares the
+  id**, stable across vCPU migration, read value-blind from the
+  architecture's per-thread pointer register, at every privilege, never through any OS's
+  conventions. KPTI-off is the canonical configuration (kernel shares the
   process's ASID). `[arch: multi-vCPU, single-address-space][concepts:
   KPTI][limits: kernel-strand]`
 - **The wrong path crosses the privilege boundary** under the same MMU rules a

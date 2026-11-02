@@ -1001,39 +1001,62 @@ and its outcome. Retirement delivery removes the cause.
   - Golden's positional fallback, `attr=pos`, is "a guess otherwise" by its own documentation
     `[docs quickstart.rst:979-992]`. It is not carried, and neither is golden's `ioeventfd=off` /
     no-iothread recipe, which existed only because golden saw the doorbell on one QEMU path.
-- **Thread identity, from architectural state only.** This is ruled: "use the ISA way of identifying
-  each thread. Do not rely on fungible signals or OS-specific interpretation" `[ruling 2026-08-06]`;
-  "threads can be identified through the previously established means" `[ruling 2026-08-21]`, which
-  are the thread pointer and the rev-3 endpoint fallback; kworkers are their own threads and are
-  traced in a gated space `[ruling 2026-08-21, reaffirmed 2026-09-24]`; "If the OS (or the binary)
-  does not identify threads via the arch regs, and we can't determine any other way to isolate a
-  thread OS-agnostically, then we must alert loudly" `[ruling 2026-08-18]`. With every Linux
-  convention removed `[ruling 2026-11-02]`, that is:
-  - **The thread pointer's value, at every privilege**, read value-blind: a value names a thread, and
-    what the OS keeps there is never interpreted. A thread is minted at the first sighting of a
-    value within an address-space label, so the record's `(thread_id, asid)` pair separates two
-    processes of one static image, which share a value `[git:75f8e8f987]`. The label keys a strand at
-    the instant and is never compared as an address-space identity.
-  - **Kernel work keeps the entering thread's id.** At an exception entry from user, a
-    kernel-privilege value never seen before is bound to the entering thread. A value already bound
-    names its thread, which is how an in-kernel switch retags. A kernel thread's value names that
-    kernel thread, so a kworker is its own thread. Retagging happens at the retirement of the write
-    (02a E.3), per instruction, never per TB.
-  - **A degenerate value names no thread.** A value of 0, or one seen on two vCPUs at once, is never
-    bound to a thread, so no join is ever made on it (the golden's D1 join came from binding 0 `[R11
-    §1.2 H]`).
-  - **TLS-less user code** is identified by the user stack region, read only at the true endpoints
-    of kernel excursions and at a thread's first user sighting (rev-3). Kernel-interior SP is never a
-    signal (the endpoint principle).
-  - **Where neither identifies a thread, the tracer alerts loudly.** That is a gated span whose
-    thread pointer is degenerate and that no endpoint names.
-    - During warm-up it is tested by observation, and a guest whose threads cannot be separated is
-      refused at window open (exit 90), naming the reason.
-    - Afterwards each occurrence is counted and reported on stderr and in the statistics. Its
-      records carry an `UNRESOLVED` owner, never a guessed one.
-  - **User mode** uses `cpu_index` per `clone`, plus THREAD_END on reuse, which needs no
-    architecture.
-  - **MIPS MT** is one TC per VPE, and per-TC identity is not invented.
+- **Thread identity, from architectural state only.** These are the standing rulings:
+  - "use the ISA way of identifying each thread. Do not rely on fungible signals or OS-specific
+    interpretation" `[ruling 2026-08-06]`;
+  - "threads can be identified through the previously established means" `[ruling 2026-08-21]`,
+    which are the thread pointer and the rev-3 endpoint design `[DB:thread_identity_note.md]`;
+  - a kworker is its own thread, and kernel work in a gated space is traced `[ruling 2026-08-21,
+    reaffirmed 2026-09-24]`;
+  - "If the OS (or the binary) does not identify threads via the arch regs, and we can't determine any
+    other way to isolate a thread OS-agnostically, then we must alert loudly" `[ruling
+    2026-08-18T01:05Z]`.
+
+  With every Linux convention removed `[ruling 2026-11-02]`, the rules are:
+  1. **User code.** A thread is named by its thread pointer's value, read value-blind. Where that
+     value is degenerate (0, or not distinct), it is named by its user stack region, read only at
+     the true endpoints of kernel excursions and at a thread's first user sighting (rev-3).
+     Kernel-interior SP is never a signal.
+  2. **The strand is the pair.** `thread_id` is unique within an address-space label, and the
+     strand is `(thread_id, asid)`. So two processes of one static image, which share a
+     thread-pointer value `[git:75f8e8f987]`, are two strands. The label is carried, never compared
+     as an identity, and no thread key contains it.
+  3. **Kernel spans** (rev-3's span rule):
+     - **Opening.** A span opens at an exception entry from user and belongs to the entering thread.
+     - **Switch evidence.** The retirement of any write to the thread pointer at kernel privilege is
+       switch evidence. It is value-blind, so a write of 0 counts.
+     - **Binding.** At switch evidence, the value written names the thread from then on:
+       - a value already bound names its thread;
+       - the **first** such write after an entry from user binds a value never seen before to the
+         entering thread. riscv's trap entry writes `tp`, so the entering thread keeps its id;
+       - a later never-seen value is a new thread. That is how a kernel thread whose pointer is
+         distinct becomes its own thread;
+       - a degenerate value starts a **fresh, unjoined strand**: a split, counted, never a join.
+     - **Ending.** A span ends at the return to user, which names the resumed thread by rule 1.
+     - **No context change.** A write that leaves the thread unchanged (riscv's entry and exit swaps)
+       does not split a block.
+  4. **Where the architecture is silent, the tracer says so loudly.**
+     - An OS can switch threads in the kernel without writing the thread pointer. x86, aarch64 and
+       MIPS kernels switching to a kernel thread whose pointer is 0 are examples. The kernel work
+       after that switch stays under the previous id, and nothing architectural shows it at the
+       moment `[R11 §4.2]`.
+     - It does become provable at the next endpoint: **a return to user that resumes a different
+       thread than the span's** proves a join. That is detected, counted, reported on stderr and in
+       the statistics, and flagged in the segment end record `[ruling 2026-08-18]`.
+     - Not every join is provable. Thread A switching to a kernel thread and back again leaves no
+       trace at A's return. So the segment end record states whether kernel-thread attribution was
+       **verified**: it is, only if kernel threads were actually named in the segment (rule 3 minted
+       a kernel-privilege value). Otherwise it is stated as **unverified**, never claimed. That is
+       what "a kworker is its own thread" can mean without OS knowledge.
+  5. **Refusal (exit 90)** fires only for an architectural impossibility: two live user threads with
+     a degenerate thread pointer that share one user stack region at their endpoints. It is
+     detected when it is observed, never assumed.
+  6. **Thread end** is not architecturally observable in system mode. A thread-pointer value reused
+     by a later thread continues the old id. They are never concurrent, so that is a stated bound,
+     not a join.
+  7. **User mode** uses `cpu_index` per `clone`, plus THREAD_END on reuse.
+  8. **MIPS MT** is one TC per VPE, and per-TC identity is not invented. On cores without UserLocal
+     (malta's 24Kf), every thread's pointer is degenerate, so rules 1, 3, 4 and 5 decide.
 
 **QEMU NEEDS** (02a §E), all synchronous at the instant, with context sampled then:
 - **Exception entry with cause class** (re-execute, advance or async), handler PC, fault address,
@@ -2302,7 +2325,8 @@ against golden bytes.
   deviation until measured**. It fabricates an interrupt to cure a wedge whose cause is emulator time
   charged to the guest. It is removed once a measurement shows that cause gone (02a Tm.8).
 - **Thread identity** follows the standing rulings (2026-08-06, 08-17, 08-18, 08-21, 09-24), with every
-  Linux convention removed (E).
+  Linux convention removed (E). Where the architecture cannot name a kernel thread, attribution is
+  stated as unverified and a provable join is reported loudly, as the 2026-08-18 ruling requires.
 
 **In the authoritative docs** (not carried forward) `[R1 §5.5][R3 §5.2][R5 §8][R6 §9][R9a §5][R9b §5E]`:
 - `qemu_modifications.rst`: version 12 (it is 25); the live description of the removed Capstone

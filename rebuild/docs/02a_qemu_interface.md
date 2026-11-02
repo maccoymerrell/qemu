@@ -54,7 +54,7 @@ applies throughout: change the interface wherever that simplifies the plugin sid
 | **B** | the cpu loop, immediately after a TB returns |
 | **L** | machine lifecycle |
 
-**Fork base.** Upstream tag `v10.0.8`. Outside the plugin directory and the repository's own files
+**Fork base.** Upstream tag `v10.0.8`. Outside `contrib/plugins` and the repository's own files
 (`.github/`, `.gitignore`, `CLAUDE.md`), the fork's diff `git diff --shortstat v10.0.8 champsim-trace`
 touches 245 files, +45,266/−3,687.
 
@@ -138,7 +138,8 @@ Weights and today's state:
 - TODAY: 28 statement verbs at 378+ per-target sites `[R9a §5.1]`.
 - CHANGE: **RESHAPE** (§2.1 lists what goes).
 
-**T.5 Translate on demand, in a stated decode mode.** A full buffer declines instead of flushing, and
+**T.5 Translate on demand, in a stated decode mode,** entered holding no plugin lock. The translation
+is never inserted into the TB hash. A full buffer declines instead of flushing, and
 the declines are counted.
 - REALITY: The decoded shape of code the guest has not reached.
 - INTENT: Never-executed coverage, and tails of runs `[02 C, G]`.
@@ -159,11 +160,9 @@ the declines are counted.
   a translate-time decision cannot carry one address space's predecessor page into another's. This
   is the case the 2026-08-01 design's page-straddle exception guarded `[memory project_marker_detection]`.
 - ACCURACY: Detection is valid only on correct-path translations, never wrong-path or on-demand ones
-  `[src champsim_tracer.cc:10500-10505][02 A]`. So a translation made on the wrong path or on demand
-  is keyed apart from correct-path translations (its own cflags, as W.9 already gives wrong-path
-  translations), and the correct path never executes a translation it did not scan. Otherwise a
-  marker first translated on the wrong path would be reused unscanned. The cost of the duplicate
-  translations is measured in Layer 3.
+  `[src champsim_tracer.cc:10500-10505][02 A]`. Wrong-path and on-demand translations are never
+  inserted where the correct path can find them (W.9, T.5), so the correct path only ever executes
+  translations it scanned.
 - TODAY: `register_nosplit_code_sequences`, with continue-through and retreat `[R9b S13]`.
 - CHANGE: **KEEP.** The retreat stays maintainer-vetoable.
 
@@ -391,7 +390,9 @@ Weights and today's state:
     entry on x86, aarch64 and riscv. On MIPS it is an entry with EXL clear: an exception taken with
     EXL already set saves no EPC and creates no new return context. MIPS NMI/error and debug
     entries push through ErrorEPC and DEPC, and pop at `ERET` and `DERET`. x86 `SYSCALL` (RCX/R11)
-    and `SYSENTER` are entries from user, so their inline helpers deliver an E.1 entry.
+    creates a return context, and `SYSENTER` is an entry from user that `SYSEXIT` returns from. Both
+    inline helpers deliver an E.1 entry. On x86, E.1 carries the stack address where the hardware
+    wrote the frame, for the same-privilege pop below.
   - **A return pops the top frame when it consumes that frame's return context, last in, first out,
     whatever its target.**
     - On aarch64, riscv and MIPS the return context is a register (ELR, `sepc`/`mepc`, EPC), and
@@ -421,7 +422,7 @@ plugin from T.1, T.2, R.1 and T.10, plus one added field in E.1.
   - the user SP, at exception entry from user and at the return to user.
 
   No architectural event marks an in-kernel thread switch. Thread-pointer writes are often inline,
-  with no single choke point `[review 02a B9]`.
+  with no single choke point `[R11 §3, §4]`.
 - INTENT: Thread identity from architectural state only `[01 §4a][ruling 2026-11-02]`; never a join,
   and a loud report where one becomes provable `[02 E][ruling 2026-08-18T01:05Z]`.
 - CORRECTNESS: The plugin needs four things:
@@ -489,13 +490,13 @@ would refill (MIPS HTW).
     ring, or the descriptor's avail flag in a packed ring. The doorbell only says "look": under
     batching one doorbell releases elements published by several threads, and under notification
     suppression there is none.
-  - **IDE/AHCI:** the command-register write.
+  - **IDE/AHCI:** the command-issue write (AHCI `PxCI`, the IDE command register).
 - INTENT: The consumer models thread blocking on I/O `[02 E]`.
 - CORRECTNESS: DEVIO START and STOP are delivered **per virtqueue element**, at `virtqueue_pop` and
   `virtqueue_push`, each carrying the guest-physical address of the element's publishing write. The
-  block backend's merging of elements into one request does not matter here. The plugin already sees
-  every retired store with its physical address (R.2), so the owner is the context of the last store
-  to that address. For IDE/AHCI the owner is the command write's context.
+  block backend's merging of elements into one request does not matter here. Inside an open segment the
+  plugin sees every retired store with its physical address (R.2), so the owner is the context of the
+  last store to that address. An element published during fast-forward has an `UNRESOLVED` owner. For IDE/AHCI the owner is the command write's context.
 - ACCURACY: Exact wherever an observed store published the element. Otherwise the owner is
   `UNRESOLVED`, never positional.
 - TODAY: `register_devio_cb` credits the doorbell writer on the vCPU-context virtio path, and
@@ -539,7 +540,13 @@ nesting (E.1).
   staging fields;
 - and, from `CPUState`, only `cflags_next_tb`.
 
-`CPUState`'s request fields are **never** restored: `icount_decr`, `exit_request`,
+Architectural state that QEMU keeps **outside** `CPUArchState` has one of two rules:
+- a derived cache of it is rebuilt from `env` at the close (riscv `pmu_event_ctr_map` from
+  `mhpmevent`);
+- a primary copy (the MIPS CP0 TLB) is never written on the wrong path (W.6).
+
+`CPUState` fields the wrong path can write (`halted` from a wrong-path HLT/WFI/WAIT, `exception_index`)
+are restored with the snapshot. `CPUState`'s request fields are **never** restored: `icount_decr`, `exit_request`,
 `interrupt_request` and the work queue. They carry kicks and requests from other agents, which are
 served after the excursion (W.4). The wrong path writes registers in place (W.6), and the snapshot
 puts them back. No other agent writes `CPUArchState` during the excursion (W.16), so the restore is
@@ -596,7 +603,8 @@ fetched, including page 2 of a straddling instruction.
 - the architectural next PC.
 
 QEMU continues at the fall-through itself. Wrong-path retirements and accesses are delivered as on
-the correct path.
+the correct path. The step owns its own `jmp_env` and `exception_index`, so a wrong-path exception
+unwinds only the step.
 - REALITY: The frontend knows what it fetched and where it stopped.
 - INTENT: The same content as the correct path; stop reasons recorded `[§3.5]`.
 - CORRECTNESS: QEMU states what happened. The plugin infers nothing.
@@ -627,6 +635,9 @@ setting `icount_decr.u16.high`, not `exit_request`, which would leave `cpu_exec`
   cpu-exec.c:3535-3555][review 02a B7]`.
 
 **W.5 One host-independent sandbox route for every wrong-path memory access.** This covers:
+- watchpoints are never consulted: a debug exception is taken at commit, and `cpu_check_watchpoint`
+  would raise a debug interrupt from a path that never retired, under an unconditional `bql_lock()`
+  `[src system/watchpoint.c:74-84]`;
 - the store buffer, which holds **every** wrong-path store, to RAM and device addresses alike. It
   forwards its data to every younger wrong-path load of those bytes **in memory**;
 - the atomic shadow;
@@ -689,15 +700,23 @@ The effect classes:
   hw/intc/riscv_imsic.c:206-221]`.
 
 Two writes need their own rule:
-- **Translation-regime state is not written on the wrong path.** That state is x86 CR0, CR3, CR4
-  and EFER; aarch64 TTBRn, TCR, SCTLR and HCR; riscv `satp` and `mstatus` MPRV/MPP/SUM/MXR; and MIPS
-  EntryHi.ASID and the Status mode bits.
-  - A real core serializes at these writes (x86 MOV to CR, WRMSR; an Arm context-synchronizing event
-    before the new regime applies), so no younger instruction executes under a speculative regime.
-  - On the wrong path the write is not made, and a younger read of the field is `ABSENT`. No
-    regime-parametric walker is needed.
-  - Every other mode register, `vl`/`vtype` included, is renamed state: written in place, and
-    effective for younger wrong-path instructions.
+- **What QEMU's TLB caches is not written on the wrong path.** The criterion is every write that
+  flushes QEMU's TLB, plus the MIPS CP0 TLB itself (TLBWI/TLBWR, stored outside `CPUArchState`
+  `[src target/mips/cpu.h:1230]`). That covers:
+  - the translation regime (x86 CR0/CR3/CR4/EFER; aarch64 TTBRn/TCR/SCTLR/HCR/VTTBR/VTCR/SCR_EL3;
+    riscv `satp`, `mstatus` MPRV/MPP/SUM/MXR, `mnstatus.MNPV` and the H-extension registers);
+  - x86 PKRU (`helper_wrpkru` flushes);
+  - riscv PMP `[src target/riscv/pmp.c:497, 554, 615]`.
+
+  A real core does not run younger instructions under such a change before it commits:
+  - x86 MOV to CR, WRMSR and WRPKRU serialize;
+  - Arm applies a new regime only after a context-synchronizing event;
+  - PMP changes need SFENCE.VMA;
+  - MIPS TLB writes need a hazard barrier.
+
+  On the wrong path the write is not made, and a younger read of the field is `ABSENT`. Every other
+  mode register, `vl`/`vtype` included, is renamed state: written in place, and effective for
+  younger wrong-path instructions.
 - **Fault state written during fault detection**: x86 CR2 in `x86_cpu_tlb_fill`; MIPS BadVAddr,
   Context, XContext and EntryHi in `raise_mmu_exception` and on misalignment `[src
   target/mips/tcg/system/tlb_helper.c:529-603][src target/mips/tcg/ldst_helper.c:32-45]`. A real core
@@ -706,11 +725,10 @@ Two writes need their own rule:
 **Reads.**
 - CPU state, pending bits and comparator status included, is read in place: the instant, plus the
   wrong path's own writes (W.16 keeps everything else out).
-- State held in a device and read through a CPU register is `ABSENT`: `ICC_HPPIR*`, `ICC_RPR`, the
-  x2APIC IRR/ISR/PPR, riscv `mtopi`/`stopi`, and the IMSIC. Other agents change it during the
-  excursion, so its value would depend on host timing.
-- Another CPU's state is `ABSENT`. A wrong-path move-from-thread never waits on a peer's bracket, so
-  two excursions can never wait on each other.
+- State held in a device and read through a CPU register by a pure read (`ICC_HPPIR*`, `ICC_RPR`, the
+  x2APIC IRR/ISR/PPR, riscv `mtopi`/`stopi`) is read in place. The excursion holds the BQL, so no
+  device changes it, and it is the value at the instant.
+- Another CPU's state is read in place, under the same BQL.
 - The golden's `ARM_CP_IO`-wide gate returns a fabricated 0 for device-held registers and pure
   counters alike `[R10 C-read]`. Its x86 device-read 0s `[src
   target/i386/tcg/system/misc_helper.c:52-58, 651-662]` become `ABSENT`.
@@ -763,7 +781,14 @@ helpers that yield per unit under speculation.
 
 **W.9 Translate at most the remaining budget** on the wrong path. Wrong-path translations carry a
 **dedicated cflags bit**, so they never collide with a correct-path translation. That matters under
-`-icount` in particular, where the correct path mints exact-count TBs. They also carry:
+`-icount` in particular, where the correct path mints exact-count TBs. They are **excursion-local**: never inserted into the TB hash or the page lists, and freed at the
+close. So the correct path can never find them, no page lock is taken for them, and no
+invalidation can reach them. They also carry:
+- **`CF_PARALLEL` cleared**, as golden does `[src accel/tcg/cpu-exec.c:764, 881]`. A wrong-path
+  access the host cannot make atomic would raise `EXCP_ATOMIC`. QEMU serves that with
+  `cpu_exec_step_atomic` only after dropping the BQL, which the excursion holds (W.15). The wrong path
+  writes no shared memory (W.5), so serial semantics are exact for it. T.1's derived facts are
+  invariant to `CF_PARALLEL`, so the CP and WP templates agree `[R9b W1-3]`;
 - `CF_NOIRQ` and no icount billing (Tm.3). A kick that lands stays set and is served after the
   excursion (W.4);
 - **`CF_NO_GOTO_TB | CF_NO_GOTO_PTR`**. A wrong-path TB never chains, and an indirect branch never
@@ -811,35 +836,36 @@ speculation.
 - TODAY: Present `[R9b W14]`.
 - CHANGE: **KEEP.**
 
-**W.13 Code-buffer capacity, by construction.** Each step translates at most the remaining budget
-(W.9), and every step charges at least one unit. A helper-raised exception can end a TB early, and
-the walk then continues at the fall-through and translates the rest again. So the worst case for
-one excursion is `wpdepth`·(`wpdepth`+1)/2 instructions translated: 2,080 at the default 64. The
-reserve is sized in **host code bytes**: that count times the largest host code TCG emits for one
-guest instruction, plus per-TB overhead. An overflow at generation would flush and leave the loop,
-so the bound must be in bytes. A reserve sized that way always holds an excursion, so a wrong path is never cut for buffer
-reasons. The flush is deferred until after the excursion.
+**W.13 Code-buffer capacity, by construction.** Wrong-path translations live in an **excursion arena**
+that is reset at every close (W.9). Each step translates at most the remaining budget, and every step
+charges at least one unit. A helper-raised exception can end a TB early, and the walk then
+translates the rest again. So one excursion translates at most `wpdepth`·(`wpdepth`+1)/2
+instructions: 2,080 at the default 64. The arena is sized in host code bytes: that count times the
+largest host code TCG emits for one guest instruction, plus per-TB overhead. So it never fills, a
+wrong path is never cut for buffer reasons, and no flush is ever needed for it.
 - REALITY: Host capacity is not a fetch reason.
 - INTENT: The walk never stops for a host-instrument limit `[§3.5]`.
-- CORRECTNESS: Under MTTCG, `tb_flush` outside serial context is deferred through
-  `async_safe_run_on_cpu` and runs only after the vCPU leaves `cpu_exec` `[src
-  accel/tcg/tb-maint.c:840-852][review 02a B6]`. So even between TBs a mid-excursion flush cannot be
-  synchronous. The bound makes one unnecessary.
-- ACCURACY: The reserve is sized by construction and a "must be 0" counter proves it.
-- TODAY: A reserve of up to 2 MiB with a deferred flush. It is cut when exhausted: 299 truncations a
+- CORRECTNESS: Under MTTCG a `tb_flush` outside serial context is deferred until the vCPU leaves
+  `cpu_exec` `[src accel/tcg/tb-maint.c:840-852]`, so a mid-excursion flush could not be synchronous.
+  An arena reset at the close needs none.
+- ACCURACY: Sized by construction; a "must be 0" overflow counter proves it.
+- TODAY: A shared reserve of up to 2 MiB with a deferred flush. It is cut when exhausted, 299 times a
   run under chaining. That is golden bug F12, not fixed in golden `[R9b W21]`.
-- CHANGE: **RESHAPE.** The reserve is sized by the W.9 bound.
+- CHANGE: **RESHAPE** into the excursion arena.
 
-**W.14 Lock order, and wrong-path translation never blocks on, aborts on, or leaks page locks.**
+**W.14 Lock order.**
 The order is:
 1. the BQL, which every excursion holds (W.16);
 2. page locks;
 3. the plugin's leaf locks. Nothing that holds a leaf lock acquires any other lock.
 
 The rules that keep it:
-- **No translation-time work takes the BQL.** The plugin's translation time is excluded by Tm.1,
-  which takes no lock. The inversion of `[git:2c260268b8]` came from a translation-time callback
-  taking the BQL under page locks.
+- **No translation-time plugin work takes the BQL.** The plugin's translation time is excluded by
+  Tm.1, which takes no lock. The inversion of `[git:2c260268b8]` came from a translation-time
+  callback taking the BQL under page locks.
+- **Wrong-path translation takes no page lock** (W.9). So a peer's correct-path translation that
+  holds a page lock and needs the BQL (a code fill whose page walk touches MMIO `[src
+  accel/tcg/translator.c:299]`) can never meet an excursion in a cycle.
 - **No plugin callback acquires the BQL.** A callback dispatched with the BQL held takes only leaf
   locks. That covers the whole wrong path, E.1/E.9/R.1 inside `do_interrupt`/`cpu_exec_interrupt`
   `[src v10.0.8 accel/tcg/cpu-exec.c:745, 802]`, E.6 work items, devio events and reset.
@@ -877,7 +903,8 @@ The rules that keep it:
   re-arm of a peer's `mtc0 Count` (`mips_count_rearm_siblings`, `[src
   target/mips/system/cp0_timer.c:277-314]`), and DVPE's `mips_vpe_sleep`, which writes `halted`
   unlocked `[src target/mips/tcg/system/cp0_helper.c:75-94]`. So the BQL is the closed CPU. In user
-  mode no other agent writes a CPU's state, and the hold is a no-op.
+  mode no other agent writes a CPU's state, and the hold is a no-op. Under MTTCG, excursions on
+  different vCPUs serialize against each other on it, which is the hold's main cost.
 - INTENT: The ruling holds x86's hold: "KEEP for now, POST-REBUILD follow-up" `[ruling 2026-10-28]`.
   The derivation above extends the same hold to the other three targets, because their excursions
   need it for correctness.
@@ -934,9 +961,12 @@ modified `[ruling 2026-11-02: "Why make modifications we don't need?"]`.
     included up to the reading instant. That is the integral of (N−k)/N, so it is monotone, and a
     change of N never moves it. Only the vCPU itself writes its own accrual, so the hot path shares
     nothing.
-  - **QEMU stamps every instrument entry and exit.** That means a new trampoline around each emitted
-    callback `[src accel/tcg/plugin-gen.c:128-135]`, the translation-time callback, the op exposure,
-    and the bracket.
+  - **QEMU stamps every instrument entry and exit at its choke points**, not by an enumeration:
+    - the trampoline around each emitted callback `[src accel/tcg/plugin-gen.c:128-135]`;
+    - the `plugins/core.c` dispatcher, through which every other QEMU-to-plugin call passes (E.1,
+      E.2, E.9, R.1 at helper sites, R.6, E.4, E.6, devio, lifecycle);
+    - the op exposure;
+    - the bracket.
   - The wrong path reads time at its bracket's open.
   - **A vCPU waiting for the BQL that an excursion holds is inside the instrument**, and counts in k.
     The BQL acquire path stamps such a wait. Without it the serialized excursions would run the clock
@@ -969,8 +999,8 @@ modified `[ruling 2026-11-02: "Why make modifications we don't need?"]`.
 
 **Tm.3 The wrong path consumes nothing from any guest budget, by construction.** Wrong-path TBs are
 translated without icount or slice billing and `CF_NOIRQ` (W.9). So they decrement neither
-`u16.low` nor the icount and poll no exit request. Instruction-count triggers and PMU counting are
-effects, and they are gated by W.6, not by the TB's flags.
+`u16.low` nor the icount and poll no exit request. Instruction-count triggers and PMU overflow
+interrupts are effects gated by W.6. PMU counts are CPU state that the restore undoes.
 - REALITY: In icount mode, time is the count of retired instructions. Under agency, the slice is the
   delivery bound of guest events, in guest instructions. A squashed path retires nothing.
 - INTENT: Zero time; positioning independent of the wrong path `[§3.8][ruling R-1016-C]`.
@@ -1055,8 +1085,8 @@ system mode without icount.
 **Tm.9 The tracer runs under QEMU record/replay.**
 - REALITY: Replay is the strongest determinism instrument there is.
 - INTENT: Determinism; icount as the "determinism/rr foundation" `[ruling 2026-08-17][ledger #139]`.
-- CORRECTNESS: A wrong-path excursion consumes no replay events and no icount (Tm.3). The freeze and
-  stall are consistent with the replay log.
+- CORRECTNESS: A wrong-path excursion consumes no replay events and no icount (Tm.3). The BQL hold
+  and the instrument-time rule are consistent with the replay log.
 - ACCURACY: Every excursion.
 - TODAY: The plugin crashes under record/replay `[ledger #139]`.
 - CHANGE: **ADD.**
@@ -1193,7 +1223,7 @@ are in that need's entry in §1, and the reason in this table is the INTENT-side
 | W3 `qemu_plugin_exec_inline_insn` | REMOVE | Zero consumers |
 | W4 `spec_mode_begin/_end`, `in_spec_mode` | KEEP (W.1) | |
 | W5 spec store buffer and forwarding | KEEP (W.5) | Sized by construction. The soft-budget **stop** goes |
-| W6 atomic shadow | KEEP (W.5) | Required as a guarantee. The wrong path keeps CP atomic semantics |
+| W6 atomic shadow | KEEP (W.5) | The wrong path's atomics read and forward through the sandbox; with `CF_PARALLEL` cleared (W.9) they are serial, which is exact for a path that writes no shared memory |
 | W7 `CF_FORCE_SLOW` | RESHAPE → W.5 | |
 | W8 `TLB_FORCE_SLOW`, entry flush, `spec_mode_supported`, `_exit(1)` | REMOVE | They existed only because W7 was per host backend |
 | W9 TLB-install log, victim-promotion denial, large-page save | REMOVE → W.6 | A TLB install by the wrong path is an effect, gated. The wrong path's fetch and data walks use non-installing fills (W.2), so nothing needs logging. Never a full flush at excursion end `[ruling 2026-08-13]` |
@@ -1205,6 +1235,8 @@ are in that need's entry in §1, and the reason in this table is the INTENT-side
 | W14 x86 `raise_interrupt2` gate | KEEP (W.12) | |
 | W15 halt / SVM / SMM aborts | RESHAPE → W.3 | Reported as a commit-time redirect; the walk continues |
 | W16 wrong-path syscall barrier and counter | KEEP (W.10) | |
+| Wrong-path `~CF_PARALLEL` `[src accel/tcg/cpu-exec.c:764, 881]` | KEEP (W.9) | `EXCP_ATOMIC` cannot be served under the held BQL |
+| MIPS MT cross-VPE writers (`mtt*`/`mft*`, `mips_count_rearm_siblings`, `helper_dvpe`/`mips_vpe_sleep`) | ADD → W.15 | They take the BQL, so they land after a sibling's excursion |
 | W17–W20 device/global gates, Arm regime freeze, MTRR/MCE/PMSA gates, A/D suppression, MIPS TLB-write gates; x86 RDRAND / MTE IRG / `stgm` gates `[src target/i386/tcg/int_helper.c:447ff][src target/arm/tcg/mte_helper.c:234ff]` | RESHAPE → W.6 | One rule per writer class, with whole-state verification. The existing gates are its first enumeration. Inline system-register writes, x86 CR3 and RISC-V `satp` become covered |
 | W21 code-buffer spec reserve and deferred flush | RESHAPE → W.13 | Sized by construction; never cuts |
 | W22 `qemu_plugin_request_tb_flush` + `tb_flush_deferred` | REMOVE | It let the plugin force a flush to free its wrong-path-minted templates. The design's facts store is freed at QEMU's own flush, through upstream's flush callback, and is bounded by the code buffer `[02 C]`. The plugin never needs to request one |
@@ -1383,9 +1415,11 @@ on the right returns.
 
 1. **Per target:** every exit emitter that calls the R.1 hook; every runtime retirement site; the R.6
    extent sites; the user-mode fault and signal sites.
-2. **Per target:** the W.2 fetch-walker entry; the W.1 renamed-register list and its whole-state
-   diff; the W.6 writer classes, including the inline system-register writes, the side-effecting
-   reads; the W.7 return gates; the E.1/E.2 sites with their cause classes; the E.3
+2. **Per target:** the W.2 fetch-walker entry; the whole-state diff over `CPUArchState` and the
+   out-of-`env` stores (W.1); the W.6 effect choke points, the TLB-flushing writers, and the
+   cross-CPU writers; the helpers that must take the BQL conditionally (W.14: the `ARM_CP_IO`
+   accessors, riscv `mip` updaters, x86 CR8, FERR `fpu_helper.c:47`, x2APIC `misc_helper.c:462, 663`,
+   the aarch64 ERET el-change hooks, `mips_vpe_wake`); the W.7 return gates; the E.1/E.2 sites with their cause classes; the E.3
    thread-pointer registers and the instructions that write them; the E.4 address-space writers.
 3. **Formats:** T.1 op exposure; T.2 helper declarations (and the oracle check that verifies them);
    the T.4 statement set, generic sites first.

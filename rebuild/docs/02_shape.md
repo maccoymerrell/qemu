@@ -999,7 +999,7 @@ and its outcome. Retirement delivery removes the cause.
     no observed store published is `UNRESOLVED`.
   - Golden's positional fallback, `attr=pos`, is "a guess otherwise" by its own documentation
     `[docs quickstart.rst:979-992]`. It is not carried, and neither is golden's `ioeventfd=off` /
-    no-iothread recipe, which existed only because golden saw the doorbell on one QEMU path.
+    no-iothread recipe, which existed only because golden saw requests on one QEMU path.
 - **Thread identity, from architectural state only.** The standing rulings are:
   - "use the ISA way of identifying each thread. Do not rely on fungible signals or OS-specific
     interpretation" `[ruling 2026-08-06]`;
@@ -1082,7 +1082,7 @@ and its outcome. Retirement delivery removes the cause.
   TCR.A1, with the label reporting the real ASID.
 - Debug reads through a context without PAN or SUM.
 - Run-on-a-specific-vCPU.
-- Devio doorbell attribution.
+- Devio ownership from the publishing store (02a E.8).
 
 **EVIDENCE.**
 
@@ -1913,10 +1913,9 @@ agree with the architectural registers after an excursion (§6).
 - **Time-derived values** (counters, `time`, the tick) read the value at the bracket's open. QEMU's
   read-side updates (the lazy MIPS Count expiry, the `Random` step, the tick advance) are
   suppressed.
-- **State held in a device, read through a CPU register** (`ICC_HPPIR*`, the x2APIC IRR/ISR/PPR,
-  `mtopi`, the IMSIC) is device state that other agents change, so it is `ABSENT`.
-- **Another CPU's state** (MIPS MT move-from-thread) is `ABSENT`. It is another agent's state, and
-  excursions on different CPUs serialize on the BQL, so it is never the instant this CPU stands for.
+- **State held in a device, or in another CPU, read by a pure read** (`ICC_HPPIR*`, the x2APIC
+  IRR/ISR/PPR, `mtopi`, a MIPS MT move-from-thread) is read in place. The excursion holds the BQL, so
+  no device or peer changes it, and it is the value at the instant.
 - **A side-effecting read** is not made: `ABSENT`.
 
 Instruction fetch never forwards from the store buffer: a store is not visible to fetch before it
@@ -2069,7 +2068,7 @@ Every option is accounted for `[R6 §5]`. The categories mean:
 | `memdata=`, `regdata=` | 0, 0 | R | Data values cost size; the purpose lists them as natural requirements | Kept. |
 | `wp_memdata=`, `wp_regdata=` | inherit | P | Wrong-path values cost the most size | Kept. The per-path gate is in the header (H). |
 | `faults=`, `interrupts=` | 1, 0 | R | Synchronous kernel work is first-class; async interrupts are excluded by default `[§3.6]` | Kept. |
-| `devio=` | 1 | R | A system-mode simulator models a thread blocking on disk I/O, and the request is caused by one guest store (the doorbell) in one thread | Kept. The record names that thread (E). |
+| `devio=` | 1 | R | A system-mode simulator models a thread blocking on disk I/O, and the request is published by one guest store in one thread | Kept. The record names that thread (E). |
 | `physaddr=` | 0 | R | Physical pages matter to caches and TLBs | Kept. No translation means `ABSENT`. |
 | `static_templates=`, `static_depth=` | 0, 4 | R/P | Trace-inferred wrong path needs never-executed code `[ruling 2026-10-16]` | Kept (G). |
 | `smc_revisions=` | 1024 | W (detector) | A runaway revision count is a bug signal | Kept; content identity keeps every revision correct past it (C). |

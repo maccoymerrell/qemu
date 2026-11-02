@@ -1335,8 +1335,8 @@ made and its effect is not, and the snapshot restores all architectural CPU stat
   never the borrowed gdb `CF_SINGLE_STEP`, and MOPS helpers that yield per unit instead of the
   256-byte clamp;
 - WP translation of at most the remaining budget;
-- excursion-local wrong-path translations in an arena sized by the budget, with no page locks (02a
-  W.9, W.13);
+- wrong-path translations cached in the shared code cache under their own cflags bit, with a reserve
+  sized by the budget and an early flush request (02a W.9, W.13);
 - the lock order (02a W.14);
 - the one-bracket excursion with the CPU closed, instrument time excluded, and zero cost to every
   guest budget (02a W.16, Tm.1, Tm.3).
@@ -2148,7 +2148,7 @@ design requires. Receipts are in `[R8 §1][R1–R9b]`.
 | The wrong-path walk is truncated by the correct path's remaining icount slice | not fixed (`ade04795e1`, on no branch, leaked time and was held) `[ledger #504, #507]` | wrong-path TBs are never billed, so the CP slice is untouched (02a Tm.3) |
 | Translation time charged to the guest clock | not fixed (`81f5d4da58` reverted at `faf1e1aff7`) | the clock does not advance for instrument time (§3.4, 02a Tm.1) |
 | The correct-path bracket edge leaks up to 2.13 ms per window | open `[ledger #117]` | the clock does not advance for instrument time (§3.4, 02a Tm.1) |
-| Spec reserve truncation under chaining; WP FRSTOR assert | not fixed (off branch) | an excursion arena sized by the budget; launch after the TB returns; slow path |
+| Spec reserve truncation under chaining; WP FRSTOR assert | not fixed (off branch) | a reserve sized by the budget, flush requested early; launch after the TB returns; slow path |
 | icount slice coupling (positioning depends on WP) | open | positioning from the CP retired count |
 | `rdsspq` value 0 fabricated | not fixed | `ABSENT` |
 | MIPS DSP has no rule (TB poisoned) | not fixed | coverage owed |

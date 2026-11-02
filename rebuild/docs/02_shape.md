@@ -32,6 +32,10 @@ goal.*
 - *`[src file:line]` is a source line.*
 - *`[fmt]`/`[arch]`/`[qm]`/`[qs]` are the authoritative docs.*
 - *`[ruling …]` is a maintainer ruling.*
+- *`[real]` is a physical fact of the hardware or system.*
+- *`[memory …]` is a file in the archived session memory; `[DB:…]` a design note under
+  `cst_runs/p1/design_b/`; `[ledger #n]` the archived task ledger.*
+- *`[docs …]` is a golden documentation file; `[review …]` an adversarial review report.*
 
 *The QEMU side of every need below is specified in `02a_qemu_interface.md`.*
 
@@ -958,8 +962,8 @@ and its outcome. Retirement delivery removes the cause.
   emulation, a signal, and nested-EXL.
 - **An async interrupt that lands mid-block is a range split**, like a fault. The interrupted block's
   successor is its architectural resume point.
-- **Program order is strict within `(thread_id, asid)`.** No global order is promised. Two concurrent
-  threads never share a strand, except in the silent cases of E rule 3, which are reported when provable.
+- **Program order is strict within a `thread_id`.** No global order is promised. Two concurrent
+  threads never share a strand, except in the silent cases of E rule 3, which end in a reported join.
 - **The content gate's "unreadable" is not "mismatch".** A debug read is not subject to PAN or SUM.
   `[R5 §3]`
 
@@ -972,8 +976,8 @@ and its outcome. Retirement delivery removes the cause.
   - exception entry (user mode: signal queueing and delivery);
   - exception return;
   - async delivery.
-- **Per guest thread, a `ThreadState`.** It holds the nesting stack (pushed on exception entry by
-  cause, popped last-in-first-out at every exception return, whatever its target), whether its initial register file has been emitted in each
+- **Per strand, a `ThreadState`.** It holds the nesting stack (pushed on exception entry by cause, and
+  popped by the nesting rule below), whether its initial register file has been emitted in each
   segment, and its end status.
 - **The content gate:**
   - At every committed address-space change it re-reads the latched marker bytes through the live
@@ -1013,61 +1017,73 @@ and its outcome. Retirement delivery removes the cause.
   - no Linux convention `[ruling 2026-11-02]`.
 
   Values are read value-blind and never interpreted. **Identity tracking runs for the whole run**,
-  fast-forward included, so it is a function of guest execution only. The E.1–E.4 events and the
-  thread-pointer retirements are delivered during fast-forward for that (A, 02a R.4). A segment maps
-  the run-wide ids onto its own id space and decides when each strand's REGFILE is emitted, so every
-  segment stays stand-alone. Three rules:
-  1. **User privilege.**
-     - A thread is its thread pointer's value: FS base on x86, `TPIDR_EL0`, riscv `x4`, MIPS
-       `UserLocal`. A user-privilege write of it rebinds the current thread to the new value: no
-       kernel was entered, so no thread switched.
-     - Where that value is 0, or not distinct, the thread is identified **by its exact user SP at the
-       endpoints**. A thread entering the kernel at user SP *s* is the thread a later return to user
-       at *s* resumes, within the same root. A return at an SP no open entry holds is a first
-       sighting.
-     - "Not distinct" is observable: one value whose returns resume two different open entry SPs.
-     - Kernel-interior SP is never a signal.
+  fast-forward included, so it is a function of guest execution only (02a E.3 states the
+  fast-forward delivery). A segment assigns its own wire ids and decides when each strand's REGFILE is
+  emitted, so every segment stays stand-alone.
+
+  **The key.** A thread is named by `(v, root)`. Here *v* is the value of the thread pointer: FS base on
+  x86, `TPIDR_EL0`, riscv `x4`, MIPS `UserLocal`. GS base is never read: SWAPGS writes a per-CPU value.
+  The root is the translation base without ASID or PCID bits (x86 CR3 masked, aarch64 TTBR0 BADDR,
+  riscv `satp.PPN`, MIPS `PWBase` where an HTW exists), sampled at the user endpoints. The root only
+  tells threads apart. It never decides what is traced; that is the content gate's job (§6).
+  - **A degenerate value names no thread.** A value is degenerate if it is 0, or once it has been seen
+    naming two threads within one root, at either privilege.
+  - Where the value is degenerate, a thread at user privilege is named by its **exact user SP at the
+    endpoints**. An entry from user at SP *s* is resumed by the later return to user at *s*, within
+    the same root. An open entry closes at the next entry from user at the same SP and root.
+    Kernel-interior SP is never a signal.
+
+  Three rules:
+  1. **User privilege.** The key names the thread. A user-privilege write of the thread pointer
+     rebinds the current thread to the new value: no kernel was entered, so no thread switched.
   2. **Kernel privilege.**
-     - **Entry and return are exact and never overridden.** A span opened by T's exception entry from
-       user is T's, and a return to user names the thread it resumes, by rule 1.
-     - **Inside the kernel, the thread pointer's value names the thread**, value-blind, as at user
-       privilege:
-       - a value bound to a thread names that thread;
-       - an unbound value starts a fresh strand, a split, never a join;
-       - a return to user that resumes U binds the span's one unbound value to U.
-     - **A value seen bound to two threads is demoted:** it names no thread again, and its spans
-       split. That is what keeps a per-CPU value from joining threads. x86 GS base is never read at
-       all: SWAPGS writes the per-CPU base at every entry and exit.
-     - Splits are counted by class (J).
-  3. **Provable joins are reported loudly.** A provable join is a return to user, from a strand named
-     by a bound value, that resumes a different thread, or one strand live on two vCPUs at once. Each
-     is counted, reported in the statistics with one stderr line per segment, and flagged in the
-     segment end record: the ruled alert.
-     - **The silent cases:** an in-kernel switch with no thread-pointer write (equal values, zero to
-       zero, or a MIPS core without UserLocal), and a vfork or `CLONE_VM` child that shares the
-       parent's pointer and stack while the parent waits. There the kernel record stays under the
-       entering thread. A return that then resumes a different thread is counted as an
-       **unattributable return**, not as a join.
+     - **Entry.** A span opened by T's entry from user is T's, up to the first kernel-privilege
+       thread-pointer write.
+     - **At that write,** the value names a thread by `(v, the root at that instant)`. If it names
+       none (unbound, degenerate, or bound only under another root), the span becomes a fresh strand
+       until the return: a split, never a join. The instant root is only a lookup key. It never
+       re-keys the current strand.
+     - **Return.** A return to user names the thread it resumes. Where an open entry at the same SP
+       and root exists, that entry wins over a new, unbound value. If the returning strand's value is
+       unbound and not degenerate, it is bound to the resumed thread. So each thread's first span
+       after a switch is a split, and later spans keep its id. That covers riscv's entry swap of
+       `x4`, and a thread's own TLS setup (`arch_prctl`, `set_thread_area`).
+     - **Departure from rev-3.** Kernel-privilege binding extends rev-3, whose strand is "foreign
+       until the next endpoint" `[DB:thread_identity_note.md]`. This layer derives it because riscv's
+       entry swap needs it, and it records the extension as a reading (§6).
+  3. **One join class, reported loudly.** A **provable join** is either:
+     - a return to user that resumes a thread other than the one the current strand was attributed
+       to, by entry or by a bound value;
+     - one strand live on two vCPUs at once.
 
-  **Nesting.** By architecture, depth is 0 at user privilege. An entry from user starts the entering
-  thread's stack empty. A return to user empties the stack of the thread it resumes, which rule 1
-  names exactly. So a silent switch can never strand a frame on another thread.
+     A fresh strand claims no one, so its return is never a join. Each join is counted once, reported
+     in the statistics with one stderr line per segment, and flagged in the segment end record:
+     the ruled alert `[ruling 2026-08-18T01:05Z]`. The architecturally silent cases always end in
+     such a join, and are reported that way:
+     - a switch with no thread-pointer write (equal values, or a MIPS core without UserLocal);
+     - a vfork child, whose user and kernel records stay under the parent until `exec` or `_exit`.
 
-  **Per-thread state is per strand** `(thread_id, root)`. The root is the translation base without ASID
-  or PCID bits: x86 CR3 masked, aarch64 TTBR0 BADDR, riscv `satp.PPN`, MIPS `PWBase` where an HTW
-  exists. It is **sampled at the user endpoints**, so a root write inside the kernel (exec, a
-  cross-process switch) never re-keys a strand.
-  - A fork child shares its parent's thread pointer and user SP, but not its root, so it is its own
-    strand. So are two processes of one static image.
-  - A MIPS core without HTW has no architectural root. There, fork children and static twins that
-    share a pointer and a stack are in the silent class.
-  - The root never decides what is traced. That is the content gate's alone (§6).
-  - The wire label is the real ASID (02a E.4, E.7), carried and never compared.
+  **Nesting.** At user privilege the depth is 0, by architecture.
+  - A return to user empties the stack of the thread it resumes, and leaves every other strand's
+    stack untouched.
+  - A return that stays at kernel privilege pops the current strand's top frame.
+  - A fresh strand has no entry, so its `fault_depth` is `ABSENT` until its return.
+  - When a thread whose async window is open is resumed into a fresh or silent strand, its handler
+    tail can run outside the window. Those instructions are counted as "async tail traced" (J).
+
+  **The wire.** Each tracer strand gets its own wire `thread_id` in the segment, so two strands never
+  share an id. Order is strict within `thread_id`. The asid is a carried label: the real ASID where the
+  ISA has one, `ABSENT` on x86, where TCG has no PCID `[src target/i386/tcg/tcg-cpu.c:127-141]`. It is
+  in no key. A fresh strand or a kernel thread has no user endpoint, so its key carries no root.
 
   **Thread end** is not architecturally observable in system mode. A value reused by a later thread
-  (a reused stack and TLS block) continues the old id: a sequential join, stated as a bound. The
-  binding table's size is reported per segment and measured in Layer 3 (§7). **User mode** uses
-  `cpu_index` per `clone`, plus THREAD_END on reuse. **MIPS MT** is one TC per VPE.
+  in the same root continues the old id: a sequential join, stated as a bound. The binding table's
+  size is reported per segment and measured in Layer 3 (§7). **User mode** uses `cpu_index` per
+  `clone`, plus THREAD_END on reuse. **MIPS MT** is one TC per VPE.
+
+  The identity counters (J, and the segment end record in H) are: provable joins, splits by class
+  (first span after a switch, fresh strand, kernel thread), async tail traced, and the binding table's
+  size.
 
 **QEMU NEEDS** (02a §E), all synchronous at the instant, with context sampled then:
 - **Exception entry with cause class** (re-execute, advance or async), handler PC, fault address,
@@ -1336,7 +1352,7 @@ made and its effect is not, and the snapshot restores all architectural CPU stat
   256-byte clamp;
 - WP translation of at most the remaining budget;
 - wrong-path translations cached in the shared code cache under their own cflags bit, with a reserve
-  sized by the budget and an early flush request (02a W.9, W.13);
+  reserved atomically at launch (02a W.9, W.13);
 - the lock order (02a W.14);
 - the one-bracket excursion with the CPU closed, instrument time excluded, and zero cost to every
   guest budget (02a W.16, Tm.1, Tm.3).
@@ -1517,8 +1533,9 @@ backend feeds anything back into capture.
     chain ends with the excursion's single stop reason (budget, user fetch fault, or system fetch
     fault). An empty chain means the first fetch would fault.
   - **Fault record.** The cause class and the attempted access of a faulting attempt.
-  - **Segment end.** Counts, the **close reason**, and a truncation guard.
-- **Order** is strict within `(thread_id, asid)`. Records carry a global production sequence, which
+  - **Segment end.** Counts, the **close reason**, the provable-join flag and identity counters (E),
+    and a truncation guard.
+- **Order** is strict within a `thread_id`. Records carry a global production sequence, which
   is a witness and **not** a happens-before claim.
 
 **EVIDENCE.**
@@ -1624,6 +1641,8 @@ reports success without verifying anything `[R8 H21]`.
 
 **SHAPE.**
 - **Per segment:** a statistics report, mirrored to `<base>.stats.log`.
+- **Identity witnesses** (E): provable joins, splits by class, async tail traced, and the binding
+  table's size. The provable-join flag also rides in the segment end record.
 - **Must-be-0 witnesses** that can fire:
   - WP host syscalls blocked;
   - marker residency lost;
@@ -1876,7 +1895,7 @@ agree with the architectural registers after an excursion (§6).
    - device code raising or lowering lines;
    - every VIRTUAL timer callback, the CPU's own included;
    - the monitor;
-   - MIPS MT's cross-VPE writers, which take it too: move-to/from-thread, the sibling Count re-arm of
+   - MIPS MT's cross-VPE writers, which are made to take it (they do not today): move-to/from-thread, the sibling Count re-arm of
      a peer's `mtc0 Count` (`mips_count_rearm_siblings`), and DVPE's `mips_vpe_sleep` `[src
      target/mips/system/cp0_timer.c:277-314][src target/mips/tcg/system/cp0_helper.c:75-94]`.
 
@@ -1898,7 +1917,7 @@ agree with the architectural registers after an excursion (§6).
      - **Fault state.** A real core writes fault address and syndrome only when it takes the
        exception. QEMU writes them while it detects the fault, so on the wrong path that path
        writes none of them and reports the outcome (02a W.3).
-3. **The snapshot restores all architectural CPU state** (`CPUArchState`), never the request fields
+3. **The snapshot restores all architectural CPU state** (`CPUArchState`, and the architectural state QEMU keeps outside it, 02a W.1), never the request fields
    that carry kicks. Rule 1 leaves nothing in the CPU written by anyone else during the excursion,
    so there is no exclusion and no mask (02a W.1). A whole-state diff test
    proves it: after an excursion only real events have changed the machine `[R8 H22]`.
@@ -1946,13 +1965,10 @@ commits.
     the error under unequal load is reported. A machine-wide freeze would shrink guest time per
     instruction about 1000× at four vCPUs.
   - The wrong path reads time at the bracket's open.
-  - **A vCPU blocked on an excursion is inside the instrument**, and counts in k: its wait is the
-    tracer's cost, not guest work. QEMU has two places where one vCPU blocks on another, and both
-    are stamped:
-    - the contended BQL;
-    - the exclusive-section wait, `start_exclusive`, which is reached from aarch64 broadcast TLBI,
-      `EXCP_ATOMIC` and `tb_flush` `[src cpu-common.c:207-225]`.
-
+  - **While an excursion is open, a vCPU in N that is not executing guest code counts in k.** Its wait
+    is the tracer's cost, not guest work. That is a state test, not a list of wait points: it
+    covers the BQL, `start_exclusive`, `exclusive_idle` and `run_on_cpu` without naming them.
+    QEMU stamps the state at the bracket's open and close and at `cpu_exec_start` and `cpu_exec_end`.
     Otherwise the serialized excursions would run the clock about 96× fast at N = 4.
   - **Under MTTCG, device work and VIRTUAL timer processing wait while any vCPU is in an excursion,**
     because both need the BQL. That is a stated consequence, part of the hold's measured cost.
@@ -1980,7 +1996,8 @@ commits.
 - **The tracer runs under record/replay** (02a Tm.9).
 
 **Locking** (02a W.14): the BQL, then page locks, then the plugin's leaf locks.
-- No translation-time work takes the BQL.
+- No translation-time plugin work takes the BQL, and no translation holds a page lock while it may
+  take it.
 - A plugin callback dispatched with the BQL held takes only leaf locks.
 - A QEMU helper the wrong path reaches takes the BQL only when it is not already held.
 - The cost of holding the BQL across excursions under MTTCG is measured in Layer 3 against the rate
@@ -2000,7 +2017,7 @@ commits.
 **REALITY.** There is no total order across CPUs. Only per-thread program order, coherence and
 synchronization edges exist `[R5 §1.7]`.
 
-**INTENT.** Strict order within `(thread_id, asid)` `[§3.6]`.
+**INTENT.** Strict order within a thread `[§3.6]`.
 
 **CORRECTNESS.** No global order is claimed as happens-before.
 
@@ -2014,7 +2031,7 @@ synchronization edges exist `[R5 §1.7]`.
 - How capture is serialized (today a global `exec_lock` serializes correct path and wrong path) is a
   Layer 3 choice, made against the rate bar. It is constrained only by strand order and by
   correctness.
-- Two concurrent threads never share a strand.
+- Two concurrent threads never share a strand, outside E's silent cases.
 
 ### 3.6 Determinism and cost
 
@@ -2148,7 +2165,7 @@ design requires. Receipts are in `[R8 §1][R1–R9b]`.
 | The wrong-path walk is truncated by the correct path's remaining icount slice | not fixed (`ade04795e1`, on no branch, leaked time and was held) `[ledger #504, #507]` | wrong-path TBs are never billed, so the CP slice is untouched (02a Tm.3) |
 | Translation time charged to the guest clock | not fixed (`81f5d4da58` reverted at `faf1e1aff7`) | the clock does not advance for instrument time (§3.4, 02a Tm.1) |
 | The correct-path bracket edge leaks up to 2.13 ms per window | open `[ledger #117]` | the clock does not advance for instrument time (§3.4, 02a Tm.1) |
-| Spec reserve truncation under chaining; WP FRSTOR assert | not fixed (off branch) | a reserve sized by the budget, flush requested early; launch after the TB returns; slow path |
+| Spec reserve truncation under chaining; WP FRSTOR assert | not fixed (off branch) | an atomic per-excursion reservation; launch after the TB returns; slow path |
 | icount slice coupling (positioning depends on WP) | open | positioning from the CP retired count |
 | `rdsspq` value 0 fabricated | not fixed | `ABSENT` |
 | MIPS DSP has no rule (TB poisoned) | not fixed | coverage owed |

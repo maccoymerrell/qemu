@@ -490,7 +490,8 @@ Layer 3 completes the per-ISA list, and the whole-state diff test (W.6) proves i
 erased real interrupts and, under a live host timer, caused the aarch64 storm `[memory
 project_sysmode_aarch64_storm_solved][git:9cd08d33aa][git:76a7eca0bd]`. The wrong path does not
 write them (W.6). Nor is any commit-time register in it (system and control registers, CP0, UserLocal
-written by `mtc0`): the wrong path does not write those either.
+written by `mtc0`): the wrong path writes those only into the register shadow (W.6), which is
+discarded at the close.
 
 **The one mixed case** is MIPS MT. A peer VPE's move-to-thread instructions (`mttgpr`, and the
 `mttr` forms for HI/LO, the DSP accumulators and the FPRs) write this CPU's renamed state. Such a
@@ -563,15 +564,20 @@ setting `icount_decr.u16.high`, not `exit_request`, which would leave `cpu_exec`
   cpu-exec.c:3535-3555][review 02a B7]`.
 
 **W.5 One host-independent sandbox route for every wrong-path memory access.** This covers:
-- the store buffer with forwarding;
+- the store buffer, which holds **every** wrong-path store, to RAM and device addresses alike, and
+  forwards its data to every younger wrong-path load of those bytes;
 - the atomic shadow;
 - host-pointer helpers, gated;
-- MMIO loads, not performed;
+- MMIO and port loads: forwarded when older wrong-path stores cover them, otherwise not performed
+  (`ABSENT`, with uncovered bytes of a partial overlap `ABSENT`). A device never sees a wrong-path
+  access;
 - MTE allocation-tag memory, routed through the sandbox or gated.
 
 The store buffer is sized by `wpdepth` × the maximum store bytes per instruction, so it cannot
 overflow.
-- REALITY: A wrong-path store never reaches memory `[R8 H4]`.
+- REALITY: A wrong-path store never reaches memory `[R8 H4]`, and its data is forwarded to younger
+  loads: "load-store forwarding is important … its written data must be forwarded to any future
+  wrong-path instruction that may read that data" `[ruling 2026-11-02]`.
 - INTENT: Zero effect `[§3.5]`.
 - CORRECTNESS: One route, on every host and in both modes.
 - ACCURACY: Applied at A. Store-to-load forwarding is exact, so the D1/D2 holes are closed.
@@ -583,17 +589,39 @@ overflow.
   wrong-path memops stay visible to the reader. Precedent: upstream's helper lowering in
   `tcg-op-ldst.c`.
 
-**W.6 Commit-time effects are not performed on the wrong path.** A **read with a side effect** is a
-write, and an instruction that makes both kinds of write is **split**: its renamed-register write is
-performed and its commit-time effect is not. Examples are `csrrw` on a commit-time CSR (`rd` gets the
-old value; the CSR write is not performed) and MIPS `mtc0 Compare` (neither the Compare write nor the
-timer-interrupt clear is performed). The gate sits **at the writing helper**, and it is decided by
+**W.6 A wrong-path write to a commit-time register is held and forwarded; its effect is never
+performed.**
+- **The register shadow.** QEMU keeps a per-vCPU **speculative register shadow**, the register
+  analogue of the W.5 store buffer. A wrong-path write to a commit-time register puts into the shadow
+  the value a later read would return. That value is computed by the register's own write semantics
+  (write masks, WARL legalization). The write's **effect** is not performed: no line drive, no timer
+  re-arm, no TLB change, no flush, no device action.
+- **Reads.** Every wrong-path read of a commit-time register looks in the shadow first.
+  - Found: it returns the forwarded value, with no effect.
+  - Not found: a pure read is performed and returns the frozen value. A read with a side effect is
+    not performed (`ABSENT`).
+- **Lifetime.** The shadow is discarded at the bracket's close (W.16). It is sized by `wpdepth` ×
+  the most such registers one instruction writes, so it cannot overflow.
+- **Every access goes through a helper.** In the wrong-path translation (its own cflags, W.9),
+  system-register accesses that are normally inline loads and stores of `env` go through their
+  helpers, so the shadow sees every one.
+- **Instructions with both kinds of write.** An instruction that makes both a renamed-register write
+  and a commit-time write does both speculatively and keeps back only the effect:
+  - `csrrw` on a commit-time CSR: `rd` gets the old value (from the shadow if present), and the new
+    value goes to the shadow;
+  - MIPS `mtc0 Compare`: Compare goes to the shadow, and neither the timer re-arm nor the
+    timer-interrupt clear happens.
+- **A speculative TLB write** is in the shadow for an explicit read (`tlbr`). A real TLB write takes
+  effect at commit, so younger wrong-path fetches and accesses translate through the architectural
+  mappings.
+
+The gate sits **at the writing helper**, and it is decided by
 **where the write comes from**. A shared funnel that a device also drives (an interrupt-line or
 pending-bit setter such as `riscv_cpu_interrupt` or `cpu_mips_irq_request`) never consults the
 speculation flag, so a device raise during an excursion is never suppressed `[R10 §5, §8.4 item 4]`.
 The writer classes:
-- system and control registers, including **inline-translated system-register writes**, which are
-  gated in the wrong-path translation;
+- system and control registers, including **inline-translated system-register writes**, which the
+  wrong-path translation routes through their helpers into the shadow;
 - TLB writes;
 - device MMIO and PIO;
 - interrupt lines and pending bits;
@@ -603,8 +631,8 @@ The writer classes:
 - maintenance effects;
 - **side-effecting reads**: interrupt acknowledge and claim (ICC_IAR, PLIC claim, the i8259
   acknowledge), device-register reads that pop or latch (UART RX, PIT latch), and QEMU's lazy timer
-  expiry inside a counter read (`cpu_mips_get_count`). They are not performed, and the value is
-  `ABSENT`;
+  expiry inside a counter read (`cpu_mips_get_count`). Unless an older wrong-path write to the same
+  register is forwarded, they are not performed, and the value is `ABSENT`;
 - debug watchpoint and breakpoint host objects (x86 DR, Arm debug);
 - MIPS IOCSR/ITC;
 - **process-global host state consumed on the wrong path**: the guest entropy pool behind
@@ -612,19 +640,21 @@ The writer classes:
   `ABSENT`.
 
 Weights and today's state:
-- REALITY: On a real machine these effects take place at commit. The only speculative effects are
-  register-file writes and memory writes `[02 §3.4]`.
+- REALITY: On a real machine these effects take place at commit, while the written data is visible
+  to younger speculative readers `[02 §3.4][ruling 2026-11-02]`.
 - INTENT: Zero effect; determinism `[§3.5][§3.9]`.
 - CORRECTNESS: One rule, applied per writer class, with a **whole-state diff test**, because
   enumerated-channel zeros are survivorship bias `[R8 H22]`.
-- ACCURACY: The gates act at I.
+- ACCURACY: The gates act at I. Forwarding is exact: a younger wrong-path read never sees the entry
+  value of a register an older wrong-path instruction wrote.
 - TODAY: An enumerated, per-target gate list. That includes the device, cr8/MSR, `ARM_CP_IO`, RISC-V
   lines/timecmp/PMU and MIPS Count/Compare/VPE/Random gates; MTRR/MCE; PMSA/SAU; MIPS TLB writes; A/D;
   x86 RDRAND and MTE IRG; and `stgm`. On top of the list sit the Arm regime freeze, interrupt replay
   and an unconditional timer resync, which repair what memcpy rollback broke
   `[R9b W17–W20, T6, T13][review 02a B3]`. x86 CR3 and RISC-V `satp` wrong-path writes are not
   frozen.
-- CHANGE: **RESHAPE.** Interrupt replay (T13) and the unconditional resync (T6) are removed: nothing
+- CHANGE: **RESHAPE**, and **ADD** the register shadow. Interrupt replay (T13) and the unconditional
+  resync (T6) are removed: nothing
   the wrong path can change requires them. That removal also removes the MIPS and RISC-V timer
   re-phase, which is not fixed in golden `[git:a53b5951c0, d3deb654f9]`. **Pure** counter and status
   reads are performed and return the frozen value. The `ARM_CP_IO`-wide read suppression, which
@@ -896,9 +926,10 @@ system mode without icount.
 - TODAY: The plugin crashes under record/replay `[ledger #139]`.
 - CHANGE: **ADD.**
 
-Under MTTCG, `cpu_ticks_enabled` is machine-global, so a freeze stops guest time for peers that are
-really executing. That consequence is stated; `-icount` is the deterministic alternative `[R9b §3
-item 8]`.
+**Both guest clocks are supported** `[ruling 2026-11-02]`: the host-derived virtual clock with agency
+(Tm.4, Tm.7) and `-icount` (Tm.3). Every Tm need holds on each, and validation runs both. Under
+MTTCG, `cpu_ticks_enabled` is machine-global, so a freeze stops guest time for peers that are really
+executing. That consequence is stated `[R9b §3 item 8]`.
 
 ### L — lifecycle and contract  (serves `[02 A]`, `[02 I]`)
 
@@ -1154,8 +1185,8 @@ on the right returns.
 | W.2 fetchability query | the wrong path stops on TLB or translation-buffer state; placeholder bytes become instructions |
 | W.3 structured outcome | outcome inference, PC arithmetic, silent bails |
 | W.4 launch after the TB returns | spec reserve cuts, re-runs, kick deferral; a wrong path starting from a vectored state |
-| W.5 one sandbox route | wrong-path stores reach RAM on some host or mode (the softmmu storm) |
-| W.6 commit-time-effect rule | the wrong path rewrites device, MTRR, PMSA, TLB, timer, entropy or tag state; interrupts lost; timers re-phased |
+| W.5 one sandbox route | wrong-path stores reach RAM or a device on some host or mode (the softmmu storm); younger wrong-path loads miss older stores' data |
+| W.6 commit-time-effect rule and register shadow | the wrong path rewrites device, MTRR, PMSA, TLB, timer, entropy or tag state; interrupts lost; timers re-phased; a younger wrong-path read sees a stale register value |
 | W.7 exception-return gates | speculative privilege drops; walks end by a VA proxy |
 | W.8 per-unit REP/MOPS on the wrong path | gdb single-step semantics; MOPS truncation; monolithic hang |
 | W.13 code-buffer bound | a wrong path cut at a host-dependent depth |
@@ -1177,7 +1208,9 @@ on the right returns.
    thread-pointer registers and the instructions that write them; the E.4 address-space writers.
 3. **Formats:** T.1 op exposure; T.2 helper declarations (and the oracle check that verifies them);
    the T.4 statement set, generic sites first.
-4. **The W.5 lowering point** relative to op exposure; the W.13 reserve size.
+4. **The W.5 lowering point** relative to op exposure; the W.13 reserve size; the W.6 register
+   shadow: its key per ISA, the write semantics each register needs without its effect, and the
+   helper routing of inline system-register accesses in the wrong-path translation.
 5. **The Tm.4 hold, its absorption points, its cost and its MTTCG residual;** the Tm.3 budget list;
    the Tm.9 replay protocol; the W.16 bracket lock and kick re-arm.
 6. **The version namespace and its build-time check.**

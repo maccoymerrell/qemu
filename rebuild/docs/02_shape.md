@@ -1058,7 +1058,8 @@ All from `[R5 §6]`.
 **REALITY.**
 - **What happens.** On a mispredict the frontend fetches and decodes down the wrong direction, and
   the back end may execute it speculatively. None of it retires.
-  - Stores sit in the store queue and forward.
+  - Stores sit in the store queue and forward to younger loads. A write to a control register is
+    likewise seen by younger reads of it. Only the effect waits for commit.
   - Loads from present pages read memory and forward from older stores.
   - A load from an absent or unreadable page produces **no architectural value**.
   - MMIO loads are never performed speculatively.
@@ -1199,15 +1200,16 @@ All from `[R5 §6]`.
 - **Values.**
   - An absent or unreadable-page load is recorded with its address and size, value `ABSENT`
     ("would fault").
-  - An MMIO or port load is not performed; its value is `ABSENT`.
-  - A read with a side effect is not performed; its value is `ABSENT`. Examples are an interrupt
-    acknowledge or claim (ICC_IAR, PLIC claim), a UART receive, and a counter read that QEMU expires
-    lazily (MIPS Count). Such a read is a write (§3.4).
+  - **Any read of data an older wrong-path instruction wrote is forwarded** that data, from the
+    store buffer or the register shadow (§3.4). That includes device addresses and commit-time
+    registers.
+  - Otherwise, an MMIO or port load is not performed; its value is `ABSENT`.
+  - Otherwise, a read with a side effect is not performed; its value is `ABSENT`. Examples are an
+    interrupt acknowledge or claim (ICC_IAR, PLIC claim), a UART receive, and a counter read that QEMU
+    expires lazily (MIPS Count). Such a read is an effect (§3.4).
   - A pure counter or status read (CNTVCT, `time`, RDTSC, ISTATUS) returns the **frozen**
     architectural value. Guest time does not move on the wrong path, so that is the value, not a
     placeholder.
-  - A read of state whose wrong-path write was not performed returns the value at entry, marked
-    `TAINTED`: the value the program would have read was never produced.
   - An entropy read (RDRAND, RNDR, IRG, riscv `seed`) does not advance the pool; its value is
     `ABSENT`.
   - The destinations of a syscall or a skipped faulting instruction are `NOT-PRODUCED`.
@@ -1224,9 +1226,10 @@ All from `[R5 §6]`.
 - **`wpprune`** (opt-in, default 0) stays as a cost knob that omits coverage and changes no fact. Its
   counts are per segment.
 
-**Containment is one rule from reality** (§3.4). The only speculative effects a real machine has are
-writes to renamed registers and to memory, and both are squashed. **Every other write, including a
-read that has a side effect, is a commit-time effect and is not performed on the wrong path.**
+**Containment is one rule from reality** (§3.4). A wrong-path write is speculative: its data is held
+(store buffer, register shadow) and forwarded to every younger wrong-path reader, then squashed.
+**Its effect on the machine, like that of a read with a side effect, waits for a commit that never
+comes, so it is never performed.**
 - Memory writes go through **one host-independent sandbox route**: the store buffer with forwarding,
   the atomic shadow, every host-pointer helper gated, and tag memory.
 - The defined snapshot (02a W.1) is taken and restored. It holds exactly what the wrong path can
@@ -1771,9 +1774,13 @@ to be mismanaged" `[ruling 2026-11-02]`. The evidence is `[R10]`.
   - riscv: `fcsr`/`frm`/`fflags`, `vl`, `vtype`, `vstart`, `vxrm` and `vxsat`;
   - mips: FCSR and MSACSR.
 
-  These are register-file writes, performed and squashed. An instruction that writes both kinds is
-  split. For example, `csrrw` on a commit-time CSR performs the `rd` write and not the CSR write;
-  MIPS `mtc0 Compare` performs neither its Compare write nor its timer-interrupt clear.
+  These are register-file writes, performed and squashed.
+- **A speculative write is visible to younger speculative reads.** A wrong-path store's data is
+  forwarded from the store queue to any younger wrong-path load of those bytes. A wrong-path write to
+  a commit-time register is seen the same way by any younger wrong-path read of that register. What
+  waits for commit is the write's **effect** on the machine: the device action, the interrupt line,
+  the timer re-arm, the TLB change, the flush `[ruling 2026-11-02: "its written data must be forwarded
+  to any future wrong-path instruction that may read that data"]`.
 - **What happens while the wrong path runs.** The wrong path takes no time the program can observe.
   Meanwhile the rest of the machine goes on: devices complete, host-anchored work runs, and a peer
   CPU may write this CPU's pending bits. Those are real events.
@@ -1787,20 +1794,34 @@ exit" means the timers agree with the architectural registers after the excursio
 
 **CORRECTNESS.** Two rules replace every rollback, resync, replay and reconcile mechanism `[R10
 §7.2]`.
-1. **The commit-time rule.** Every write the wrong path would make, other than to renamed registers
-   and memory, is not performed, and a side-effecting read counts as a write. The gate sits at the
-   writing helper, decided by **where the write comes from**. A shared funnel that devices also drive
-   (an interrupt-line or pending-bit setter) never consults the speculation flag. The writer classes
-   are in 02a W.6.
+1. **The commit-time rule: the write is speculative, its effect is never performed.**
+   - Every wrong-path write is held and forwarded:
+     - memory and device stores in the store buffer (02a W.5);
+     - writes to commit-time registers in a **speculative register shadow** (02a W.6).
+   - Every younger wrong-path read of the same bytes or register gets the written data.
+   - The effect is never performed: no device sees the store, no line moves, no timer re-arms, no TLB
+     entry changes, nothing is flushed. Both buffers are discarded at the bracket's close.
+   - A side-effecting read counts as an effect, so it is not performed.
+   - An instruction with both kinds of write does both speculatively and keeps only the effect back.
+     For example, `csrrw` writes the old CSR value to `rd` and the new value to the shadow. MIPS
+     `mtc0 Compare` writes Compare to the shadow and performs neither the re-arm nor the
+     timer-interrupt clear.
+   - The gate sits at the writing helper, decided by **where the write comes from**. A shared funnel
+     that devices also drive (an interrupt-line or pending-bit setter) never consults the speculation
+     flag.
+
+   The writer classes are in 02a W.6.
 2. **The snapshot rule.** The snapshot holds exactly the state the wrong path can write and that no
    device or peer can write (02a W.1). Device-, timer- and peer-written state is **never** in it: riscv
    `mip`, MIPS `Cause.IP`, aarch64 `CNTV_CTL.ISTATUS`, and every comparator status bit. Rolling such
    state back erased real interrupts and caused the aarch64 storm `[git:9cd08d33aa][git:76a7eca0bd]`.
 
-Rule 2 is safe only where rule 1 is complete for the field: a field written by both the wrong path
-and a device would need a per-bit merge. The design therefore proves, per field, that the wrong path
-cannot write it, with a **whole-state diff test**, because enumerated-channel zeros are survivorship
-bias `[R8 H22][R10 §7.2(b)]`.
+Rule 2 is safe only where rule 1 is complete for the field. A field written in place by both the
+wrong path and a device would need a per-bit merge. Under rule 1 a wrong-path write to a
+device-written field (a pending bit, say) lands in the shadow and never in the field. The design
+proves this per field with a **whole-state diff test**: after the excursion only real events have
+changed the machine. The test is needed because enumerated-channel zeros are survivorship bias `[R8
+H22][R10 §7.2(b)]`.
 
 **The one register-file field a peer writes.** On MIPS MT a peer VPE's `mttgpr` (and the other
 move-to-thread forms) writes this CPU's renamed registers. A peer write that lands during this CPU's
@@ -1810,16 +1831,26 @@ closes. The wrong path never writes a peer, so the wait never runs the other way
 place the register file is mixed `[R10 §7.2(b) item 2]`. A peer's `mttc0` writes CP0, which is
 outside the snapshot, so an IPI it raises survives untouched.
 
-**ACCURACY: what the wrong path reads.**
-- A pure counter or status read returns the **frozen** architectural value. It is never a fabricated
-  0 `[R10 C-read]`.
-- A side-effecting read, or a device read, is not performed. Its value is `ABSENT`.
-- A read of state whose wrong-path write was not performed returns the entry value, marked `TAINTED`.
-- The deterministic user-mode tick is a pure counter. A wrong-path read returns its frozen value and
-  does not advance it.
+**ACCURACY: what the wrong path reads**, in this order.
+1. **Data an older wrong-path instruction wrote** to those bytes or that register is forwarded, from
+   the store buffer or the register shadow. It is `OBSERVED` (a wrong-path value), or `TAINTED` if
+   the written data was. A device address is no exception: a load that an older wrong-path store
+   fully covers is forwarded, and the device is never touched.
+2. **Otherwise, a pure counter or status read** returns the **frozen** architectural value. It is
+   never a fabricated 0 `[R10 C-read]`.
+3. **Otherwise, a side-effecting read or a device read** is not performed, and its value is `ABSENT`.
+
+A partial overlap merges the forwarded bytes with the rest of the read's source. Where that source is
+case 3, the bytes not covered are `ABSENT`. The deterministic user-mode tick is a pure counter: a
+wrong-path read returns its frozen value and does not advance it.
+
+A real TLB write takes effect at commit, so younger wrong-path fetches and accesses translate through
+the architectural mappings, not through a speculative TLB write. Only an explicit read of the TLB
+(`tlbr`) sees the shadowed entry.
 
 **What follows, by construction:**
-- **Nothing a timer depends on is rolled back.** Compare registers are never written, comparator
+- **Nothing a timer depends on is rolled back.** Compare registers are never written in place (a
+  wrong-path write goes to the shadow), comparator
   status bits are outside the snapshot, and the clock is frozen. So there is **no timer resync**,
   which also removes the re-phase it caused on MIPS and RISC-V (`[git:a53b5951c0, d3deb654f9]`, on
   no branch; **not fixed in golden**).
@@ -1854,11 +1885,16 @@ outside the snapshot, so an IPI it raises survives untouched.
   callbacks run with it dropped `[git:13c24d8c4e]`.
 
 **Consequences, stated:**
+- **Both guest clocks are supported** `[ruling 2026-11-02: "Both clocks should be supported"]`, and
+  every property above holds on each:
+  - the host-derived virtual clock, with vCPU agency, which keeps MTTCG;
+  - the instruction-derived clock (`-icount`), which gives time transparency and determinism by
+    construction and runs single-threaded.
+
+  The user chooses with QEMU's own `-icount` flag. Validation runs both `[R10 §7.3]`.
 - Under MTTCG, one machine clock means a freeze stops guest time for peers that are really
-  executing. `-icount` is the deterministic alternative.
+  executing. That is stated, not hidden.
 - Delivery under agency is bounded in guest instructions (up to the 65,535 slice), not host time.
-- **Which clock is the default** (the host-derived virtual clock with agency, or `-icount`) is the
-  largest reality lever in this area `[R10 §7.3]`. It is a maintainer choice (§6).
 - **Upstream device defects that a frozen clock exposes are fixed on the fork** and labelled as such:
   the MIPS GIC/R4K clamp, the timer re-arm bound, the RISC-V itrigger.
 - **The tracer runs under record/replay** (02a Tm.9).
@@ -2084,13 +2120,11 @@ against golden bytes.
   wording names a mechanism the maintainer has explained, and the text of Layer 1 is left as
   written.
 
-**Open for the maintainer.** This is an unconstrained preference, not derivable from the intent:
-- **The default guest clock in system mode** `[R10 §7.3]`. The candidates:
-  - the host-derived virtual clock with vCPU agency, today's default, which keeps MTTCG;
-  - the instruction-derived clock (`-icount`), which satisfies time transparency and determinism by
-    construction, and costs MTTCG and about 2.4× in run time.
-
-  This document keeps today's default, pending a word. Both are supported (§3.4).
+**Rulings folded in, 2026-11-02:**
+- **Both guest clocks are supported**: the virtual clock with agency, and `-icount`
+  (§3.4).
+- **Wrong-path writes forward**: written data reaches every younger wrong-path reader,
+  and only the effect waits for a commit that never comes (§3.4).
 
 **In the authoritative docs** (not carried forward) `[R1 §5.5][R3 §5.2][R5 §8][R6 §9][R9a §5][R9b §5E]`:
 - `qemu_modifications.rst`: version 12 (it is 25); the live description of the removed Capstone

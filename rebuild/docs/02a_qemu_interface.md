@@ -1401,7 +1401,7 @@ on the right returns.
 | W.7 exception-return gates | speculative privilege drops; walks end by a VA proxy |
 | W.8 per-unit REP/MOPS on the wrong path | gdb single-step semantics; MOPS truncation; monolithic hang |
 | W.13 code-buffer bound | a wrong path cut at a host-dependent depth |
-| W.14 page-lock discipline | a cross-vCPU freeze, or a wrong path cut by lock contention |
+| W.9 excursion-local TBs / W.13 arena / W.14 lock order | a cross-vCPU freeze; a wrong path cut by lock contention or a full buffer; a correct path running a wrong-path translation |
 | W.16 one bracket | the wrong path sees host-timed device events; a peer's register write is rolled back |
 | W.9 dedicated cflags bit, `CF_NOIRQ`, no billing | wrong-path and correct-path TBs collide; a kick truncates the walk; the wrong path drains the CP slice |
 | Tm.10 status computed on read | a guest reads counter past compare with status clear |

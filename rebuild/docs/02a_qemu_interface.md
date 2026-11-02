@@ -391,10 +391,17 @@ Weights and today's state:
     entry on x86, aarch64 and riscv. On MIPS it is an entry with EXL clear: an exception taken with
     EXL already set saves no EPC and creates no new return context. x86 `SYSCALL` (RCX/R11) and
     `SYSENTER` create one, so their inline helpers deliver an E.1 entry.
-  - **Every exception return pops the top frame, last in, first out, whatever its target.** A
-    return elsewhere still pops its frame: a fixup, emulation, a `SYSCALL` left by `IRET`, or an
-    interrupt from user mode returning into a signal handler. Matching by target would leave such a
-    frame open forever, and the thread's later code would be lost.
+  - **A return pops the top frame when it consumes that frame's return context, last in, first out,
+    whatever its target.**
+    - On aarch64, riscv and MIPS the return context is a register (ELR, `sepc`/`mepc`, EPC), and
+      every exception return consumes it.
+    - On x86 it is the frame the hardware wrote on the stack. An `IRET` consumes it only when the
+      `IRET`'s stack pointer is at that frame's slot. An `IRET` to self, which OSes use to serialize
+      inside handlers, consumes a frame it built itself and pops nothing.
+    - A return elsewhere still pops its frame: a fixup (the saved PC rewritten in place), emulation,
+      a `SYSCALL` left by `IRET`, or an interrupt from user mode returning into a signal handler.
+      Matching by target would leave such a frame open forever, and the thread's later code would
+      be lost.
   - A return with no frame open is recorded as such, never ignored.
 - ACCURACY: Delivered at E.
 - TODAY: A pop happens only on an exact resume-PC match. These returns never pop: x86 real-mode
@@ -476,15 +483,16 @@ to the device.
   that store is:
   - the virtio doorbell, with or without ioeventfd: either way it is a vCPU store, and ioeventfd only
     changes which host thread later runs the device;
-  - the IDE/AHCI command-register write;
-  - under notification suppression, the ring-descriptor publish that the device consumes with no
-    doorbell.
+  - the IDE/AHCI command-register write.
+
+  Under notification suppression the driver publishes with a plain RAM store and no doorbell, and no
+  device code runs at that store.
 - INTENT: The consumer models thread blocking on I/O `[02 E]`.
-- CORRECTNESS: The owner is the thread whose store published the request. The device records, per
-  queue, the publishing store's context at that store. A request then carries its owner to
-  DEVIO START, whichever host thread runs the device.
-- ACCURACY: Resolved at the publishing instruction. A request that no observed store published is
-  `UNRESOLVED`, never positional.
+- CORRECTNESS: The owner is the thread whose doorbell store published the request. The device records
+  the doorbell store's context per queue at that store, and the requests that doorbell releases carry
+  that owner to DEVIO START, whichever host thread runs the device.
+- ACCURACY: Resolved at the doorbell instruction. A request released with no doorbell, under
+  notification suppression, has an `UNRESOLVED` owner, never a positional one.
 - TODAY: `register_devio_cb` sees the doorbell only on the vCPU-context virtio path. Everything else
   falls back to positional attribution, `attr=pos`, "a guess otherwise" by golden's own docs
   `[docs quickstart.rst:979-992]`. Its v13 change inserted an argument rather than appending it.
@@ -517,53 +525,36 @@ nesting (E.1).
 
 ### W — a contained, zero-effect wrong path  (serves `[02 F]`)
 
-**W.1 The speculative session, and exactly what it snapshots.** The snapshot is **exactly the state
-the wrong path can write and that no device or peer can write**:
-- **the renamed register state**, which follows real cores and not QEMU's struct layout `[02 §3.4]`:
-  - x86: GPRs, RIP, RFLAGS, the segment registers with their descriptor caches, the x87 stack with
-    its control, status and tag words and FIP/FDP/FOP, MXCSR, the XMM/YMM/ZMM and mask registers,
-    and `FS`/`GS` base;
-  - aarch64: X0–X30, SP, PC, PSTATE (NZCV, BTYPE, SPSel, TCO and the other fields an instruction
-    can write), the V/Z/P/FFR registers, FPCR, FPSR and `TPIDR_EL0`;
-  - riscv: x1–x31, the PC, the F and V registers, `fcsr`/`frm`/`fflags`, `vl`, `vtype`, `vstart`,
-    `vxrm` and `vxsat`;
-  - mips: GPRs, the PC, HI/LO and the DSP accumulators, the FPRs with FCSR, and the MSA registers with
-    MSACSR;
-- the LL/SC monitors: arm `exclusive_addr/val`, riscv `load_res/val`, mips `lladdr/llval`;
-- the softfloat status;
-- QEMU's own emulation state: `cc_op`, the hflags caches, MIPS `btarget`/`bcond`,
-  `cflags_next_tb`, and the exception staging fields that fault detection writes before delivery
-  (`exception_index`, `env->exception.*` on Arm, `badaddr` on riscv, `error_code` and
-  `old_exception` on x86).
+**W.1 The speculative session, and what it snapshots.** The snapshot is **all CPU state the wrong
+path can write, except the bits a device or a peer writes**. The wrong path writes registers in place
+(W.6), and the snapshot puts them back:
+- the architectural registers, renamed and commit-time alike: GPRs, PC, flags, FP and vector state,
+  and the system and control registers (CSRs, CP0, cpregs, MSR-backed state);
+- the LL/SC monitors (arm `exclusive_addr/val`, riscv `load_res/val`, mips `lladdr/llval`) and the
+  softfloat status;
+- QEMU's own emulation state: `cc_op`, the hflags caches, MIPS `btarget`/`bcond`, `cflags_next_tb`,
+  and the exception staging fields (`exception_index`, `env->exception.*` on Arm, `badaddr` on
+  riscv, `error_code` and `old_exception` on x86).
 
-These renamed control and status registers (FPCR/FPSR, `fcsr`, MXCSR, `TPIDR_EL0` and the rest
-above) are written in place on the wrong path and restored from the snapshot. They are never in
-the register shadow, which holds only commit-time registers. Layer 3 completes the per-ISA list, and
-the whole-state diff test (W.6) proves it.
-
-**Never in the snapshot** is state that a device, a timer or a peer writes: riscv `mip`, MIPS
-`Cause.IP`, aarch64 `CNTV_CTL.ISTATUS`, and every comparator status bit. Rolling such bits back
+**Excluded:** the bits a device, a timer or a peer writes, such as riscv `mip`'s device bits, MIPS
+`Cause` IP2–IP7 and TI, aarch64 `CNTV_CTL.ISTATUS`, and the GIC and APIC state. Rolling such bits back
 erased real interrupts and, under a live host timer, caused the aarch64 storm `[memory
-project_sysmode_aarch64_storm_solved][git:9cd08d33aa][git:76a7eca0bd]`. The wrong path does not
-write them (W.6). Nor is any commit-time register in it (system and control registers, CP0, UserLocal
-written by `mtc0`): the wrong path writes those only into the register shadow (W.6), which is
-discarded at the close.
+project_sysmode_aarch64_storm_solved][git:9cd08d33aa][git:76a7eca0bd]`. A register holding both kinds
+is restored through its **software-owned mask**. Layer 3 lists the mixed registers per target.
 
-**The one mixed case** is MIPS MT. A peer VPE's move-to-thread instructions (`mttgpr`, and the
-`mttr` forms for HI/LO, the DSP accumulators and the FPRs) write this CPU's renamed state. Such a
-cross-CPU write is ordered against the target's excursion bracket (W.16), so the restore can never
-erase it. A peer's `mttc0` writes CP0, which is outside the snapshot, so it needs no order: an IPI it
-raises in `Cause.IP` survives the excursion untouched `[R10 §7.2(b)]`.
-- REALITY: A squashed path leaves no register effect, and device state is not the path's.
+**Peer writes.** On MIPS MT a peer VPE writes this CPU's state (`mttgpr`, `mttc0` and the other
+move-to-thread forms). Each such cross-CPU write waits for the target's excursion bracket to close
+(W.16), so the restore never erases a real write `[R10 §7.2(b)]`.
+- REALITY: A squashed path leaves nothing behind. Device and peer state is not the path's to undo.
 - INTENT: Zero architectural effect `[§3.5]`; no event lost `[ruling 2026-08-19]`.
-- CORRECTNESS: Both halves of the definition are stated and enumerated, so neither escape class
-  recurs. Each field excluded because "the wrong path cannot write it" is proved so per field,
-  because a field written by both would need a merge `[R10 §7.2(b) item 1]`.
-- ACCURACY: The snapshot is taken at the branch's retirement, inside the bracket. For MIPS
-  branch-likely the TB break (T.8) puts that point before the slot.
+- CORRECTNESS: One definition covers all CPU state. A whole-state diff test proves per field that
+  after an excursion only real events have changed the machine `[R8 H22]`.
+- ACCURACY: Taken at the branch's retirement, inside the bracket. For MIPS branch-likely the TB break
+  (T.8) puts that point before the slot.
 - TODAY: On the four ISAs, a memcpy of `CPUArchState` up to `end_reset_fields`, which today includes
-  `mip` `[R9b W1][review 02a B5]`.
-- CHANGE: **RESHAPE.**
+  `mip`'s device bits `[R9b W1][review 02a B5]`.
+- CHANGE: **RESHAPE**: the mixed registers are restored by mask, and the device-written fields are
+  never restored.
 
 **W.2 A side-effect-free "would this instruction fetch fault" query,** per mode, covering every byte
 fetched, including page 2 of a straddling instruction.
@@ -665,119 +656,70 @@ overflow.
   memop helper lowering in `tcg-op-ldst.c` happens at emission, so it is a precedent for the helper
   form only, not for the placement.
 
-**W.6 A wrong-path write to a commit-time register is held and forwarded; its effect is never
-performed.**
-- **The register shadow.** QEMU keeps a per-vCPU **speculative register shadow**, the register
-  analogue of the W.5 store buffer. A wrong-path write to a commit-time register puts into the shadow
-  **every architecturally readable value the write changes**, computed by the register's own write
-  semantics (write masks, WARL legalization). That covers the register itself and its views and
-  derived fields:
-  - MIPS `mtc0 Compare` also clears `Cause.TI`;
-  - an aarch64 TVAL write sets CVAL;
-  - riscv `sstatus` is a view of `mstatus`, and `sip` a view of `mip`.
+**W.6 On the wrong path a write is made, and its effect on the machine is not.** Registers are written
+in place, so younger wrong-path reads see them, and W.1 restores them. Memory writes go to the W.5
+store buffer. What is gated is the **effect**. QEMU performs effects at a small set of choke points,
+and each one is gated by **origin**: it does nothing when the calling vCPU is on the wrong path. A
+device driving the same funnel is never suppressed `[R10 §5, §8.4 item 4]`.
 
-  The write's **effect** is not performed: no line drive, no timer re-arm, no TLB change, no flush,
-  no device action.
-- **What the shadow does not reach.** A commit-time mode write (`mstatus.FS`, CPACR, CR0) takes
-  effect at commit. Younger wrong-path instructions were fetched and decoded under the architectural
-  mode, so their translation and legality use it, not the shadow. Only explicit reads see the
-  shadowed value.
-- **Reads.** Every wrong-path read of a commit-time register looks in the shadow first.
-  - Found: it returns the forwarded value, with no effect.
-  - Partly found (a register with both software-written and device-driven bits, such as `mip` or
-    MIPS `Cause`): each bit has one owner. A bit whose readable value an older wrong-path write
-    changed comes from the shadow. That includes a device-driven bit the write clears, such as
-    `Cause.TI` after `mtc0 Compare`. Every other device-driven bit comes from the entry view (W.16).
-    So the wrong path sees one instant, plus its own writes.
-  - Not found: a pure read returns the value at the excursion's instant. That is the frozen time for
-    a time-derived register, the entry view for device-, timer- or peer-written state, and the
-    register's value otherwise. QEMU-internal side effects of a pure read (the lazy MIPS Count expiry
-    in `cpu_mips_get_count`) are suppressed and the value is returned. An architecturally
-    side-effecting read is not performed (`ABSENT`).
-- **Lifetime.** The shadow is discarded at the bracket's close (W.16). It is sized by `wpdepth` ×
-  the most such registers one instruction writes, so it cannot overflow.
-- **Every access reaches the shadow, after exposure.** Many system-register accesses are inline
-  loads and stores of `env` with no helper: aarch64 `fieldoffset` cpregs in `handle_sys`, and most
-  MIPS CP0 moves. The routing is therefore done in the **same post-exposure pass as W.5**, never at
-  translation. The pass rewrites a load or store of `env` at an offset in the per-target
-  commit-time-register table into a call to one generic shadow helper. The plugin reads the same op
-  stream for an instruction on both paths (T.1, W.3, R.7). Only the lowering differs.
-- **Instructions with both kinds of write.** An instruction that makes both a renamed-register write
-  and a commit-time write does both speculatively and keeps back only the effect:
-  - `csrrw` on a commit-time CSR: `rd` gets the old value (from the shadow if present), and the new
-    value goes to the shadow;
-  - MIPS `mtc0 Compare`: Compare goes to the shadow, and neither the timer re-arm nor the
-    timer-interrupt clear happens.
-- **A speculative TLB or translation-regime write** (x86 CR3, riscv `satp`, aarch64 TTBRn/TCR, the
-  MIPS ASID) is in the shadow for an explicit read only. A real one takes effect at commit, so
-  younger wrong-path fetches and accesses translate through the architectural mappings.
-
-The gate sits **at the writing helper**, and it is decided by
-**where the write comes from**. A shared funnel that a device also drives (an interrupt-line or
-pending-bit setter such as `riscv_cpu_interrupt` or `cpu_mips_irq_request`) never consults the
-speculation flag, so a device raise during an excursion is never suppressed `[R10 §5, §8.4 item 4]`.
-The writer classes:
-- system and control registers, including **inline-translated system-register writes**, which the
-  wrong-path translation routes through their helpers into the shadow;
-- TLB writes;
-- device MMIO and PIO;
-- interrupt lines and pending bits;
-- timer compares;
-- PMU and instret counters;
-- page-table A/D writeback, and demand paging;
-- maintenance effects;
-- **architecturally side-effecting reads**: interrupt acknowledge and claim (ICC_IAR, PLIC claim,
-  the IMSIC `*TOPEI` claim, the i8259 acknowledge), and device-register reads that pop or latch
-  (UART RX, PIT latch). They are not performed, and the value is `ABSENT`. The golden's IMSIC gate
-  returns a fabricated 0 instead `[src hw/intc/riscv_imsic.c:206-221]`;
-- **writes QEMU makes outside a writing helper**, each of which is a commit-time write:
-  - exception-entry state written while a fault is detected: x86 CR2 in `x86_cpu_tlb_fill`; MIPS
-    BadVAddr, Context, XContext and EntryHi in `raise_mmu_exception` and on misalignment; aarch64
-    FAR/ESR; riscv `stval`/`scause`. On the wrong path the detecting path writes none of them and
-    reports the outcome (W.3) `[src target/mips/tcg/system/tlb_helper.c:529-603][src
-    target/mips/tcg/ldst_helper.c:32-45]`;
-  - MIPS `CP0_LLAddr`, written by every LL, goes to the shadow;
-  - the x86 IGNNE flag written by an x87 state load is this vCPU's own hidden flag, which is
-    emulation state in the snapshot (W.1) since `[git:d8531a8492]`. Before that fix it was a write to
-    vCPU 0;
-- debug watchpoint and breakpoint host objects (x86 DR, Arm debug);
+The effect classes:
+- device MMIO and PIO accesses (W.5);
+- interrupt lines and pending-bit updates (`qemu_irq_*`, `cpu_interrupt`, the per-target pending
+  setters);
+- timer re-arms (`timer_mod` from a CPU timer or comparator write);
+- TLB installs and flushes, and page-table A/D writeback and demand paging;
+- breakpoint and watchpoint host objects (x86 DR, Arm debug);
+- the guest entropy pool behind RDRAND/RNDR/IRG/riscv `seed`. It is not advanced, and the value is
+  `ABSENT`;
+- QEMU-internal side effects of pure reads: the lazy MIPS Count expiry in `cpu_mips_get_count`, the
+  MIPS `Random` LCG step, and the deterministic tick's advance. The value is returned frozen;
+- instruction-count debug triggers (riscv `helper_itrigger_match`, which runs per instruction whatever
+  the TB's flags `[src target/riscv/debug.c:740-765]`), and PMU counting;
 - MIPS IOCSR/ITC;
-- **process-global host state consumed on the wrong path**: the guest entropy pool behind
-  RDRAND/RNDR/IRG/riscv `seed`. It is not advanced, and the value read is `ABSENT`;
-- **MIPS `Random`**, a free-running architectural counter, not an entropy source. Its QEMU per-read LCG
-  step is an emulation detail. A wrong-path read peeks the current value without advancing it, and
-  the value is returned;
-- **instruction-count debug triggers** (riscv `icount` in `helper_itrigger_match`, which runs per
-  instruction whatever the TB's flags `[src target/riscv/debug.c:740-765]`). A trigger counts retired
-  instructions, and the wrong path retires none: no decrement of `tdata1`, and no debug trap.
+- **architecturally side-effecting reads**: interrupt acknowledge and claim (ICC_IAR, a PLIC or IMSIC
+  `*TOPEI` claim, the i8259 acknowledge) and device-register reads that pop or latch. They are not
+  made, and the value is `ABSENT`. The golden's IMSIC gate returns a fabricated 0 instead `[src
+  hw/intc/riscv_imsic.c:206-221]`.
+
+Two kinds of write are not made at all:
+- **Translation and decode-mode changes**: x86 CR3, riscv `satp`, aarch64 TTBRn/TCR, the MIPS ASID,
+  and every system-register write whose helper rebuilds the hflags. Younger wrong-path instructions
+  were fetched and decoded under the architectural mode, and a real core changes it only at commit.
+- **Fault state written during fault detection**: x86 CR2 in `x86_cpu_tlb_fill`; MIPS BadVAddr,
+  Context, XContext and EntryHi in `raise_mmu_exception` and on misalignment `[src
+  target/mips/tcg/system/tlb_helper.c:529-603][src target/mips/tcg/ldst_helper.c:32-45]`. A real core
+  writes them only when it takes the exception, and the wrong path reports the outcome instead (W.3).
+
+**Reads of device- or peer-driven state are `ABSENT`.** That covers pending bits, comparator status,
+the interrupt-controller registers read through CPU registers (`ICC_HPPIR*`, `ICC_RPR`, `ISR_EL1`, the
+x2APIC IRR/ISR/PPR, riscv `mtopi`/`stopi`), and MIPS MT peer-writable CP0. A register holding such
+bits is `ABSENT` as a whole. Those bits can change at any host instant during the excursion, and a
+value read would depend on host timing. The golden's `ARM_CP_IO`-wide gate returns a fabricated 0
+for these and for pure counters alike `[R10 C-read]`. The x86 device-read 0s
+`[src target/i386/tcg/system/misc_helper.c:52-58, 651-662]` become `ABSENT`.
 
 Weights and today's state:
-- REALITY: On a real machine these effects take place at commit. Many system-register writes
-  serialize, so their younger instructions would be fetched but not yet executed. The forwarding of
-  written data to younger wrong-path readers follows the ruling, and records what their execution
-  would compute `[02 §3.4][ruling 2026-11-02]`.
+- REALITY: A real machine performs these effects at commit. Speculative register writes are visible to
+  younger speculative reads, and a squash undoes them. Many system-register writes serialize, so the
+  values younger wrong-path instructions compute follow the forwarding ruling `[02 §3.4][ruling
+  2026-11-02]`.
 - INTENT: Zero effect; determinism `[§3.5][§3.9]`.
-- CORRECTNESS: One rule, applied per writer class, with a **whole-state diff test**, because
-  enumerated-channel zeros are survivorship bias `[R8 H22]`.
-- ACCURACY: The gates act at I. Forwarding covers every architecturally readable value an older
-  wrong-path write changed (the register, its views and its derived fields), so no younger
-  wrong-path read sees a stale one. The per-register list of derived fields is a Layer-3 enumeration
-  and is proved by a differential test: each write is performed with and without speculation and the
-  readable state is compared.
-- TODAY: An enumerated, per-target gate list. That includes the device, cr8/MSR, `ARM_CP_IO`, RISC-V
-  lines/timecmp/PMU and MIPS Count/Compare/VPE/Random gates; MTRR/MCE; PMSA/SAU; MIPS TLB writes; A/D;
-  x86 RDRAND and MTE IRG; and `stgm`. On top of the list sit the Arm regime freeze, interrupt replay
-  and an unconditional timer resync, which repair what memcpy rollback broke
-  `[R9b W17–W20, T6, T13][review 02a B3]`. x86 CR3 and RISC-V `satp` wrong-path writes are not
-  frozen.
-- CHANGE: **RESHAPE**, and **ADD** the register shadow. Interrupt replay (T13) and the unconditional
-  resync (T6) are removed: nothing
-  the wrong path can change requires them. That removal also removes the MIPS and RISC-V timer
-  re-phase, which is not fixed in golden `[git:a53b5951c0, d3deb654f9]`. **Pure** reads are performed and
-  return the current value (the frozen time for time-derived registers). The `ARM_CP_IO`-wide read suppression, which
-  returns a fabricated 0 for CNTVCT and the rest, is removed for a per-register purity fact: QEMU
-  states, per system register, whether a read has a side effect `[R10 C-read]`. The x86 device-read
-  0s become `ABSENT` `[src target/i386/tcg/system/misc_helper.c:52-58, 651-662]`.
+- CORRECTNESS: The gates sit at the effect choke points, so an inline register write needs no gate:
+  it is a register write and the snapshot undoes it. A whole-state diff test verifies the rule
+  `[R8 H22]`.
+- ACCURACY: The gates act at I.
+- TODAY: An enumerated, per-target list of **writer** gates that make the write itself not happen:
+  - the device, cr8/MSR, `ARM_CP_IO`, RISC-V lines/timecmp/PMU and MIPS Count/Compare/VPE/Random
+    gates;
+  - MTRR/MCE, PMSA/SAU, MIPS TLB writes, A/D;
+  - x86 RDRAND, MTE IRG and `stgm`.
+
+  On top of the list sit the Arm regime freeze, interrupt replay and an unconditional timer resync,
+  which repair what memcpy rollback broke `[R9b W17–W20, T6, T13][review 02a B3]`. x86 CR3 and RISC-V
+  `satp` wrong-path writes are not frozen.
+- CHANGE: **RESHAPE** the writer gates into effect gates at the choke points. **REMOVE** interrupt
+  replay (T13) and the unconditional resync (T6): nothing they repaired can happen. That also removes
+  the MIPS and RISC-V timer re-phase, which is not fixed in golden `[git:a53b5951c0, d3deb654f9]`.
 
 **W.7 Exception returns gated on the wrong path** (`iret`, `sysret`, `sysexit`, `eret`, `sret`, `mret`,
 `mnret`, `deret`). They are not performed, and the walk falls through.
@@ -882,21 +824,25 @@ the BQL**: the instrument time of translation is absorbed by Tm.4, which is BQL-
 callback ever acquires the BQL. Where QEMU itself holds the BQL at a delivery moment, the delivery
 moves to just outside it:
 Every QEMU context that holds the BQL at a delivery moment is enumerated, and each gets one rule:
-**capture the fact at its instant into a per-source slot, under a leaf lock only, and deliver it to
-the plugin when the BQL is released.** The fact and its context are taken at the instant. Only the
+**capture the fact at its instant into a per-source FIFO, under a leaf lock only, and deliver it to
+the plugin when the BQL is released.** A vCPU's FIFO drains at its BQL release, before its next
+guest instruction. A main-loop or iothread FIFO drains in the plugin's writer thread, outside the BQL. The fact and its context are taken at the instant. Only the
 plugin's processing waits, and it waits less than one guest instruction.
 - **E.1 and E.9.** `do_interrupt` and `cpu_exec_interrupt` run under the BQL `[src v10.0.8
   accel/tcg/cpu-exec.c:745, 802]`. The pre-vector payload (cause, resume PC, attempted access,
   context) goes into a one-slot hand-off. It is delivered at the BQL release, before the handler's
   first instruction executes.
+- **R.1 at exception delivery.** An advancing trap retires inside `do_interrupt`, under the BQL. Its
+  retirement uses the same hand-off as E.1.
+- **L.1 reset.** Reset handlers run under the BQL. The reset is recorded there and dispatched at the
+  release, on the vCPU that requested it.
 - **E.6.** `async_run_on_vcpu` work runs in `process_queued_cpu_work` with the BQL held `[src
   cpu-common.c:361-375]`. The plugin's work item takes only leaf locks, and anything heavier is
   queued to the vCPU's next safe point outside the BQL. This is the shape of the
   `[git:13c24d8c4e]` deadlock, so it is the rule, not a convention.
 - **E.8.** The doorbell store is an MMIO write under the BQL `[src hw/virtio/virtio.c:2514-2530]`. The
-  owner is recorded in device state at the store (E.8), and DEVIO START/STOP, which fire on the main
-  loop under the BQL, go into a per-device slot under a leaf lock. The plugin drains the slots
-  outside the BQL.
+  owner is recorded in device state at the store (E.8). DEVIO START/STOP, which fire on the main loop
+  under the BQL, many per notify, go into the device's FIFO.
 - **L.1.** A guest-poweroff request is made inside a device write, and "releasing it mid-handler
   would publish a half-updated device" `[git:13c24d8c4e]`. So the shutdown is recorded there and
   dispatched **after the device write completes**, when the BQL is released, on the vCPU that made
@@ -934,53 +880,32 @@ locks, so the order holds.
 - CHANGE: **KEEP**, until after the rebuild.
 
 **W.16 One bracket per excursion.**
-- **Opening.** The bracket opens before the snapshot. It takes the **entry view**: the value of
-  every **pure read of device- or peer-driven interrupt state** the wrong path could make.
-  - That covers CPU-held state: riscv `mip`, the MIPS `Cause` IP2–IP7 bits, the peer-writable CP0
-    fields on MIPS MT, and `cs->interrupt_request` behind aarch64 `ISR_EL1` `[src
-    target/arm/helper.c:1857-1897]`.
-  - It also covers state held in the interrupt controller and read through a CPU register: the GIC
-    CPU interface's `ICC_HPPIR*` and `ICC_RPR` (`GICv3CPUState`), the x2APIC IRR/ISR/PPR through
-    `apic_msr_read` `[src target/i386/tcg/system/misc_helper.c:648-664]`, riscv `mtopi`/`stopi`, and
-    the IMSIC's pure indirect reads.
-  - It is captured **once, under the BQL**, the lock all their writers hold, by calling each
-    register's own pure read function. A multi-field controller state is therefore never torn into a
-    value that never existed.
-  - The capture costs one BQL acquisition per excursion, which the golden already paid at
-    `spec_vtime_pause`. Layer 3 enumerates the per-target list and measures the cost.
-  - Comparator status is not copied: it is computed from the frozen counter (Tm.10).
-  - The golden held the BQL for the whole bracket to keep device raises out of a rollback window,
-    and that window no longer exists. x86 holds the BQL across the excursion by ruling (W.15).
-- **Closing.** The bracket closes after the restore, discarding the store buffer, the shadow and the
-  entry view. Every exit route, normal or longjmp, runs the same close.
+- **Opening and closing.** It opens before the snapshot and closes after the restore and the
+  discard of the store buffer. Every exit route, normal or longjmp, runs the same close. The snapshot
+  holds nothing a device writes, so the bracket needs no BQL of its own. x86 holds the BQL across the
+  excursion by ruling (W.15).
 - **Inside it:**
   - the vCPU is never non-speculative (no fault-skip gap);
   - guest time is frozen and stalled (Tm.1);
-  - the wrong path reads device-written state only through the entry view.
-- **Kicks and budgets.** Wrong-path TBs are translated `CF_NOIRQ` and without icount or slice
-  billing (W.9), so they never poll `u16.high` and never decrement `u16.low`.
-  - A kick that lands during the excursion stays set, and `cpu_handle_interrupt` serves it right
-    after (W.4). None is fabricated, none is lost, and no deferral or re-arm exists.
-  - No budget is consumed, so none is saved or restored (Tm.3).
-- **Peer writes.** A per-vCPU bracket lock orders the cross-CPU writers of renamed state (MIPS MT
-  `mttgpr` and the other `mttr` forms into another VPE) against the target's bracket. The writer
-  takes the target's bracket lock first, holding nothing else (W.14), so it waits while the target is
-  in an excursion. The wrong path never writes a peer, so no bracket ever waits on another.
-- REALITY: The excursion is one guest instant. What the wrong path reads is the machine at that
-  instant. Real events that arrive meanwhile follow the instant in guest time, so the machine keeps
-  them and the wrong path does not see them `[R10 C-bracket, C-mttcg]`.
+  - no budget is consumed (Tm.3).
+- **Kicks.** Wrong-path TBs are `CF_NOIRQ` and unbilled (W.9), so a kick that lands stays set, and
+  `cpu_handle_interrupt` serves it right after (W.4). None is fabricated or lost, and no deferral
+  exists.
+- **Peer writes.** A per-vCPU bracket lock orders cross-CPU writes of CPU state (MIPS MT `mttgpr`,
+  `mttc0` and the other move-to-thread forms) against the target's bracket. The writer takes the
+  target's bracket lock first, holding nothing else (W.14), so it waits while the target is in an
+  excursion. The wrong path never writes a peer, so no bracket waits on another.
+- REALITY: The excursion is one guest instant. Real events that arrive meanwhile are kept by the
+  machine `[R10 C-bracket, C-mttcg]`.
 - INTENT: Zero time and zero effect `[§3.5][§3.8]`; no fabricated or lost events `[ruling
-  2026-08-19]`; wrong-path content independent of host timing (P9).
-- CORRECTNESS: The entry view makes P9 hold for CPU status. A peer's write to renamed state is ordered
-  so the restore never erases it. The golden's kick deferral existed only because its excursion ran
-  nested inside a correct-path TB callback, where a kick would cut the walk `[src
-  cpu-exec.c:963-979]`.
+  2026-08-19]`.
+- CORRECTNESS: The golden's kick deferral existed only because its excursion ran nested inside a
+  correct-path TB callback `[src cpu-exec.c:963-979]`.
 - ACCURACY: Every excursion, every exit route.
-- TODAY: The open and close are spread across `spec_vtime_pause`/`_resume`, the kick deferral and its
+- TODAY: The open and close are spread across `spec_vtime_pause`/`_resume` and the kick deferral and
   re-arm `[src cpu-exec.c:963-979, 2808-2843]`, with a fault-skip gap. No peer write is ordered: the
   golden gates only the wrong-path writer `[src target/mips/tcg/cp0_helper.c:1809-1821]`.
-- CHANGE: **RESHAPE** into one bracket. **ADD** the entry view and the peer-write order. **REMOVE**
-  the kick deferral and re-arm.
+- CHANGE: **RESHAPE** into one bracket. **ADD** the peer-write order. **REMOVE** the kick deferral.
 
 ### Tm — guest time  (serves `[02 §3.4]`)
 
@@ -1017,8 +942,8 @@ machine's virtual clock is frozen outright, one balanced reference on every exit
 
 **Tm.3 The wrong path consumes nothing from any guest budget, by construction.** Wrong-path TBs are
 translated without icount or slice billing and `CF_NOIRQ` (W.9, W.16). So they decrement neither
-`u16.low` nor the icount, poll no exit request, and fire no instruction trigger. PMU counting is off
-inside the bracket.
+`u16.low` nor the icount and poll no exit request. Instruction-count triggers and PMU counting are
+effects, and they are gated by W.6, not by the TB's flags.
 - REALITY: In icount mode, time is the count of retired instructions. Under agency, the slice is the
   delivery bound of guest events, in guest instructions. A squashed path retires nothing.
 - INTENT: Zero time; positioning independent of the wrong path `[§3.8][ruling R-1016-C]`.
@@ -1053,8 +978,10 @@ frozen" `[§3.8]`.
       about (1−f)^(N−1): roughly 1000× at f = 0.9 and N = 4.
     - Freezing only when *all* instrument charges most instrument time.
     - The rule that preserves guest time per guest instruction is that **the clock advances at
-      (N−k)/N**, where k vCPUs are inside correct-path instrumentation. With equal load it is
-      exact. With unequal load the error is proportional to the imbalance, and it is reported.
+      (N−k)/N**, where N counts the vCPUs able to execute (not halted, not stopped) and k of them
+      are inside correct-path instrumentation. Under single-threaded TCG only one vCPU executes at
+      a time, so N = 1. With equal load it is exact. With unequal load the error is proportional to
+      the imbalance, and it is reported.
   - **Implementation.** (N−k)/N integrates to clock = raw − (1/N)·Σᵢ Iᵢ(t), where Iᵢ(t) is vCPU i's
     cumulative correct-path instrument time. So nothing is shared on the hot path:
     - each vCPU keeps its own Iᵢ and an "inside since" stamp, under a per-vCPU seqcount that only
@@ -1063,7 +990,8 @@ frozen" `[§3.8]`.
       runs only on guest clock reads and deadline evaluation, which are far rarer than callbacks;
     - a per-machine atomic maximum of the last value returned keeps the reader monotone across the
       slightly different instants of the N reads.
-  - **Where QEMU stamps.** QEMU mediates every point:
+  - **Where QEMU stamps.** This is new QEMU code; no such trampoline exists today. QEMU mediates
+    every point:
     - plugin-gen emits each callback as a call through a QEMU trampoline, which stamps entry and
       exit around the plugin's function `[src accel/tcg/plugin-gen.c:128-135]`;
     - translation-time callbacks are called from QEMU code (`plugin_gen_tb_end` → the plugin's
@@ -1173,16 +1101,12 @@ MTIP and MIPS TI.
   - **on the correct path**, a read of comparator status first runs the device's own recalc at the
     read instant (`gt_recalc_timer`, the riscv timecmp update, the MIPS Count/Compare check), which
     sets status and line together;
-  - **on the wrong path**, the recalc is an effect and is not run (W.6). The read returns the status
-    the recalc would compute at the frozen time, with no line change.
+  - **on the wrong path**, comparator status is timer-driven state, so its read is `ABSENT` (W.6).
 - **The status function is each architecture's own.**
   - Arm ISTATUS and riscv STIP/MTIP are level comparisons (counter ≥ compare).
   - MIPS TI is a **latch**, not a comparison. It sets when Count *equals* Compare, Count being a
     32-bit counter that wraps, and only a Compare write clears it. So the MIPS recalc sets TI when
     Count has passed Compare since the last evaluation, and leaves it set otherwise.
-  - On the wrong path the clock is frozen, so no crossing occurs inside an excursion. TI therefore
-    reads its entry-view value, unless an older wrong-path `mtc0 Compare` cleared it (the shadow
-    owns it then, W.6).
 - ACCURACY: At the read. Interrupt *delivery* keeps the agency bound, which is stated `[02 §3.4]`.
 - TODAY: Stored bits.
 - CHANGE: **ADD.**
@@ -1338,6 +1262,8 @@ are in that need's entry in §1, and the reason in this table is the INTENT-side
 | S13 never-split | KEEP (T.6) | |
 | S15 MIPS MT `evp_owner` `[git:bf7a505c97]`; malta per-CPU MVPControl `[git:cf2d71ace6]`; DVPE/EVPE atomic `[git:e7df2be670]` | KEEP | Upstream defects (§4). The `-smp 4` wedge that remains is owed |
 | x87 FABS/FCHS clear C1 `[git:be9ca3ce9b]`; MIPS odd PC without an ISA-mode ASE `[git:d2ccb70eb4]` | KEEP (§4) | Upstream defects |
+| x86-64 linux-user SYSCALL writes RCX/R11 `[git:8c8fa49be1]` | KEEP (§4) | Upstream defect: a dependency hardware breaks survived the call |
+| 34Kf Config3.ULRI `[git:740b8e446f]`, QEMU half | KEEP (§4, E.3) | The real 34K implements UserLocal. Without it the guest never writes the thread pointer |
 | x86 CR3 bit 63 (PCID NOFLUSH) masked in the address-space report `[git:6db5eeaa47]` | KEEP (E.7) | The label must not change on a NOFLUSH write. It is unobservable under TCG today, and correct when PCID appears |
 | `contrib/plugins/meson.build` (the plugin, tools and tests build) and the `disas/disas-target.c` residue | RESHAPE | The build is rewritten for the rebuild's parts. The disas residue goes with Capstone's removal |
 | S15 `MIPS_MVP_DEBUG` | REMOVE | Diagnostic |
@@ -1367,7 +1293,7 @@ are in that need's entry in §1, and the reason in this table is the INTENT-side
 | L3 per-entry-point version gates | REMOVE → §3 | |
 | L4 determinism pins | KEEP (L.4) | |
 | Tests that prove KEPT fixes: `tests/plugin-shutdown/*`, `tests/tcg/riscv64/itrigger-priv.S`, the riscv sigbus code-fetch test, `tests/unit/test-timer-rearm-bound.c` | KEEP | Each proves a KEPT fix |
-| Diagnostic levers in base QEMU: the 18 `CST_*` names in `accel/tcg/cpu-exec.c` (wprot, sdiff, tlbsave, clkeq, clkaudit, clkprobe, fetchgate, specescape, `CST_NO_BQLHOLD`, `CST_RUNTIMERS`, `CST_WP_FULLFLUSH` …); `CST_TIMER_DIAG` (riscv `time_helper.c` ×3, `cpu_helper.c:2376`, `csr.c:1673`, `op_helper.c:606`, `riscv_aclint.c` ×2); `CST_IRQ_DIAG` (riscv `cpu_helper.c:654`, mips `tlb_helper.c:1585`); `CST_ILL_DIAG`; `CST_TICK_DIAG`; `plugins/core.c` `CST_ASYNC_NOGATE` (an A/B lever) and `CST_ASYNCPROD_DIAG`; `plugins/api.c` `CST_SPEC_ESCAPE_DIAG` | REMOVE | Instruments of past hunts. Diagnostics live in the plugin and in tests |
+| Diagnostic levers in base QEMU: the `CST_*` names in `accel/tcg/cpu-exec.c` (wprot, sdiff, tlbsave, clkeq, clkaudit, clkprobe, fetchgate, specescape, `CST_NO_BQLHOLD`, `CST_RUNTIMERS`, `CST_WP_FULLFLUSH` …); `CST_TIMER_DIAG` (riscv `time_helper.c` ×3, `cpu_helper.c:2376`, `csr.c:1673`, `op_helper.c:606`, `riscv_aclint.c` ×2); `CST_IRQ_DIAG` (riscv `cpu_helper.c:654`, mips `tlb_helper.c:1585`); `CST_ILL_DIAG`; `CST_TICK_DIAG`; `plugins/core.c` `CST_ASYNC_NOGATE` (an A/B lever) and `CST_ASYNCPROD_DIAG`; `plugins/api.c` `CST_SPEC_ESCAPE_DIAG` | REMOVE | Instruments of past hunts. Diagnostics live in the plugin and in tests |
 
 ---
 
@@ -1419,13 +1345,15 @@ the fork, with no upstream pull requests `[ledger #179]`.
 | A guest write of MIPS Cause overwrites the bits hardware owns | `[git:5b9ecaec94]` |
 | An x87 state load on any vCPU clears vCPU 0's IGNNE | `[git:d8531a8492]` |
 | x87 FABS and FCHS leave C1 set | `[git:be9ca3ce9b]` |
+| x86-64 linux-user SYSCALL does not write RCX/R11 | `[git:8c8fa49be1]` |
+| The 34Kf model does not advertise Config3.ULRI, so its guest never writes UserLocal | `[git:740b8e446f]` (the QEMU half) |
 | An odd MIPS PC enters MIPS16 mode on a CPU without the ASE | `[git:d2ccb70eb4]` |
 | riscv `minstret` (and `mcycle` off x86) read host ticks; the tick counter is locked to the virtual clock only on x86 | **not fixed** — owed (Tm.2, Tm.5) `[src target/riscv/csr.c:1280-1294][src system/cpu-timers.c:45-51]` |
 | Malta `-smp 4` MT bring-up: DVPE/EVPE made single read-modify-writes and `helper_mtc0_mvpcontrol` a compare-exchange `[git:e7df2be670]`, which closes the non-atomic residual of `[git:cf2d71ace6]` | fixed. The remaining `-smp 4` wedge (26 of 41 boots) is **not fixed** — owed |
 | `timerlist_run_timers` has no re-arm progress bound | `[git:4f01146454, 78cec2d8b6, ae3255a211, df63f5ddde, 5a5d5d8ef4]` |
 | RISC-V itrigger (four defects) | `[git:346910c7c5, aad4c7800d]` |
 | MIPS MT: the VPE that disabled the processor is disabled | `[git:bf7a505c97]` |
-| Malta shares one MVPControl context across CPUs (15/32 pristine boots wedge); `--disable-plugins` build break | `[git:cf2d71ace6]`; residual about 5% (non-atomic RMW) |
+| Malta shares one MVPControl context across CPUs (15/32 pristine boots wedge); `--disable-plugins` build break | `[git:cf2d71ace6]`. Its non-atomic RMW residual is closed by `[git:e7df2be670]` (row below) |
 | A six-character MSA register name overflows | `[git:e5038f35bd]` |
 | An unimplemented x86 opcode has no length; MIPS MDMX is a silent nop; EXTRQ /0 decodes wrong | `[git:082a999443, 06c6cf6186, acb8e9b3e0]` — **not on `champsim-trace`**; carried (T.12) |
 | x86 FLDENV passes `MMU_DATA_STORE` (a spurious #PF on a read-only page) | **not fixed** — owed `[src target/i386/tcg/fpu_helper.c:2562]` |
@@ -1463,7 +1391,7 @@ on the right returns.
 | W.3 structured outcome | outcome inference, PC arithmetic, silent bails |
 | W.4 launch after the TB returns | spec reserve cuts, re-runs, kick deferral; a wrong path starting from a vectored state |
 | W.5 one sandbox route | wrong-path stores reach RAM or a device on some host or mode (the softmmu storm); younger wrong-path loads miss older stores' data |
-| W.6 commit-time-effect rule and register shadow | the wrong path rewrites device, MTRR, PMSA, TLB, timer, entropy or tag state; interrupts lost; timers re-phased; a younger wrong-path read sees a stale register value |
+| W.6 effect gates by origin | the wrong path rewrites device, TLB, timer, entropy or tag state; interrupts lost; timers re-phased |
 | W.7 exception-return gates | speculative privilege drops; walks end by a VA proxy |
 | W.8 per-unit REP/MOPS on the wrong path | gdb single-step semantics; MOPS truncation; monolithic hang |
 | W.13 code-buffer bound | a wrong path cut at a host-dependent depth |
@@ -1487,9 +1415,8 @@ on the right returns.
    thread-pointer registers and the instructions that write them; the E.4 address-space writers.
 3. **Formats:** T.1 op exposure; T.2 helper declarations (and the oracle check that verifies them);
    the T.4 statement set, generic sites first.
-4. **The W.5 lowering point** relative to op exposure; the W.13 reserve size; the W.6 register
-   shadow: its key per ISA, the write semantics each register needs without its effect, and the
-   helper routing of inline system-register accesses in the wrong-path translation.
+4. **The W.5 lowering point** relative to op exposure; the W.13 reserve size; the W.6 effect choke
+   points per target; the W.1 mixed registers and their software-owned masks.
 5. **The Tm.4 instrument-time rule: its trampoline, its reader, its cost per callback, and its error under unequal MTTCG load;** the Tm.3 budget list;
-   the Tm.9 replay protocol; the W.16 bracket lock and entry view.
+   the Tm.9 replay protocol; the W.16 bracket lock.
 6. **The version namespace and its build-time check.**

@@ -226,7 +226,8 @@ The tracer is an instrument on the vCPU thread, **not part of the machine**. Its
 host wall-clock cost is never charged to guest time: correct-path
 instrumentation and the entire wrong-path excursion run with the guest virtual
 clock frozen, and on exit every architectural clock, timer and interrupt line
-agrees with the architectural registers, exactly as at entry. A wrong path consumes **exactly zero guest time**, so
+agrees with the architectural registers, and nothing the excursion did has
+changed them. A wrong path consumes **exactly zero guest time**, so
 speculation depth is a modelling choice, not a budget. **Time is never offered
 as the cause** of a guest that stops progressing — a frozen clock cannot be
 starved by host time; such a case is a state defect on the WP restore.

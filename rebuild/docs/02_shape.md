@@ -955,7 +955,7 @@ and its outcome. Retirement delivery removes the cause.
   - exception return;
   - async delivery.
 - **Per guest thread, a `ThreadState`.** It holds the nesting stack (pushed on exception entry by
-  cause, popped on return by target), whether its initial register file has been emitted in each
+  cause, popped last-in-first-out at every exception return, whatever its target), whether its initial register file has been emitted in each
   segment, and its end status.
 - **The content gate:**
   - At every committed address-space change it re-reads the latched marker bytes through the live
@@ -975,12 +975,15 @@ and its outcome. Retirement delivery removes the cause.
   - An abandoned window leaves the successor `UNRESOLVED`.
 - **Context records:** THREAD_SWITCH, ASID_SWITCH (the label on first sighting), REGFILE (a thread's
   initial registers at its first appearance in a segment), THREAD_END, and DEVIO START/STOP (`devio=1`).
-  - The owner is the thread whose store rang the doorbell, when the doorbell was observed (a
-    virtio kick in vCPU context).
-  - Otherwise the owner is `UNRESOLVED`: the ioeventfd path, IDE/AHCI, and kernel-internal I/O.
-  - Golden's positional fallback, `attr=pos`, is "a guess otherwise" by its own documentation, and
-    it is not carried `[docs quickstart.rst:979-992]`. Golden's `attr` field becomes the owner's
-    value state.
+  - **The owner is the thread whose store published the request to the device.** That store is a
+    vCPU store in every case: the virtio doorbell, with or without ioeventfd; the IDE/AHCI command
+    register write; or, under notification suppression, the ring-descriptor publish the device
+    consumes. Kernel-internal I/O is published by a kernel thread, which is its own thread (above).
+  - QEMU states the owning store per request (02a E.8), so the owner is exact on every path. It is
+    `UNRESOLVED` only for a request that no observed store published.
+  - Golden's positional fallback, `attr=pos`, is "a guess otherwise" by its own documentation
+    `[docs quickstart.rst:979-992]`. It is not carried, and neither is golden's `ioeventfd=off` /
+    no-iothread recipe, which existed only because golden saw the doorbell on one QEMU path.
 - **Thread-identity sources** stay as today's per-ISA, Linux-aware rules until the rebuild succeeds
   `[ruling 7, 2026-10-28]`. These are x86 `curtask_off=`, the endpoint identity for TLS-less tasks,
   and riscv task-derived identity. User mode uses `cpu_index` per `clone`, plus THREAD_END on reuse.
@@ -1096,11 +1099,11 @@ All from `[R5 §6]`.
   - user mode: the process's PROT_EXEC map;
   - system mode: the page tables at the fetching privilege;
   - translation off: the physical map and PMP.
-- **One criterion on every core: is the page mapped executable in this address space?** A TLB miss
-  is never a fault: it is a miss being serviced, by a hardware walk on most cores and by the refill
-  handler on MIPS. On a mapped page the fetch goes on either way. So the criterion is the address
-  space's mappings, "which pages are code pages, effectively which would 'fault'", and never the TLB
-  `[ruling 2026-11-01T21:43]`.
+- **One criterion: would the fetch fault?** On a core with a hardware walker a TLB miss is not a fault.
+  The walker services it speculatively and the fetch goes on, so the criterion is the address
+  space's mappings, "which pages are code pages, effectively which would 'fault'", never the TLB
+  `[ruling 2026-11-01T21:43][ruling 2026-10-15: "TLB misses in system mode should NOT prevent
+  speculative ifetch"]`.
   - On MIPS cores that describe their page tables architecturally (HTW), the query walks them.
   - On cores without a hardware walker (malta's 24Kf and 34Kf), the walk after a miss is the OS's own
     refill handler. A wrong-path fetch that misses the CP0 TLB therefore traps into the kernel and
@@ -1229,6 +1232,9 @@ All from `[R5 §6]`.
     detail, so the expiry is suppressed and the frozen Count is returned `[R10 §3, C-expiry]`.
   - An entropy read (RDRAND, RNDR, IRG, riscv `seed`) does not advance the pool; its value is
     `ABSENT`.
+  - MIPS `Random` is a free-running architectural counter, not an entropy source. A wrong-path read
+    returns its value at the instant without advancing it. QEMU's per-read LCG step is an emulation
+    detail, suppressed like the Count expiry.
   - The destinations of a syscall or a skipped faulting instruction are `NOT-PRODUCED`.
   - QEMU continues on an internal deterministic placeholder, because the walk must not stop: stopping
     under-modelled about 8% of pollution `[R4 §3.3]`. **The placeholder is never serialized as
@@ -1426,6 +1432,8 @@ backend feeds anything back into capture.
     - the window facts (`start_insn`, `warmup_insns`, `total_target_insns`, `simpoint_weight`, and
       the warm-up boundary index);
     - **`wpdepth` as a field**;
+    - the guest clock configuration: virtual clock with agency, or `-icount` with its shift and sleep
+      mode;
     - provenance (command, program, comment, datetime, target);
     - the encoding maps.
 
@@ -1554,8 +1562,9 @@ reports success without verifying anything `[R8 H21]`.
 - **Must-be-0 witnesses** that can fire:
   - WP host syscalls blocked;
   - marker residency lost;
-  - CP-content dependence on WP, measured in the deterministic configurations (§3.6), where a
-    difference can only come from containment;
+  - CP-content dependence on WP. It is measured where a difference can come only from containment:
+    single-vCPU user mode with the pins (§3.6), and, in system mode, by **replaying one QEMU
+    recording** with `wp=0` and with `wp=1` (02a Tm.9). Replay fixes every device and timer event.
   - unclassified reachable rules;
   - provenance gaps;
   - truncated stores beyond the sandbox cap.
@@ -1725,8 +1734,10 @@ accesses, and the registers are each iteration's own.
   translation flag may change the shape.
 
 **Golden status, so validation is never confused** `[R8 §1.1(2)]`:
-- **Correct path: correct in golden** since 2026-10-28/29 `[git:ffc26a76b8, 0f68b4663b, 30e2246c0e,
-  5a6cb09d0a, 6217ac7b98, e1c3e4a238, 7594901a7e]`.
+- **Correct path: correct in golden, except MOPS copies,** since 2026-10-28/29 `[git:ffc26a76b8,
+  0f68b4663b, 30e2246c0e, 5a6cb09d0a, 6217ac7b98, e1c3e4a238, 7594901a7e]`. On MOPS copies the
+  rebuild's record pairs a load and a store, and golden's alternates single accesses (above), so
+  validation expects them to differ on the correct path too.
 - **Wrong path: wrong in golden** in three ways:
   - dedup and refund collapse iterations and refund the budget, mis-scoped to all loops (ruled
     vestigial, `[ruling GAP-2 2026-11-01]`);
@@ -1748,13 +1759,13 @@ sees bulk ops per iteration (d), and it reads through libraries it already trust
 
 **CORRECTNESS.** None of them changes what the trace says. They change how cheaply it is read.
 
-**ACCURACY.** Initial values are observed correct-path values. The lazy wrong-path layer leaves the
-correct-path state untouched.
+**ACCURACY.** Initial values are the values the first reference observed, with their value states.
+The lazy wrong-path layer leaves the correct-path state untouched.
 
 | Tester | Where it lands | Shape |
 | --- | --- | --- |
 | **a.** Branch direction/target are emitted on nearly every record, so they should be low FIDs | I | In the custom backend, the hottest per-entry facts take the lowest IDs: branch direction, branch target displacement, block range/flags/depth. Readers resolve by name, so renumbering costs readers nothing. The reason they sat high, append-only placement for byte stability, died with wire parity `[R7 §4.4]`. In a columnar backend they are columns. |
-| **b.** Templates are initialized with their slots and first-allocated values, so consumers pre-allocate | C, H | A template is written before its first reference, with its declared slots (static, from translation) and, as initial values, the values of its **first correct-path** reference. A template first referenced on the wrong path or minted unexecuted is written with every initial value `ABSENT`, and its first correct-path entry carries values in full. So correct-path content never depends on the wrong path, no `TAINTED` value is ever an initial value, and a never-observed slot is never given a default `[§4.7]`. Aggregates move to an end record. |
+| **b.** Templates are initialized with their slots and first-allocated values, so consumers pre-allocate | C, H | A template is written before its first reference, with its declared slots (static, from translation) and, as initial values, the values its **first reference** observed, on either path, each with its value state (`OBSERVED`, `TAINTED`, `ABSENT`). A template minted unexecuted has every initial value `ABSENT`. The decoded correct-path content is unchanged by where initial values came from (C). A never-observed slot is never given a default `[§4.7]`. Aggregates move to an end record. |
 | **c.** The WP overlay is applied lazily on top of the CP overlay, so the WP is decoded only when needed | F, H, I | A WP chain's deltas are based on CP state at the branch plus template initial values. WP state does not persist across chains, so a chain decodes from CP state and its own bytes. CP never depends on WP. The cost against the persistent overlay is a **measured acceptance item**. The 3× measured on mcf `[git:6fd48c7aa4]` was taken *without* initial values. |
 | **d.** MOPs unrolled like REPs | D, F | §3.2. |
 | **e.** Encoding separable; experiment with database files | H, I | One record model, backends behind a seam, and a measured experiment on the database/columnar candidates. Which format the tracer writes by default (the custom `.cst`, or a database file) is **not** decided here; the experiment decides it. |
@@ -1921,17 +1932,26 @@ What forwarding does not reach, by the same derivation:
   the exact retired count (02a R.4, Tm.5). Two oscillators cannot be frozen together.
 - **One bracket per excursion.** It opens before the snapshot and the entry view, and closes after
   the restore. Every exit route runs the same close. Inside it the vCPU is never non-speculative,
-  so there is no fault-skip gap. The bracket needs no BQL of its own. The snapshot holds nothing a
-  device writes, and the entry view is read field by field atomically. The golden took the BQL here
-  to keep device raises out of a rollback window that no longer exists. x86 holds the BQL across the
-  excursion by ruling (W.15).
-- **A value freeze and a processing stall.** The freeze is the instrument debt below: one mechanism
-  for the excursion and every other instrument cost. The stall is spec-scoped and machine-wide: no VIRTUAL event is
-  processed inside an excursion `[git:e33fdc7e58]`. Under the two rules the stall's correctness role
+  so there is no fault-skip gap. The snapshot holds nothing a device writes. The entry view is
+  copied under the lock its writers hold, so it is never a torn value that never existed. That is
+  the BQL for interrupt-controller state, such as the multi-field GIC CPU-interface state, held only
+  for the copy. The golden held the BQL to keep device raises out of a rollback window, and that
+  window no longer exists. x86 holds the BQL across the excursion by ruling (W.15).
+- **A value freeze and a processing stall for every excursion.** During any vCPU's excursion the
+  machine's virtual clock is frozen outright: one balanced reference, on every exit route, which is
+  the tested property P3 `[R10 §6.1]`. The stall is scoped to excursions only, never to
+  correct-path instrument time: wired to the correct path's windows it was measured red `[R10 H16]`.
+  No VIRTUAL event is processed inside an excursion `[git:e33fdc7e58]`. Under the two rules the stall's correctness role
   shrinks, but removing it is **untested**. It is cheap, so it stays `[R10 §7.2(c)]`.
-- **The wrong path consumes zero of every guest budget, by construction**: the icount and its slice,
-  the agency slice, instruction triggers, and the deterministic tick. Wrong-path TBs are translated
-  `CF_NOIRQ` and are never billed, so there is nothing to save or restore (02a Tm.3). PMU counters do not count wrong-path events. A
+- **The wrong path consumes zero of every guest budget**: the icount and its slice, the agency slice,
+  instruction-count triggers, and the deterministic tick.
+  - The icount and the slices hold by construction: wrong-path TBs are translated `CF_NOIRQ` and
+    never billed, so there is nothing to save or restore (02a Tm.3).
+  - Instruction-count triggers do not hold by construction. riscv `icount` triggers count in a
+    per-instruction helper, whatever the TB's flags, and decrement `tdata1` `[src
+    target/riscv/debug.c:740-765]`. A trigger counts retired instructions, and the wrong path retires
+    none. So the helper is gated on the wrong path, as a commit-time writer (02a W.6): no count, no
+    debug trap. PMU counters do not count wrong-path events. A
   real PMU counts speculative events, but this wrong path is the tracer's model, not the guest's
   execution, and the guest must observe no effect of it `[§3.5]`. So the PMU is held by one
   mechanism: no counting inside the bracket, and wrong-path PMU writes go to the shadow.
@@ -1944,18 +1964,29 @@ What forwarding does not reach, by the same derivation:
   excursion stays set and is served by the interrupt check right after it. No kick is deferred,
   re-armed, fabricated or lost (02a W.4, W.16).
 - **Wrong-path content never depends on host timing.**
-- **The instrument's cost is never guest time.** Under `-icount` this holds by construction. Without
-  it, the virtual clock is **frozen while any vCPU is inside the instrument**, which is exactly what
-  01 §3.8 states. QEMU keeps a machine-wide instrument debt: the host time during which at least one
-  vCPU was in a plugin callback or in translation-time work. The clock reads raw time minus that
-  debt, updated at every callback's entry and exit, without the BQL (02a Tm.4). A guest read or a
-  deadline evaluation therefore never sees instrument time, the clock never runs backward, and it is
-  exact on one vCPU and under MTTCG alike. Under MTTCG a peer's guest time stands still while another
-  vCPU instruments, the same stated consequence as the excursion freeze. Its cost per callback is a
-  measured Layer-3 item against the rate bar.
+- **The instrument's cost is never guest time.** Under `-icount` with a fixed shift this holds by
+  construction. On the virtual clock the derivation is about **guest time per guest instruction**,
+  which is what a guest's timers measure.
+  - **Excursions** freeze the clock outright, as above. The rest of this rule is about correct-path
+    instrument time: plugin callbacks and translation-time plugin work, which golden charges to the
+    guest today.
+  - **One vCPU.** The clock stands still exactly while that vCPU is inside the instrument. That is
+    exact.
+  - **MTTCG.** One machine clock serves N running vCPUs. Freezing it whenever *any* vCPU
+    instruments would shrink every vCPU's guest time per instruction by about (1−f)^(N−1): roughly
+    1000× at f = 0.9 and N = 4. Freezing it only when *all* instrument would charge most instrument
+    time. The rule that preserves time per guest instruction is that **the clock advances at the
+    fraction of running vCPUs that are executing guest code**, (N−k)/N, where k vCPUs are inside
+    correct-path instrumentation. With equal load per vCPU this is exact. With unequal load the error is proportional
+    to the imbalance, and it is measured and reported.
+  - One atomic count k and a host-clock stamp at each transition implement it, without the BQL (02a
+    Tm.4). The clock never runs backward, and a guest read or deadline evaluation never sees
+    instrument time beyond that bound.
+  - `-icount` is the exact choice under any load. Both clocks are supported (below).
 - **Lock order** (02a W.14): the bracket and the plugin's serialization lock, then the BQL, then page
-  locks, then the plugin's leaf locks. No plugin callback ever acquires the BQL, and lifecycle
-  callbacks run with it dropped `[git:13c24d8c4e]`.
+  locks, then the plugin's leaf locks. No plugin callback ever acquires the BQL. Lifecycle
+  callbacks run with it dropped `[git:13c24d8c4e]`, except the guest-poweroff direct route, which is
+  owed (02a L.1).
 
 **Consequences, stated:**
 - **Both guest clocks are supported** `[ruling 2026-11-02: "Both clocks should be supported"]`, and
@@ -1972,13 +2003,19 @@ What forwarding does not reach, by the same derivation:
 - Under MTTCG, one machine clock means a freeze stops guest time for peers that are really
   executing. That is stated, not hidden.
 - Delivery under agency is bounded in guest instructions (up to the 65,535 slice), not host time.
-- **Comparator status is computed on read**, as hardware computes it continuously. ISTATUS, Sstc
-  STIP, MTIP and MIPS TI read as (counter ≥ compare, enabled) at the read instant, not as QEMU's lazily
-  stored bit. A stored bit makes a correct-path guest read "counter past compare, status clear" for
-  up to a slice, a state no real machine is in (02a Tm.10) `[R10 C-status]`. Interrupt *delivery*
-  keeps the agency bound above, which is stated.
+- **Comparator status and its line move together.** Hardware computes comparator status (ISTATUS,
+  Sstc STIP, MTIP, MIPS TI) continuously, and the interrupt line with it. QEMU stores the status
+  lazily, when a host timer fires. That lets a correct-path guest read "counter past compare, status
+  clear" for up to a slice, a state no real machine is in `[R10 C-status]`. Computing only the
+  status bit on read would create the opposite unreal state: status set with no line raised. So:
+  - **on the correct path**, a read of comparator status first runs the device's own recalc at the
+    read instant, so status and line agree, as they would in hardware;
+  - **on the wrong path**, the recalc is an effect and is not run. The read returns the status that
+    recalc would compute from the frozen counter and the compare register, with no line change.
+
+  Interrupt *delivery* keeps the agency bound above, which is stated (02a Tm.10).
 - **Upstream device defects that a frozen clock exposes are fixed on the fork** and labelled as such:
-  the MIPS GIC/R4K clamp, the timer re-arm bound, the RISC-V itrigger.
+  the MIPS GIC clamp, the R4K Count/Compare fixes, the timer re-arm bound, the RISC-V itrigger.
 - **The tracer runs under record/replay** (02a Tm.9).
 
 **Not carried** (each existed only to repair a rollback, or for a missing origin fact) `[R10 §8.4]`:
@@ -2037,7 +2074,9 @@ configuration. Host state is not one of them `[R8 H15][ruling 2026-07-29]`.
   - mmap placement by QEMU;
   - the deterministic tick;
   - `env -i`;
-  - equal-length option strings.
+  - equal-length option strings;
+  - in system mode, `-icount shift=N,sleep=off` with record/replay for the deterministic battery
+    (§3.4).
 - **The guest environment is part of the input.** Harness-only settings are flags.
 - **The tracer works under QEMU record/replay.** Today it crashes there `[ledger #139]`.
 - **The rate bar:** 20M instructions in a few minutes, with run and close reported separately. The
@@ -2114,7 +2153,7 @@ Each correction below is applied in the part named. Receipts are in `[R8 §2]`.
 | WP/CP equivalence: they differ only by executing around faults and by immunity to faults/interrupts; privilege follows real MMU rules | F |
 | WP acceptance = structural correctness + gem5 per-instruction content (its byte-identity clause is dead) | F, validation |
 | GAP-2: no dedup, no refund, every iteration costs budget; the MOPS monolithic-hang hazard is bounded per unit, never by a clamp | F, §3.2 |
-| A TLB miss never stops a speculative fetch | F |
+| A TLB miss never stops a speculative fetch on a core with a hardware walker; on MIPS cores without one, the CP0 TLB is the criterion (2026-11-02) | F |
 | A WP never allocates pages and never writes A/D bits | §3.4 |
 | The QEMU-side WP assertion suite is required | validation |
 | REP/MOPS: per-iteration registers, architectural count, no setting changes structure | §3.2 |
@@ -2144,9 +2183,9 @@ design requires. Receipts are in `[R8 §1][R1–R9b]`.
 | aarch64 wrong-path reads of `ARM_CP_IO` registers (CNTVCT, CNTV_CTL, CNTV_CVAL, ICC_*) return a fabricated 0, both modes | not fixed (found by `[R10 §8.2]`) | pure reads frozen; side-effecting reads `ABSENT` (§3.4) |
 | x86 wrong-path port-I/O, x2APIC-MSR and MMIO reads return 0 | not fixed (by design in golden) | `ABSENT` (§3.4) |
 | A MIPS peer's `mttc0 Cause` IPI during this VPE's excursion is erased by the restore; a peer's `mttgpr`/`mttc0` into this VPE is rolled back | not fixed, latent (no traced MT SMP cell) | pending bits outside the snapshot; cross-CPU writes ordered against the bracket (§3.4, 02a W.16) |
-| The wrong-path walk is truncated by the correct path's remaining icount slice | not fixed (`ade04795e1`, on no branch, leaked time and was held) `[ledger #504, #507]` | the wrong path consumes no budget; the CP slice is saved and restored (02a Tm.3) |
-| Translation time charged to the guest clock | not fixed (`81f5d4da58` reverted at `faf1e1aff7`) | instrument time is absorbed (02a Tm.4) |
-| The correct-path bracket edge leaks up to 2.13 ms per window | open `[ledger #117]` | instrument time is absorbed (02a Tm.4) |
+| The wrong-path walk is truncated by the correct path's remaining icount slice | not fixed (`ade04795e1`, on no branch, leaked time and was held) `[ledger #504, #507]` | wrong-path TBs are never billed, so the CP slice is untouched (02a Tm.3) |
+| Translation time charged to the guest clock | not fixed (`81f5d4da58` reverted at `faf1e1aff7`) | the clock does not advance for instrument time (§3.4, 02a Tm.4) |
+| The correct-path bracket edge leaks up to 2.13 ms per window | open `[ledger #117]` | the clock does not advance for instrument time (§3.4, 02a Tm.4) |
 | Spec reserve truncation under chaining; WP FRSTOR assert | not fixed (off branch) | reserve sized by the budget; launch after the TB returns; slow path |
 | icount slice coupling (positioning depends on WP) | open | positioning from the CP retired count |
 | `rdsspq` value 0 fabricated | not fixed | `ABSENT` |
@@ -2161,7 +2200,7 @@ design requires. Receipts are in `[R8 §1][R1–R9b]`.
 | riscv64 and mipsel carry no REG_PC destination | not fixed | decided on reality (Layer 3) |
 | RVV/aarch64 residues; LOCK NEG under CF_PARALLEL; state-save datum residue | not fixed | coverage owed |
 | Entry counts depend on flush placement; icount I/O-replay memops misplaced; cross-process block-end marks | open | content identity; access identity |
-| In-TB callbacks charged to guest time | open `[ledger #122]` | instrument time is absorbed (§3.4, 02a Tm.4) |
+| In-TB callbacks charged to guest time | open `[ledger #122]` | the clock does not advance for instrument time (§3.4, 02a Tm.4) |
 | Crash under record/replay | open | required to work |
 | SMP: thread 0 of a two-thread mipsel workload missing | unattributed | strand order (E) |
 | Overlapping simpoints (F16); terminator hole (F17); mislabel (F18); close reason absent (F19); CP depends on WP (F20/#513) | not fixed | A, H |
@@ -2255,8 +2294,8 @@ with the part that owns it:
 8. **The capture serialization strategy** for multi-vCPU (§3.5).
 9. **The BBV producer's interval format** (A).
 10. **The container** that avoids a copy at close (I).
-11. **The instrument-time hold** for non-icount runs, and its measured cost and residual under MTTCG
-    (§3.4, 02a Tm.4).
+11. **The instrument-time rule** on the virtual clock: its measured cost per callback, and its error
+    under unequal MTTCG load (§3.4, 02a Tm.4).
 12. **The helper-declaration format** and its oracle check (B, 02a T.2).
 13. **The dictionary's retained-state bound**, measured, and the tail-discovery bound (C).
 14. **The per-ISA renamed-register boundary** and the per-field whole-state diff that proves the

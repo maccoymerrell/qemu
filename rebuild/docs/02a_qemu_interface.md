@@ -385,7 +385,11 @@ Weights and today's state:
 `sigreturn` counts as a return.
 - REALITY: Fixups, emulation, signals and nested-EXL return elsewhere `[R5 §3 item 6]`.
 - INTENT: Nesting depth `[§3.6]`.
-- CORRECTNESS: Every return is delivered, not only those matching the top frame.
+- CORRECTNESS: Every return is delivered, and every return pops the top frame of the current
+  thread's nesting, last in, first out, whatever its target. A return elsewhere, such as a fixup,
+  emulation, or an interrupt from user mode returning into a signal handler, still pops its frame.
+  Matching by target would leave such a frame open forever, and the thread's later code would be
+  lost.
 - ACCURACY: Delivered at E.
 - TODAY: A pop happens only on an exact resume-PC match. These returns never pop: x86 real-mode
   `iret`, AArch32 `eret`, riscv `mnret`, MIPS `deret`. x86 pushes a linear PC but compares `eip`
@@ -443,13 +447,25 @@ would refill (MIPS HTW).
 - TODAY: The `get_plugin_state` hooks `[R9b S1]`.
 - CHANGE: **KEEP.**
 
-**E.8 Disk-I/O ownership** through the doorbell.
-- REALITY: A device request is caused by one guest store in one thread.
+**E.8 Disk-I/O ownership,** stated per request by QEMU: the guest store that published the request
+to the device.
+- REALITY: A device request is published by one guest store in one thread. Depending on the device,
+  that store is:
+  - the virtio doorbell, with or without ioeventfd: either way it is a vCPU store, and ioeventfd only
+    changes which host thread later runs the device;
+  - the IDE/AHCI command-register write;
+  - under notification suppression, the ring-descriptor publish that the device consumes with no
+    doorbell.
 - INTENT: The consumer models thread blocking on I/O `[02 E]`.
-- CORRECTNESS: The owner is the thread that rang the doorbell.
-- ACCURACY: Resolved at the doorbell instruction.
-- TODAY: `register_devio_cb`. Its v13 change inserted an argument rather than appending it.
-- CHANGE: **KEEP** (`devio=1`).
+- CORRECTNESS: The owner is the thread whose store published the request. The device records, per
+  queue, the publishing store's context at that store. A request then carries its owner to
+  DEVIO START, whichever host thread runs the device.
+- ACCURACY: Resolved at the publishing instruction. A request that no observed store published is
+  `UNRESOLVED`, never positional.
+- TODAY: `register_devio_cb` sees the doorbell only on the vCPU-context virtio path. Everything else
+  falls back to positional attribution, `attr=pos`, "a guess otherwise" by golden's own docs
+  `[docs quickstart.rst:979-992]`. Its v13 change inserted an argument rather than appending it.
+- CHANGE: **RESHAPE**: per-request owners on every publish path; positional attribution removed.
 
 **E.9 Async delivery, recorded on the interrupted thread.** The delivery carries the departure PC
 and the context at that instant. The async window is a frame on the **interrupted guest thread's**
@@ -457,7 +473,8 @@ nesting (E.1).
 - **It closes** at the exception return that pops that frame (E.2).
 - **A context switch inside the handler suspends it.** The frame stays on the departed thread. When
   that thread is switched back in, often still inside the interrupt-exit path that preempted it, its
-  window is still open. The rest of its handler is excluded until the return to its departure PC.
+  window is still open. The rest of its handler is excluded until the exception return that pops
+  its frame.
 - REALITY: An interrupt is delivered to one CPU at an instruction boundary `[R5 §1.6]`. The handler
   runs on the interrupted task's kernel stack. If it preempts, the task resumes later, possibly on
   another CPU, inside that same handler's exit path. The handler belongs to the interrupt, not to the
@@ -692,8 +709,13 @@ The writer classes:
 - debug watchpoint and breakpoint host objects (x86 DR, Arm debug);
 - MIPS IOCSR/ITC;
 - **process-global host state consumed on the wrong path**: the guest entropy pool behind
-  RDRAND/RNDR/IRG/riscv `seed`, and the MIPS `Random` LCG. It is not advanced, and the value read is
-  `ABSENT`.
+  RDRAND/RNDR/IRG/riscv `seed`. It is not advanced, and the value read is `ABSENT`;
+- **MIPS `Random`**, a free-running architectural counter, not an entropy source. Its QEMU per-read LCG
+  step is an emulation detail. A wrong-path read peeks the current value without advancing it, and
+  the value is returned;
+- **instruction-count debug triggers** (riscv `icount` in `helper_itrigger_match`, which runs per
+  instruction whatever the TB's flags `[src target/riscv/debug.c:740-765]`). A trigger counts retired
+  instructions, and the wrong path retires none: no decrement of `tdata1`, and no debug trap.
 
 Weights and today's state:
 - REALITY: On a real machine these effects take place at commit, while the written data is visible
@@ -854,11 +876,13 @@ locks, so the order holds.
 
 **W.16 One bracket per excursion.**
 - **Opening.** The bracket opens before the snapshot. It takes the **entry view**: a read-only copy
-  of the device-, timer- and peer-written CPU state (riscv `mip`, the MIPS `Cause` IP2–IP7 and TI
-  bits, aarch64 timer status and GIC pending state), read field by field atomically. It needs no BQL
-  of its own. The golden took the BQL here to keep device raises out of a rollback window, and with
-  no device-written state in the snapshot that window no longer exists. x86 holds the BQL across the
-  excursion by ruling (W.15).
+  of the device- and peer-written CPU state, namely riscv `mip`, the MIPS `Cause` IP2–IP7 bits, the
+  peer-writable CP0 fields on MIPS MT, and the GIC CPU-interface pending and priority state.
+  - The copy is made **under the lock its writers hold**, the BQL for interrupt-controller state,
+    and only for the copy. So it is never a torn combination that never existed.
+  - Comparator status is not copied: it is computed from the frozen counter (Tm.10).
+  - The golden held the BQL for the whole bracket to keep device raises out of a rollback window,
+    and that window no longer exists. x86 holds the BQL across the excursion by ruling (W.15).
 - **Closing.** The bracket closes after the restore, discarding the store buffer, the shadow and the
   entry view. Every exit route, normal or longjmp, runs the same close.
 - **Inside it:**
@@ -892,20 +916,21 @@ locks, so the order holds.
 
 ### Tm — guest time  (serves `[02 §3.4]`)
 
-**Tm.1 Guest time advances only with guest work, and neither the wrong path nor the instrument is
-guest work.** One mechanism, the instrument debt of Tm.4, freezes the clock's value. The excursion is
-instrument time, so the clock stands still for all of it. A **processing stall** additionally keeps
-VIRTUAL deadlines from being processed for the whole excursion.
+**Tm.1 Guest time does not advance during an excursion.** During any vCPU's excursion the
+machine's virtual clock is frozen outright, one balanced reference on every exit route (P3). A
+**processing stall** keeps VIRTUAL deadlines from being processed for the whole excursion.
 - REALITY: A squashed path takes no time the program can observe. The tracer is not part of the
   machine `[§3.8]`.
-- INTENT: Zero time; time is never the cause `[§3.8]`.
-- CORRECTNESS: Freezing a clock's value is not freezing time. Deadline processing must also stop, but
-  only on the wrong path `[git:e33fdc7e58]`; machine-wide stalls failed `[R10 H16]`.
+- INTENT: "A wrong path consumes **exactly zero guest time**" `[§3.8]`; time is never the cause.
+- CORRECTNESS: Freezing a clock's value is not freezing time. Deadline processing must also stop
+  `[git:e33fdc7e58]`. The stall is scoped to excursions only: wired to the correct path's windows it
+  was measured red `[R10 H16]`. Under MTTCG the freeze stops peers' guest time too, a stated
+  consequence.
 - ACCURACY: For the whole excursion, balanced, every exit route (W.16).
 - TODAY: `spec_vtime_pause/_resume`, a ticks freeze, and `qemu_clock_plugin_stall_set` `[R9b T2,
-  T4]`, separate from the correct-path `vclock_pause`.
-- CHANGE: **RESHAPE**: the value freeze becomes Tm.4's debt, one mechanism for every kind of
-  instrument time. **KEEP** the stall.
+  T4]`.
+- CHANGE: **KEEP**, as the W.16 bracket's freeze. This is the tested shape `[R10 §6.1]`, and it is
+  kept unchanged because time across excursions "took FOREVER to resolve".
 
 **Tm.2 One time base.**
 - REALITY: One machine has one time base per domain, and one freeze must stop all of it.
@@ -935,31 +960,35 @@ inside the bracket.
 - TODAY: Billed, then frozen and restored `[src include/qemu/cst_bqslice.h]`.
 - CHANGE: **RESHAPE** to no billing. `IcountFreeze` and the slice save/restore go.
 
-**Tm.4 The instrument's cost is never guest time,** including the excursion, translation-time work,
-in-TB and per-instruction callbacks. "correct-path instrumentation and the entire wrong-path
-excursion run with the guest virtual clock frozen" `[§3.8]`.
-- REALITY: The tracer is not part of the machine `[§3.8]`.
+**Tm.4 Correct-path instrument time is never guest time.** That covers plugin callbacks (in-TB and
+per-instruction) and translation-time plugin work. Excursions are Tm.1's. The text being served:
+"correct-path instrumentation and the entire wrong-path excursion run with the guest virtual clock
+frozen" `[§3.8]`.
+- REALITY: The tracer is not part of the machine. A guest's timers measure guest time per guest
+  instruction.
 - INTENT: As quoted.
 - CORRECTNESS:
-  - **Under `-icount`** with a fixed shift, this holds by construction: time is retired
-    instructions, and the instrument retires none.
-  - **On the virtual clock,** QEMU keeps a machine-wide **instrument debt**: the host time during
-    which at least one vCPU was inside the instrument (a plugin callback, translation-time plugin
-    work, or an excursion). A count of vCPUs inside the instrument is moved at every entry and exit,
-    and a 0→1 or 1→0 transition stamps the debt. Both are atomic and BQL-free.
-  - The virtual clock reads **raw time minus the debt**. So it stands still exactly while the
-    instrument runs, never runs backward, and no guest read or deadline evaluation ever sees
-    instrument time. That is exact on one vCPU and under MTTCG alike.
-  - Under MTTCG a peer's guest time stands still while another vCPU instruments. That is the same
-    stated consequence as the excursion freeze.
-- ACCURACY: Updated at every entry and exit, so there is no absorption point and no lag. Its cost
-  per callback (a host clock read and two atomics) is a measured Layer-3 item against the rate bar.
+  - **Under `-icount`** with a fixed shift, this holds by construction: the instrument retires
+    nothing.
+  - **On the virtual clock with one vCPU,** the clock stands still exactly while the vCPU is inside
+    correct-path instrumentation. That is exact.
+  - **Under MTTCG,** one machine clock serves N running vCPUs, and no rule is exact.
+    - Freezing whenever *any* vCPU instruments shrinks every vCPU's guest time per instruction by
+      about (1−f)^(N−1): roughly 1000× at f = 0.9 and N = 4.
+    - Freezing only when *all* instrument charges most instrument time.
+    - The rule that preserves guest time per guest instruction is that **the clock advances at
+      (N−k)/N**, where k vCPUs are inside correct-path instrumentation. With equal load it is
+      exact. With unequal load the error is proportional to the imbalance, and it is reported.
+  - Implementation: an atomic count k moves at every callback entry and exit. Each transition stamps
+    an accumulated offset, so the clock reads raw time minus the instrument share, without the BQL.
+    It never runs backward.
+- ACCURACY: Updated at every entry and exit, so there is no lag. The cost per callback (a host clock
+  read and two atomics) is a measured Layer-3 item against the rate bar.
 - TODAY: In-TB callbacks are charged `[ledger #122]`. Translation-time work takes the BQL through
   `vclock_pause` `[src cpu-exec.c:2896-2898]`. A first attempt at not charging the guest was reverted
   `[git:81f5d4da58, faf1e1aff7]`. The correct-path bracket edge leaks up to 2.13 ms per window
   `[ledger #117]`.
-- CHANGE: **ADD** the debt. **RESHAPE** the translation-time `vclock_pause` and the excursion's value
-  freeze into it.
+- CHANGE: **ADD** the rule. **RESHAPE** the translation-time `vclock_pause` into it.
 
 **Tm.5 Every guest clock source is on the one base.**
 - REALITY: Every clock the guest can read belongs to the machine and moves together. A real RTC and a
@@ -1001,7 +1030,8 @@ system mode without icount.
 - TODAY: `util/vclock-agency.c`, with its delivery bound, the guest-instruction slice of
   `util/cst_bqslice.c` (65,535 instructions, the u16 cadence icount itself uses) `[src
   include/qemu/cst_bqslice.h]`.
-- CHANGE: **KEEP** both. The wrong-path parts of the slice become Tm.3's save/restore. The 5
+- CHANGE: **KEEP** both. The slice's wrong-path save/restore goes, since wrong-path TBs are not billed
+  (Tm.3). The 5
   tripwires, the unconsumed witness and the `CST_BUDGET_QUANTUM` override move out of the base
   (§2.4).
 
@@ -1030,13 +1060,19 @@ system mode without icount.
 MTTCG, `cpu_ticks_enabled` is machine-global, so a freeze stops guest time for peers that are really
 executing. That consequence is stated `[R9b §3 item 8]`.
 
-**Tm.10 Comparator status is computed on read.** ISTATUS, Sstc STIP, MTIP and MIPS TI read as
-(counter ≥ compare, and enabled) at the read instant.
-- REALITY: Hardware computes these continuously.
+**Tm.10 Comparator status and its interrupt line move together.** These are ISTATUS, Sstc STIP,
+MTIP and MIPS TI.
+- REALITY: Hardware computes comparator status continuously, and drives the interrupt line from it.
 - INTENT: Register data is the architectural value `[§0]`.
-- CORRECTNESS: QEMU stores them lazily, when a host timer fires. So a correct-path guest can read
-  "counter past compare, status clear" for up to a slice under agency, a state no real machine is in
-  `[R10 C-status][src target/arm/helper.c gt_recalc_timer]`.
+- CORRECTNESS: QEMU stores the status lazily, when a host timer fires. So a correct-path guest can
+  read "counter past compare, status clear" for up to a slice under agency, a state no real machine
+  is in `[R10 C-status]`. Computing only the bit on read would create the opposite unreal state:
+  status set with no line raised and nothing pending. So:
+  - **on the correct path**, a read of comparator status first runs the device's own recalc at the
+    read instant (`gt_recalc_timer`, the riscv timecmp update, the MIPS Count/Compare check), which
+    sets status and line together;
+  - **on the wrong path**, the recalc is an effect and is not run (W.6). The read returns the status
+    the recalc would compute from the frozen counter and the compare value, with no line change.
 - ACCURACY: At the read. Interrupt *delivery* keeps the agency bound, which is stated `[02 §3.4]`.
 - TODAY: Stored bits.
 - CHANGE: **ADD.**

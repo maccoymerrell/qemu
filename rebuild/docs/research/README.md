@@ -24,3 +24,4 @@ dossier and a Layer 2 document disagree, the Layer 2 document records the decisi
 | `R8_lessons_and_golden_bugs.md` | previous-rebuild corrections, the golden-bug ledger, hard truths, dead rulings |
 | `R9a_qemu_data_path.md` | QEMU modifications: data-path family, version contract |
 | `R9b_qemu_wp_time_system.md` | QEMU modifications: wrong-path, time, system, lifecycle families |
+| `R10_time_and_interrupts.md` | time and interrupts across a wrong-path excursion: the required end state, the load-bearing properties P1–P13, the candidate simplifications weighed, golden bugs |

@@ -71,24 +71,24 @@ At every decode site, the translator fills one `InsnFacts` per instruction:
 ```
 InsnFacts {
   pc, len, bytes[len]
-  undefined: bool                       -- bytes decode to no instruction (02 §1.6)
-  word: generic word id                 -- what the decode rule names (T1 maps it)
+  word: generic word id                 -- what the decode rule names (T1 maps it); UNDEFINED for bytes that decode to nothing
   kind: Kind, flags: Flags
   static_target?: PC                    -- DIRECT kinds only; translator-resolved
-  delay_slot: bool                      -- MIPS: this insn is the slot of the previous one
-  selfloop: bool                        -- REP-prefixed string op or MOPS insn (kind SELFLOOP)
+  slot_follows: bool                    -- MIPS branch with a delay slot (the next instruction is its slot)
   src: [RegRef], dst: [RegRef]          -- RegRef { arch reg id, role, width, extent }
                                         -- role ∈ {GPR, FPR, VEC, PRED, FLAGS, FPCTRL, VECCTRL, THREADPTR, SP, PC, LR, SYS, ...}
-  has_imm: bool, imm
-  n_load_pos, n_store_pos               -- positions the dependency map refers to; NOT accesses
-  dep {                                 -- bits index src[] then load positions, then imm
-    dst_dep[n_dst], store_data_dep[n_store_pos],
+  imm?
+  dep {                                 -- the dependency map; its array lengths ARE the load/store positions it refers to
+    dst_dep[len(dst)], store_data_dep[n_store_pos],
     load_addr_dep[n_load_pos], store_addr_dep[n_store_pos]
-  }
+  }                                     -- bits index src[], then load positions, then imm
   vec? { elem_width, lanes_per_operand[], pos_operand[]: load/store position → operand index,
          lane_parallel: bool }
 }
 ```
+
+Each fact has one home: a self-loop is `kind == SELFLOOP`; an undefined encoding is `word ==
+UNDEFINED`; the slot instruction is the one after a `slot_follows` branch.
 
 - `kind`/`flags` come from the decode rule: a conditional branch is `DIRECT|CONDITIONAL`; a call is
   `DIRECT|CALL` or `INDIRECT|CALL`; a return is `INDIRECT|RETURN` by the architected hint (`RET Xn`,
@@ -106,18 +106,19 @@ InsnFacts {
 ```
 InsnExec {
   key: (template_id, index)             -- set by the plugin at translation (see T2)
-  retired: bool                         -- false: raised
-  raise? { kind ∈ {REEXEC, TRAP, IFETCH}, attempt?: Access }
-  dst_values[n_dst]: { value?, width }  -- after the instruction; value absent where not observable
+  raise? { kind ∈ {REEXEC, TRAP, IFETCH}, attempt?: Access }     -- present: the instruction did not retire
+  dst_values[len(dst)]: value?          -- after the instruction; absent where not observable (widths are static, in RegRef)
+  absent: bitset over dst               -- destinations fed by a value a session did not read (02 §6.3); empty on the correct path
   lanes? { active per operand }
   outcome? { taken: bool, target: PC }  -- kind != NONE: where control went (SYSCALL/ERET: the handler/return target;
                                         --   in user mode a SYSCALL's target is NONE: the OS is outside)
-  redirect_target?: PC                  -- SYSCALL kinds: the handler this instruction would enter at this privilege
-                                        --   (for a conditional trap that did not fire, the vector it would have used)
-  flags_byte?                           -- canonical Z/N/C/V/P when a flags register was written (02 §9.3)
-  iteration?: { index, last: bool }     -- SELFLOOP: which iteration this execution is
-  spec? { absent_values: bitset over dst, syscall_redirected: bool }   -- in a session only
+  vector?: PC                           -- SYSCALL|CONDITIONAL that did not fire: the handler it would have entered
+  iteration?: index                     -- SELFLOOP: which iteration this is (outcome.taken says whether another follows)
 }
+
+The canonical flags byte (02 §9.3) is not delivered: the plugin derives it from the `FLAGS`-role
+destination's value with a per-ISA bit map. A session's syscall redirect is not flagged: inside a
+session every `SYSCALL`/`ERET` is redirected, by definition.
 ```
 
 - **Interface:** `qemu_plugin_register_after_insn_cb(insn, cb(vcpu, const InsnExec *), userdata)`,
@@ -136,11 +137,11 @@ InsnExec {
 Event {
   type ∈ { EXC_ENTER, EXC_RETURN, INT_ENTER, INT_RETURN, AS_CHANGE, TP_WRITE,
            THREAD_CREATE, THREAD_EXIT, EXEC, SIGNAL, SIGRETURN }
-  stamp { vcpu, priv_before, priv_after, root }
-  EXC_ENTER   { kind ∈ {REEXEC, TRAP}, resume_pc, user_sp? }      -- user_sp when priv_before == PRIV_USER
-  EXC_RETURN  { target_pc, user_sp? }                             -- user_sp when priv_after == PRIV_USER
+  stamp { vcpu, priv, root }            -- in force AFTER the event; the plugin holds the before
+  EXC_ENTER   { kind ∈ {REEXEC, TRAP}, resume_pc, user_sp? }      -- user_sp when entered from PRIV_USER
+  EXC_RETURN  { target_pc, user_sp? }                             -- user_sp when returning to PRIV_USER
   INT_ENTER   { departure_pc, user_sp? }
-  INT_RETURN  { departure_pc }                                    -- fetched again in the departed context
+  INT_RETURN  { }                                                 -- the departure PC fetched again in the departed context
   AS_CHANGE   { new_root }                                        -- committed; governs execution from here
   TP_WRITE    { new_value }                                       -- kernel write of the per-thread pointer register
                                                                   --   to a different value; trap-scratch swaps excluded
@@ -198,10 +199,10 @@ void     qemu_plugin_spec_end(session)               -- restore; reconcile clock
 While a session is open, on that vCPU: every store and atomic goes to `store_buffer`; a load reads
 `store_buffer` first, then memory; a read that would change the machine (device, interrupt
 acknowledge, entropy) performs no access, supplies the stated stand-in and sets
-`spec.absent_values` for the destinations it fed; a back-end raise is reported in `InsnExec.raise`
+`InsnExec.absent` for the destinations it fed; a back-end raise is reported in `InsnExec.raise`
 and execution continues at the next instruction; a `SYSCALL`/`ERET` instruction is reported with
-`spec.syscall_redirected` and `outcome.target` = its evaluated target, performs nothing, and the
-block ends there (it is a terminator); an `IFETCH` raise ends the block with `ended_by =
+`outcome.target` = its evaluated target, performs nothing, and the block ends there (it is a
+terminator); an `IFETCH` raise ends the block with `ended_by =
 IFETCH_FAULT`; a bulk-memory instruction runs one iteration per `after`; no event is queued; no
 device request is issued; guest-visible clocks do not advance and no deadline is evaluated; a code-
 buffer flush that becomes necessary ends the block with `RERUN`, after which the plugin calls
@@ -255,11 +256,11 @@ Vocab: word id → opcode              -- one sorted static table; a word with n
 ```
 Insn     = InsnFacts minus bytes-only scratch, plus opcode (T1)
 Template {
-  id, start_pc, insns: [Insn], complete: bool          -- complete once the terminator (and slot) is in
-  fall_through_pc?                                      -- set when complete
-  hash                                                  -- of insns' bytes
+  id, start_pc, insns: [Insn]            -- complete when the last insn's kind != NONE (and its slot, if any, is in);
+                                         --   fall_through_pc = last insn's pc + len
+  hash                                   -- of insns' bytes; survives when insns are dropped (memory limit)
   origin ∈ {CP, WP, STATIC}
-  written: bool, content_dropped: bool                  -- see memory limit
+  written: bool                          -- handed to the encoder
 }
 TemplateStore (per segment) {
   by_start: start_pc → [Template]        -- revisions, most recent first (02 §1.7)
@@ -277,7 +278,7 @@ VcpuDecode { open: Template? }           -- the block whose terminator has not b
 1. If `VcpuDecode.open` exists and `f.pc == open.next_pc()` (the PC after `open`'s last insn):
    append to `open` (step 4).
 2. Else if `f.pc` is the first instruction of the translation block: look up `by_start[f.pc]`; if
-   a revision whose bytes match the bytes at `f.pc` exists and is `complete`, select it (the
+   a revision whose bytes match the bytes at `f.pc` exists and is complete, select it (the
    execution callbacks will be keyed into it); if one exists and is not complete, it becomes
    `open`; otherwise create `Template{ id = next_id++, start_pc = f.pc, origin = CP|WP by session
    state }` and make it `open`. Bytes that differ from every revision at `f.pc` mint a new revision
@@ -287,13 +288,12 @@ VcpuDecode { open: Template? }           -- the block whose terminator has not b
    target inside a known block is a block start of its own).
 4. Append `f` (with `opcode = Vocab[f.word]`) to the template; register `after` and memory
    callbacks on the instruction with `key = (template.id, index)`.
-5. If `f.kind != NONE` and (`!delay_slot_isa` or the next decoded instruction is its slot, which is
-   appended too): mark `complete`, set `fall_through_pc`, compute `hash`, `open = none`.
+5. If `f.kind != NONE` and (`!f.slot_follows` or the next decoded instruction, its slot, is
+   appended too): the template is complete; compute `hash`; `open = none`.
 6. Marker test (T7.marker): compare the translation block's byte stream against the START and END
    patterns; a match registers the matching instruction index for T7.
 7. Memory limit: if `origin == WP`, add the template's size to `wp_bytes`; if `wp_bytes > wp_limit`,
-   drop the content of written WP templates (`content_dropped = true`, keep `start_pc`, `hash`,
-   `id`); a later encounter with equal bytes at `start_pc` reuses the id (step 2's byte match uses
+   drop `insns` of written WP templates (keep `start_pc`, `hash`, `id`); a later encounter with equal bytes at `start_pc` reuses the id (step 2's byte match uses
    the hash). Nothing on the correct path changes.
 
 A template is **written** (handed to the encoder) the first time an entry references it (T9), so
@@ -305,16 +305,14 @@ dropping content afterwards loses nothing on the wire.
 Entry {
   tid: template id, lo, hi                 -- range [lo, hi) of executed indices; hi grows as insns complete
   ctx { thread_id, space_idx, system: bool, depth }
-  wrong_path: bool
-  dyn[hi - lo] { accesses: [Access], dst_values[], lanes?, flags_byte?, raised: bool, absent: bitset }
-  outcome? { taken, target } | UNRESOLVED | NONE_YET
-  excursion?: Excursion
+  dyn[hi - lo] { accesses: [Access], dst_values[], lanes?, raised: bool, absent: bitset }
+  outcome ∈ { UNSET, UNRESOLVED, { taken, target } }
+  excursion?: Excursion                    -- an entry inside an Excursion is wrong-path; one outside is not
 }
 VcpuBuild {
-  open: Entry?                             -- at most one
-  next_pc?                                 -- PC the open entry expects next (sequential)
+  open: Entry?                             -- at most one; the PC it expects next is its last insn's pc + len
   cuts: thread_id → (resume_pc → (tid, index))   -- cut entries awaiting their continuation
-  mode ∈ {CP, WP}
+  session?: Session                        -- present while an excursion runs on this vCPU (wrong-path mode)
 }
 ```
 
@@ -326,13 +324,13 @@ VcpuBuild {
      **continuation**), remove the cut;
    - else `open = Entry{tid, lo = i, hi = i}` (a block start, `i` must be 0 unless the window just
      opened mid-block, which the entry rule forbids: a window opens at a block entry).
-   `open.ctx = ctx` snapshot; `open.wrong_path = (mode == WP)`.
+   `open.ctx = ctx` snapshot.
 3. Append dynamic facts at `open.dyn[i - lo]`: the accesses collected since the previous `after`
-   (the memory callbacks buffer them per vCPU), `exec.dst_values`, `exec.lanes`,
-   `exec.flags_byte`, `raised = !exec.retired`, `absent = exec.spec.absent_values`. For each access
+   (the memory callbacks buffer them per vCPU), `exec.dst_values`, `exec.lanes`, `raised =
+   exec.raise?`, `absent = exec.absent`. For each access
    with `physaddr=1` in system mode: `phys_page(addr)` on first touch of the page in this segment.
    Set `open.hi = i + 1`.
-4. If `!exec.retired`:
+4. If `exec.raise?`:
    - `raise.kind == IFETCH` or `REEXEC` on the correct path: `open.hi = i` (the instruction is not
      in the range), seal `open` as UNRESOLVED, record `cuts[thread][pc_i] = (tid, i)`; the event
      stream carries the exception (T4). On the wrong path a `REEXEC`/back-end raise does not seal:
@@ -344,9 +342,8 @@ VcpuBuild {
    and per-target counts; on the correct path run the wrong-path driver (T6) which attaches
    `open.excursion`; seal `open` and hand it to T9. For `SELFLOOP`: iteration 1 is the entering
    block's terminator; each further `after` with `iteration.index > 1` opens and seals an entry of
-   the one-instruction template at `start_pc = insn.pc` (created by T2 on first need), `taken =
-   !iteration.last`.
-6. Else `next_pc = insns[i].pc + len`.
+   the one-instruction template at `start_pc = insn.pc` (created by T2 on first need); its outcome
+   is the delivered one (`taken` while another iteration follows).
 
 **Seal(entry, how)**: `how ∈ {TERMINATOR, CUT}`; a CUT entry has `outcome = UNRESOLVED` (no
 direction, no target, no wrong path). An entry with `hi == lo` is discarded (nothing executed is not
@@ -355,43 +352,43 @@ an event). The sealed entry goes to T9, or, inside a pending kernel span (T4), t
 ### T4 Context tracker
 
 ```
-Thread      { id, space_idx, in_kernel: bool, entry_sp?, depth, regfile_recorded: bool }
+Thread      { id, space_idx, entry_sp?, depth }     -- entry_sp present while the thread is inside the kernel
 ThreadTable { threads: [Thread], by_entry: (space_idx, sp) → thread id, next_id }
 SpaceTable  { by_root: root → space_idx, roots: [root] }
 Context     { thread_id, space_idx, priv, gated: bool }                       -- per vCPU
-Exclusion   { active: bool, departure_pc, thread_id, space_idx }              -- per vCPU, interrupts=0
-PendingSpan { active: bool, entries: [Entry] }                                 -- per vCPU
-LatchSet    { vaddrs: set, policy ∈ {LATCH, TRACE_ALL}, trace_all_active: bool } -- shared (T7 owns)
+Exclusion   { departure_pc }?                                                 -- per vCPU, interrupts=0; present while excluding
+PendingSpan [Entry]?                                                           -- per vCPU; present after a TP_WRITE until resolved
+LatchSet    { vaddrs: set, policy ∈ {LATCH, TRACE_ALL} }                       -- shared (T7 owns)
 ```
 
-`gated` (the content gate) is recomputed by **T4.refresh(vcpu)**: `gated = trace_all_active ||
-∃ v ∈ LatchSet.vaddrs : read_memory_debug(v, buf, len(START)) && buf == START_pattern`. It is called
+`gated` (the content gate) is recomputed by **T4.refresh(vcpu)**: `gated = (policy == TRACE_ALL &&
+vaddrs ≠ ∅) || ∃ v ∈ LatchSet.vaddrs : read_memory_debug(v, buf, len(START)) && buf == START_pattern`.
+A thread's full register file is emitted when the thread is minted, so no flag records it. It is called
 at every `AS_CHANGE`, at every latch change, and at vCPU start. Only a gated context is traced
 (entries, excursions, clock); an ungated context's `after` callbacks apply events and return.
 
 **Procedure T4.apply(vcpu, e)**:
 - `EXC_ENTER`: seal `open` as CUT if it is open and `e.kind == REEXEC` (the raise already did it in
   T3.4; this is the same cut) — for `TRAP` the terminator sealed it. `t = ctx.thread`;
-  `t.depth++`. If `e.priv_before == PRIV_USER`: `t.in_kernel = true; t.entry_sp = e.user_sp;
-  by_entry[(ctx.space_idx, e.user_sp)] = t.id`. `ctx.priv = e.priv_after`. `faults=0`: start
+  `t.depth++`. If `ctx.priv == PRIV_USER` (entered from user): `t.entry_sp = e.user_sp;
+  by_entry[(ctx.space_idx, e.user_sp)] = t.id`. `ctx.priv = e.stamp.priv`. `faults=0`: start
   exclusion for a REEXEC excursion exactly as INT_ENTER does.
 - `EXC_RETURN`: `t = ctx.thread`; if `t.depth > 0` `t.depth--` else count "return with no open
-  level" (02 §3.3). `ctx.priv = e.priv_after`. If `e.priv_after == PRIV_USER`: **return to user**
+  level" (02 §3.3). `ctx.priv = e.stamp.priv`. If `ctx.priv == PRIV_USER`: **return to user**
   (below) with `e.user_sp`, `e.target_pc`. The cut map handles continuation at `target_pc`.
-- `INT_ENTER`: seal `open` as CUT; `cuts[thread][departure_pc] = (tid, hi)`. `interrupts=0`: set
-  `Exclusion{active, departure_pc, thread, space}`; while active, `after` callbacks for this vCPU
-  only apply events. `interrupts=1`: `t.depth++`, handler entries traced under `t`.
-- `INT_RETURN`: `interrupts=0`: `Exclusion.active = false` (QEMU delivers this only when the
-  departure PC is fetched again in the departed context). `interrupts=1`: `t.depth--`. The next
-  `after` at `departure_pc` is a continuation via `cuts`.
+- `INT_ENTER`: seal `open` as CUT; `cuts[thread][departure_pc] = (tid, hi)`. `interrupts=0`:
+  `Exclusion = {departure_pc}`; while present, `after` callbacks for this vCPU only apply events. `interrupts=1`: `t.depth++`, handler entries traced under `t`.
+- `INT_RETURN`: `interrupts=0`: `Exclusion = none` (QEMU delivers this only when the departure PC
+  is fetched again in the departed context). `interrupts=1`: `t.depth--`. The next `after` at the
+  departure PC is a continuation via `cuts`.
 - `AS_CHANGE`: `idx = SpaceTable.by_root[new_root]` (insert if new, emit `AddressSpaceChange`
   record on first sighting and on every change); `ctx.space_idx = idx`; `was = gated`;
   `refresh(vcpu)`; if `was && !gated`: seal `open` as CUT (unresolved; the block departed into an
   untraced span); if `!was && gated`: the next `after` opens an entry at its index (a
   continuation of that block by the entry rule, `lo = i`).
-- `TP_WRITE` (kernel privilege): `PendingSpan.active = true`; if a span was already active, its
-  entries become a new thread (**mint thread** below) and are emitted; entries sealed from now
-  are appended to the span instead of T9.
+- `TP_WRITE` (kernel privilege): if a `PendingSpan` is already present, its entries become a new
+  thread (**mint thread** below) and are emitted; then `PendingSpan = []`; entries sealed from now
+  are appended to it instead of going to T9.
 - `THREAD_CREATE` (user mode): new `Thread` for the handle; `RegfileUpdate(full)` at its first
   entry. `THREAD_EXIT`: `ThreadEnd` record. `EXEC`: the thread continues under a new id with a full
   register file (a new program). `SIGNAL`/`SIGRETURN`: `RegfileUpdate(changed)` record; the next
@@ -399,13 +396,13 @@ at every `AS_CHANGE`, at every latch change, and at vCPU start. Only a gated con
 
 **Return to user (vcpu, sp, target_pc)**:
 1. `key = (ctx.space_idx, sp)`; `tid = by_entry[key]`.
-2. If found: `t = threads[tid]`; `t.in_kernel = false`; remove `by_entry[key]`. If `PendingSpan`
-   is active: stamp its entries with `t.id`, emit them, deactivate. If `t.id != ctx.thread_id` and
+2. If found: `t = threads[tid]`; `t.entry_sp = none`; remove `by_entry[key]`. If a `PendingSpan` is
+   present: stamp its entries with `t.id`, emit them, clear it. If `t.id != ctx.thread_id` and
    no `TP_WRITE` was seen since the entry: alert "return resumes a different thread with no switch
    seen" (02 §5.3). `ctx.thread_id = t.id`.
 3. If not found: **mint thread**: `t = Thread{ id = next_id++, space_idx }`; `RegfileUpdate(full)`
-   via `read_registers`; if `PendingSpan` active: attribute it to `t` and emit. `ctx.thread_id =
-   t.id`. If the vCPU's previous thread is still `in_kernel` with no switch seen: alert.
+   via `read_registers`; if a `PendingSpan` is present: attribute it to `t` and emit. `ctx.thread_id
+   = t.id`. If the vCPU's previous thread still has an `entry_sp` and no switch was seen: alert.
 4. Emit `ThreadSwitch` if the stream's current thread changed.
 
 **Mint thread for a span** (a kernel thread that reached another `TP_WRITE` before any return to
@@ -418,23 +415,24 @@ line per segment, a counter, a flag in the segment-close record.
 ### T5 Branch history
 
 ```
-BranchHistory (per segment) { pc → { targets: target → count, last_target, taken, not_taken } }
+BranchHistory (per segment) { pc → { targets: target → count, last_target } }
 ```
 Updated at every correct-path terminator seal: `targets[outcome.target]++`, `last_target =
-outcome.target`, `taken`/`not_taken` by `outcome.taken`.
+outcome.target`. A not-taken branch's target is its fall-through, so the fall-through's count is
+the not-taken count and no separate counters exist.
 
 ### T6 Wrong-path driver
 
 ```
-Excursion { stop: StopReason, entries: [Entry], insns: count }
-Budget: wpdepth
+Excursion { stop: StopReason, entries: [Entry] }
+Budget: wpdepth, against the running sum of the entries' ranges
 ```
 
 **Procedure T6.choose(entry, insn, outcome, hist) → PC | NONE**  (02 §6.2):
 - `NONE` if `wp=0`; if `entry.hi` does not include the terminator; if `insn.kind == SELFLOOP`; if
   this is the user-mode exit block (`SYSCALL` whose `after` reported the process ended); if
-  `wpprune` says so (level 1: `hist.taken == 0`, or `INDIRECT` with `|targets| < 2`; level 2: also
-  `CONDITIONAL` with `taken == 0 || not_taken == 0`).
+  `wpprune` says so (level 1: a `DIRECT` branch whose `targets` holds only its fall-through, or an
+  `INDIRECT` with `|targets| < 2`; level 2: also a `CONDITIONAL` with `|targets| < 2`).
 - `DIRECT|CONDITIONAL`: `alt = outcome.taken ? fall_through_pc : static_target`; if `alt ==
   outcome.target` (both sides one PC) → `NONE`; else `alt`.
 - `DIRECT` unconditional (jump or call): `fall_through_pc` (BTB miss).
@@ -443,23 +441,23 @@ Budget: wpdepth
   among them, else the most recently seen among the tied.
 - `SYSCALL` without `CONDITIONAL`, and `ERET`: `fall_through_pc`.
 - `SYSCALL|CONDITIONAL` (conditional trap): fired (`outcome.taken`) → `fall_through_pc`; not fired
-  → if `ctx.priv == PRIV_USER` → `NONE` else `exec.redirect_target` (the handler, same privilege).
+  → if `ctx.priv == PRIV_USER` → `NONE` else `exec.vector` (the handler, same privilege).
 
 **Procedure T6.run(vcpu, entry, start)**:
 1. If `!paging_enabled` → no excursion (02 §6.4). `priv = ctx.priv`; `space` as the entry's.
-2. `ex = Excursion{ insns = 0 }`. If `!fetchable(start, priv)`: `ex.stop = FETCH_FAULT`, attach,
+2. `ex = Excursion{}`, `used = 0`. If `!fetchable(start, priv)`: `ex.stop = FETCH_FAULT`, attach,
    return (an empty excursion).
-3. `s = spec_begin(vcpu)`; `spec_set_pc(s, start)`; `mode = WP`.
+3. `s = spec_begin(vcpu)`; `spec_set_pc(s, start)`; `VcpuBuild.session = s`.
 4. Loop: `r = spec_exec_block(s)`; T3's callbacks have built and sealed the block's entry (templates
-   first seen here are created with `origin = WP`); `ex.insns += r.insns_executed` (each SELFLOOP
+   first seen here are created with `origin = WP`); `used += r.insns_executed` (each SELFLOOP
    iteration counted one); append the sealed entry.
    - `r.ended_by == RERUN`: `spec_end(s)`; discard `ex.entries`; go to 2 (same `start`).
    - `r.ended_by == IFETCH_FAULT`: `ex.stop = FETCH_FAULT`; break.
-   - `ex.insns >= wpdepth`: `ex.stop = BUDGET`; break (the block ran out to its terminator; the
-     budget never cuts a block).
+   - `used >= wpdepth`: `ex.stop = BUDGET`; break (the block ran out to its terminator; the budget
+     never cuts a block).
    - `next = entry.outcome.target`; if `!fetchable(next, priv)`: `ex.stop = FETCH_FAULT`; break.
    - `spec_set_pc(s, next)`.
-5. `spec_end(s)`; `mode = CP`; `entry.excursion = ex`.
+5. `spec_end(s)`; `VcpuBuild.session = none`; `entry.excursion = ex`.
 
 Inside the session the context does not change (02 §6.3): `ctx` is read, never written, by
 wrong-path callbacks; events are not produced; branch history is not updated; the position clock
@@ -471,7 +469,7 @@ does not advance; a marker match on the wrong path is ignored.
 PositionClock { user mode: thread_id → count; system mode: process clock count }   -- 02 §8.2
 Window  { mode ∈ {ICOUNT, SYMBOL, SIMPOINT, MARKER}, start, stop (budget end), keys }
 Segment { id, store: TemplateStore, hist: BranchHistory, encoder, writer, counters,
-          close ∈ {BUDGET, END, EXIT, SHUTDOWN, RESET, CEILING, IDLE}, complete: bool }
+          close ∈ {BUDGET, END, EXIT, SHUTDOWN, RESET, CEILING, IDLE} }   -- SHUTDOWN, RESET, CEILING with a window open are the incomplete closes
 Schedule { regions: [(start, length, weight)] }                                     -- SimPoint
 ```
 
@@ -490,7 +488,7 @@ before the tick and `c' = c + n`:
 **Markers** (`MARKER` mode; T2.translate found the pattern at instruction `k` of a block):
 - START's `after` (correct path, `k` is the last instruction of the sequence): `LatchSet.add(v)`
   where `v` is the sequence's vaddr; `refresh` on every vCPU; zero the process clock; open the
-  window here (`TRACE_ALL`: `trace_all_active = true`). A refusal: the core reports no programmed
+  window here (`TRACE_ALL`: the non-empty `LatchSet` gates every context). A refusal: the core reports no programmed
   root → refuse before the window opens (02 §5.4).
 - END's `after` (correct path, `gated`): close the window at the end of the block END fired in:
   `LatchSet.remove(v')` for every latched `v'` the current context maps (all contexts mapping those
@@ -509,8 +507,8 @@ ends with regions unopened.
 - `BUDGET`, `END`: after a whole block (above). `EXIT` (user mode `THREAD_EXIT` of the last
   thread): after the exit instruction's `after`.
 - `SHUTDOWN`, `RESET` hooks: if a window is open → seal every vCPU's `open` as CUT (if
-  `in_guest_insn`, the in-flight instruction is excluded from the range); `complete = false`;
-  finalize; exit non-zero naming the cause. With no window open: nothing.
+  `in_guest_insn`, the in-flight instruction is excluded from the range); finalize with that
+  close; exit non-zero naming the cause. With no window open: nothing.
 - `CEILING`: a sweep at every tick: `insns_any_context_since_clock_advanced > stall_ceiling_any`
   → as SHUTDOWN. `IDLE`: `latch_idle_insns` (any-context instructions since a gated context last
   executed) or wall-clock `latch_timeout` → close `IDLE` (not a hard error: it is the configured
@@ -520,7 +518,8 @@ ends with regions unopened.
   capture with the ceiling disabled and no dead latch; a MIPS core without a hardware page walker.
 
 **Finalize(segment)**: emit `ThreadEnd` for every thread with a sealed final entry; write STATIC
-templates; write the profile; write counters, alerts and the close record (`close`, `complete`);
+templates; write the profile; write counters, alerts and the close record (`close`; SHUTDOWN, RESET
+and CEILING read as incomplete);
 drain the writer; close the container.
 
 ### T8 Static-template minter (`static_templates=1`)
@@ -544,7 +543,7 @@ Record =
   | RegfileUpdate(thread_id, [RegRef, value])                -- full at first appearance; changed set otherwise
   | DevioStart(id, dir, bytes, block, owner thread?) | DevioStop(id)
   | SegmentOpen(window, mode, clock mode, mappings: [(vaddr, size, perms, ppage?)])
-  | SegmentClose(close, complete, counters, alerts)
+  | SegmentClose(close, counters, alerts)
 ```
 
 - **Emitter**: receives sealed entries and context changes, orders them per vCPU in commit order,
@@ -557,8 +556,8 @@ Record =
   "Planned changes" (f)). The encoder owns delta state, field IDs, validation records and the
   members' layout.
 - **Writer**: a bounded queue and one thread per segment; a full queue blocks the producer; a write
-  error marks the segment `complete = false` and is reported; the compressor command is applied per
-  member.
+  error is reported and closes the segment with that error as its reason; the compressor command is
+  applied per member.
 
 ### T10 Statistics and alerts
 
@@ -581,7 +580,7 @@ roles (01 §3.11, 02 §8.4) and consume the container; they never run in-process
 | `SpecSession` | QEMU, per vCPU | one excursion | vCPU |
 | `TemplateStore` | plugin | segment | `start_pc` (revisions by bytes), `id` |
 | `VcpuDecode.open` | plugin, per vCPU | until the block's terminator is decoded | vCPU |
-| `VcpuBuild.open`, `cuts`, `PendingSpan` | plugin, per vCPU | until sealed / attributed | vCPU; thread, resume PC |
+| `VcpuBuild.open`, `cuts`, `session`, `PendingSpan` | plugin, per vCPU | until sealed / attributed | vCPU; thread, resume PC |
 | `Excursion` | plugin | until encoded | owning entry |
 | `ThreadTable`, `SpaceTable` | plugin | run | `(space, sp)`; root |
 | `Context`, `Exclusion` | plugin, per vCPU | run | vCPU |
@@ -643,7 +642,7 @@ shift (02 §7.2).
 | --- | --- |
 | §0 blocks, entries, entry rule, order, counts | T2, T3 (Seal, cuts), T7 clock, P2 |
 | §1.1–§1.3 registers, accesses, vectors | P1, P2, T1, T3.3 |
-| §1.4 REP/MOPS | P1 `selfloop`, P2 `iteration`, T3.5, T6.choose (NONE) |
+| §1.4 REP/MOPS | P1 `kind == SELFLOOP`, P2 `iteration`, T3.5, T6.choose (NONE) |
 | §1.5 atomics | P1 word → T1 opcode |
 | §1.6 illegal | P1 `undefined`, T2 |
 | §1.7 SMC | T2.2 revisions |
@@ -672,7 +671,7 @@ shift (02 §7.2).
 | §8.6 options, output integrity | T7 install, T9 writer |
 | §9.1 templates, entries, encoding | T2, T3, T9 |
 | §9.2 static templates | T8, P4 `decode_at` |
-| §9.3 canonical flags | P2 `flags_byte` |
+| §9.3 canonical flags | T9 (derived from the FLAGS destination's value) |
 | §9.4 context records | T9 |
 | §9.5 determinism, performance | P9, T4 (hot path), T9 |
 | §9.6 page mappings | P4 `walk_mappings`, T9 `SegmentOpen` |

@@ -257,7 +257,8 @@ qemu_plugin_register_devio_cb(issue_cb(req { id, dir, bytes, block, doorbell_vcp
 ### T1 Vocabulary
 
 ```
-Vocab: word id → opcode              -- one sorted static table; a word with no row is a build error
+Vocab:  word id → opcode                -- one sorted static table; a word with no row is a build error
+RegMap: (role, arch reg id) → generic id -- per ISA, by the rule of 01 §3.4; a register with no row is a build error
 ```
 `kind` and `flags` pass through from `InsnFacts` unchanged.
 

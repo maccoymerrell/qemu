@@ -23,10 +23,9 @@ it matches hardware the behaviour here keeps it, and where it does not, the depa
 **Blocks are static.** A **block** is a true basic block: the instructions from its start PC up to and
 including the next instruction with a branch type (§2), and, on MIPS, that branch's delay slot. Its
 extent is a property of the code bytes, never of how execution reached or left it: a block is never
-minted at another length `[rule 2026-11-03]`. A block is keyed by its start PC and the decode state
-the bytes are read in (AArch32 A32 or T32 against A64, x86 16/32/64-bit mode, MIPS16/microMIPS), since
-one PC can decode differently in another state. The one way a second block appears under one key is
-self-modifying code changing the bytes there, a new revision (§1.10).
+minted at another length, and is keyed solely by its start PC `[rule 2026-11-03]`. The one way a
+second block appears at a PC is self-modifying code changing the bytes there, a new revision
+(§1.10).
 - **Where blocks start.** At every PC execution reaches by a redirect: a branch target, the
   fall-through of a block's terminator, an exception or interrupt vector, the target of an exception
   return or of an OS transfer (§3.5), and a program's entry. A resumption at the PC where an entry of a
@@ -40,7 +39,7 @@ self-modifying code changing the bytes there, a new revision (§1.10).
 **Other terms.**
 - An **instruction record** is one instruction's facts in one execution.
 - A **strand** is one guest thread's program-ordered stream, named by its `thread_id` together with
-  its address-space label (§5.6).
+  its ASID (§5.6).
 - A **segment** is one stand-alone trace (one window, or one SimPoint region).
 - The **wrong path** is the stream a frontend fetches when it mispredicts a block's terminator; an
   **excursion** is one wrong path, from that terminator to its stop.
@@ -69,12 +68,12 @@ A value is never zero, never a placeholder and never a guess because it was not 
   each access's address;
 - its vector lanes: the source, destination, load and store lane masks of this execution, and which
   register lane each access fills or drains;
-- its context: `thread_id`, the address-space label, the `SYSTEM` bit, and its exception-nesting
+- its context: `thread_id`, the ASID, the `SYSTEM` bit, and its exception-nesting
   depth;
 - whether it is on the wrong path.
 
 **Two counts, never mixed.** The *position* and every window budget count retired correct-path
-instructions, a `REP` or MOPS instruction counting once in the tracer's own unit (§8.2). The
+instructions, a `REP` or MOPS instruction counted as the basic-block-vector producer bills it (§8.2). The
 wrong-path budget, `wpdepth`, counts the records the wrong path delivers, each `REP` or MOPS iteration
 included, because each is work the frontend and sequencer deliver (§6.6).
 
@@ -402,10 +401,11 @@ it by its return-address stack, not by its indirect predictor, and the consumer 
 
 ## 5. Threads, processes and address spaces (system mode)
 
-### 5.1 Which execution is traced
+### 5.1 Which execution is traced: content as identity
 - **Reality.** Markers exist "to replicate user mode in system mode" `[ruling 2026-08-01]`. A marker
   is a byte sequence in the program.
-- **Trace.**
+- **Trace.** **Content is the identity** `[01 §3.6]`: the traced program is whatever maps the marker's
+  bytes at the latched virtual address, as the golden does.
   - Every context whose address space maps the marker's bytes at the latched address is traced:
     concurrent instances, successors, fork children, and kernel code running in such an address
     space, including kernel threads running on it, each as its own thread `[01 §3.6][ruling
@@ -418,7 +418,7 @@ it by its return-address stack, not by its indirect predictor, and the consumer 
   - A transient address-space change that is not a switch (MIPS TLB maintenance rewriting EntryHi)
     does not change the verdict until the new address space actually governs execution.
   - With KPTI on, the kernel runs on its own page tables, which still map the process's user memory,
-    so the marker bytes are readable there: kernel work is traced, under the kernel tables' label
+    so the marker bytes are readable there: kernel work is traced, under the kernel tables' ASID
     (§5.6). KPTI off is the canonical configuration `[01 §3.6]`.
 
 ### 5.2 Which thread an instruction belongs to
@@ -440,9 +440,8 @@ it by its return-address stack, not by its indirect predictor, and the consumer 
   determine any other way to isolate a thread OS-agnostically, then we must alert loudly" `[ruling
   2026-08-18]`.
 - **Trace.**
-  - **User code** is named by its thread-pointer values, within its address space: two processes that
-    share a value (a fork child, two instances of one static image) are different strands because
-    their address-space labels differ (§5.6).
+  - **User code** is named within its address space: two processes (a fork child, two instances of
+    one static image) are different strands because their ASIDs differ (§5.6).
   - **Kernel work entered from user** belongs to the entering thread. The kernel taking over a thread
     never changes its id.
   - **A switch inside the kernel** is evidenced by a kernel write that changes a thread-pointer value;
@@ -450,13 +449,20 @@ it by its return-address stack, not by its indirect predictor, and the consumer 
     unchanged, or that only moves it between the architecture's trap scratch places (RISC-V's swap with
     `sscratch` at trap entry, x86's `swapgs`), is not. On RISC-V, kernel values of `tp` name no thread.
   - **After a switch**, the work belongs to the thread the new value names, if it names one. If it
-    names none, the work is recorded as a provisional strand, and when the next return to user resumes
-    a thread with no further switch between, a record names the thread that provisional strand was;
-    that return names it by its user thread pointer or user stack pointer. Work that never reaches a
-    return to user (a kernel thread) is a thread of its own.
+    names none, the work belongs to the thread that the next return to user resumes, with no further
+    switch between, and the trace attributes it to that thread when that return is reached; the return
+    names the thread by its user stack pointer at that endpoint. Work that never reaches a return to
+    user (a kernel thread) is a thread of its own.
   - **Where the thread pointer cannot name a thread** (0 for a TLS-less program), the user stack
     pointer at the true endpoints names it: an entry from user at a stack pointer is resumed by the
     return to user at that stack pointer. A kernel stack pointer is never a signal.
+- **Open for the accuracy review** `[maintainer 2026-11-03]`. Which signal is the per-thread
+  identity: the **user stack pointer** at the true endpoints, which the architecture requires to be
+  unique per live thread, or the **per-thread pointer register**, which software can leave unused (0
+  for a TLS-less program, shared by two instances of one static image). The maintainer's position:
+  the thread-pointer register is fallible, and the stack pointer is unique per thread. The rules above
+  use the thread-pointer register to see a switch inside the kernel, and the stack pointer at the
+  endpoints; the review decides whether the stack pointer alone is sufficient.
 - **Golden departure.** The golden named kernel threads through Linux's `current` (`SP_EL0`, `$28`,
   `curtask_off`); that is removed, and `curtask_off=` with it.
 - **Never.** Two concurrently live threads under one strand: that braids two programs into one
@@ -498,16 +504,16 @@ it by its return-address stack, not by its indirect predictor, and the consumer 
 - **User mode.** Each `clone` is its own thread, and its exit is recorded at exit (§3.7). A reused id
   starts with a full register file.
 
-### 5.6 Address-space labels
-- **Reality.** An address space is named architecturally by its translation root (x86 CR3, AArch64
-  `TTBRn`, RISC-V `satp`). ASIDs and PCIDs are tags the OS may assign per CPU, recycle, or not use at
-  all, so they name an address space neither uniquely nor stably. MIPS without a hardware walker has
-  no root, only its ASID.
-- **Trace.** Every record carries an address-space label: the translation root without its ASID or
-  PCID bits, where the ISA has one, as the golden used; on MIPS without a walker, the ASID, with its
-  per-CPU assignment and its rollover stated as a bound. The label is for the consumer to key memory
-  by and to keep processes apart, never what decides tracing `[01 §3.6]`. The label names an address
-  space while it lives; a root reused after the address space dies is a stated bound.
+### 5.6 Address spaces: the ASID
+- **Reality.** The ASID identifies which address space a virtual address maps into. It is the same for
+  every thread of a process, and it can change (migration, rollover), after which the TLBs and page
+  tables are re-established from scratch `[maintainer 2026-11-03]`.
+- **Trace.** Every record carries its ASID, and a change of a process's ASID is recorded where it
+  happens, so a consumer re-establishes its TLB model there. The ASID tells the consumer which
+  address space a virtual address maps into and keeps processes apart; it never decides what is traced,
+  which is content (§5.1).
+- **Open for the accuracy review** `[maintainer 2026-11-03]`. Whether the value carried is the ASID or
+  the page-table root where the two differ: "ASID == page table root, in 99% of cases".
 
 ### 5.7 Device I/O (`devio=1`)
 - **Reality.** A disk request is published by one guest store in one thread, and completed by the
@@ -555,7 +561,7 @@ it by its return-address stack, not by its indirect predictor, and the consumer 
   - An indirect branch or return with no correct-path target other than *t* so far is mispredicted
     only by a BTB miss: its wrong path is the fall-through.
   - The target history is the segment's own, from correct-path executions only, kept per branch
-    instruction (its PC, decode state and address space), so every block that ends at one branch
+    instruction (its PC, in its address space), so every block that ends at one branch
     shares it. It is exact: no capacity and no replacement policy, which would be predictor state
     `[01 §1]`.
   - **A conditional trap** is a conditional branch: when it fires, its wrong path is the
@@ -587,7 +593,9 @@ it by its return-address stack, not by its indirect predictor, and the consumer 
 ### 6.2 What the wrong path contains
 - **Trace.** Each wrong-path instruction is recorded with the same facts as a correct-path one (§0),
   marked wrong-path, in blocks with their own resolved directions and targets. A branch inside the
-  wrong path follows its own evaluated direction; there are no nested wrong paths. New code first seen
+  wrong path follows its own evaluated direction; there are no nested wrong paths. A wrong path that
+  loops records every iteration it fetches until it stops; the golden's de-duplication of wrong-path
+  loops is a golden bug. New code first seen
   on the wrong path gets templates like any other, under the same static-block rule (§0).
 - **`ABSENT` inputs.** Where a wrong-path value is `ABSENT` (§6.3, §6.4, §6.5), the walk still has to
   continue, so it computes with a stand-in: one stated value, the same for the same instruction and
@@ -720,6 +728,9 @@ it by its return-address stack, not by its indirect predictor, and the consumer 
   registers" `[ruling 2026-11-02]`. After an excursion every comparator, deadline, status bit and
   interrupt line agrees with the architectural registers, and nothing the excursion did has moved
   them. No timer interrupt is lost, fabricated, duplicated or re-phased because the wrong path ran.
+  One ruled exception stands: the MIPS Compare-behind-Count rescue, which fabricates an interrupt, is
+  kept as a declared, counted deviation until a measurement shows its cause gone `[ruling
+  2026-11-02]`.
 - **Never.** A timer interrupt whose arrival depends on the wrong path having run.
 
 ### 7.2 How time passes
@@ -727,8 +738,9 @@ it by its return-address stack, not by its indirect predictor, and the consumer 
   and excursions) shifts guest-visible time as little as possible: the guest should see, per guest
   instruction, the time it would see without the tracer. How that is achieved, and whether time
   stands still for a vCPU while it runs an excursion, is a choice of the shape, judged by how small
-  the shift is and by §7.1, never by a principle that time must stand still `[rule 2026-11-03]`. The
-  remaining shift is measured and reported.
+  the shift is and by §7.1, never by a principle that time must stand still `[rule 2026-11-03]`.
+  QEMU's own translation time is not changed: "Why make modifications we don't need?" `[ruling
+  2026-11-02]`. The remaining shift is measured and reported.
 - **Time is never the cause** of a guest that stops progressing; such a case is a state defect
   `[01 §3.8]`.
 
@@ -787,10 +799,10 @@ it by its return-address stack, not by its indirect predictor, and the consumer 
     it. Under `policy=latch` it counts every latched process cumulatively `[decision 4, 2026-07-13]`.
     Under `policy=trace-all` it counts the first marker process only: capture widens, the clock does
     not, as the golden does.
-  - A `REP` or MOPS instruction ticks the position once in the tracer's unit. A schedule cut by a
-    producer that bills differently (upstream `libbbv` bills per translation-block execution) positions
-    in that producer's unit, selected by `bbv_unit=` and recorded, so existing schedules land where they
-    were cut: "simpoint positioning must match the bbv generator" `[ruling 2026-07-29]`.
+  - The position ticks in the units the basic-block-vector generator bills, so a schedule lands where
+    it was cut: "simpoint positioning must match the bbv generator" `[ruling 2026-07-29]`. That
+    generator bills each translation-block execution, so a `REP` of N iterations ticks
+    1 + floor((N−2)/65536), its chunk-boundary re-entries keeping their tick, as the golden does.
   - A SimPoint schedule is single-program: "SimPoints are SINGLE-PROGRAM-ONLY — invalid with >1 marker
     program" `[decision 4, 2026-07-13]`. A SimPoint window in which two different marked programs are
     traced is marked invalid in its segment and warned.
@@ -878,7 +890,7 @@ The user-facing surface is kept, with these defaults and meanings:
 - **Wrong path:** `wp` (1), `wpdepth` (64, positive), `wp_memdata` and `wp_regdata` (inherit `memdata`
   and `regdata`), `wpprune` (0; levels in §6.1).
 - **Windows and ending:** `trace_window` (§8.1), `stall_ceiling_any`, `latch_idle_insns`,
-  `latch_timeout` (§8.7), `bbv_unit` (§8.2).
+  `latch_timeout` (§8.7).
 - **Templates:** `static_templates` (0) and `static_depth` (4) (§9.2).
 - **Outputs:** `outfile` (basename); the container; `compress=` (a per-member command);
   `<base>.stats.log`; `<base>.unknown_warnings.log`; the stderr lifecycle and close lines; `histogram=N`
@@ -952,10 +964,11 @@ The user-facing surface is kept, with these defaults and meanings:
   can read flag values without knowing the ISA.
 
 ### 9.4 Context records
-- **Behaviour.** The trace records thread switches, the first sighting of each address-space label,
-  each thread's full register file at its first appearance in a segment and wherever its registers
-  change with no instruction to show it (§3.5, §4.3, §5.5), the naming of a provisional strand (§5.2),
-  thread end, and device-request start and stop (§5.7).
+- **Behaviour.** The trace records thread switches, the first sighting and every change of each
+  ASID, each thread's full register file at its first appearance in a segment and wherever its
+  registers change with no instruction to show it (§3.5, §4.3, §5.5), the attribution of kernel work
+  to the thread a later return to user resumes (§5.2), thread end, and device-request start and stop
+  (§5.7).
 
 ### 9.5 The wrong path in the record
 - **Behaviour.** An excursion is attached to the correct-path entry that retires its terminator, with

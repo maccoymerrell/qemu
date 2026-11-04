@@ -555,8 +555,8 @@ Every block that ends in a branch carries its **resolved direction and target** 
 - **Reality.** Privilege and translation-regime changes take effect at commit, and a squashed path
   never commits.
 - **Trace.**
-  - Every excursion runs under the privilege and translation regime in force at the instruction that
-    requested it. Its fetches and accesses are permission-checked under that privilege and regime
+  - Every excursion runs under the privilege and translation regime in force at the terminator that
+    started it. Its fetches and accesses are permission-checked under that privilege and regime
     (U/S, SMEP, PXN, PAN, and RISC-V's S-mode rule against executing user pages). The wrong path
     crosses the privilege boundary under those MMU rules `[01 §3.6]`: an address on the other side is
     judged by them, never reached by changing privilege.

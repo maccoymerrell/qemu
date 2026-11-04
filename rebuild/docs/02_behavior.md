@@ -674,11 +674,17 @@ it by its return-address stack, not by its indirect predictor, and the consumer 
   should NOT prevent speculative ifetch" `[ruling 2026-10-15]`. On a MIPS core without a hardware
   page walker, a miss in the CP0 TLB traps to the OS's refill handler, so there the CP0 TLB is the
   criterion `[ruling 2026-11-02]`. MIPS unmapped kernel segments never fault on a kernel fetch; an
-  odd PC without MIPS16/microMIPS is an address error. A fetch the architecture makes fault from a
-  device or non-memory region (a RISC-V region whose attributes forbid execution, AArch64 Device
-  memory marked execute-never) is stop 3. Elsewhere a fetch from memory with nothing behind it reads
-  what the bus returns there, with no effect: "Allow it to speculate, do not allow it to write"
-  `[ruling 2026-11-03]`. An empty excursion means the first fetch would fault. The instructions fetched
+  odd PC without MIPS16/microMIPS is an address error.
+
+  **The wrong path fetches only from executable RAM or ROM** `[ruling 2026-11-03]`. Every other fetch
+  stops it, as a fetch fault:
+  - non-executable memory: the page's execute permission at the excursion's privilege;
+  - a device region: reading a device can change it, so no processor reads one speculatively, and
+    the wrong path never does;
+  - an address with no memory behind it: AArch64, RISC-V and MIPS raise a bus error there, and on x86
+    such holes are uncacheable memory, which is never fetched speculatively.
+
+  An empty excursion means the first fetch would fault. The instructions fetched
   before a stop are always recorded, including a branch whose slot cannot be fetched.
 - **Never.** A stop for any host reason: contention, a full buffer, host time, a host limit.
 

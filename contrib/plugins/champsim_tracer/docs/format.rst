@@ -273,6 +273,30 @@ f. **Templates are written as they are first referenced**, not buffered
    already hold it.  Templates for code that never executed
    (``static_templates=1``) are still written at the close.
 
+g. **Branch type is the kind; call and return are flags.**  ``branch_type``
+   takes the values NONE, DIRECT, INDIRECT, SYSCALL, ERET (exception
+   return, new) and REP; ``CST_INSN_FLAG_CALL`` and ``CST_INSN_FLAG_RETURN``
+   join ``CST_INSN_FLAG_BRANCH_COND`` in the ``insn_flag`` map, so a return
+   is INDIRECT+RETURN, a call DIRECT+CALL or INDIRECT+CALL, RISC-V's
+   pop-then-push ``jalr`` INDIRECT+RETURN+CALL, and a conditional trap
+   SYSCALL+BRANCH_COND (maintainer, 2026-11-04).  Additive through the maps.
+
+h. **A third container member carries the page mappings in force when the
+   segment opened** (rebuild 02 §9.6): the virtual pages mapped, their
+   permissions and, in system mode where known, their physical frames, in
+   a page-table-like encoding a consumer can initialise any page table
+   from.
+
+i. **DEVIO ``attr = 0`` means the owner is unknown**, not "attribute by
+   stream position" (rebuild 02 §5.5): an owner is never guessed.
+
+j. **A per-instruction ``CST_INSN_FLAG_RAISED`` bit** in the ``insn_flag``
+   map, carried through the ``CST_FID_INSN_FLAGS`` override, marks every
+   wrong-path instruction that raised or consumed a value the session did
+   not read (rebuild 02 §6.3), so a consumer stalls each one's dependents;
+   ``CST_BB_FLAG_SYNTHETIC_FAULT`` with ``CST_FID_BB_FAULT_INSN`` still
+   names the first.
+
 Part I: Decoder Recipe
 ----------------------
 

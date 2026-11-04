@@ -370,7 +370,7 @@ deliver, chosen from the execution's own facts, never from a predictor or BTB mo
 | conditional, not taken | it predicted taken | the taken target |
 | conditional, taken | it predicted not taken | the fall-through |
 | direct jump or call, taken | a BTB miss: it did not know a branch was there, the only way a direct branch is mispredicted `[ruling 2026-11-02]` | the fall-through |
-| indirect jump, indirect call or return-and-call went to *t* | it predicted another target | the most common *wrong* target: the target this branch PC has gone to most often on the correct path other than *t*; a tie goes to the most recent. "Choosing no wrong path is worse" `[ruling 2026-11-02]` |
+| indirect jump, indirect call or return-and-call went to *t* | it predicted another target | the most common *wrong* target: the target this branch PC has gone to most often on the correct path other than *t*; a tie goes to the earliest observed. "Choosing no wrong path is worse" `[ruling 2026-11-02]` |
 | return went to *t* | its return-address stack was wrong | the most common wrong target, as for an indirect branch |
 | syscall-type or exception-return instruction, either mode | fetch did not know what it was until decode, so it fetched on sequentially (and where its target is at another privilege, that target cannot be fetched in any case) | the fall-through `[rulings 2026-11-03, 11-04]` |
 | conditional trap | the conditional rows above; its taken side is the handler, which cannot be fetched from user code | fired: the fall-through; not fired: the handler from kernel code, none from user code |

@@ -58,8 +58,9 @@ that do not change between executions (02 §1, §2):
   translation) are covered by the map like any other, and an address-only operation (prefetch,
   cache or TLB maintenance by address) has an address dependency and no data `[note 2026-11-05]`.
 - **Vector geometry:** the element width and lane count of each vector operand, and which
-  operand each access row fills or drains, so the plugin computes lane masks per execution
-  (02 §1.3); whether the operation is lane-parallel.
+  operand each load or store position in the dependency map fills or drains, so the plugin
+  computes lane masks per execution from the accesses that occur (02 §1.3); whether the operation
+  is lane-parallel.
 - **Iteration:** that an instruction is a `REP`-prefixed string operation or a MOPS operation, so
   it takes the self-loop kind (02 §1.4).
 - **Marker membership:** none. The marker is a property of bytes the plugin tests; QEMU's only

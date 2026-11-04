@@ -540,10 +540,12 @@ it by its return-address stack, not by its indirect predictor, and the consumer 
 ### 6.1 When there is a wrong path, and where it goes
 - **Reality.** A frontend makes one steering decision per basic block, at the instruction that ends
   it: where to fetch next. When that decision differs from where execution really went, the stream it
-  fetched is squashed. That stream is the wrong path. A syscall-type instruction is such a decision:
-  the frontend cannot steer into a higher privilege, so it fetches on sequentially. Faults, illegal
-  instructions, interrupts and exceptions are not steering decisions: they are events of the back end,
-  and the flush they cause is not a misprediction. The trace records the single stream a mispredict of
+  fetched is squashed. That stream is the wrong path. Fetch knows nothing about an instruction until it
+  is decoded, except what the BTB holds: so past a syscall-type instruction or an exception-return
+  instruction, which fetch cannot know for what they are, it fetches on sequentially. And fetch runs at
+  one privilege: an instruction at a different privilege level cannot be fetched. Faults, illegal
+  instructions, interrupts, and the return from an exception or interrupt to the interrupted program
+  are events, not instructions the frontend steers by: the flush they cause is not a misprediction. The trace records the single stream a mispredict of
   the block's terminator would deliver, chosen from facts of the execution, never from a predictor
   `[01 §1, §3.5]`.
 - **Trace.** **Exactly one wrong path per correct-path block, at its terminator**, carried by the
@@ -556,7 +558,8 @@ it by its return-address stack, not by its indirect predictor, and the consumer 
   | A direct jump or call was taken | a BTB miss: the frontend did not know a branch was there | the fall-through: "It replicates a BTB miss which is the only way a call would be mispredicted" `[ruling 2026-11-02]` |
   | An indirect jump, indirect call or return-and-call went to *t* | the target was predicted wrong | the target this branch has gone to most often on the correct path, other than *t*; a tie goes to the most recent. "Choosing no wrong path is worse" `[ruling 2026-11-02]` |
   | A return went to *t* | the return-address stack's prediction was wrong | the target this return has gone to most often on the correct path, other than *t*; a tie goes to the most recent |
-  | A syscall-type instruction (§2.7), in either mode | the frontend cannot steer into the higher privilege, so it fetched on sequentially past it | the fall-through `[ruling 2026-11-03]` |
+  | A syscall-type instruction (§2.7), in either mode | fetch cannot know what it is until it is decoded, and its target is at a higher privilege, which cannot be fetched; so it fetched on sequentially past it | the fall-through `[ruling 2026-11-03]` |
+  | An exception-return instruction (`eret`, `sret`, `mret`, `iret`, `sysret`, `sysexit`, `deret`, `mnret`) | fetch cannot know what it is until it is decoded, and where its target is at a different privilege, that target cannot be fetched; so it fetched on sequentially past it | the fall-through `[ruling 2026-11-03]` |
 
   - An indirect branch or return with no correct-path target other than *t* so far is mispredicted
     only by a BTB miss: its wrong path is the fall-through.
@@ -564,12 +567,13 @@ it by its return-address stack, not by its indirect predictor, and the consumer 
     instruction (its PC, in its address space), so every block that ends at one branch
     shares it. It is exact: no capacity and no replacement policy, which would be predictor state
     `[01 §1]`.
-  - **A conditional trap** is a conditional branch: when it fires, its wrong path is the
-    fall-through; when it does not, its other side is a privilege escalation, which the frontend
-    cannot fetch into, so it has none.
-  - **No wrong path** for: a coincident edge; an exception return; a `REP` or MOPS iteration (its
+  - **A conditional trap** is a conditional branch and ends its block. When it fires, its wrong path
+    is the fall-through. When it does not, its other side is the trap's handler, at a higher privilege,
+    which cannot be fetched, so it has none.
+  - **No wrong path** for: a coincident edge; a `REP` or MOPS iteration (its
     loop-back is the sequencer's, not a fetch redirect); a block on the wrong path itself. A fault, an
-    illegal instruction or an interrupt ends no block and triggers no wrong path.
+    illegal instruction, an interrupt, or the return from an exception to the interrupted program ends
+    no block and triggers no wrong path.
   - **`wpprune`** (§8.8) omits wrong paths by level: 1 omits a branch never seen taken on the correct
     path, and an indirect branch or return while it has fewer than two distinct targets; 2 also omits
     a conditional branch seen going only one way. The decision uses the branch's correct-path history
@@ -656,9 +660,10 @@ it by its return-address stack, not by its indirect predictor, and the consumer 
   - A wrong-path write to a system register with a side effect on the machine (an interrupt mask, a
     timer comparator, a device-backed register): the register's value is renamed for younger wrong-path
     instructions, and the effect is not performed.
-  - A wrong-path syscall-type instruction or exception return: fetch cannot follow it. The frontend
-    fetches at the privilege it is at and cannot fetch into another, so it fetches on sequentially past
-    it, exactly as past a correct-path syscall (§6.1). A wrong-path halt does not stop fetch either.
+  - A wrong-path syscall-type instruction or exception-return instruction: fetch cannot know what it is
+    until it is decoded, and a target at a different privilege cannot be fetched, so it fetches on
+    sequentially past it, exactly as past a correct-path one (§6.1). A wrong-path halt does not stop
+    fetch either.
     Each is recorded with its branch type, as not taken, with the fall-through as its successor, and
     the walk continues there `[ruling 2026-09-25][ruling 2026-11-03]`. A wrong-path conditional trap follows
     its evaluated direction when it does not fire, and is recorded as not taken when it would.
@@ -730,14 +735,15 @@ kernel (system) block is where they are easiest to misread:
   a user page is not where the architecture forbids the kernel to execute it (x86 SMEP, AArch64 PXN,
   RISC-V's S-mode rule), and the wrong path stops there; where it allows it (SMEP off, MIPS kernel
   fetching kuseg), it continues into user code still at kernel privilege, never dropping to user.
-- **A kernel block ending in an exception return** (`sysret`, `eret`, `sret`, `iret`) has no wrong
-  path (§6.1) `[ruling 2026-11-03]`.
+- **A kernel block ending in an exception-return instruction** (`sysret`, `eret`, `sret`, `iret`) has
+  the fall-through as its wrong path, the same as a block ending in a syscall: fetch cannot know what
+  the instruction is until it is decoded, so it fetches on sequentially (§6.1).
 - **A kernel block ending in a syscall-type instruction** (a kernel's `hvc`, `smc`, `ecall` to
-  firmware, `vmcall`) has the fall-through as its wrong path, the same as a user syscall: the frontend
-  cannot steer into the higher privilege.
-- **Inside the wrong path**, a syscall-type instruction or an exception return is fetched and
-  recorded, and fetch, which cannot follow it into another privilege, continues sequentially at its
-  fall-through (§6.5), whether the walk is at user or kernel privilege. So a user wrong path never enters the kernel, and a kernel wrong path never
+  firmware, `vmcall`) has the fall-through as its wrong path, for the same reason.
+- **Inside the wrong path**, a syscall-type or exception-return instruction is fetched and recorded,
+  and fetch continues sequentially at its fall-through (§6.5), whether the walk is at user or kernel
+  privilege: fetch cannot know the instruction until it is decoded, and a target at another privilege
+  cannot be fetched. So a user wrong path never enters the kernel, and a kernel wrong path never
   returns to user.
 - **A user wrong path that reaches a kernel address** fetches it at user privilege, where kernel
   pages are not executable, so it stops there.

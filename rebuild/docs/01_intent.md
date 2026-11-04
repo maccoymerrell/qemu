@@ -275,7 +275,8 @@ run-to-run comes back as a difference. With the byte-stability breakers pinned
 (ASLR, kernel randomness, process identity, host scheduling, inherited
 environment), a single-vCPU user-mode trace is bit-deterministic, wrong path
 included. A guest cycle/time read is **inside** the pin: while a plugin is
-loaded QEMU serves a deterministic per-vCPU tick, not the host oscillator.
+loaded QEMU serves one deterministic time base per process, shared by its threads as a
+real machine's synchronized counter is, not the host oscillator.
 `[limits: reproducibility][rule]`
 
 ### 3.10 Deliberate bounds

@@ -235,7 +235,9 @@ MOPS of M iterations counting M (§6.6).
   revision, and content that returns to an earlier form is that form's block again `[01 §3.2]`.
   Different address spaces mapping different code at one virtual address is the same case: the bytes
   differ, so each is its own revision. A
-  record names exactly the bytes that were fetched. There is no cap on revisions. A wrong path cannot
+  record names exactly the bytes that were fetched. The same bytes at one PC decoded under another
+  execution mode (x86 64-bit against compatibility mode, A64 against A32 or T32) are different
+  content there, and so a revision too. There is no cap on revisions. A wrong path cannot
   wander into data pages that are being rewritten where those pages are not executable, because it
   stops where a fetch would fault (§6.6). Where data is executable (MIPS cores without the RI/XI bits,
   MIPS kseg0, x86 with NX off, RISC-V bare M-mode, AArch64 with the MMU off), the memory limit on
@@ -467,7 +469,11 @@ it by its return-address stack, not by its indirect predictor, and the consumer 
   - An unreadable marker is not proof of a different program, but it is no proof of the marked one
     either: a marker page that is not resident gates the context off, only until the next
     address-space event `[ruling 3', 2026-10-28]`; the marker page's residency is the user's contract
-    (it is locked in memory).
+    (it is locked in memory). On MIPS without a hardware page walker the bytes are read through the
+    CP0 TLB, the only translation the architecture has `[ruling 2026-11-02]`: a miss there is
+    unreadable, under the same rule. On AArch64 cores without hardware PAN, an OS that swaps TTBR0
+    for an empty table during kernel work makes the marker unreadable there, so that kernel work is
+    gated off under the same rule: a stated bound.
   - A transient address-space change that is not a switch (MIPS TLB maintenance rewriting EntryHi)
     does not change the verdict until the new address space actually governs execution.
   - With KPTI on, the kernel runs on its own page tables, which still map the process's user memory,
@@ -506,8 +512,9 @@ it by its return-address stack, not by its indirect predictor, and the consumer 
     in its address space (§5.6).** The return to user at stack pointer S in address space A resumes
     the thread that most recently entered the kernel from user at S in A. A return at a stack pointer
     no thread entered at is the entering thread, sent elsewhere by the kernel, when no switch was
-    seen since its entry; it is a new thread, recorded with its full register file, when a switch
-    was seen. At every return to user, every
+    seen since its entry: a stack pointer change the kernel makes is never a new thread `[ruling
+    2026-08-18]`. It is a new thread, recorded with its full register file, when a switch was
+    seen. At every return to user, every
     register that differs from the thread's state at its entry is recorded as a register-file update.
   - **User code** belongs to the thread the last return to user on that CPU resumed. Only the kernel
     switches threads: a stack switch in user mode (user-level threads, fibers, `longjmp`) changes no
@@ -525,11 +532,6 @@ it by its return-address stack, not by its indirect predictor, and the consumer 
     reaches another seen switch before any return to user (a kernel thread) is a thread of its own.
   - **No kernel work is recorded under a thread while that thread runs on another CPU**; that work is
     a thread of its own.
-  - **A signal handler runs on its thread.** Signal delivery (onto the signal frame or the
-    `sigaltstack`) and a context the kernel installs return the same thread to a stack pointer it
-    did not enter at, with no switch between, so the handler keeps the thread's id; `sigreturn` and
-    a `longjmp` out of the handler keep it too. A stack pointer change the kernel makes is never a
-    new thread `[ruling 2026-08-18]`.
   - **Bounds**, each counted: a switch that writes no per-thread pointer register to a different
     value is not seen, and the kernel work after it stays with the entering thread; a `clone` child
     with no new per-thread pointer value is not told from its parent until the parent returns at its
@@ -584,7 +586,8 @@ it by its return-address stack, not by its indirect predictor, and the consumer 
     exits, a stated, counted bound. The parent's return at that stack pointer resumes the same id, and
     every register that differs is recorded.
 - **User mode.** Each `clone` is its own thread, and its exit is recorded at exit (§3.7). A reused id
-  starts with a full register file.
+  starts with a full register file. A `fork` child is the same program by content, so it is traced,
+  as its own process, in its own stand-alone trace.
 
 ### 5.6 Address spaces
 - **Reality.**
@@ -679,8 +682,9 @@ it by its return-address stack, not by its indirect predictor, and the consumer 
     shares it. It is exact: no capacity and no replacement policy, which would be predictor state
     `[01 §1]`.
   - **A conditional trap** is a conditional branch and ends its block. When it fires, its wrong path
-    is the fall-through. When it does not, its other side is the trap's handler; from user code that
-    handler is at a higher privilege, which cannot be fetched, so it has none.
+    is the fall-through. When it does not, its other side is the trap's handler: from user code the
+    handler is at a higher privilege, which cannot be fetched, so there is none; from kernel code the
+    handler is at the same privilege, and it is the wrong path.
   - **No wrong path** for: a coincident edge; a `REP` or MOPS iteration (its
     loop-back is the sequencer's, not a fetch redirect); a block on the wrong path itself. A fault, an
     illegal instruction, an interrupt, or the return from an exception to the interrupted program ends
@@ -783,9 +787,9 @@ it by its return-address stack, not by its indirect predictor, and the consumer 
     type, as not taken, with the fall-through as its successor, and the walk continues there
     `[ruling 2026-09-25][ruling 2026-11-03]`. A wrong-path halt does not stop fetch either: it is
     recorded, with no branch type and no direction, and the walk continues past it. A wrong-path
-    conditional trap follows its evaluated direction when it does not fire, and is recorded as not
-    taken when it would: from user code its handler is at a higher privilege, which cannot be
-    fetched.
+    conditional trap follows its evaluated direction, as any conditional branch does, except that
+    from user code its handler is at a higher privilege, which cannot be fetched: there, one that
+    would fire is recorded as not taken and the walk continues at its fall-through.
   - A back-end fault (a bad load, a divide by zero, an illegal instruction) is never taken on a
     squashed path: the squash beats it to commit `[ruling 2026-07-12]`. The instruction is marked, a
     faulting load's value is `ABSENT` (§6.3), an illegal instruction is classified with its decoded

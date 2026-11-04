@@ -73,7 +73,9 @@ lane masks and the lane each access fills or drains; its context (`thread_id`, a
   the wide one, with the extent written recorded; the consumer applies its own merge. Nothing the emulator does to implement an instruction (a merge read to
   build a partial write, an internal temporary, a PC write at the end of a translated block) is an
   architectural operand and none appears. A branch's write of the PC is architectural: it is the
-  branch's resolved target (§2).
+  branch's resolved target (§2), and a trap's redirect is the trap's. The golden attributed the PC
+  write of a translator-forced block exit (`vsetvli`, `fence.i`, `sfence.vma`) to that instruction;
+  that is the emulator's block policy, not the architecture, and is not kept.
 
 ### 1.2 Memory accesses
 - **Reality.** The memory system sees an address, a size and a direction per access.
@@ -81,7 +83,10 @@ lane masks and the lane each access fills or drains; its context (`thread_id`, a
   emulator splits is one access, and an unaligned access is one access. An access that crosses a
   page boundary is split exactly where the ISA itself splits it, and not otherwise. Values are
   recorded when capture is on, up to the 64-byte bound; wider accesses keep address and size and
-  carry no value `[01 §3.3, §3.10]`. A software prefetch, a cache operation by address and a TLB
+  carry no value `[01 §3.3, §3.10]`. An instruction with more accesses in one direction than the
+  512 slots of 01 §3.10 carries the first 512, its record states the number it carries and the
+  number it made, and the overflow is counted; `REP` and MOPS unrolling (§1.4) keeps every
+  bulk-memory instruction inside the bound. A software prefetch, a cache operation by address and a TLB
   maintenance operation by address carry a synthesized effective address, so a prefetcher, cache or
   TLB model sees them with the demand stream `[01 §3.3]`. An operation with no address (by ASID, by
   set, whole-structure) carries none. A block zero (DC ZVA, CBO.ZERO) is one block-sized store.
@@ -126,8 +131,9 @@ lane masks and the lane each access fills or drains; its context (`thread_id`, a
 
 ### 1.7 Self-modifying code
 - **Reality.** Code bytes at an address can change.
-- **Behaviour.** Changed bytes under a block's start PC mint a new revision of that block; a record
-  names the bytes that executed `[01 §3.2]`. There is no cap on revisions: the wrong path cannot
+- **Behaviour.** Changed bytes under a block's start PC mint a new revision of that block; bytes
+  that return to an earlier form are that earlier revision again; a record names the bytes that
+  executed `[01 §3.2]`. There is no cap on revisions: the wrong path cannot
   wander into data pages that are being rewritten, because it never fetches non-executable memory
   (§6.4) `[ruling 2026-11-03]`.
 
@@ -174,7 +180,8 @@ block. The combinations that occur:
   and would mispredict every later return.
 - **Syscall:** `syscall`, `sysenter`, `svc`, `ecall`, `int n`, and every **unconditional trap**
   (`int3`, `brk`, `ebreak`, MIPS `syscall`/`break`, `hvc`, `smc`, `vmcall`) `[ruling 2026-11-03]`.
-  Its successor is the handler it entered.
+  In system mode its successor is the handler it entered; in user mode the OS is outside the trace,
+  so its recorded successor is the instruction after it (§3.2).
 - **Exception return:** `eret`, `sret`, `mret`, `iret`, `sysret`, `sysexit`. Distinct from a
   return. Its successor is where it went.
 - **MIPS delay slots.** The slot is part of the branch's block, recorded in the order [branch,
@@ -388,8 +395,8 @@ deliver, chosen from the execution's own facts, never from a predictor or BTB mo
   `[ruling 2026-11-03]`. Instruction fetch never sees a wrong-path store.
 - **What is not read.** A device load, a side-effecting read, an entropy read: not performed, the
   value absent: "if reading it can change the device, then wrong-path doesn't read it"
-  `[ruling 2026-11-03]`. A time or counter read returns the value at the instant the excursion
-  began. A load from a page that is absent or unreadable has no value.
+  `[ruling 2026-11-03]`. A time or counter read is a read of architectural state and is recorded
+  as such; what it reads follows §7. A load from a page that is absent or unreadable has no value.
 - **A back-end fault is never taken on a squashed path**: the squash beats it to commit. The
   instruction is marked, its result is absent, and the walk continues at the next instruction. What
   younger wrong-path instructions compute from an absent value is recorded as what the walk did and
@@ -423,7 +430,9 @@ deliver, chosen from the execution's own facts, never from a predictor or BTB mo
 3. **System mode: the fetch would fault under the address space's real mappings** at the
    excursion's privilege. **The wrong path fetches only from executable RAM or ROM**: a
    non-executable page stops it; a device region stops it, since reading a device can change it; an
-   address with no memory behind it stops it, since that fetch faults `[ruling 2026-11-03]`.
+   address with no memory behind it stops it, since that fetch faults `[ruling 2026-11-03]`. With
+   address translation off (before the guest enables paging, RISC-V bare mode) there are no
+   permissions, so only a device region or a hole stops it, as for a real fetch.
 
 "Would fault" is a fact of the mappings, never of an emulator cache. "THIS SHOULD NEVER BE CONFLATED
 WITH THE TLB … THE QEMU TRANSLATION BUFFER" `[ruling 2026-11-01]`. An excursion whose first fetch
@@ -506,7 +515,9 @@ traced whole, from process start to exit.
 ### 8.2 The position
 - **Behaviour.** The position counts correct-path instructions exactly as the BBV plugin counts
   them, never wrong-path ones: "simpoint positioning must match the bbv generator"
-  `[ruling 2026-07-29]`. In system mode it counts the marked process's user instructions only:
+  `[ruling 2026-07-29]`. In user mode the count is kept per thread, as the BBV plugin keeps it, and
+  a window opens or closes when a thread's own count crosses the boundary. In system mode it counts
+  the marked process's user instructions only:
   kernel and untraced work do not advance it, so a system-mode region covers the same user
   instructions a user-mode run of the program would `[01 §3.7]`. Under `policy=trace-all` the first
   marker process's clock positions the capture.
@@ -530,14 +541,18 @@ traced whole, from process start to exit.
   A marker is a property of the bytes, detected whole and only on the correct path; a jump into the
   middle of the sequence is not a marker, and a wrong path never fires one. In a user-mode window
   that is not a marker window, the marker bytes are ordinary instructions `[ruling 2026-08-01]`.
-  `cst_attach` writes the marker into a program that has none, at its entry point.
+  `cst_attach` writes the marker into a program that has none, at its entry point, after `exec` has
+  mapped it; it runs inside the guest, exists for the four targets on Linux guests, and refuses an
+  ISA or guest it does not cover rather than mis-inject. A compiled-in marker works everywhere.
 
 ### 8.5 How a run ends
 - **Behaviour.** A segment closes by exactly one of: its budget; END; program exit (user mode);
   guest shutdown; guest reset (the rebooted world is never recorded into the old window); the stall
   ceiling `stall_ceiling_any` (the traced program's clock has not advanced for that many guest
   instructions in any context); or a dead latch (`latch_idle_insns`, or the opt-in wall-clock
-  `latch_timeout`). Each is recorded as its own reason. A budget or END close ends on a whole
+  `latch_timeout`), which closes the segment once no traced context has executed for the threshold:
+  identity is content, so there is no per-process window to age separately. Each is recorded as its
+  own reason. A budget or END close ends on a whole
   block with its branch resolved. A close that stops a thread where no block boundary is coming
   (the ceiling, a shutdown or a reset with a window open) is a hard error: the segment is finalised
   with that thread's last entry at the range it executed and its terminator unresolved, so nothing

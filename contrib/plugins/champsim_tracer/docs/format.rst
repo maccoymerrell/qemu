@@ -266,6 +266,13 @@ e. **The encoding is separable from the tracer.**  Capture produces
    libraries are to be tried in place of this custom encoding, so that
    size and read efficiency are that library's job.
 
+f. **Templates are written as they are first referenced**, not buffered
+   until the segment closes (rebuild Layer 3, T2/T9).  The memory limit
+   on wrong-path-minted templates drops a written template's content
+   from memory and keeps only its id, so the templates member must
+   already hold it.  Templates for code that never executed
+   (``static_templates=1``) are still written at the close.
+
 Part I: Decoder Recipe
 ----------------------
 

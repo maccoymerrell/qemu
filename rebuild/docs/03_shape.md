@@ -1,299 +1,574 @@
 # ChampSim Tracer — Layer 3: SHAPE
 
-*Layer 3 of the design of record. 02 says what the tracer does; 02a says what the instrument must
-provide; this layer says what is built: the parts, the data each holds, and how they connect, on
-both sides of the plugin boundary. It is the block diagram Layer 4 fills in function by function.
-Every part exists because a behaviour in 02 or 02a needs it, and §7 maps every section of 02 to the
-parts that produce it. The golden tracer's shape is not the starting point: §6 lists what the
-golden had that this shape does not, and why.*
+*Layer 3 of the design of record. 02 says what the trace contains; 02a says what the instrument
+provides. This layer says what is built: every part, the fields of every structure it holds, the
+signature and timing of every interface it exposes or consumes, and the procedure each part runs,
+step by step, in terms of that data. A rule of 02 appears here only in its operational form; a
+reference to 02 is a receipt for where the rule comes from, never a substitute for stating what the
+part does. Layer 4 fills these procedures in function by function and may not reinterpret them.*
+
+*Notation: `A → B` is a map from A to B; `[x]` a list; `x?` an optional value; `(a, b)` a tuple;
+`PRIV` is the architecture's privilege level with `PRIV_USER` its least privileged value.*
 
 ---
 
-## 0. The shape in one paragraph
-
-QEMU states each instruction's static facts once, at decode, and delivers its dynamic facts at
-the instruction, complete when it finishes. The plugin builds static **templates** from the decode
-facts, accumulates each execution into an **entry** as the dynamic facts arrive, and seals the
-entry at the block's terminator with the outcome QEMU delivered at the branch. Ordered **events**
-from QEMU (faults, interrupts, address-space and thread-pointer writes, user-mode OS transfers) tell
-the plugin where a stretch ends and whose it is. At every sealed terminator the plugin chooses the
-one wrong path from the execution's own facts and runs it through QEMU's **speculative session**,
-which executes the guest's code as a squashed path and leaves nothing behind. A **segment manager**
-positions windows on the BBV-identical clock and closes them; an **encoder** turns records into
-the container; the **writer** streams it. There is no pending block, no translation-block
-splitter, no chain assembler, no poison set, no deferred capture: an instruction's facts are known
-when the instruction is done, and a block is known from its bytes.
+## 0. The shape
 
 ```
-                 QEMU (the instrument)                          plugin (the tracer)
-  ┌──────────────────────────────────────┐          ┌─────────────────────────────────────────┐
-  │ decode statements ───────────────────┼─ facts ──┼─▶ vocabulary ─▶ template builder ─▶ store │
-  │ execution delivery (per instruction) ┼─ facts ──┼─▶ entry builder (per vCPU) ──┐           │
-  │ path-event queue (per vCPU) ─────────┼─ events ─┼─▶ context tracker ───────────┼─▶ emitter │
-  │ state view ──────────────────────────┼─ reads ──┼─▶ content gate / fetch test  │     │     │
-  │ speculative session ◀────────────────┼─ drive ──┼── wrong-path driver ◀────────┘     │     │
-  │ time agency                          │          │ branch history, position clock      │     │
-  │ never-split sequences                │          │ segment manager (windows, markers)  ▼     │
-  │ lifecycle hooks (shutdown/reset/dev) ┼─ events ─┼─▶ ............................ encoder ─▶ writer ─▶ .cst
-  │ determinism pins                     │          │ static-template minter, stats, alerts       │
-  └──────────────────────────────────────┘          └─────────────────────────────────────────┘
+                 QEMU (the instrument)                            plugin (the tracer)
+  ┌────────────────────────────────────────┐          ┌──────────────────────────────────────────────┐
+  │ P1 decode statements    ──InsnFacts────┼──────────┼─▶ T1 vocabulary ─▶ T2 template builder/store  │
+  │ P2 execution delivery   ──InsnExec─────┼──────────┼─▶ T3 entry builder (per vCPU) ───┐           │
+  │ P3 event queue          ──Event[]──────┼──────────┼─▶ T4 context tracker ────────────┼─▶ T9 emitter│
+  │ P4 state view           ◀─queries──────┼──────────┼── T4 gate, T6 fetch test, T8 minter │   │     │
+  │ P5 speculative session  ◀─begin/exec/end┼─────────┼── T6 wrong-path driver ◀──────────┘   ▼     │
+  │ P6 time agency (no plugin interface)   │          │ T5 branch history, T7 clock+segments  encoder │
+  │ P7 never-split sequences◀─register─────┼──────────┼── T7                                    │     │
+  │ P8 lifecycle hooks      ──events───────┼──────────┼─▶ T7 closes, T9 device records          ▼     │
+  │ P9 determinism pins (command line)     │          │ T10 stats/alerts                      writer ─▶ .cst
+  └────────────────────────────────────────┘          └──────────────────────────────────────────────┘
 ```
 
----
+Three boundary rules every interface below obeys:
 
-## 1. The boundary
-
-The plugin API is the only seam. Across it flow, in one direction, *facts* (per instruction, per
-execution), *events* (ordered, stamped) and *reads* (state the plugin asks for); in the other,
-*drive* (start, step and end a speculative session; register sequences; request a flush). Nothing
-on the QEMU side knows what a template, an entry, a window or a thread id is. Nothing on the plugin
-side knows what a translation block, a TLB, a TCG op or a host pointer is: where the plugin's
-behaviour would depend on one of those, the boundary states the architectural fact instead
-(02a §4, "judged from the real mappings and never from a cache").
-
-Three boundary rules shape every interface:
-
-1. **Complete at the instruction.** Every dynamic fact of an instruction is delivered before the
-   next instruction begins, including the last instruction of a translation block and the
-   destination values of a branch. The plugin never holds a block open waiting for the next
-   dispatch.
-2. **Events are stamped at the instant.** Privilege, address space and the vCPU are recorded in
-   the event by QEMU, so the plugin never reconstructs context after the fact.
-3. **Architectural, not emulator.** An interface answers in the architecture's terms (fetchable at
-   this privilege; the committed root; the datum transferred) and never in QEMU's (a TLB hit, a
-   cflag, a host address).
+1. **Complete at the instruction.** Every dynamic fact of an instruction, including the last
+   instruction of a translation block and the direction and target of a branch, is delivered in
+   that instruction's `after` callback, before the next instruction begins. The plugin never holds
+   a block open waiting for a later dispatch.
+2. **Stamped at the instant.** Every event carries the privilege, the address-space root and the
+   vCPU index at the instant it happened; the plugin never reconstructs them.
+3. **Architectural, not emulator.** No interface mentions a translation block, a TLB, a cflag or a
+   host address; it answers in the architecture's terms.
 
 ---
 
-## 2. The instrument: QEMU-side parts
+## 1. Shared definitions
 
-Each part names its data, its interface, and its standing in the golden base as an indicator of
-where the work is (present / reworked / new). The behaviour each must have is 02a's.
+```
+Kind  = { NONE, DIRECT, INDIRECT, SYSCALL, ERET, SELFLOOP }        -- 02 §2
+Flags = bitset { CONDITIONAL, CALL, RETURN }                        -- 02 §2
+StopReason = { BUDGET, FETCH_FAULT_USER, FETCH_FAULT_SYSTEM }       -- 02 §6.4
+Access = { dir ∈ {LOAD, STORE}, addr, size, value?, phys_page?, absent: bool }
+```
 
-### 2.1 Decode statements (02a §1)
-- **What:** at each decode site the target's translator states the instruction's static facts:
-  bytes and length, generic word, branch kind and flags with the static target, register reads and
-  writes with roles, widths and extents, the dependency map (destinations ← sources and load
-  positions; load and store positions ← address registers; stores ← data registers), vector
-  geometry, the self-loop marking, and the undefined-encoding marking. The map names positions for
-  dependency bits; accesses themselves are dynamic and arrive only as they occur (2.2).
-- **Data:** `InsnFacts`, one per translated instruction, owned by the translation context and
-  valid for the translation; the plugin copies what it keeps.
-- **Interface:** read at the plugin's translation callback.
-- **Golden:** present (the dataflow extractor, the per-target `insn_dataflow_note_*` statements,
-  the sysreg roles, the static branch target, the dependency statements for helper-performed
-  accesses). Reworked: branch
-  type becomes kind + flags; return and return-and-call by the architected hint; nothing from a
-  second decoder remains.
+A **block start** is a PC that execution reaches by a redirect: a branch target, a terminator's
+fall-through, an exception or interrupt vector, an exception return's target, an OS transfer's
+target, a program's entry. A block runs from its start to and including the first instruction with
+`kind != NONE` (its **terminator**) and, on MIPS, that terminator's delay slot. `fall_through_pc`
+of a template is the PC after the terminator, after the delay slot where there is one.
 
-### 2.2 Execution delivery (02a §2)
-- **What:** per executed instruction, on both paths: each access as it happens with address, size,
-  direction and datum (an address-only operation's synthesized address included); the destination values **after the instruction**; the active lanes; the
-  branch outcome **at the branch**; retired-or-raised with the attempt; one bulk-memory iteration
-  at a time.
-- **Data:** none kept by QEMU beyond the instruction's lifetime.
-- **Interface:** an after-instruction callback carrying the instruction's dynamic facts, plus the
-  memory callback per access. The after-instruction callback is emitted for every instruction
-  including a block's last, and for a branch it carries the resolved direction and target.
-- **Golden:** present for memory accesses, REP/MOPS iteration facts and the static target;
-  **reworked**
-  for destination values and branch outcome, which the golden read at the *next* instruction or
-  the next dispatch and which forced the pending-block machinery; the rework delivers them at the
-  instruction.
+---
 
-### 2.3 Path-event queue (02a §3)
-- **What:** an ordered per-vCPU queue of events: exception entry (kind, resume PC), exception
-  return (target), interrupt entry (departure PC), interrupt return, committed address-space
-  change (new root), thread-pointer write at kernel privilege (new value), user-mode OS transfers
-  (clone, exit, exec, signal delivery, sigreturn, syscall return) with the registers changed, and
-  the user stack pointer at each true endpoint. Each event is stamped with privilege, root and vCPU.
-- **Data:** `EventQueue` per vCPU, grow-only, never dropping; disabled until the plugin enables it.
-- **Interface:** drained by the plugin at each instruction boundary it chooses (the after-
-  instruction callback drains before the next instruction), so events sit between the
-  instructions they fell between.
-- **Golden:** present for faults, interrupts and address-space writes; **new** for the
-  thread-pointer write, the endpoint stack pointer, and the user-mode OS transfers.
+## 2. The instrument: QEMU-side parts and interfaces
 
-### 2.4 State view (02a §4)
-- **What:** privilege; root and whether it is programmed; translation on; **fetchable(vaddr,
-  privilege)** = translates with execute permission to RAM or ROM; kernel-or-user(vaddr); physical
-  page(vaddr); debug read of guest bytes through the live context, unaffected by PAN/SMAP;
-  **decode-only translation at an address** (for static templates, 02 §9.2); enumeration of the
-  current address space's mappings with physical frames; the thread's full register file.
-- **Golden:** present for privilege, root, paging, kernel/user, debug read (with the PAN fix),
-  physical page, decode-at-address; **new** for `fetchable` (replacing the poison set and the
-  TLB-based criteria) and for the mapping enumeration.
+Each part gives its data, its interface with signatures, and its standing in the golden base
+(present / reworked / new) as an indicator of where the work lies. The behaviour is 02a's.
 
-### 2.5 Speculative session (02a §5)
-- **What:** begin(saved state), run until the plugin ends it, end(restore). While open: all writes
-  go to the **session store buffer** with forwarding (atomics included); reads that would change
-  the machine are not made and report absent with a stated stand-in; back-end faults are reported
-  and skipped; a syscall or exception-return instruction is reported and redirected to its
-  evaluated target without being performed; bulk memory runs one iteration at a time; no event is
-  produced; the guest-visible clocks stand still and deadlines are not evaluated; on exit every
-  clock, counter, timer, line and TLB is reconciled to the restored state and an expiry that came
-  due is delivered once; a needed code-buffer flush abandons the session, flushes, and reports
-  "re-run" so the plugin repeats the excursion from the same saved state.
-- **Data:** `SpecSession` per vCPU: the saved architectural state, the store buffer (line-granular,
-  with valid masks), the list of TLB entries installed in the session, the set-aside interrupt
-  deltas to replay, the saved clock position.
-- **Interface:** begin / set PC / execute one block / end; fault, absent-value and syscall reports
-  arrive through the same after-instruction callback as the correct path, flagged.
-- **Golden:** present (the leak coverage listed in 02a §5 is the indicator of every gate needed);
-  **reworked:** faults and syscalls become reports with a redirect rather than longjmps the walker
-  recovers from; the halt family no longer ends a session; the MOPS clamp, stuck-PC guard, store
-  soft-budget bail and poison early-out are removed (02 §6.4: no host reason stops a wrong path),
-  with the flush re-run making the chain exact; the refusal without translation stays.
+### P1 Decode statements (02a §1)
 
-### 2.6 Time agency (02a §6)
-- **What:** the vCPU is the sole evaluator of virtual-time deadlines, at instruction boundaries it
-  owns; the virtual clock is frozen (value and processing) across plugin instrumentation and across
-  a session; the per-target resync reconciles counters, timers and lines at every thaw; a timer
-  callback never re-arms at a non-advancing time; a user-mode time base per process.
-- **Golden:** present (the vclock agency, the freeze brackets, `spec_clock_resync`, the re-arm
-  bound, the deterministic tick); **reworked:** the tick is per process, not per vCPU (02 §7.4).
+At every decode site, the translator fills one `InsnFacts` per instruction:
 
-### 2.7 Never-split sequences (02a §7)
-- **What:** registered byte sequences are never split across a translation block.
-- **Golden:** present.
+```
+InsnFacts {
+  pc, len, bytes[len]
+  undefined: bool                       -- bytes decode to no instruction (02 §1.6)
+  word: generic word id                 -- what the decode rule names (T1 maps it)
+  kind: Kind, flags: Flags
+  static_target?: PC                    -- DIRECT kinds only; translator-resolved
+  delay_slot: bool                      -- MIPS: this insn is the slot of the previous one
+  selfloop: bool                        -- REP-prefixed string op or MOPS insn (kind SELFLOOP)
+  src: [RegRef], dst: [RegRef]          -- RegRef { arch reg id, role, width, extent }
+                                        -- role ∈ {GPR, FPR, VEC, PRED, FLAGS, FPCTRL, VECCTRL, THREADPTR, SP, PC, LR, SYS, ...}
+  has_imm: bool, imm
+  n_load_pos, n_store_pos               -- positions the dependency map refers to; NOT accesses
+  dep {                                 -- bits index src[] then load positions, then imm
+    dst_dep[n_dst], store_data_dep[n_store_pos],
+    load_addr_dep[n_load_pos], store_addr_dep[n_store_pos]
+  }
+  vec? { elem_width, lanes_per_operand[], pos_operand[]: load/store position → operand index,
+         lane_parallel: bool }
+}
+```
 
-### 2.8 Lifecycle hooks (02a §8)
-- **What:** shutdown and reset delivered on a vCPU with the machine readable, stating whether an
-  instruction is in flight; block-device request issue and completion with the doorbell store's
-  vCPU context.
-- **Golden:** present.
+- `kind`/`flags` come from the decode rule: a conditional branch is `DIRECT|CONDITIONAL`; a call is
+  `DIRECT|CALL` or `INDIRECT|CALL`; a return is `INDIRECT|RETURN` by the architected hint (`RET Xn`,
+  `JR $31`, x86 `RET`, RISC-V's link-register table over `rd`/`rs1`); the RISC-V pop-then-push
+  `jalr` is `INDIRECT|RETURN|CALL`; `syscall`/`svc`/`ecall`/`int n` and every unconditional trap
+  are `SYSCALL`; a conditional trap is `SYSCALL|CONDITIONAL`; `eret`/`sret`/`mret`/`iret`/`sysret`/
+  `sysexit` are `ERET`.
+- **Interface:** `const InsnFacts *qemu_plugin_insn_facts(const qemu_plugin_insn *)`, valid during
+  the translation callback.
+- **Golden:** present (the dataflow extractor and the per-target statements); reworked: kind+flags,
+  the return hint, positions instead of rows (02a §1 note).
 
-### 2.9 Determinism pins (02a §9)
-- `-seed` for `getrandom`, `-pid` naming and refusing `fork`, guest-driven `mmap` placement.
-- **Golden:** present.
+### P2 Execution delivery (02a §2)
+
+```
+InsnExec {
+  key: (template_id, index)             -- set by the plugin at translation (see T2)
+  retired: bool                         -- false: raised
+  raise? { kind ∈ {REEXEC, TRAP, IFETCH}, attempt?: Access }
+  dst_values[n_dst]: { value?, width }  -- after the instruction; value absent where not observable
+  lanes? { active per operand }
+  outcome? { taken: bool, target: PC }  -- kind != NONE: where control went (SYSCALL/ERET: the handler/return target;
+                                        --   in user mode a SYSCALL's target is NONE: the OS is outside)
+  redirect_target?: PC                  -- SYSCALL kinds: the handler this instruction would enter at this privilege
+                                        --   (for a conditional trap that did not fire, the vector it would have used)
+  flags_byte?                           -- canonical Z/N/C/V/P when a flags register was written (02 §9.3)
+  iteration?: { index, last: bool }     -- SELFLOOP: which iteration this execution is
+  spec? { absent_values: bitset over dst, syscall_redirected: bool }   -- in a session only
+}
+```
+
+- **Interface:** `qemu_plugin_register_after_insn_cb(insn, cb(vcpu, const InsnExec *), userdata)`,
+  fired after every instruction including a block's last; the memory callback
+  `qemu_plugin_register_mem_cb(insn, cb(vcpu, Access, userdata))` fires per access as it occurs,
+  with the datum transferred. An address-only operation (prefetch, cache or TLB maintenance by
+  address) fires one memory callback with `size = 0` and the synthesized address. A `SELFLOOP`
+  instruction fires `after` once per iteration. In user mode a `SYSCALL`'s `after` fires once the
+  host has completed the call; its `dst_values` are the registers the host changed.
+- **Golden:** present for memory callbacks and REP/MOPS iteration facts; **reworked**: `dst_values`
+  and `outcome` at the instruction (the golden read them at the next instruction or dispatch).
+
+### P3 Event queue (02a §3)
+
+```
+Event {
+  type ∈ { EXC_ENTER, EXC_RETURN, INT_ENTER, INT_RETURN, AS_CHANGE, TP_WRITE,
+           THREAD_CREATE, THREAD_EXIT, EXEC, SIGNAL, SIGRETURN }
+  stamp { vcpu, priv_before, priv_after, root }
+  EXC_ENTER   { kind ∈ {REEXEC, TRAP}, resume_pc, user_sp? }      -- user_sp when priv_before == PRIV_USER
+  EXC_RETURN  { target_pc, user_sp? }                             -- user_sp when priv_after == PRIV_USER
+  INT_ENTER   { departure_pc, user_sp? }
+  INT_RETURN  { departure_pc }                                    -- fetched again in the departed context
+  AS_CHANGE   { new_root }                                        -- committed; governs execution from here
+  TP_WRITE    { new_value }                                       -- kernel write of the per-thread pointer register
+                                                                  --   to a different value; trap-scratch swaps excluded
+  THREAD_CREATE { thread_handle }, THREAD_EXIT { thread_handle }, EXEC { }          -- user mode
+  SIGNAL { target_pc, changed: [RegRef, value] }, SIGRETURN { target_pc, changed: [RegRef, value] }
+}
+```
+
+- **Interface:** `qemu_plugin_cpu_events_set(vcpu, on)`; `Event *qemu_plugin_drain_cpu_events(vcpu,
+  &n)` returns, in order, every event since the last drain. The queue never drops. The plugin
+  drains at the start of every `after` callback, so each event is applied before the facts of the
+  instruction it preceded.
+- **Golden:** present for faults, interrupts and address-space writes; **new** for `TP_WRITE`,
+  `user_sp`, and the user-mode transfers.
+
+### P4 State view (02a §4)
+
+```
+PRIV   qemu_plugin_priv_level(vcpu)
+bool   qemu_plugin_addr_space_root(vcpu, &root)          -- false: the core has no programmed root
+bool   qemu_plugin_paging_enabled(vcpu)
+bool   qemu_plugin_fetchable(vcpu, vaddr, PRIV)          -- translates for execute at PRIV to RAM or ROM
+bool   qemu_plugin_vaddr_is_kernel(vcpu, vaddr)
+bool   qemu_plugin_phys_page(vcpu, vaddr, &ppage)        -- false for a device or no translation
+bool   qemu_plugin_read_memory_debug(vcpu, vaddr, buf, n) -- the tracer's read; PAN/SMAP do not apply
+int    qemu_plugin_decode_at(vcpu, vaddr, max, InsnFacts out[])   -- decode only, no execution, stops at kind != NONE
+void   qemu_plugin_walk_mappings(vcpu, cb(vaddr, size, perms, ppage?))
+void   qemu_plugin_read_registers(vcpu, cb(RegRef, value))
+```
+
+`fetchable` is decided from the real mappings at `PRIV` (U/S permission, execute permission, the
+page's backing being RAM or ROM); never from a TLB or from QEMU's translation cache. In user mode
+it is the guest page table's execute permission.
+
+- **Golden:** present for all but `fetchable` and `walk_mappings`, which are **new**.
+
+### P5 Speculative session (02a §5)
+
+```
+SpecSession {                     -- per vCPU, QEMU-owned
+  saved_state                     -- architectural state at begin
+  store_buffer: line → { bytes[64], valid[64] }      -- every speculative store and atomic lands here
+  installed_tlb: [entry]          -- invalidated at end
+  deferred_lines: [...]           -- interrupt-line changes set aside for replay at end
+  clock_mark                      -- virtual clock and icount position at begin
+}
+Session  qemu_plugin_spec_begin(vcpu)
+void     qemu_plugin_spec_set_pc(session, pc)
+Result   qemu_plugin_spec_exec_block(session)        -- runs until the first kind != NONE instruction retires,
+                                                     --   an IFETCH raise, or RERUN
+   Result { ended_by ∈ {TERMINATOR, IFETCH_FAULT, RERUN}, insns_executed }
+void     qemu_plugin_spec_end(session)               -- restore; reconcile clocks, timers, lines; replay deferred lines
+```
+
+While a session is open, on that vCPU: every store and atomic goes to `store_buffer`; a load reads
+`store_buffer` first, then memory; a read that would change the machine (device, interrupt
+acknowledge, entropy) performs no access, supplies the stated stand-in and sets
+`spec.absent_values` for the destinations it fed; a back-end raise is reported in `InsnExec.raise`
+and execution continues at the next instruction; a `SYSCALL`/`ERET` instruction is reported with
+`spec.syscall_redirected` and `outcome.target` = its evaluated target, performs nothing, and the
+block ends there (it is a terminator); an `IFETCH` raise ends the block with `ended_by =
+IFETCH_FAULT`; a bulk-memory instruction runs one iteration per `after`; no event is queued; no
+device request is issued; guest-visible clocks do not advance and no deadline is evaluated; a code-
+buffer flush that becomes necessary ends the block with `RERUN`, after which the plugin calls
+`spec_end` and begins again. `spec_begin` fails if `paging_enabled` is false.
+
+- **Golden:** present (the leak coverage listed in 02a §5 marks every gate); **reworked**: raises and
+  syscalls are reports, not longjmps; no halt stop, no MOPS clamp, no stuck-PC guard, no store
+  soft-budget bail, no poison early-out; `RERUN` replaces the flush-shortened chain.
+
+### P6 Time agency (02a §6)
+
+No plugin interface. QEMU freezes the virtual clock (value and deadline evaluation) around every
+plugin callback dispatch and across a session, reconciles clocks, timers and lines at every thaw
+through the per-target hook, is the sole evaluator of virtual-time deadlines at vCPU-owned
+boundaries, bounds timer re-arm, and serves user-mode time reads from one counter per process.
+Both the host-derived clock and `-icount` are served. **Golden:** present; reworked to a
+per-process user-mode counter.
+
+### P7 Never-split sequences (02a §7)
+
+`qemu_plugin_register_nosplit_sequences(patterns[], n, len)`: a translation block never ends
+inside a registered byte pattern. **Golden:** present.
+
+### P8 Lifecycle hooks (02a §8)
+
+```
+qemu_plugin_register_vm_shutdown_cb(cb(vcpu, in_guest_insn))
+qemu_plugin_register_vm_reset_cb(cb(vcpu, in_guest_insn))
+qemu_plugin_register_devio_cb(issue_cb(req { id, dir, bytes, block, doorbell_vcpu? }), complete_cb(id), doorbell_cb(vcpu))
+```
+**Golden:** present.
+
+### P9 Determinism pins (02a §9)
+
+`-seed`, `-pid` (refuses `fork`), guest-driven `mmap` placement, the per-process time base of P6.
+**Golden:** present.
 
 ---
 
 ## 3. The tracer: plugin-side parts
 
-### 3.1 Vocabulary
-- **What:** one table from QEMU's generic word to the generic opcode, and from the stated branch
-  kind and flags to the record's branch kind and flags. It infers nothing from operands; a word it
-  cannot read is a build error, since the instrument and the tracer then disagree (02 §1).
-- **Data:** a sorted static array.
+### T1 Vocabulary
 
-### 3.2 Template builder and template store (02 §0, §1.6, §1.7, §9.1)
-- **What:** turns the decode facts of translated instructions into true-block templates. A template
-  starts at any PC execution reaches by a redirect and ends at the next instruction with a branch
-  kind (plus the MIPS delay slot). The builder keeps, per vCPU, the **open template**: the block
-  whose end has not yet been seen (a translation block ended at a page boundary or an instruction
-  budget before a branch, or an instruction-fetch fault cut it). The next translation starting at
-  that PC extends it under the same id; a translation starting elsewhere opens a new one. Changed
-  bytes at a known start PC mint a **revision**; bytes matching an earlier revision are that
-  revision. Undefined encodings are templates' instructions like any other.
-- **Data:** `TemplateStore`, per segment: `start_pc → [Template]` (revisions, newest live), each
-  `Template {id, start_pc, insns[Insn], content hash, profile}`, `Insn {pc, bytes, len, opcode,
-  kind, flags, static target, src ids, dst ids with widths, dependency map, vector geometry,
-  immediate}`. A template's id is assigned at creation; wrong-path-minted templates are
-  counted against the memory limit (02 §8.6) and have their per-instruction state freed, never their
-  id, when it is reached.
-- **Golden:** the fragment splitter and chain assembler are gone; the open-template cursor is the
-  whole replacement, because blocks are static and a translation block is only a window onto them.
+```
+Vocab: word id → opcode              -- one sorted static table; a word with no row is a build error
+```
+`kind` and `flags` pass through from `InsnFacts` unchanged.
 
-### 3.3 Entry builder (02 §0, §1, §2, §3.1)
-- **What:** one per vCPU; accumulates the current execution of a block. At each instruction's
-  after-callback it appends that instruction's accesses, destination values, lanes and flags byte
-  at the instruction's index in the template; at a terminator it takes the outcome delivered at the
-  branch, seals the entry and hands it to the emitter; when an event ends the stretch (the entry
-  rule, 02 §0) it seals the entry at the range that ran, unresolved, and hands it over. A
-  resumption at an interior index opens a continuation entry. A self-loop instruction's iterations
-  2..N are entries of the one-instruction template. In wrong-path mode the same builder produces
-  the excursion's entries.
-- **Data:** `Entry {template id, range, context (thread, address space, system, depth), per-insn
-  dynamic {accesses[], dst values[], lane masks, flags byte, absent marks}, outcome (direction,
-  target | unresolved), excursion*}`; the builder holds at most one open entry per vCPU, and the
-  pending kernel span of §3.4.
-- **Golden:** replaces the pending-seal slot, the deferred previous block, the positional register-
-  snapshot sink and every "leaked prefix" repair: the facts arrive at the instruction.
+### T2 Template builder and template store
 
-### 3.4 Context tracker (02 §3.3, §4, §5)
-- **What:** per vCPU, the context every entry is stamped with, maintained from events: the current
-  thread, the address space, the privilege bit, the per-thread depth; the **content gate** verdict
-  (re-read the marker bytes at each latched address through the state view at every committed
-  address-space change); the interrupt exclusion window (from entry to the return to the departure
-  PC in the departed context, under `interrupts=0`); the fault exclusion under `faults=0`.
-- **Thread naming (02 §5.2):** the `ThreadTable` maps `(address space, entry SP) → thread` for
-  threads inside the kernel and `thread → state`. A return to user at SP in address space A resumes
-  the thread that most recently entered at (A, SP); no match: a new thread, recorded with its full
-  register file. User code belongs to the thread the last return on that vCPU resumed. A kernel
-  thread-pointer write to a different value starts a **pending kernel span**: entries after it are
-  held in the entry builder until the next return to user names their thread, or until the next
-  such write, which makes the held span a thread of its own. The alerts of 02 §5.2–§5.3 fire at
-  the conditions named there.
-- **Data:** `ThreadTable {id, address space, entry SP, depth, regfile seen}`, `AddressSpaceTable
-  {root → index}`, per-vCPU `Context {thread, space index, priv, depth, gate verdict, exclusion
-  window}`.
-- **Golden:** the per-thread-pointer naming, the `current` fallbacks, `curtask_off`, the label
-  scheme and the per-vCPU fault stack are gone; depth is kept per thread from the exception events.
+```
+Insn     = InsnFacts minus bytes-only scratch, plus opcode (T1)
+Template {
+  id, start_pc, insns: [Insn], complete: bool          -- complete once the terminator (and slot) is in
+  fall_through_pc?                                      -- set when complete
+  hash                                                  -- of insns' bytes
+  origin ∈ {CP, WP, STATIC}
+  written: bool, content_dropped: bool                  -- see memory limit
+}
+TemplateStore (per segment) {
+  by_start: start_pc → [Template]        -- revisions, most recent first (02 §1.7)
+  by_id: id → Template
+  next_id                                -- executed templates: 1, 2, 3, …
+  next_static_id                         -- STATIC templates: from a high base, written at close (02 §9.2)
+  profile: id → { exec_cp, exec_wp, per_target {taken, not_taken} × {cp, wp}, per_insn {memops_cp, memops_wp, pattern} }
+  wp_bytes, wp_limit                     -- 02 §8.6
+}
+VcpuDecode { open: Template? }           -- the block whose terminator has not been decoded yet
+```
 
-### 3.5 Branch history (02 §6.2)
-- **What:** per segment, per branch PC: counts per correct-path target and the most recent; read by
-  the wrong-path driver to pick the most common wrong target, and by `wpprune`.
-- **Data:** `BranchHistory {pc → {target → count, last}}`.
+**Procedure T2.translate(vcpu, tb)** — at the plugin's translation callback, for each instruction
+`f = insn_facts(i)` in order:
+1. If `VcpuDecode.open` exists and `f.pc == open.next_pc()` (the PC after `open`'s last insn):
+   append to `open` (step 4).
+2. Else if `f.pc` is the first instruction of the translation block: look up `by_start[f.pc]`; if
+   a revision whose bytes match the bytes at `f.pc` exists and is `complete`, select it (the
+   execution callbacks will be keyed into it); if one exists and is not complete, it becomes
+   `open`; otherwise create `Template{ id = next_id++, start_pc = f.pc, origin = CP|WP by session
+   state }` and make it `open`. Bytes that differ from every revision at `f.pc` mint a new revision
+   (02 §1.7); bytes equal to an older revision's select that revision.
+3. Else (`f.pc` mid-block of the translation block and not the open template's next PC): this
+   cannot happen for a correct `InsnFacts` stream; treat as step 2 with a new template (a jump
+   target inside a known block is a block start of its own).
+4. Append `f` (with `opcode = Vocab[f.word]`) to the template; register `after` and memory
+   callbacks on the instruction with `key = (template.id, index)`.
+5. If `f.kind != NONE` and (`!delay_slot_isa` or the next decoded instruction is its slot, which is
+   appended too): mark `complete`, set `fall_through_pc`, compute `hash`, `open = none`.
+6. Marker test (T7.marker): compare the translation block's byte stream against the START and END
+   patterns; a match registers the matching instruction index for T7.
+7. Memory limit: if `origin == WP`, add the template's size to `wp_bytes`; if `wp_bytes > wp_limit`,
+   drop the content of written WP templates (`content_dropped = true`, keep `start_pc`, `hash`,
+   `id`); a later encounter with equal bytes at `start_pc` reuses the id (step 2's byte match uses
+   the hash). Nothing on the correct path changes.
 
-### 3.6 Wrong-path driver (02 §6)
-- **What:** at every sealed terminator of a traced block, chooses the wrong path by the table of
-  02 §6.2 (none for a `REP` iteration, a cut entry, a pruned branch, or the exit block). Then: asks
-  the state view whether the first fetch is fetchable at the current privilege (empty excursion if
-  not); begins a session; executes blocks with the entry builder in wrong-path mode, checking
-  **fetchable** before each fetch and the **budget** (instructions executed, iterations counted) at
-  each block end; records the stop reason; ends the session; on a "re-run" report repeats the
-  excursion from the same saved state. Translation is off: no excursion.
-- **Data:** `Excursion {stop reason, entries[]}` attached to the owning entry; the budget counter.
-- **Golden:** the containment bails, the poison set, the chunk logic and the flush-shortened chain
-  are gone; the walk is: fetchable? execute block; budget?
+A template is **written** (handed to the encoder) the first time an entry references it (T9), so
+dropping content afterwards loses nothing on the wire.
 
-### 3.7 Position clock and segment manager (02 §8)
-- **Position clock:** counts exactly as the BBV plugin counts, by the translated-block instruction
-  count at block entry, per thread in user mode and per marked process's user instructions in
-  system mode. A schedule is therefore valid for the clock mode it was cut under; the tracer records
-  the mode and does not compensate (02 §8.2).
-- **Segment manager:** parses every option of 02 §8.6 and the one window mode, refusing at install
-  an unknown key and everything 02 §8.1 refuses; opens a
-  window at the block entry whose count crosses its start and closes it on the block that completes
-  its budget; keeps the **marker latch set** (`{latched vaddr}` with START/END detection over
-  translated bytes, END acted on only in a latched context); runs the SimPoint schedule one region
-  at a time with overlap, each region a fresh segment with its own template store, branch history
-  and counts; applies every close route of 02 §8.5 with its reason, the hard-error routes marking the
-  segment incomplete and exiting non-zero; alarms when the run ends with regions untraced; keeps
-  the position and thread identity exact before any window opens.
-- **Data:** `Window {mode, keys, start, budget}`, `Segment {id, template store, branch history,
-  encoder state, writer, counters, close reason}`, `PositionClock {per thread count | per process
-  user count}`, `LatchSet`.
+### T3 Entry builder
 
-### 3.8 Static-template minter (02 §9.2)
-- **What:** on each evaluated branch (either path), decodes the untaken side's block through the
-  state view's decode-at-address if no template covers it, follows static successors to
-  `static_depth`, skips unfetchable addresses, and adds the templates with ids above the executed
-  range.
+```
+Entry {
+  tid: template id, lo, hi                 -- range [lo, hi) of executed indices; hi grows as insns complete
+  ctx { thread_id, space_idx, system: bool, depth }
+  wrong_path: bool
+  dyn[hi - lo] { accesses: [Access], dst_values[], lanes?, flags_byte?, raised: bool, absent: bitset }
+  outcome? { taken, target } | UNRESOLVED | NONE_YET
+  excursion?: Excursion
+}
+VcpuBuild {
+  open: Entry?                             -- at most one
+  next_pc?                                 -- PC the open entry expects next (sequential)
+  cuts: thread_id → (resume_pc → (tid, index))   -- cut entries awaiting their continuation
+  mode ∈ {CP, WP}
+}
+```
 
-### 3.9 Emitter, encoder, writer (02 §9)
-- **Emitter:** turns sealed entries, excursions and context changes into **records**: entry,
-  excursion (as a layer on its entry), thread switch and thread end, address-space change,
-  register-file update, device request start/stop, segment open/close, the page-mapping snapshot
-  at open. It knows nothing of bytes.
-- **Encoder:** a replaceable layer from records to a container (tester (e)). The first backend is
-  the `.cst` encoding of `format.rst`; a database backend is the planned experiment. The encoder
-  owns delta state, field IDs, validation records and the templates section.
-- **Writer:** a bounded queue and one thread per segment; a full queue blocks the producer (never
-  drops); a failed write is a reported defect and the segment is marked incomplete.
-- **Data:** `Record` variants; `Container {members: templates/header, body, page mappings}`; the
-  stats log and alert lines as sidecars.
+**Procedure T3.after(vcpu, exec)** — the `after` callback for instruction `(tid, i)`:
+1. `events = drain(vcpu)`; apply each in order (T4.apply). An applied event may seal `open`
+   (entry rule) and change `ctx`.
+2. If `exec.key.index == 0` or `open == none` or `open.tid != tid` or `i != open.hi`:
+   - if `cuts[ctx.thread_id]` has `template.insns[i].pc` → `open = Entry{tid, lo = i, hi = i}` (a
+     **continuation**), remove the cut;
+   - else `open = Entry{tid, lo = i, hi = i}` (a block start, `i` must be 0 unless the window just
+     opened mid-block, which the entry rule forbids: a window opens at a block entry).
+   `open.ctx = ctx` snapshot; `open.wrong_path = (mode == WP)`.
+3. Append dynamic facts at `open.dyn[i - lo]`: the accesses collected since the previous `after`
+   (the memory callbacks buffer them per vCPU), `exec.dst_values`, `exec.lanes`,
+   `exec.flags_byte`, `raised = !exec.retired`, `absent = exec.spec.absent_values`. For each access
+   with `physaddr=1` in system mode: `phys_page(addr)` on first touch of the page in this segment.
+   Set `open.hi = i + 1`.
+4. If `!exec.retired`:
+   - `raise.kind == IFETCH` or `REEXEC` on the correct path: `open.hi = i` (the instruction is not
+     in the range), seal `open` as UNRESOLVED, record `cuts[thread][pc_i] = (tid, i)`; the event
+     stream carries the exception (T4). On the wrong path a `REEXEC`/back-end raise does not seal:
+     the instruction stays in range, `raised = true`, execution continues (02 §6.3); an `IFETCH`
+     raise seals as UNRESOLVED and the driver stops the excursion.
+5. If `template.insns[i].kind != NONE` and it is the terminator (and, on MIPS, after its slot's
+   `after` arrives): `open.outcome = exec.outcome` (user-mode `SYSCALL`: `taken = false`, target =
+   fall-through); update `BranchHistory` (T5) on the correct path; `profile[tid].exec_{cp,wp}++`
+   and per-target counts; on the correct path run the wrong-path driver (T6) which attaches
+   `open.excursion`; seal `open` and hand it to T9. For `SELFLOOP`: iteration 1 is the entering
+   block's terminator; each further `after` with `iteration.index > 1` opens and seals an entry of
+   the one-instruction template at `start_pc = insn.pc` (created by T2 on first need), `taken =
+   !iteration.last`.
+6. Else `next_pc = insns[i].pc + len`.
 
-### 3.10 Statistics and alerts
-- Counters for every "counted" in 02 (identity bounds, fetch stops by reason, absent values,
-  overflows, MOPS byte checks, the MIPS rescue firings, time shift); each alert of 02 is one line
-  per segment, a counter, and a flag in the segment's close record.
+**Seal(entry, how)**: `how ∈ {TERMINATOR, CUT}`; a CUT entry has `outcome = UNRESOLVED` (no
+direction, no target, no wrong path). An entry with `hi == lo` is discarded (nothing executed is not
+an event). The sealed entry goes to T9, or, inside a pending kernel span (T4), to the span.
 
-### 3.11 Offline tools
-- `cst_decode`, `cst_audit`, `cst_visualize`, the referee and the validator keep their roles
-  (01 §3.11); they consume the container and never run in-process. `cst_attach` stays the guest-side
-  marker injector (02 §8.4). Unchanged in shape.
+### T4 Context tracker
+
+```
+Thread      { id, space_idx, in_kernel: bool, entry_sp?, depth, regfile_recorded: bool }
+ThreadTable { threads: [Thread], by_entry: (space_idx, sp) → thread id, next_id }
+SpaceTable  { by_root: root → space_idx, roots: [root] }
+Context     { thread_id, space_idx, priv, gated: bool }                       -- per vCPU
+Exclusion   { active: bool, departure_pc, thread_id, space_idx }              -- per vCPU, interrupts=0
+PendingSpan { active: bool, entries: [Entry] }                                 -- per vCPU
+LatchSet    { vaddrs: set, policy ∈ {LATCH, TRACE_ALL}, trace_all_active: bool } -- shared (T7 owns)
+```
+
+`gated` (the content gate) is recomputed by **T4.refresh(vcpu)**: `gated = trace_all_active ||
+∃ v ∈ LatchSet.vaddrs : read_memory_debug(v, buf, len(START)) && buf == START_pattern`. It is called
+at every `AS_CHANGE`, at every latch change, and at vCPU start. Only a gated context is traced
+(entries, excursions, clock); an ungated context's `after` callbacks apply events and return.
+
+**Procedure T4.apply(vcpu, e)**:
+- `EXC_ENTER`: seal `open` as CUT if it is open and `e.kind == REEXEC` (the raise already did it in
+  T3.4; this is the same cut) — for `TRAP` the terminator sealed it. `t = ctx.thread`;
+  `t.depth++`. If `e.priv_before == PRIV_USER`: `t.in_kernel = true; t.entry_sp = e.user_sp;
+  by_entry[(ctx.space_idx, e.user_sp)] = t.id`. `ctx.priv = e.priv_after`. `faults=0`: start
+  exclusion for a REEXEC excursion exactly as INT_ENTER does.
+- `EXC_RETURN`: `t = ctx.thread`; if `t.depth > 0` `t.depth--` else count "return with no open
+  level" (02 §3.3). `ctx.priv = e.priv_after`. If `e.priv_after == PRIV_USER`: **return to user**
+  (below) with `e.user_sp`, `e.target_pc`. The cut map handles continuation at `target_pc`.
+- `INT_ENTER`: seal `open` as CUT; `cuts[thread][departure_pc] = (tid, hi)`. `interrupts=0`: set
+  `Exclusion{active, departure_pc, thread, space}`; while active, `after` callbacks for this vCPU
+  only apply events. `interrupts=1`: `t.depth++`, handler entries traced under `t`.
+- `INT_RETURN`: `interrupts=0`: `Exclusion.active = false` (QEMU delivers this only when the
+  departure PC is fetched again in the departed context). `interrupts=1`: `t.depth--`. The next
+  `after` at `departure_pc` is a continuation via `cuts`.
+- `AS_CHANGE`: `idx = SpaceTable.by_root[new_root]` (insert if new, emit `AddressSpaceChange`
+  record on first sighting and on every change); `ctx.space_idx = idx`; `was = gated`;
+  `refresh(vcpu)`; if `was && !gated`: seal `open` as CUT (unresolved; the block departed into an
+  untraced span); if `!was && gated`: the next `after` opens an entry at its index (a
+  continuation of that block by the entry rule, `lo = i`).
+- `TP_WRITE` (kernel privilege): `PendingSpan.active = true`; if a span was already active, its
+  entries become a new thread (**mint thread** below) and are emitted; entries sealed from now
+  are appended to the span instead of T9.
+- `THREAD_CREATE` (user mode): new `Thread` for the handle; `RegfileUpdate(full)` at its first
+  entry. `THREAD_EXIT`: `ThreadEnd` record. `EXEC`: the thread continues under a new id with a full
+  register file (a new program). `SIGNAL`/`SIGRETURN`: `RegfileUpdate(changed)` record; the next
+  `after` at `target_pc` is a continuation if `cuts` has it, else a block start.
+
+**Return to user (vcpu, sp, target_pc)**:
+1. `key = (ctx.space_idx, sp)`; `tid = by_entry[key]`.
+2. If found: `t = threads[tid]`; `t.in_kernel = false`; remove `by_entry[key]`. If `PendingSpan`
+   is active: stamp its entries with `t.id`, emit them, deactivate. If `t.id != ctx.thread_id` and
+   no `TP_WRITE` was seen since the entry: alert "return resumes a different thread with no switch
+   seen" (02 §5.3). `ctx.thread_id = t.id`.
+3. If not found: **mint thread**: `t = Thread{ id = next_id++, space_idx }`; `RegfileUpdate(full)`
+   via `read_registers`; if `PendingSpan` active: attribute it to `t` and emit. `ctx.thread_id =
+   t.id`. If the vCPU's previous thread is still `in_kernel` with no switch seen: alert.
+4. Emit `ThreadSwitch` if the stream's current thread changed.
+
+**Mint thread for a span** (a kernel thread that reached another `TP_WRITE` before any return to
+user): a new `Thread`, `RegfileUpdate(full)`, the span's entries stamped and emitted.
+
+Alerts (02 §5.2–§5.3): a return resuming a different thread with no switch seen; a thread
+appearing live on two vCPUs at once; a CPU model with no per-thread pointer register. Each: one
+line per segment, a counter, a flag in the segment-close record.
+
+### T5 Branch history
+
+```
+BranchHistory (per segment) { pc → { targets: target → count, last_target, taken, not_taken } }
+```
+Updated at every correct-path terminator seal: `targets[outcome.target]++`, `last_target =
+outcome.target`, `taken`/`not_taken` by `outcome.taken`.
+
+### T6 Wrong-path driver
+
+```
+Excursion { stop: StopReason, entries: [Entry], insns: count }
+Budget: wpdepth
+```
+
+**Procedure T6.choose(entry, insn, outcome, hist) → PC | NONE**  (02 §6.2):
+- `NONE` if `wp=0`; if `entry.hi` does not include the terminator; if `insn.kind == SELFLOOP`; if
+  this is the user-mode exit block (`SYSCALL` whose `after` reported the process ended); if
+  `wpprune` says so (level 1: `hist.taken == 0`, or `INDIRECT` with `|targets| < 2`; level 2: also
+  `CONDITIONAL` with `taken == 0 || not_taken == 0`).
+- `DIRECT|CONDITIONAL`: `alt = outcome.taken ? fall_through_pc : static_target`; if `alt ==
+  outcome.target` (both sides one PC) → `NONE`; else `alt`.
+- `DIRECT` unconditional (jump or call): `fall_through_pc` (BTB miss).
+- `INDIRECT` (jump, call, return, return-and-call): `cands = {t ∈ hist.targets : t != outcome.target}`;
+  if empty → `fall_through_pc`; else the `t` with the highest count, ties to `last_target` if it is
+  among them, else the most recently seen among the tied.
+- `SYSCALL` without `CONDITIONAL`, and `ERET`: `fall_through_pc`.
+- `SYSCALL|CONDITIONAL` (conditional trap): fired (`outcome.taken`) → `fall_through_pc`; not fired
+  → if `ctx.priv == PRIV_USER` → `NONE` else `exec.redirect_target` (the handler, same privilege).
+
+**Procedure T6.run(vcpu, entry, start)**:
+1. If `!paging_enabled` → no excursion (02 §6.4). `priv = ctx.priv`; `space` as the entry's.
+2. `ex = Excursion{ insns = 0 }`. If `!fetchable(start, priv)`: `ex.stop = FETCH_FAULT_{USER|SYSTEM}`
+   by mode, attach, return (an empty excursion).
+3. `s = spec_begin(vcpu)`; `spec_set_pc(s, start)`; `mode = WP`.
+4. Loop: `r = spec_exec_block(s)`; T3's callbacks have built and sealed the block's entry (templates
+   first seen here are created with `origin = WP`); `ex.insns += r.insns_executed` (each SELFLOOP
+   iteration counted one); append the sealed entry.
+   - `r.ended_by == RERUN`: `spec_end(s)`; discard `ex.entries`; go to 2 (same `start`).
+   - `r.ended_by == IFETCH_FAULT`: `ex.stop = FETCH_FAULT_*`; break.
+   - `ex.insns >= wpdepth`: `ex.stop = BUDGET`; break (the block ran out to its terminator; the
+     budget never cuts a block).
+   - `next = entry.outcome.target`; if `!fetchable(next, priv)`: `ex.stop = FETCH_FAULT_*`; break.
+   - `spec_set_pc(s, next)`.
+5. `spec_end(s)`; `mode = CP`; `entry.excursion = ex`.
+
+Inside the session the context does not change (02 §6.3): `ctx` is read, never written, by
+wrong-path callbacks; events are not produced; branch history is not updated; the position clock
+does not advance; a marker match on the wrong path is ignored.
+
+### T7 Position clock, windows, markers, segments
+
+```
+PositionClock { user mode: thread_id → count; system mode: process clock count }   -- 02 §8.2
+Window  { mode ∈ {ICOUNT, SYMBOL, SIMPOINT, MARKER}, start, stop (budget end), keys }
+Segment { id, store: TemplateStore, hist: BranchHistory, encoder, writer, counters,
+          close ∈ {BUDGET, END, EXIT, SHUTDOWN, RESET, CEILING, IDLE}, complete: bool }
+Schedule { regions: [(start, length, weight)] }                                     -- SimPoint
+```
+
+**Clock tick** — at every translation-block entry callback (`tb_exec`, `n = tb_n_insns`): user
+mode: `clock[ctx.thread] += n`; system mode: if `gated && ctx.priv == PRIV_USER`: `clock += n`
+(`TRACE_ALL`: only the first marker process's user instructions). This is the BBV plugin's count,
+so a schedule positions on it exactly under the same clock mode; the trace header records the mode.
+
+**Window open/close** — at the same tick, before the block's instructions run: with `c` the count
+before the tick and `c' = c + n`:
+- if no window open and `c' > start`: open the segment now; this block is traced whole (entries
+  begin at its first instruction).
+- if a window is open and `c' >= stop`: this block is the last; after its terminator seals, close
+  with `BUDGET`.
+
+**Markers** (`MARKER` mode; T2.translate found the pattern at instruction `k` of a block):
+- START's `after` (correct path, `k` is the last instruction of the sequence): `LatchSet.add(v)`
+  where `v` is the sequence's vaddr; `refresh` on every vCPU; zero the process clock; open the
+  window here (`TRACE_ALL`: `trace_all_active = true`). A refusal: the core reports no programmed
+  root → refuse before the window opens (02 §5.4).
+- END's `after` (correct path, `gated`): close the window at the end of the block END fired in:
+  `LatchSet.remove(v')` for every latched `v'` the current context maps (all contexts mapping those
+  bytes are un-gated: identity is content); if `LatchSet` is empty → segment close `END`, and the
+  run ends. An END with nothing latched: hard failure (02 §8.4). END in an ungated context: ignored.
+- A match on the wrong path or by a jump into the sequence (`k` not reached from the sequence's
+  first instruction) is not a marker.
+
+**SimPoint**: regions in ascending start; each region a fresh `Segment` (new store, history,
+encoder); `warmup` moves the open earlier by `warmup` instructions (clamped at 0, recorded);
+overlapping regions are open at once, each receiving every entry and excursion independently
+(their histories differ, so their wrong paths may differ: each gets its own). Alarm if the run
+ends with regions unopened.
+
+**Closes** (02 §8.5):
+- `BUDGET`, `END`: after a whole block (above). `EXIT` (user mode `THREAD_EXIT` of the last
+  thread): after the exit instruction's `after`.
+- `SHUTDOWN`, `RESET` hooks: if a window is open → seal every vCPU's `open` as CUT (if
+  `in_guest_insn`, the in-flight instruction is excluded from the range); `complete = false`;
+  finalize; exit non-zero naming the cause. With no window open: nothing.
+- `CEILING`: a sweep at every tick: `insns_any_context_since_clock_advanced > stall_ceiling_any`
+  → as SHUTDOWN. `IDLE`: `latch_idle_insns` (any-context instructions since a gated context last
+  executed) or wall-clock `latch_timeout` → close `IDLE` (not a hard error: it is the configured
+  expectation).
+- Install refusals (02 §8.1, §8.6): unknown option; a window key from another mode; system mode
+  without a marker; a composed schedule under user mode; `TRACE_ALL` with a schedule; a system
+  capture with the ceiling disabled and no dead latch; a MIPS core without a hardware page walker.
+
+**Finalize(segment)**: emit `ThreadEnd` for every thread with a sealed final entry; write STATIC
+templates; write the profile; write counters, alerts and the close record (`close`, `complete`);
+drain the writer; close the container.
+
+### T8 Static-template minter (`static_templates=1`)
+
+At every terminator seal, correct path or wrong path: `u = untaken side` (`DIRECT|CONDITIONAL`: the
+side not taken; `DIRECT`: `fall_through_pc`; `INDIRECT`: `fall_through_pc`; `SYSCALL`/`ERET`:
+`fall_through_pc`). If no template at `u` exists in `by_start` and `fetchable(u, ctx.priv)`:
+`decode_at(u)` to the terminator → `Template{ id = next_static_id++, origin = STATIC }`; then
+follow `fall_through_pc` and, for a `DIRECT` terminator, `static_target`, to `static_depth` levels,
+each subject to the same test. STATIC templates are written at finalize; an executed template at
+the same `start_pc` is written in its place.
+
+### T9 Emitter, encoder, writer
+
+```
+Record =
+  | TemplateRecord(Template)                                 -- on first reference
+  | EntryRecord(Entry)  with  ExcursionRecord(Excursion)?    -- the excursion is a layer on its entry
+  | ThreadSwitch(thread_id) | ThreadEnd(thread_id)
+  | AddressSpaceChange(space_idx, root)
+  | RegfileUpdate(thread_id, [RegRef, value])                -- full at first appearance; changed set otherwise
+  | DevioStart(id, dir, bytes, block, owner thread?) | DevioStop(id)
+  | SegmentOpen(window, mode, clock mode, mappings: [(vaddr, size, perms, ppage?)])
+  | SegmentClose(close, complete, counters, alerts)
+```
+
+- **Emitter**: receives sealed entries and context changes, orders them per vCPU in commit order,
+  attaches each excursion to its entry, and hands `Record`s to the encoder. A `DevioStart`'s owner
+  is the `ctx.thread_id` of the vCPU whose doorbell store published it; absent when no doorbell was
+  observed (02 §5.5).
+- **Encoder**: `encode(Record) → bytes` into container members; replaceable (tester (e)). Backend 1
+  is the `.cst` encoding of `format.rst` with one change the memory limit requires: templates are
+  written to their member as they are first referenced, not buffered to the close (format.rst
+  "Planned changes" (f)). The encoder owns delta state, field IDs, validation records and the
+  members' layout.
+- **Writer**: a bounded queue and one thread per segment; a full queue blocks the producer; a write
+  error marks the segment `complete = false` and is reported; the compressor command is applied per
+  member.
+
+### T10 Statistics and alerts
+
+One counter per "counted" in 02; each alert as T4 states. Written to the stats sidecar and to the
+`SegmentClose` record.
+
+### T11 Offline tools
+
+`cst_decode`, `cst_audit`, `cst_visualize`, the referee, the validator and `cst_attach` keep their
+roles (01 §3.11, 02 §8.4) and consume the container; they never run in-process.
 
 ---
 
@@ -301,67 +576,42 @@ where the work is (present / reworked / new). The behaviour each must have is 02
 
 | Structure | Owner | Lifetime | Keyed by |
 | --- | --- | --- | --- |
-| `InsnFacts` | QEMU translation | one translation | position in the translation |
+| `InsnFacts` | QEMU translation | one translation | position |
 | `EventQueue` | QEMU, per vCPU | run | order |
-| `SpecSession` + store buffer | QEMU, per vCPU | one excursion | vCPU |
-| `Template`, `TemplateStore` | plugin | segment | start PC, revisions by content |
-| open template cursor | plugin, per vCPU | until the block's end is seen | vCPU |
-| `Entry` (open), pending kernel span | plugin, per vCPU | until sealed / attributed | vCPU |
+| `SpecSession` | QEMU, per vCPU | one excursion | vCPU |
+| `TemplateStore` | plugin | segment | `start_pc` (revisions by bytes), `id` |
+| `VcpuDecode.open` | plugin, per vCPU | until the block's terminator is decoded | vCPU |
+| `VcpuBuild.open`, `cuts`, `PendingSpan` | plugin, per vCPU | until sealed / attributed | vCPU; thread, resume PC |
 | `Excursion` | plugin | until encoded | owning entry |
-| `ThreadTable`, `AddressSpaceTable` | plugin | run | (space, entry SP); root |
-| `Context` | plugin, per vCPU | run | vCPU |
+| `ThreadTable`, `SpaceTable` | plugin | run | `(space, sp)`; root |
+| `Context`, `Exclusion` | plugin, per vCPU | run | vCPU |
 | `BranchHistory` | plugin | segment | branch PC |
 | `PositionClock` | plugin | run | thread / process |
-| `LatchSet`, `Window`, `Segment` | plugin | run / segment | — |
-| `Record` stream, `Container` | plugin | segment | — |
+| `LatchSet`, `Window`, `Segment`, `Schedule` | plugin | run / segment | — |
+| `Record` stream | plugin | segment | — |
 
-The hot path is the after-instruction callback into the entry builder; everything else runs per
-block, per event or per excursion. Concurrency: every per-vCPU structure is touched only by its
-vCPU's thread. The shared structures
-(`TemplateStore`, `BranchHistory`, `ThreadTable`, `AddressSpaceTable`, `LatchSet`, the segment's
-encoder) are guarded by one lock taken for the duration of a mutation, never across an excursion.
-An excursion runs on its own vCPU's thread; other vCPUs keep executing. The virtual clock freeze is
-machine-wide, so other vCPUs' time shift during a peer's excursion is part of the measured shift
-(02 §7.2).
+The hot path is `T3.after`; everything else runs per block, per event or per excursion. Per-vCPU
+structures are touched only by their vCPU's thread. `TemplateStore`, `BranchHistory`,
+`ThreadTable`, `SpaceTable`, `LatchSet` and the encoder are guarded by one lock held for the
+duration of a mutation, never across a session. A session runs on its vCPU's thread; other vCPUs
+keep executing; the clock freeze is machine-wide and its effect on them is part of the measured
+shift (02 §7.2).
 
 ---
 
-## 5. Connections: the flows
+## 5. Flows, end to end
 
-1. **Translation.** QEMU decodes a translation block and states `InsnFacts` per instruction. The
-   plugin, in its translation callback: tests the bytes for a marker sequence; for each
-   instruction, finds or extends the template (the open cursor, or a new block at a redirect
-   target) through the vocabulary; registers the after-instruction and memory callbacks with
-   `(template id, index)` as their key.
-2. **A correct-path instruction.** Memory callbacks append accesses to the open entry. The
-   after-instruction callback: drains the event queue (events that fell before this instruction
-   are applied first: they may end the open entry by the entry rule, change the context, open or
-   close an exclusion window, resolve a pending kernel span); appends destination values, lanes
-   and flags; advances the position clock at block entry; if the instruction is a terminator,
-   takes the delivered outcome, seals the entry, updates branch history, runs the wrong-path driver
-   (flow 4), and hands the entry to the emitter; if a window boundary is crossed at this block
-   entry, the segment manager opens or closes it there.
-3. **An event.** Exception entry: seal the open entry at the range run (entry rule), push the
-   thread's depth. Exception return: pop; if the return resumes an interior index, the next
-   instruction opens a continuation. Interrupt entry under `interrupts=0`: seal and start the
-   exclusion window; the return to the departure PC ends it. Address-space change: refresh the
-   content gate; if the verdict turns, seal the open entry (unresolved) and record the change.
-   Thread-pointer write: start a pending kernel span. Return to user: resolve the thread by
-   `(space, SP)`; attribute any pending span; record a full register file for a new thread. User
-   mode: clone/exit/exec/signal/sigreturn/syscall-return become thread and register-file records.
-4. **An excursion.** The driver picks the target; `fetchable?`; session begin; loop { execute one
-   block with the builder in wrong-path mode; at each instruction's after-callback the fault,
-   absent and syscall reports mark the entry; at the block end, seal with the delivered outcome,
-   mint a template if first seen, check budget, check `fetchable` for the next PC }; stop reason;
-   session end; the excursion is attached to the owning entry; a "re-run" report restarts from
-   the saved state.
-5. **Window and segment.** The segment manager watches the position at each block entry: open at
-   the crossing block, close on the block completing the budget; START latches, END closes (whole
-   block); each close route writes its reason; the SimPoint schedule advances to the next region
-   with a fresh segment; the page-mapping snapshot is taken at open through the state view.
-6. **Close.** Shutdown, reset, the ceiling and the dead latch arrive as hooks or sweeps; the entry
-   rule seals every open entry; the hard-error routes mark the segment incomplete; the writer is
-   drained; the stats log and alerts are written; the run exits with the status the route states.
+1. **Translation:** QEMU decodes a block → `InsnFacts` per instruction → `T2.translate` extends or
+   creates templates, keys the callbacks `(tid, i)`, tests for marker patterns.
+2. **A correct-path instruction:** memory callbacks buffer accesses → `after(exec)`: drain and
+   apply events (T4) → open/continue an entry (T3.2) → append dynamic facts (T3.3) → raise
+   handling (T3.4) → at a terminator: outcome, history, wrong path (T6), seal, emit (T3.5).
+3. **A translation-block entry:** `tb_exec` tick → clock, ceiling/idle sweeps, window open/close
+   decision (T7).
+4. **An excursion:** T6.choose → T6.run: `fetchable` → session → per block: callbacks build the
+   entry in WP mode → budget → next `fetchable` → stop → attach.
+5. **An event:** T4.apply as listed; return to user resolves threads and pending spans.
+6. **Marker and segment:** T7 START/END/open/close/finalize; T9 writes the container.
 
 ---
 
@@ -369,52 +619,60 @@ machine-wide, so other vCPUs' time shift during a peer's excursion is part of th
 
 | Gone | Why |
 | --- | --- |
-| The pending-seal slot, the deferred previous block, capture-at-next-dispatch | QEMU delivers destination values and branch outcome at the instruction (boundary rule 1) |
-| The fragment splitter and the chain assembler | Blocks are static; the open-template cursor completes a block across translation boundaries |
-| The poison set and byte memo | `fetchable` from the real mappings decides what the wrong path may read; changed bytes are revisions |
-| The SMC revision cap | No cap (02 §1.7) |
-| Per-thread-pointer naming, `current` fallbacks, `curtask_off`, the RISC-V `tp`/`sscratch` pair | Threads are named by the stack pointer at true endpoints (02 §5.2); no OS tie |
-| The address-space "label" scheme and compact index semantics | The root is carried as the address space (02 §5.4) |
-| The per-vCPU fault stack read for depth | Depth per thread from the exception events |
-| TLB- and translation-buffer-based fetch criteria, the CP0-TLB criterion | `fetchable` (02 §6.4); cores without a walker are refused |
-| Containment bails: stuck-PC guard, store soft-budget bail, nop-slide cap, halt-ends-session, MOPS speculative clamp | No host reason stops a wrong path (02 §6.4); the budget and `fetchable` bound it |
-| The flush-shortened chain | The session re-runs after a flush, so the chain is exact |
-| REP chunk-boundary compensation of the clock | The clock counts as the BBV plugin counts under the same mode (02 §8.2) |
-| The positional register-snapshot sink and leak trimming | Values arrive at the instruction |
-| Emit-at-departure as a separate mechanism | One entry rule (02 §0) |
-| The synchronous-close shapes and most of the deferred-close arming | A window boundary is a block entry; END's block is whole by the entry rule |
-| The per-vCPU exclusive lock across excursions | Per-vCPU structures; one short data lock for shared ones |
+| Pending-seal slot, deferred previous block, capture at next dispatch | `dst_values` and `outcome` arrive in `after` (rule 1) |
+| Fragment splitter, chain assembler, `TbTerminus` | `VcpuDecode.open` completes a static block across translation boundaries |
+| Poison set, byte memo | `fetchable` decides what the wrong path may read; changed bytes are revisions |
+| SMC revision cap | none (02 §1.7) |
+| Thread-pointer naming, `current` fallbacks, `curtask_off`, RISC-V `tp`/`sscratch` pairing | `ThreadTable.by_entry` on `(space, sp)` |
+| Address-space "label" and compact-index rules | `SpaceTable` on the root |
+| Per-vCPU fault stack read for depth | `Thread.depth` from `EXC_ENTER`/`EXC_RETURN` |
+| TLB and translation-cache fetch criteria, the CP0-TLB criterion | `fetchable`; cores without a walker refused |
+| Stuck-PC guard, store soft-budget bail, nop-slide cap, halt-ends-session, MOPS clamp | `BUDGET` and `fetchable` are the only stops |
+| Flush-shortened chain | `RERUN` |
+| REP chunk-boundary clock compensation | the tick is the BBV plugin's own count under the same mode |
+| Positional register-snapshot sink, leak trimming | values arrive in `after` |
+| Emit-at-departure as its own path | `Seal(CUT)` at `AS_CHANGE` |
+| `qemu_plugin_request_tb_flush` for template reclaim | the memory limit drops written WP template content; no TB flush |
+| Global `exec_lock` across excursions | per-vCPU structures and one short data lock |
 
 ---
 
-## 7. Coverage: 02 section → parts
+## 7. Coverage: 02 → parts
 
 | 02 | Parts |
 | --- | --- |
-| §0 blocks, entries, entry rule, order, counts | 3.2, 3.3, 3.7, 2.2 |
-| §1 instructions, registers, accesses, vectors, REP/MOPS, atomics, illegal, SMC, halt | 2.1, 2.2, 3.1, 3.2, 3.3 |
-| §2 branch kinds and flags, delay slots | 2.1, 3.1, 3.2, 3.3 |
-| §3 faults, syscalls, depth, signals, exit | 2.3, 3.3, 3.4 |
-| §4 interrupts, `interrupts=1`, `faults=0` | 2.3, 3.4 |
-| §5.1 content identity | 2.3, 2.4, 3.4 |
-| §5.2–§5.3 threads | 2.3, 3.4 |
-| §5.4 address space | 2.3, 2.4, 3.4 |
-| §5.5 device I/O | 2.8, 3.9 |
-| §5.6 firmware | 2.3, 3.4 |
-| §6.1–§6.2 the wrong path and its table | 3.5, 3.6 |
-| §6.3 what it records, the squash principle | 2.5, 3.3, 3.6 |
-| §6.4 stop reasons, `fetchable`, no paging | 2.4, 2.5, 3.6 |
-| §6.5 kernel blocks | 2.4, 3.6 (no special part) |
-| §7 time | 2.6, 2.5 |
-| §8.1–§8.2 windows, position | 3.7 |
-| §8.3 SimPoint | 3.7, 3.9 |
-| §8.4 markers | 2.7, 3.7, 2.4 |
-| §8.5 closes | 2.8, 3.7, 3.9 |
-| §8.6 options, output integrity | 3.7, 3.9, 3.10 |
-| §9.1 templates, entries, encoding | 3.2, 3.3, 3.9 |
-| §9.2 static templates | 2.4, 3.8 |
-| §9.3 canonical flags | 3.3 (flags byte from the captured flags value) |
-| §9.4 context records | 3.4, 3.9 |
-| §9.5 determinism, performance | 2.9, 3.9, 3.10 |
-| §9.6 page mappings | 2.4, 3.9 |
-| §10 what is kept for QEMU/host/golden reasons | 3.6 (`wpprune`), 3.7, 3.8, 3.9 |
+| §0 blocks, entries, entry rule, order, counts | T2, T3 (Seal, cuts), T7 clock, P2 |
+| §1.1–§1.3 registers, accesses, vectors | P1, P2, T1, T3.3 |
+| §1.4 REP/MOPS | P1 `selfloop`, P2 `iteration`, T3.5, T6.choose (NONE) |
+| §1.5 atomics | P1 word → T1 opcode |
+| §1.6 illegal | P1 `undefined`, T2 |
+| §1.7 SMC | T2.2 revisions |
+| §1.8 halt | P2 (ordinary instruction) |
+| §2 kinds, flags, delay slots | P1, T2.5, T3.5, T6 |
+| §3.1 faults | P3 `EXC_ENTER/RETURN`, T3.4, T4.apply, `cuts` |
+| §3.2 syscalls | P2 `outcome`, user-mode `after` after completion, T3.5 |
+| §3.3 depth | T4 `Thread.depth` |
+| §3.4 signals | P3 `SIGNAL/SIGRETURN`, T9 `RegfileUpdate` |
+| §3.5 exit | P3 `THREAD_EXIT`, T6.choose (NONE), T7 `EXIT` |
+| §4 interrupts | P3 `INT_*`, T4 `Exclusion`, `faults=0` |
+| §5.1 content identity | T4.refresh, P4 debug read, P3 `AS_CHANGE` |
+| §5.2–§5.3 threads | T4 return-to-user, `PendingSpan`, alerts |
+| §5.4 address space | `SpaceTable`, P4 root, install refusal |
+| §5.5 device I/O | P8 devio, T9 `Devio*` |
+| §5.6 firmware | P3 events at those privileges, T4 |
+| §6.1–§6.2 wrong path, table | T6.choose, T5 |
+| §6.3 records, squash principle | P5, T3 in WP mode (`raised`, `absent`) |
+| §6.4 stops, `fetchable`, paging | P4 `fetchable`, P5 `IFETCH_FAULT`, T6.run |
+| §6.5 kernel blocks | T6 with `ctx.priv` (no special part) |
+| §7 time | P6, P5 clock marks |
+| §8.1–§8.2 modes, position | T7 install, tick |
+| §8.3 SimPoint | T7 `Schedule`, per-region `Segment` |
+| §8.4 markers | T2.6, T7 markers, P7 |
+| §8.5 closes | T7 closes, P8 |
+| §8.6 options, output integrity | T7 install, T9 writer |
+| §9.1 templates, entries, encoding | T2, T3, T9 |
+| §9.2 static templates | T8, P4 `decode_at` |
+| §9.3 canonical flags | P2 `flags_byte` |
+| §9.4 context records | T9 |
+| §9.5 determinism, performance | P9, T4 (hot path), T9 |
+| §9.6 page mappings | P4 `walk_mappings`, T9 `SegmentOpen` |

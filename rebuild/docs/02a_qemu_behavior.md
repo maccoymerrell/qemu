@@ -117,9 +117,10 @@ force at the instant, never sampled later (02 §3, §4, §5):
   architecture's trap-scratch swaps (02 §5.2).
 - **The user stack pointer at the true endpoints** of a kernel excursion: at each entry from user
   and each return to user (02 §5.2).
-- **In user mode:** thread creation and exit (`clone`, `exit`), `exec`, signal delivery and
-  `sigreturn` with the set of registers the OS changed, and a syscall's return with the registers
-  the host changed (02 §3.2, §3.4, §3.5, §5.3).
+- **In user mode:** thread creation and exit (`clone`, `exit`), `exec`, and signal delivery and
+  `sigreturn` with the set of registers the OS changed (02 §3.4, §3.5, §5.3). A syscall's facts are
+  delivered as the instruction's own (§2): its destination values are the registers the host
+  changed, delivered once the host has completed the call (02 §3.2).
 - **The full register file of a thread** on request (02 §9.4).
 
 ---

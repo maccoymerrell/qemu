@@ -203,14 +203,13 @@ block. The combinations that occur:
 
 ### 3.1 A fault that re-executes its instruction (page fault, TLB refill, illegal instruction)
 - **Reality.** The instruction does not retire. The handler runs on behalf of the faulting thread,
-  one nesting level deeper. On return the instruction executes again. Where the architecture commits
-  part of the instruction before the fault (vector element progress, `REP` iterations), the
-  re-execution continues rather than repeats.
+  one nesting level deeper. On return the instruction executes again.
 - **Behaviour.** The entry rule (§0): the stretch before the fault is emitted at the fault, the
   handler's blocks follow at depth +1 under the same thread, and the resumption is a continuation.
-  Iterations and elements that completed before the fault are recorded; the faulting attempt is not
-  a retired access. The handler is recorded in system mode; in user mode the OS is outside the
-  trace. An **instruction-fetch fault** inside a block has no instruction: the block's template,
+  An instruction is either split into its interruptible components, each an execution of its own
+  (a `REP` or MOPS iteration, §1.4), or inseparable: it retired whole or it raised, and the faulting
+  attempt is never a partial execution `[note 2026-11-05]`. The handler is recorded in system mode;
+  in user mode the OS is outside the trace. An **instruction-fetch fault** inside a block has no instruction: the block's template,
   known only up to there, is completed under the same id when the rest is fetched. It is one block
   (§0), never two.
 

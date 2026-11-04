@@ -48,13 +48,15 @@ that do not change between executions (02 §1, §2):
   vector configuration, thread pointer, other), so the plugin can map them to generic IDs by the
   rule of 01 §3.4. A read-modify-write that keeps part of a register (a merge) names the old value
   as a read; a narrow write names the whole register with its extent.
-- **Access rows:** each memory access the instruction can perform, with direction and width, in
-  the order it performs them, and for each the registers its address depends on and the registers
-  its data depends on (02 §1.2, the dependency facts of 01 §3.4). An instruction whose accesses
-  are performed behind the op stream (bulk memory, state saves, atomics under parallel
-  translation) states its rows at the decode site. An operation that names an address but moves
-  no data (prefetch, cache or TLB maintenance by address) states an address-only access row
-  (02 §1.2). A block zero states one block-sized store.
+- **The dependency map:** for each destination, which sources and which loads it depends on; for
+  each load, which registers its address depends on; for each store, which registers its address
+  and its data depend on (01 §3.4). Static facts list what MAY occur (registers, dependencies);
+  memory accesses are dynamic and are reported only as they occur (§2). The map therefore names
+  load and store *positions* for the dependency bits to refer to, never a list of accesses the
+  instruction will perform, and nothing outside the map treats those positions as accesses. Accesses
+  an implementation performs behind the op stream (bulk memory, state saves, atomics under parallel
+  translation) are covered by the map like any other, and an address-only operation (prefetch,
+  cache or TLB maintenance by address) has an address dependency and no data `[note 2026-11-05]`.
 - **Vector geometry:** the element width and lane count of each vector operand, and which
   operand each access row fills or drains, so the plugin computes lane masks per execution
   (02 §1.3); whether the operation is lane-parallel.
@@ -78,8 +80,7 @@ Per executed instruction, on both paths, the emulator delivers (02 §1, §6.3):
   stated at decode; an access the emulator performs in pieces is reported as the one access the
   architecture performs, split only where the ISA splits it (02 §1.2). The value is the datum
   transferred, read at the access. A bulk-memory instruction reports one iteration at a time
-  (02 §1.4), each with its accesses, and reports its architectural progress (iterations
-  retired, bytes moved) from the count register's own decrement.
+  (02 §1.4), each with its accesses; the iteration count is the count register's own decrement.
 - **Each destination's value after the instruction**, available at the instruction's completion
   and not later: a reader must not have to wait for the next instruction, the next block, or the
   next dispatch. This is the one change that removes the golden's deferred-block structure.
@@ -88,8 +89,10 @@ Per executed instruction, on both paths, the emulator delivers (02 §1, §6.3):
   redirect the emulator itself performs; a coincident edge reports its real direction (02 §2).
 - **Retirement:** whether the instruction retired or raised. An instruction that raises reports
   the attempt it made (the faulting access) and that it did not retire (02 §3.1).
-- **Progress of a partially committed instruction** (vector element progress, iterations) so a
-  re-execution after a fault is reported as continuing, not repeating.
+- **No partial instructions.** An instruction is either split into its interruptible components,
+  each reported as one execution (a `REP` or MOPS iteration, 02 §1.4), or treated as inseparable:
+  it retired whole or it raised, and a raised instruction's attempt is never reported as a partial
+  execution `[note 2026-11-05]`.
 
 Nothing an instruction's implementation does beyond the architecture is reported: no merge reads,
 no temporaries, no block-epilogue PC writes (02 §1.1).

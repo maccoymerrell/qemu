@@ -73,26 +73,30 @@ where the work is (present / reworked / new). The behaviour each must have is 02
 ### 2.1 Decode statements (02a §1)
 - **What:** at each decode site the target's translator states the instruction's static facts:
   bytes and length, generic word, branch kind and flags with the static target, register reads and
-  writes with roles, widths and extents, access rows with their address and data dependencies,
-  vector geometry, the self-loop marking, and the undefined-encoding marking.
+  writes with roles, widths and extents, the dependency map (destinations ← sources and load
+  positions; load and store positions ← address registers; stores ← data registers), vector
+  geometry, the self-loop marking, and the undefined-encoding marking. The map names positions for
+  dependency bits; accesses themselves are dynamic and arrive only as they occur (2.2).
 - **Data:** `InsnFacts`, one per translated instruction, owned by the translation context and
   valid for the translation; the plugin copies what it keeps.
 - **Interface:** read at the plugin's translation callback.
 - **Golden:** present (the dataflow extractor, the per-target `insn_dataflow_note_*` statements,
-  the sysreg roles, the static branch target, the REP/MOPS and bulk-access rows). Reworked: branch
+  the sysreg roles, the static branch target, the dependency statements for helper-performed
+  accesses). Reworked: branch
   type becomes kind + flags; return and return-and-call by the architected hint; nothing from a
   second decoder remains.
 
 ### 2.2 Execution delivery (02a §2)
 - **What:** per executed instruction, on both paths: each access as it happens with address, size,
   direction and datum (an address-only operation's synthesized address included); the destination values **after the instruction**; the active lanes; the
-  branch outcome **at the branch**; retired-or-raised with the attempt; bulk-memory iteration
-  progress.
+  branch outcome **at the branch**; retired-or-raised with the attempt; one bulk-memory iteration
+  at a time.
 - **Data:** none kept by QEMU beyond the instruction's lifetime.
 - **Interface:** an after-instruction callback carrying the instruction's dynamic facts, plus the
   memory callback per access. The after-instruction callback is emitted for every instruction
   including a block's last, and for a branch it carries the resolved direction and target.
-- **Golden:** present for memory accesses, REP/MOPS progress and the static target; **reworked**
+- **Golden:** present for memory accesses, REP/MOPS iteration facts and the static target;
+  **reworked**
   for destination values and branch outcome, which the golden read at the *next* instruction or
   the next dispatch and which forced the pending-block machinery; the rework delivers them at the
   instruction.
@@ -184,8 +188,8 @@ where the work is (present / reworked / new). The behaviour each must have is 02
   revision. Undefined encodings are templates' instructions like any other.
 - **Data:** `TemplateStore`, per segment: `start_pc → [Template]` (revisions, newest live), each
   `Template {id, start_pc, insns[Insn], content hash, profile}`, `Insn {pc, bytes, len, opcode,
-  kind, flags, static target, src ids, dst ids with widths, access rows with dep masks, vector
-  geometry, immediate}`. A template's id is assigned at creation; wrong-path-minted templates are
+  kind, flags, static target, src ids, dst ids with widths, dependency map, vector geometry,
+  immediate}`. A template's id is assigned at creation; wrong-path-minted templates are
   counted against the memory limit (02 §8.6) and have their per-instruction state freed, never their
   id, when it is reached.
 - **Golden:** the fragment splitter and chain assembler are gone; the open-template cursor is the

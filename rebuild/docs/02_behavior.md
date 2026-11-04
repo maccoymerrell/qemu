@@ -483,7 +483,9 @@ unconditional trap instruction is a syscall; a conditional trap is a conditional
 - **Trace.** Every device request is recorded: its start, with its id, its direction (read, write,
   flush), its byte length and its disk block number, and its stop, paired with its start by id. Each
   is recorded against the thread whose store published that request (the store that placed it in the
-  queue). A request no observed store published has an `UNRESOLVED` owner.
+  queue). A request no observed store published has an `UNRESOLVED` owner. The data a request reads
+  or writes is not recorded: the trace says which thread waited on which request, of what size, at
+  which block, and when it completed.
 - **Never.** An owner guessed by position.
 
 ### 5.8 Firmware and hypervisor
@@ -634,7 +636,7 @@ unconditional trap instruction is a syscall; a conditional trap is a conditional
 - **Reality.** The machine QEMU emulates does not speculate: the wrong path is the tracer's model of
   a frontend, not part of that machine. A real speculative core can leave footprints (filled TLBs and
   caches, page-table Accessed bits), but the guest here never ran the wrong path, so nothing of it may
-  reach the guest; otherwise turning the wrong path on would change the correct path (§9.4).
+  reach the guest; otherwise turning the wrong path on would change the correct path (§9.6).
 - **Trace / behaviour.** After an excursion, every architectural register, every byte of memory,
   every device, every interrupt line, every timer and its deadline, every TLB and translation, every
   page-table Accessed/Dirty bit, the entropy pool, and the debug and performance counters are exactly
@@ -785,15 +787,14 @@ unconditional trap instruction is a syscall; a conditional trap is a conditional
     (wrong-path value capture, defaulting to `memdata` and `regdata`), `wpprune=0|1|2`.
   - **Gating:** `policy=latch` (every context mapping the marker) or `policy=trace-all` (from the
     first START, every context).
-  - **Templates:** `static_templates` and `static_depth`, which add templates for never-executed code
-    reachable from executed blocks (§9.1).
+  - **Templates:** `static_templates` and `static_depth` (§9.2).
   - **Outputs:** `outfile`; the container; `compress=` (any per-member command); `<base>.stats.log`;
     `<base>.unknown_warnings.log`; the stderr lifecycle and close lines; `histogram=N` per-interval
     statistics; `iframe_rate=` validation records (§9.1).
   - **Provenance in every header:** program, comment, command line, datetime, target, the SimPoint
     weight, and the warm-up boundary.
   - **Limits:** a memory limit on templates minted on the wrong path, which reclaims them rather than
-    letting them grow without bound; it changes no fact on the correct path (§9.4).
+    letting them grow without bound; it changes no fact on the correct path (§9.6).
   - **Pins for determinism:** `-seed`, `-pid`, `-B`/`-R`, `env -i`, `taskset`, `setarch -R`, and the
     guest-visible time pin (§7.5) `[01 §3.9]`.
   - **Offline tools:** `cst_decode` (with `--verify-branch`), `cst_audit`, `cst_visualize` `[01 §3.11]`.
@@ -813,31 +814,58 @@ unconditional trap instruction is a syscall; a conditional trap is a conditional
   - **The profile block,** a run-aggregated annotation a consumer may discard `[01 §3.2]`:
     correct-path and wrong-path execution counts, both edges of the terminator, per-target counts, the
     set of correct-path indirect targets, and each instruction's memory shape.
-  - **Never-executed templates** (`static_templates=1`): blocks reachable from executed ones but never
-    run, with every value `ABSENT`, in the dictionary only; the body is identical with the option on
-    or off.
   - **Validation records** (`iframe_rate=`): an absolute copy of an entry at a stated cadence, so a
     decoder's state can be checked. Each template is written before its first use in the segment. An entry carries what
   changes per execution: the executed range, values, accesses, directions, context.
 
-### 9.2 Flags
+### 9.2 Templates for code that never executed (`static_templates=1`)
+- **Intent.** Some consumers build their own wrong paths, from their own branch predictor, rather than
+  replaying the one the trace recorded. Such a frontend fetches code the traced run never executed,
+  and to decode it the consumer needs that code's templates. This option supplies them: decode
+  coverage of the never-executed code reachable from the branches the workload actually evaluates.
+  It is off by default.
+- **Operation.**
+  - **Where coverage starts.** Each time a branch is evaluated, on the correct path or on a wrong
+    path, the true basic block on its untaken side is decoded and added to the dictionary if no
+    template covers it yet. The untaken side is the static target of a conditional branch that fell
+    through, and the fall-through of a branch that was taken.
+  - **How far it goes.** From each block added this way, its statically known successors are followed
+    up to `static_depth` blocks deep (default 4): the fall-through always, and a direct branch's
+    target. An indirect jump, indirect call, return or return-and-call has no static target, so that
+    edge ends the walk. A successor that already has a template is not walked again.
+  - **What may be decoded.** Only bytes a fetch could reach: the executability test of the wrong path
+    (§6.6). An address that would fault is skipped and counted. Decoding reads the guest's bytes and
+    changes nothing in the guest.
+  - **When.** Coverage accumulates over the run: a branch that is never evaluated contributes
+    nothing, and a rarely taken branch's untaken side appears when it is first evaluated. The binary
+    is never swept up front.
+  - **Bound.** A per-segment budget limits how many blocks are added, with counters for checks,
+    additions, depth additions, skipped addresses and budget hits.
+- **In the record.** Each block added is an ordinary template: the same true basic block execution
+  would produce (§0), with no executions and every value `ABSENT`, and no flag distinguishing it,
+  because a block that never ran is exactly what it is. Its id comes from a range above the executed
+  blocks', so the executed blocks are numbered exactly as with the option off and the **body is
+  byte-identical** with the option on or off. If such a block later executes, its executed template
+  carries it.
+
+### 9.3 Flags
 - **Canonical flags.** Where an instruction writes condition flags, its record also carries the
   common flags (zero, negative, carry, overflow, parity) in one ISA-independent form, so a consumer
   can read flag values without knowing the ISA.
 
-### 9.2a Context records
+### 9.4 Context records
 - **Behaviour.** The trace records thread switches, the first sighting of each address-space label,
   each thread's full register file at its first appearance in a segment and wherever its registers
   change with no instruction to show it (§3.5, §4.3, §5.5), thread end, and device-request start and
   stop.
 
-### 9.3 The wrong path in the record
+### 9.5 The wrong path in the record
 - **Behaviour.** An excursion is attached to the correct-path block whose terminator it follows, with its stop
   reason. It is a layer over the correct path, so a consumer that does not want it never decodes it
   `[tester (c)]`. Capture settings for the wrong path (its memory and register data) are stated, and
   data not captured never decodes as a value.
 
-### 9.4 What may never depend on what
+### 9.6 What may never depend on what
 - **Behaviour.**
   - No tracer or emulator setting reaches the trace's structure or the correct path's content through
     an unnamed or implicit path: "No tracer or qemu setting should leak to the structure of the trace
@@ -849,13 +877,13 @@ unconditional trap instruction is a syscall; a conditional trap is a conditional
     included `[01 §3.9]`.
   - A region's trace never depends on another region (§8.4).
 
-### 9.5 Encoding, size and cost
+### 9.7 Encoding, size and cost
 - **Behaviour.** The hot fields (branch direction and target) are the cheapest to encode `[tester
   (a)]`. The encoding is separable from capture and replaceable `[tester (e)]`. The body streams to
   disk as it is produced; 20M instructions trace in a few minutes or less, with run and close
   measured separately `[01 §3.12]`. Decoding streams in bounded memory.
 
-### 9.6 Statistics
+### 9.8 Statistics
 - **Behaviour.** Each segment reports its counts: what was recorded, every stated bound that was hit,
   every alert of §5.3, every counted case this layer names, the measured time shift (§7.2), and every
   must-be-zero condition, which is a defect if it is not zero. Among them: a traced context that lost

@@ -241,17 +241,18 @@ a. **Branch direction and branch target take the lowest field IDs.**
    encodings are rarely needed.  This is the encoding-cost discipline
    §5.1 already applies to the other hot fields.
 
-b. **Templates carry their initial field slots and first values.**  A
-   template declares every field slot its instructions can populate,
-   with the first value each slot was given, so a consumer can
-   pre-allocate space for each field's data before reading the body.
+b. **Forgone (2026-11-04).**  Templates were to carry their initial field
+   slots and first values as a delta base for wrong-path blocks the
+   correct path never visits.  Storing a first delta per block is
+   expensive, and the custom encoding is expected to give way to a
+   database structure after the rebuild (e), which makes the change moot.
+   Deltas accumulate against the running state as they do today; a
+   wrong-path block with no correct-path state is encoded immediately.
 
 c. **The wrong path is a lazy overlay.**  Wrong-path field state is a
    delta overlay applied, and flushed, on top of the correct-path state,
    so a reader that does not want the wrong path never decodes it, and
-   one that does decodes it only when needed.  Template initial values
-   (b) keep the state cost low for wrong-path entries that never see a
-   correct-path visit to base their deltas on.
+   one that does decodes it only when needed.
 
 d. **AArch64 MOPS is unrolled exactly as x86 ``REP`` is**: one iteration
    per body entry, as a one-instruction self-loop.  A MOPS copy

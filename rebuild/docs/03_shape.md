@@ -249,7 +249,8 @@ where the work is (present / reworked / new). The behaviour each must have is 02
   count at block entry, per thread in user mode and per marked process's user instructions in
   system mode. A schedule is therefore valid for the clock mode it was cut under; the tracer records
   the mode and does not compensate (02 §8.2).
-- **Segment manager:** parses the one window mode; refuses at install what 02 §8.1 refuses; opens a
+- **Segment manager:** parses every option of 02 §8.6 and the one window mode, refusing at install
+  an unknown key and everything 02 §8.1 refuses; opens a
   window at the block entry whose count crosses its start and closes it on the block that completes
   its budget; keeps the **marker latch set** (`{latched vaddr}` with START/END detection over
   translated bytes, END acted on only in a latched context); runs the SimPoint schedule one region
@@ -310,7 +311,9 @@ where the work is (present / reworked / new). The behaviour each must have is 02
 | `LatchSet`, `Window`, `Segment` | plugin | run / segment | — |
 | `Record` stream, `Container` | plugin | segment | — |
 
-Concurrency: every per-vCPU structure is touched only by its vCPU's thread. The shared structures
+The hot path is the after-instruction callback into the entry builder; everything else runs per
+block, per event or per excursion. Concurrency: every per-vCPU structure is touched only by its
+vCPU's thread. The shared structures
 (`TemplateStore`, `BranchHistory`, `ThreadTable`, `AddressSpaceTable`, `LatchSet`, the segment's
 encoder) are guarded by one lock taken for the duration of a mutation, never across an excursion.
 An excursion runs on its own vCPU's thread; other vCPUs keep executing. The virtual clock freeze is

@@ -275,8 +275,9 @@ f. **Templates are written as they are first referenced**, not buffered
 
 g. **Branch type is the kind; call and return are flags.**  ``branch_type``
    takes the values NONE, DIRECT, INDIRECT, SYSCALL, ERET (exception
-   return, new) and REP; ``CST_INSN_FLAG_CALL`` and ``CST_INSN_FLAG_RETURN``
-   join ``CST_INSN_FLAG_BRANCH_COND`` in the ``insn_flag`` map, so a return
+   return, new) and REP; the kind's CONDITIONAL flag is the existing
+   ``CST_INSN_FLAG_BRANCH_COND``, and ``CST_INSN_FLAG_CALL`` and
+   ``CST_INSN_FLAG_RETURN`` join it in the ``insn_flag`` map, so a return
    is INDIRECT+RETURN, a call DIRECT+CALL or INDIRECT+CALL, RISC-V's
    pop-then-push ``jalr`` INDIRECT+RETURN+CALL, and a conditional trap
    SYSCALL+BRANCH_COND (maintainer, 2026-11-04).  Additive through the maps.
@@ -290,12 +291,17 @@ h. **A third container member carries the page mappings in force when the
 i. **DEVIO ``attr = 0`` means the owner is unknown**, not "attribute by
    stream position" (rebuild 02 §5.5): an owner is never guessed.
 
-j. **A per-instruction ``CST_INSN_FLAG_RAISED`` bit** in the ``insn_flag``
-   map, carried through the ``CST_FID_INSN_FLAGS`` override, marks every
-   wrong-path instruction that raised or consumed a value the session did
-   not read (rebuild 02 §6.3), so a consumer stalls each one's dependents;
-   ``CST_BB_FLAG_SYNTHETIC_FAULT`` with ``CST_FID_BB_FAULT_INSN`` still
-   names the first.
+j. **``CST_FID_BB_FAULT_INSN`` becomes a family** ``BB_FAULT_INSN{k}`` in the
+   block-level cell structure, one per wrong-path instruction that raised
+   or consumed a value the session did not read (rebuild 02 §6.3), in
+   position order; ``CST_BB_FLAG_SYNTHETIC_FAULT`` is set when there is at
+   least one.  The existing field is ``k = 0``.
+
+k. **Address spaces are page-table roots, not ASIDs** (rebuild 01 §3.6,
+   02 §5.4).  ``BODY_TAG_ASID_SWITCH`` is renamed ``BODY_TAG_SPACE_SWITCH``
+   with the same payload (an index, and the root on a space's first
+   sighting); ``asid`` in field and option names reads as "address
+   space" throughout.
 
 Part I: Decoder Recipe
 ----------------------

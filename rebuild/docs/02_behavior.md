@@ -648,7 +648,11 @@ traced whole, from process start to exit.
   member of the trace container, alongside the templates and the body, in a page-table-like
   encoding that says which virtual pages are allocated. In system mode, where the information is
   available, the physical frames allocated to them are included. The encoding is generic, so it can
-  initialize any page table a consumer keeps.
+  initialize any page table a consumer keeps. The mappings are the guest's own state, which
+  persists across the whole run: nothing is reset at a segment boundary, so a segment's member holds
+  every page valid at its open whether it was mapped before the first segment, during an earlier
+  one or between segments, and each segment's member is complete on its own (§8.3)
+  `[ruling 2026-11-04]`.
 
 ---
 

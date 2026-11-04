@@ -689,7 +689,10 @@ The internal functions behind them are those §2.1–§2.7 name; the per-target 
   `warmup_end_trace_insn_idx` counted by the encoder as the correct-path instruction count
   emitted before the clock crossed `warmup_insns`.
 - **`mappings(list)`**: the page-table-like member of 02 §9.6: a sorted run-length list of
-  `(vaddr, size, perms, ppage?)` leaves.
+  `(vaddr, size, perms, ppage?)` leaves, from `walk_mappings` at the segment's open. It is a
+  snapshot of the guest's live state at that instant — the plugin keeps no mapping table of its own
+  and resets nothing between segments — so every page valid at the open is in it regardless of when
+  it was mapped, and each segment's member stands alone.
 - Field ids as `format` §5.1, branch singletons in the low range (tester (a)).
 
 ### 3.11 T9 writer (`champsim_tracer_writer.cc`)

@@ -21,9 +21,13 @@ appears only where its output for a scenario is a known bug.*
 - **Never** — what the trace must not contain or cause.
 
 **Terms.**
-- An **instruction record** is one instruction's facts in one execution. A **block** is a run of
-  instructions from a redirect target to the next run-ender (01 §3.2). A **template** is a block's
-  static content; an **entry** is one dynamic execution of a block.
+- An **instruction record** is one instruction's facts in one execution. A **block** is a true
+  basic block: the instructions from its start PC up to and including the next branch-type
+  instruction (§2). **Its extent is static**: it is a property of the code bytes, never of how
+  execution reached it or left it. A block is never minted at another length, and is keyed by its
+  start PC. A fault, an interrupt, a page boundary or a wrong-path stop changes only which part of
+  the block an entry executed, never the block. A **template** is a block's static content; an
+  **entry** is one dynamic execution of a block, with the range it executed.
 - A **strand** is one guest thread's program-ordered stream. A strand is named by its `thread_id`
   together with its address-space label (01 §3.6).
 - A **segment** is one stand-alone trace (one window, or one SimPoint region).
@@ -113,8 +117,12 @@ work the frontend and sequencer deliver (§6.6).
 - **Trace.** The lane masks of this execution, computed from the active-lane state at that execution
   `[01 §3.4]`. Each element access, with the register lane it fills or drains. A non-elementwise
   operation (a reduction, a permute) is never shown as lane-parallel. Lanes a fault-only-first load
-  suppressed are `NOT-PRODUCED`. Partial progress before a fault is §3.1. 01 §3.10's bounds hold (the
-  SVE predicate *value*, RVV `vstart` and tail policy are carried as stated bounds).
+  suppressed are `NOT-PRODUCED`. Partial progress before a fault is §3.1.
+  - **Merging predication** (SVE `/M`, RVV masked ops with mask-undisturbed policy): an inactive lane
+    keeps its old value, so it is not written, and the old destination is a source.
+  - **RVV tail-undisturbed policy:** the tail lanes keep their old value, so `vd` is a source.
+  - **RVV `vstart`:** every vector instruction reads it and resets it to 0, so it is a source and a
+    destination of every vector instruction.
 - **Never.** Lanes reported active that the execution did not touch.
 
 ### 1.5 An instruction that names memory but moves no data
@@ -180,11 +188,13 @@ work the frontend and sequencer deliver (§6.6).
 ### 1.10 Self-modifying code and code at a reused address
 - **Reality.** Code bytes at one address can change (a JIT, a loader, a patched stub), and different
   address spaces map different code at one virtual address.
-- **Trace.** Each distinct content at an address is its own template; content that returns to an
-  earlier form reuses that form's template. A record names exactly the bytes that were fetched
-  `[01 §3.2]`.
-- **Never.** A template identified by its start address; a record naming bytes that were not
-  executed.
+- **Trace.** A block is keyed by its start PC, and its extent follows from its bytes (§0). Bytes that
+  change at that PC are the one case of a new block there: a new revision, and content that returns
+  to an earlier form is that form's block again `[01 §3.2]`. A record names exactly the bytes that
+  were fetched. There is no cap on revisions: a wrong path cannot wander into data pages that are
+  being rewritten, because it stops where a fetch would fault, and data pages are not executable
+  (§6.6).
+- **Never.** One block's bytes minted at two lengths; a record naming bytes that were not executed.
 
 ### 1.11 Halt and wait instructions
 - **Reality.** `hlt`, `wfi`, `wfe`, `wait`, `mwait` retire, and the CPU idles until an event.
@@ -205,10 +215,11 @@ work the frontend and sequencer deliver (§6.6).
 Every block that ends in a branch carries its **resolved direction and target** `[01 §3.5]`.
 
 **Branch types.** Every instruction carries one branch type: none, conditional direct, direct jump,
-direct call, indirect jump, indirect call, **return**, syscall, exception return, and the `REP`/MOPS
-self-loop (§1.7). A conditional call is a call with the conditional flag. A return is its own type,
-never an indirect jump: a frontend steers it by its return-address stack, not by its indirect
-predictor, and the consumer models exactly that.
+direct call, indirect jump, indirect call, **return**, **return-and-call**, syscall, exception
+return, and the `REP`/MOPS self-loop (§1.7). Every type but none ends a block. A conditional call is a call with the
+conditional flag. A return is its own type, never an indirect jump: a frontend steers it by its
+return-address stack, not by its indirect predictor, and the consumer models exactly that. An
+unconditional trap instruction is a syscall; a conditional trap is a conditional branch.
 
 ### 2.1 Conditional branch
 - **Trace.** Taken or not taken, and the landing PC.
@@ -228,8 +239,11 @@ predictor, and the consumer models exactly that.
 - **Reality.** A return pops the frontend's return-address stack. Which instructions are calls and
   returns is the ISA's architected hint, fixed by the encoding and its register fields: AArch64
   `RET Xn` is a return for any n and `BR X30` is not; RISC-V's link-register table over `rd` and
-  `rs1` in {x1, x5}, including the case that pops and then pushes; MIPS `JR $31` is a return and
-  `JALR` a call by its `rd`; x86 `CALL` and `RET`.
+  `rs1` in {x1, x5}; MIPS `JR $31` is a return and `JALR` a call by its `rd`; x86 `CALL` and `RET`.
+  A RISC-V `jalr` whose `rd` and `rs1` are both link registers and differ is the spec's "pop, then
+  push" (a coroutine swap): it is typed **return-and-call**. Typed as a call alone, a consumer's
+  return-address stack would push without popping, sit one entry deeper than the hardware's from
+  then on, and mispredict every return after the next one where the hardware mispredicts none.
 - **Trace.** Branch type return, taken, and the target, which is the value the instruction used.
   Calls and returns are typed by that architected hint.
 - **Never.** A return typed as an indirect jump; a type that contradicts the ISA's architected hint.
@@ -244,17 +258,20 @@ predictor, and the consumer models exactly that.
   the block's prefix ends before the branch.
 - **Never.** The slot before the branch; an annulled slot with any effect.
 
-### 2.7 Syscalls, traps and exception returns as block ends
-- **Reality.** `syscall`, `svc`, `ecall`, `int n`, `break`, breakpoints, and every exception return
-  (`eret`, `sret`, `mret`, `iret`, `sysret`, `sysexit`, `deret`, `mnret`) redirect at commit, by the
-  exception mechanism.
-- **Trace.** The block ends there, with the redirect's target as its successor. An exception return
-  is classified as an exception return, distinct from a return.
+### 2.7 Syscalls, traps and exception returns
+- **Reality.** `syscall`, `sysenter`, `svc`, `ecall`, `int n`, and the unconditional trap
+  instructions (`int3`, `brk`, `ebreak`, MIPS `syscall` and `break`) enter the kernel at commit; every
+  exception return (`eret`, `sret`, `mret`, `iret`, `sysret`, `sysexit`, `deret`, `mnret`) leaves it at
+  commit.
+- **Trace.** Each ends its block, with the redirect's target as its successor. The syscalls and the
+  unconditional traps are typed syscall; an exception return is typed exception return, distinct from
+  a return.
 
 ### 2.8 Conditional traps
-- **Reality.** A conditional trap (MIPS `teq` and its family, x86 `into` and `bound`) is a compare
-  that raises an exception when true. It is not a branch.
-- **Trace.** It is classified as a conditional trap. If it fires, the exception follows (§3.2).
+- **Reality.** A conditional trap (MIPS `teq` and its family, x86 `into` and `bound`) enters the kernel
+  when its condition holds, and falls through when it does not.
+- **Trace.** It is a conditional branch and ends its block: taken when it fires (its successor is the
+  trap's handler, §3.2), not taken when it falls through.
 
 ---
 
@@ -280,7 +297,7 @@ predictor, and the consumer models exactly that.
 - **Never.** The handler's records under another thread; the attempt shown as a retired access;
   committed elements missing from the trace.
 
-### 3.2 A trap that advances (a syscall, a breakpoint, a firing conditional trap)
+### 3.2 A trap that advances (a syscall, an unconditional trap, a firing conditional trap)
 - **Reality.** The instruction completes, and the handler runs one level deeper; control returns
   after the instruction. Where the saved return address points differs by ISA: x86 `syscall`,
   `int n`, `int3` and AArch64 `SVC` save the next PC; RISC-V `ecall`/`ebreak`, MIPS
@@ -422,8 +439,9 @@ predictor, and the consumer models exactly that.
   thread-pointer values switched in the kernel; a CPU model with no per-thread register; a reused
   stack and TLS block.
 - **Trace.** Where the condition is visible (a traced thread whose thread pointer is degenerate at a
-  user endpoint; a CPU model without a per-thread register), the tracer **alerts loudly at the
-  condition**, not only when a join is later proved: one line per segment, a statistics counter and a
+  user endpoint; traced kernel work running with a degenerate thread pointer, where one kernel thread
+  can switch to another with no write at all; a CPU model without a per-thread register), the tracer
+  **alerts loudly at the condition**, not only when a join is later proved: one line per segment, a statistics counter and a
   flag in the segment's end record. Tracing continues. Every join that becomes provable (a return to
   user that resumes a different thread than the strand was attributed to; one strand live on two CPUs
   at once) is reported the same way. Cases with no visible condition are stated bounds, counted where
@@ -462,9 +480,10 @@ predictor, and the consumer models exactly that.
 - **Reality.** A disk request is published by one guest store in one thread, and completed by the
   device later. The doorbell only says "look": under batching one doorbell carries several threads'
   requests, and under notification suppression there is none.
-- **Trace.** A request's start and stop are recorded against the thread whose store published that
-  request (the store that placed it in the queue). A request no observed store published has an
-  `UNRESOLVED` owner.
+- **Trace.** Every device request is recorded: its start, with its id, its direction (read, write,
+  flush), its byte length and its disk block number, and its stop, paired with its start by id. Each
+  is recorded against the thread whose store published that request (the store that placed it in the
+  queue). A request no observed store published has an `UNRESOLVED` owner.
 - **Never.** An owner guessed by position.
 
 ### 5.8 Firmware and hypervisor
@@ -493,20 +512,24 @@ predictor, and the consumer models exactly that.
   | A conditional branch was not taken | it predicted taken | the taken target |
   | A conditional branch was taken | it predicted not taken | the fall-through |
   | A direct jump or call was taken | a BTB miss: the frontend did not know a branch was there | the fall-through: "It replicates a BTB miss which is the only way a call would be mispredicted" `[ruling 2026-11-02]` |
-  | An indirect jump or indirect call went to *t* | the target was predicted wrong | the target this branch has gone to most often on the correct path, other than *t*; a tie goes to the most recent. "Choosing no wrong path is worse" `[ruling 2026-11-02]` |
+  | An indirect jump, indirect call or return-and-call went to *t* | the target was predicted wrong | the target this branch has gone to most often on the correct path, other than *t*; a tie goes to the most recent. "Choosing no wrong path is worse" `[ruling 2026-11-02]` |
   | A return went to *t* | the return-address stack's prediction was wrong | the target this return has gone to most often on the correct path, other than *t*; a tie goes to the most recent |
-  | A syscall instruction (`syscall`, `sysenter`, `int n`, `svc`, `ecall`, MIPS `syscall`), in system mode | the frontend cannot steer into the kernel, so it fetched on sequentially past it | the fall-through `[ruling 2026-11-03]` |
+  | A syscall-type instruction (§2.7), in system mode | the frontend cannot steer into the kernel, so it fetched on sequentially past it | the fall-through `[ruling 2026-11-03]` |
 
   - An indirect branch or return with no correct-path target other than *t* so far is mispredicted
     only by a BTB miss: its wrong path is the fall-through.
   - The target history is the segment's own, from correct-path executions only, kept per branch
     (per template position), and exact: no capacity and no replacement policy, which would be
     predictor state `[01 §1]`.
+  - **A conditional trap** is a conditional branch: when it fires, its wrong path is the
+    fall-through; when it does not, its other side is a privilege escalation, which the frontend
+    cannot fetch into, so it has none.
   - **No wrong path** for: a coincident edge; a wrong side equal to the stream actually taken (in user
-    mode a syscall's successor is its fall-through, so none there); a block that ends for any other
-    reason (a fault, an illegal instruction, a trap, an exception return, an interrupt, a page
-    boundary); a `REP` or MOPS iteration (its loop-back is the sequencer's, not a fetch redirect); a
-    block on the wrong path itself.
+    mode a syscall's successor is its fall-through, so none there); an exception return; a `REP` or
+    MOPS iteration (its loop-back is the sequencer's, not a fetch redirect); a block on the wrong path
+    itself. A fault, an illegal instruction or an interrupt ends no block and triggers no wrong path.
+  - **`wpprune`** may omit the wrong path of a branch whose correct-path history makes it cold or
+    biased (§8.8); it is a cost setting, it changes no fact, and the trace records it.
   - **Delay slots.** A normal delay slot executes on both sides, so the wrong path starts after it. A
     taken branch-likely's wrong path is the not-taken side: its slot is annulled, so its first record
     is at branch + 8 and the slot is never recorded. A not-taken branch-likely's wrong path runs the
@@ -541,9 +564,10 @@ predictor, and the consumer models exactly that.
     data must be forwarded to any future wrong-path instruction that may read that data" `[ruling
     2026-11-02]`. Other bytes read memory as it is.
   - A load from a page that is absent or unreadable has no value: `ABSENT`.
-  - A store to an absent or unwritable page, or to a device, is recorded with its address and data,
-    marked, and never performed; younger loads of its bytes read memory as it is, and the consumer
-    squashes its dependents.
+  - A store to an absent or unwritable page is recorded with its address and data and marked; like
+    any wrong-path store it sits in the store buffer, and younger loads of its bytes forward from it,
+    as hardware does until the fault would be taken. The consumer squashes its dependents.
+  - A store to a device is recorded with its address and data, and never performed.
   - Instruction fetch never sees a wrong-path store: a store is not visible to fetch before commit.
 - **Never.** A wrong-path store reaching memory or a device; a forwarded value lost.
 
@@ -722,6 +746,12 @@ predictor, and the consumer models exactly that.
   branch history, dictionary state, counts — reaches another. Where two overlapping regions would
   choose different wrong paths at one branch (each region's own target history), each region gets the
   wrong path it would have had alone.
+- **The schedule.** A SimPoint file and its `.weights` file name the regions; each region's weight is
+  recorded in its trace. `interval` and `simulation` set the region and warm-up lengths, with stated
+  defaults; a warm-up that would start before the program's first instruction is clamped to it. Each
+  region is its own file, `<base>-<position>.cst`.
+- **A program that ends first.** If the program ends before the last scheduled region is traced, the
+  tracer alarms loudly, naming the regions not traced.
 
 ### 8.5 Markers
 - **Behaviour.**
@@ -743,10 +773,30 @@ predictor, and the consumer models exactly that.
 - **Behaviour.** A segment closes by exactly one of: its budget; END; program exit (user mode); guest
   shutdown; guest reset (the new world is never recorded); a stall ceiling; architectural idleness (no
   traced instruction for a stated count); or a wall-clock timeout the user opted into, recorded as its
-  own reason and never as an architectural one. The reason is in the trace. Shutdown and reset close
+  own reason and never as an architectural one. SIGINT or SIGTERM to the emulator closes the segment
+  as a shutdown. The reason is in the trace. Shutdown and reset close
   the trace while the machine can still be read. If the user-mode windows all end before the program,
   the run ends with a documented exit status.
 - **Never.** A run that cannot end accepted at install; a close mislabelled.
+
+### 8.8 What the user sets and gets
+- **Behaviour.** The user-facing surface is kept; each item has the meaning stated here.
+  - **Wrong path:** `wp` (on or off), `wpdepth` (default 64), `wp_memdata` and `wp_regdata`
+    (wrong-path value capture, defaulting to `memdata` and `regdata`), `wpprune=0|1|2`.
+  - **Gating:** `policy=latch` (every context mapping the marker) or `policy=trace-all` (from the
+    first START, every context).
+  - **Templates:** `static_templates` and `static_depth`, which add templates for never-executed code
+    reachable from executed blocks (§9.1).
+  - **Outputs:** `outfile`; the container; `compress=` (any per-member command); `<base>.stats.log`;
+    `<base>.unknown_warnings.log`; the stderr lifecycle and close lines; `histogram=N` per-interval
+    statistics; `iframe_rate=` validation records (§9.1).
+  - **Provenance in every header:** program, comment, command line, datetime, target, the SimPoint
+    weight, and the warm-up boundary.
+  - **Limits:** a memory limit on templates minted on the wrong path, which reclaims them rather than
+    letting them grow without bound; it changes no fact on the correct path (§9.4).
+  - **Pins for determinism:** `-seed`, `-pid`, `-B`/`-R`, `env -i`, `taskset`, `setarch -R`, and the
+    guest-visible time pin (§7.5) `[01 §3.9]`.
+  - **Offline tools:** `cst_decode` (with `--verify-branch`), `cst_audit`, `cst_visualize` `[01 §3.11]`.
 
 ---
 
@@ -754,13 +804,28 @@ predictor, and the consumer models exactly that.
 
 ### 9.1 Templates and entries
 - **Behaviour.** A template holds a block's static content: each instruction's facts (§0) that do not
-  change between executions, and the field slots its instructions can populate with the first value
+  change between executions, its immediate, whether a dependency includes the immediate, the
+  template's symbol name, and the field slots its instructions can populate with the first value
   each slot was given, with that value's state `[tester (b)]`. A first value that is `TAINTED` is not
-  an initial value. A template whose tail could not be fetched says how far its content is known and
-  why it stops. Each template is written before its first use in the segment. An entry carries what
+  an initial value. Where the end of a block cannot be read when it is first seen (it runs onto a page
+  that would fault), its template states how far its content is known; when the rest is seen later,
+  it is the same block, completed, never a second block at that PC (§0).
+  - **The profile block,** a run-aggregated annotation a consumer may discard `[01 §3.2]`:
+    correct-path and wrong-path execution counts, both edges of the terminator, per-target counts, the
+    set of correct-path indirect targets, and each instruction's memory shape.
+  - **Never-executed templates** (`static_templates=1`): blocks reachable from executed ones but never
+    run, with every value `ABSENT`, in the dictionary only; the body is identical with the option on
+    or off.
+  - **Validation records** (`iframe_rate=`): an absolute copy of an entry at a stated cadence, so a
+    decoder's state can be checked. Each template is written before its first use in the segment. An entry carries what
   changes per execution: the executed range, values, accesses, directions, context.
 
-### 9.2 Context records
+### 9.2 Flags
+- **Canonical flags.** Where an instruction writes condition flags, its record also carries the
+  common flags (zero, negative, carry, overflow, parity) in one ISA-independent form, so a consumer
+  can read flag values without knowing the ISA.
+
+### 9.2a Context records
 - **Behaviour.** The trace records thread switches, the first sighting of each address-space label,
   each thread's full register file at its first appearance in a segment and wherever its registers
   change with no instruction to show it (§3.5, §4.3, §5.5), thread end, and device-request start and
@@ -793,4 +858,7 @@ predictor, and the consumer models exactly that.
 ### 9.6 Statistics
 - **Behaviour.** Each segment reports its counts: what was recorded, every stated bound that was hit,
   every alert of §5.3, every counted case this layer names, the measured time shift (§7.2), and every
-  must-be-zero condition, which is a defect if it is not zero.
+  must-be-zero condition, which is a defect if it is not zero. Among them: a traced context that lost
+  its marker page's residency (must be zero), gate refreshes that found a context untraced, and, for
+  MOPS, whether the delivered accesses sum to the size register's decrement (checked, mismatched,
+  unchecked; a mismatch is a defect).

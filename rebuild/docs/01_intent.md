@@ -116,10 +116,14 @@ every *true basic block* the program ran (branch target → next branch): the
 static shape (PC sequence, generic opcode, branch type, src/dst register IDs,
 immediate, raw bytes), plus a pure-annotation run-aggregated profile block a
 consumer may discard. **Body** = one record per dynamic invocation, keyed to a
-template, carrying the runtime data. `[concepts][index]` A template's identity
-is its `template_id`, **never its `start_pc`** — self-modifying code mints a new
-revision at the same address, and a decoder resolves by id. `[concepts][limits:
-SMC]` The dictionary is what keeps a million-iteration loop one template.
+template, carrying the runtime data. `[concepts][index]` **A true basic block is
+static:** its extent follows from its bytes, from its start PC to its next branch,
+and it is never minted at a different length; nothing about how execution reached
+or left it changes it `[rule, 2026-11-03]`. A block is keyed by its start PC. The
+one way a second block appears at a PC is self-modifying code changing the bytes
+there, which mints a new revision, so a record names its block by `template_id`
+and a decoder resolves by id. `[concepts][limits: SMC]` The dictionary is what
+keeps a million-iteration loop one template.
 
 **Tester requirements on the record** `[tester feedback, 2026-11-02T00:53]` (the
 wire-level form is in `format.rst`, "Planned changes"):

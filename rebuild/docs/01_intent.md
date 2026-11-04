@@ -218,16 +218,18 @@ deferrable. `[rule][concepts: system-mode][arch: system-mode]`
   endpoints of kernel excursions, in its address space; a kernel write that changes the
   architecture's per-thread pointer register shows where a switch inside the kernel is, and never
   names a thread; never through any OS's conventions. The address space is carried as the page
-  table root (MIPS without the hardware walker: the EntryHi ASID), decided by the accuracy review
-  the maintainer delegated it to (2026-11-03). KPTI-off is the canonical configuration (kernel
+  table root, decided by the accuracy review the maintainer delegated it to (2026-11-03). KPTI-off is the canonical configuration (kernel
   shares the process's page tables). `[arch: multi-vCPU, single-address-space][concepts:
   KPTI][limits: kernel-strand]`
 - **The wrong path crosses the privilege boundary** under the same MMU rules a
   real speculative fetch obeys. `[concepts]`
-- **Every MIPS model is valid.** No model allowlist and no "in-scope target":
-  admission is content-gated on every model, and a per-model difference is
-  stated only as the QEMU or guest-image fact it is. MIPS Release 6 models are
-  out of the rebuild's scope until the rebuild succeeds. `[rule, 2026-08-21][rule,
+- **Every MIPS model with a hardware page walker is valid.** No model allowlist
+  and no "in-scope target" beyond that: admission is content-gated on every such
+  model, and a per-model difference is stated only as the QEMU or guest-image
+  fact it is. A core without a hardware page walker has no page-table root, only
+  an 8-bit ASID, which is not an address space a consumer can use; such cores are
+  refused at install `[rule, 2026-11-04]`. MIPS Release 6 models are out of the
+  rebuild's scope until the rebuild succeeds. `[rule, 2026-08-21][rule,
   2026-10-28]`
 
 ### 3.7 User interaction — the shape, and why it is shaped so
@@ -364,7 +366,7 @@ rule. Reject the citation and apply the replacement.
 | Single-address-space scope | Multi-ASID: every record carries `(thread_id, asid)` (§3.6) |
 | Any MIPS model allowlist ("P5600 only", "in-scope target") | All MIPS models valid (§3.6) |
 | "Linux-specific thread-pointer tracking: KEEP what exists" (2026-10-28 record, item 7), and every Linux-specific identity source (`curtask_off`, task-derived identity) | Any tie to Linux is prohibited (2026-11-02). Thread identity is derived from architectural state every OS must go through |
-| "MIPS cores without a hardware page walker: KEEP REFUSING them" (2026-10-28, item 3) | They are supported; on them the CP0 TLB is the wrong-path fetch criterion, because a miss traps to the OS's refill handler (2026-11-02) |
+| "MIPS cores without a hardware page walker are supported; on them the CP0 TLB is the criterion" (2026-11-02) | They are refused at install: without a walker there is no page-table root to carry as the address space, only an 8-bit ASID (2026-11-04). The 2026-10-28 refusal stands |
 | The earlier rebuild plans (`rebuild_plan/`, the clean-rebuild/champsim-rebuild/qemu-rebuild branches) | Deleted 2026-11-01. This layered design is the only plan |
 
 ## 5. Receipts and open reconciliations

@@ -29,7 +29,8 @@ and are not restated or widened here.*
   `[01 §3.6]`.
 - A **segment** is one stand-alone trace: one window, or one SimPoint region.
 - The **wrong path** is the stream a mispredicting frontend would have fetched from a block's
-  terminator; an **excursion** is one wrong path, from the terminator to where it stops.
+  terminator; an **excursion** is one wrong path, from the terminator to where it stops, recorded
+  with why it stopped (§6.4).
 
 **What a value can be.** A recorded value is what the tracer observed. A fact the tracer could not
 see is recorded as absent or unresolved, never guessed and never a placeholder `[01 §4.7]`.
@@ -46,7 +47,8 @@ executes; a `REP` or MOPS of M iterations counts M `[ruling 2026-11-03]`.
 Every instruction QEMU can execute is classified; a fault in a probe environment is never proof of
 non-reachability `[01 §0]`. Each instruction record carries `[01 §0, §3]`: its generic opcode and
 branch type; its source and destination registers as generic register IDs; each memory access with
-effective address, size, direction, and its value when data capture is on; with register capture
+effective address, size, direction, its value when data capture is on, and in system mode with
+`physaddr=1` the physical page it touched; with register capture
 on, each destination's value after the instruction; its intra-instruction dependencies; its vector
 lane masks and the lane each access fills or drains; its context (`thread_id`, address space,
 `SYSTEM` bit, exception-nesting depth); and whether it is on the wrong path.
@@ -59,12 +61,14 @@ lane masks and the lane each access fills or drains; its context (`thread_id`, a
   one lane) is the same register as the wide one, with the extent written recorded; the consumer
   applies its own merge. Nothing the emulator does to implement an instruction (a merge read to
   build a partial write, an internal temporary, a PC write at the end of a translated block) is an
-  architectural operand and none appears.
+  architectural operand and none appears. A branch's write of the PC is architectural: it is the
+  branch's resolved target (§2).
 
 ### 1.2 Memory accesses
 - **Reality.** The memory system sees an address, a size and a direction per access.
 - **Behaviour.** One access per architectural access, with its true address and size; an access the
-  emulator splits is one access, and an unaligned or page-crossing access is one access. Values are
+  emulator splits is one access, and an unaligned access is one access. An access that crosses a
+  page boundary is split exactly where the ISA itself splits it, and not otherwise. Values are
   recorded when capture is on, up to the 64-byte bound; wider accesses keep address and size and
   carry no value `[01 §3.3, §3.10]`. A software prefetch, a cache operation by address and a TLB
   maintenance operation by address carry a synthesized effective address, so a prefetcher, cache or
@@ -119,21 +123,37 @@ lane masks and the lane each access fills or drains; its context (`thread_id`, a
 
 Every block ending in a branch carries its resolved direction and target `[01 §3.5]`.
 
-**Branch types:** none, conditional, direct jump, direct call, indirect jump, indirect call,
-**return**, **return-and-call**, syscall, exception return, and the `REP`/MOPS self-loop. Every type
-but none ends a block.
+**Branch type.** Every instruction carries a branch **kind** and a set of branch **flags**
+`[ruling 2026-11-04]`. The kinds: none, direct, indirect, syscall, exception return, and the
+`REP`/MOPS self-loop (§1.4). The flags: conditional, call, return. Every kind but none ends a
+block. The combinations that occur:
+
+| Instruction | Kind | Flags |
+| --- | --- | --- |
+| conditional branch | direct | conditional |
+| direct jump | direct | |
+| direct call (conditional call) | direct | call (+ conditional) |
+| indirect jump | indirect | |
+| indirect call | indirect | call |
+| return | indirect | return |
+| RISC-V pop-then-push `jalr` | indirect | return, call |
+| syscall, unconditional trap | syscall | |
+| conditional trap | syscall | conditional |
+| exception return | exception return | |
 
 - **Conditional branch:** taken or not, and the landing PC. A **conditional trap** (MIPS `teq` and
-  its family) is a conditional branch and ends its block: taken when it fires, not taken when it
-  falls through `[ruling 2026-11-03]`.
+  its family) ends its block like a conditional branch: taken when it fires, not taken when it
+  falls through `[ruling 2026-11-03]`. Its kind is syscall with the conditional flag, so a consumer
+  tells it from an ordinary conditional branch.
 - **Direct jump, direct call:** taken, and the target.
 - **Indirect jump, indirect call:** taken, and the target the instruction used.
-- **Return:** its own type, never an indirect jump: a frontend steers it by its return-address
-  stack, not by its indirect predictor `[ruling 2026-11-03]`. Which instructions are returns is the
-  ISA's architected hint (`RET`, `JR $31`, x86 `RET`, RISC-V's link-register convention over
-  `rd`/`rs1`). A RISC-V `jalr` whose `rd` and `rs1` are both link registers and differ is the
-  spec's pop-then-push and is typed **return-and-call** `[ruling 2026-11-03]`; typed as a call alone,
-  a consumer's return-address stack would never pop and would mispredict every later return.
+- **Return:** the return flag, never a plain indirect jump: a frontend steers it by its
+  return-address stack, not by its indirect predictor `[ruling 2026-11-03]`. Which instructions are
+  returns is the ISA's architected hint (`RET`, `JR $31`, x86 `RET`, RISC-V's link-register
+  convention over `rd`/`rs1`). A RISC-V `jalr` whose `rd` and `rs1` are both link registers and
+  differ is the spec's pop-then-push and carries both the return and the call flag
+  `[ruling 2026-11-03]`; flagged as a call alone, a consumer's return-address stack would never pop
+  and would mispredict every later return.
 - **Syscall:** `syscall`, `sysenter`, `svc`, `ecall`, `int n`, and every **unconditional trap**
   (`int3`, `brk`, `ebreak`, MIPS `syscall`/`break`, `hvc`, `smc`, `vmcall`) `[ruling 2026-11-03]`.
   Its successor is the handler it entered.
@@ -214,9 +234,7 @@ but none ends a block.
   and kernel work running in that address space, including kernel threads that borrow it, each as
   its own thread `[ruling 2026-08-21]`. No page-table root, ASID or process id decides what is
   traced `[01 §3.6]`. An unreadable marker page gates the context off until the next address-space
-  event; residency of the marker page is the user's contract `[ruling 2026-10-28]`. On MIPS cores
-  without a hardware page walker the bytes are read through the CP0 TLB, the only translation the
-  architecture has `[ruling 2026-11-02]`. With KPTI on, the kernel's own tables still map the
+  event; residency of the marker page is the user's contract `[ruling 2026-10-28]`. With KPTI on, the kernel's own tables still map the
   process's user pages, so kernel work is traced; KPTI off is the canonical configuration
   `[01 §3.6]`.
 
@@ -238,8 +256,9 @@ but none ends a block.
     register to a different value, a switch happened there; the work after it belongs to the thread
     the next return to user resumes. Kernel work that reaches no return to user is a thread of its
     own. The per-thread pointer register only locates a switch; it never names a thread.
-  - A thread keeps its id across CPU migration `[01 §3.6]`. User threads are admitted mid-trace and
-    may spawn and die after the latch `[ruling 2026-08-17]`.
+  - A thread keeps its id across CPU migration `[01 §3.6]`. Program order is strict within a
+    thread; no order across threads is claimed. User threads are admitted mid-trace and may spawn
+    and die after the latch `[ruling 2026-08-17]`.
   - No tie to any OS's conventions: nothing reads a task structure or a kernel offset
     `[ruling 2026-11-02]`.
 - **Where the architecture cannot tell threads apart** (equal thread-pointer values switched in the
@@ -257,8 +276,10 @@ but none ends a block.
 ### 5.4 The address space
 - **Reality.** An address space is a set of page tables. The ASID tags its TLB entries and equals
   the page-table root in nearly every case; an OS may reassign it (rollover) or number it per CPU.
-- **Behaviour.** Every record carries its address space, as 01 §3.6 states it: the page-table root
-  (MIPS without a hardware walker: the EntryHi ASID). A change is recorded where it happens, so a
+- **Behaviour.** Every record carries its address space, as 01 §3.6 states it: the page-table root.
+  A MIPS core without a hardware page walker has no root register, only an 8-bit ASID, which is not
+  what a consumer expecting an address space can use; such cores are refused at install
+  `[ruling 2026-11-04]`. A change is recorded where it happens, so a
   consumer re-establishes its TLB model there `[ruling 2026-08-21]`. The value keeps processes apart
   and says which address space a virtual address maps into; it never decides what is traced (§5.1).
   Kernel work a thread does under KPTI's kernel tables stays that thread's.
@@ -288,7 +309,8 @@ the wrong path. Two facts bound it:
   `[ruling 2026-11-04]`.
 
 Faults, illegal instructions, interrupts, and the return from an exception or interrupt to the
-interrupted program are events, not fetch decisions: they trigger no wrong path
+interrupted program (the event, not to be confused with the exception-return instruction) are
+events, not fetch decisions: they trigger no wrong path
 `[ruling 2026-11-03]`. The trace records the one stream a mispredict of the terminator would
 deliver, chosen from the execution's own facts, never from a predictor or BTB model `[01 §1]`.
 
@@ -339,16 +361,22 @@ deliver, chosen from the execution's own facts, never from a predictor or BTB mo
   instruction is marked, its result is absent, and the walk continues at the next instruction. What
   younger wrong-path instructions compute from an absent value is recorded as what the walk did and
   marked as derived from an absent value; wrong-path control flow and addresses are exact wherever
-  nothing they depend on is absent `[01 §3.5]`.
+  nothing they depend on is absent `[01 §3.5]`. A wrong-path instruction that would fault or raise
+  an exception is marked as such, so the consuming simulator never lets it finish execution and
+  stalls every instruction dependent on its outcome from attempting to commit speculatively.
 - **Privilege, translation and system state do not change.** An excursion runs under the privilege
   and translation regime in force at its terminator. A wrong-path write to a translation register,
   a mode bit, a TLB, an interrupt mask or a timer comparator is recorded and not performed; younger
   wrong-path reads of it see the renamed value. "Allow it to speculate, do not allow it to write"
   `[ruling 2026-11-03]`.
-- **A wrong-path syscall or exception-return instruction** is fetched and recorded, with its branch
-  type, as not taken, and the walk continues at its fall-through (§6.1): the call is never
-  performed and its result registers are absent `[ruling 2026-11-03]`. A wrong-path halt does not
-  stop fetch.
+- **A wrong-path syscall or exception-return instruction** is fetched, recorded with its branch
+  type, and takes its evaluated path, as every wrong-path branch does `[ruling 2026-11-03, 11-04]`.
+  Where that path is at another privilege level it cannot be fetched, and the wrong path stops there
+  as a fetch fault (§6.4): a user wrong path stops at a syscall, and a kernel wrong path stops at an
+  exception return whose target is user. Where the evaluated path is at the same privilege (a
+  kernel's own `ebreak` or `int3` trapping to the kernel, a nested exception return within the
+  kernel), fetch continues there. The call itself is
+  never performed and nothing it would write reaches the guest.
 - **Thread identity on the wrong path** does not change: wrong-path writes of the thread pointer or
   stack pointer name nothing, and the records carry the context of the block they follow.
 
@@ -361,12 +389,10 @@ deliver, chosen from the execution's own facts, never from a predictor or BTB mo
    address with no memory behind it stops it, since that fetch faults `[ruling 2026-11-03]`.
 
 "Would fault" is a fact of the mappings, never of an emulator cache. "THIS SHOULD NEVER BE CONFLATED
-WITH THE TLB … THE QEMU TRANSLATION BUFFER" `[ruling 2026-11-01]`. The one place a TLB is the
-criterion is a MIPS core without a hardware page walker, where a CP0 TLB miss traps to the OS's
-refill handler, so the CP0 TLB is the only way to know `[ruling 2026-11-02]`. An excursion whose
-first fetch would fault is empty, and that is correct output. Instructions fetched before a stop are
-always recorded. No host reason (contention, a buffer, host time, a host limit) ever stops a wrong
-path.
+WITH THE TLB … THE QEMU TRANSLATION BUFFER" `[ruling 2026-11-01]`. An excursion whose first fetch
+would fault is empty, and that is correct output. Instructions fetched before a stop are always
+recorded, and the excursion records which of the three stopped it. No host reason (contention, a
+buffer, host time, a host limit) ever stops a wrong path.
 
 ### 6.5 The wrong path from a kernel block `[ruling 2026-11-03]`
 The rules do not change with privilege; they follow from it:
@@ -382,10 +408,10 @@ The rules do not change with privilege; they follow from it:
   (`hvc`, `smc`, a kernel's `ebreak`), has the fall-through as its wrong path: fetch did not know the
   instruction until decode, and where its target is at another privilege that target cannot be
   fetched.
-- Inside any wrong path a syscall or exception-return instruction is passed sequentially (§6.3).
-  So a user wrong path never enters the kernel, and a kernel wrong path never returns to user. A
-  user wrong path that reaches a kernel address fetches it at user privilege, where kernel pages are
-  not executable, and stops.
+- Inside any wrong path a syscall or exception-return instruction takes its evaluated path, and
+  the walk stops where that path is at another privilege (§6.3). So a user wrong path never enters
+  the kernel, and a kernel wrong path never returns to user. A user wrong path that reaches a kernel
+  address fetches it at user privilege, where kernel pages are not executable, and stops.
 
 ### 6.6 The wrong path leaves no trace in the machine
 - **Behaviour.** After an excursion every architectural register, every byte of memory, every
@@ -499,7 +525,10 @@ is refused at install (§8.5). Nothing is refused mid-run.
   `[01 §3.2]`. An entry carries what changes per execution: the executed range, accesses, values,
   directions, context. Branch direction and target take the lowest field IDs `[tester (a)]`. The
   wrong path is a lazy delta overlay on the correct path, decoded only when wanted `[tester (c)]`.
-  The encoding is separable from the capture `[tester (e)]`.
+  The encoding is separable from the capture `[tester (e)]`. The initial allocation of every field
+  is in the template, and every delta, correct-path and wrong-path overlay alike, is based off that
+  initial value, so the wrong-path overlays stay compact `[tester (b), (c)]`. MOPS unrolling,
+  `[tester (d)]`, is §1.4.
 
 ### 9.2 Templates for code that never executed (`static_templates=1`, off by default)
 - **Intent.** A consumer that builds its own wrong paths from its own branch predictor fetches code
@@ -527,4 +556,16 @@ is refused at install (§8.5). Nothing is refused mid-run.
   run with the pins of 01 §3.9), the trace is bit-deterministic, wrong path included; turning the
   wrong path on, `wpdepth`, host code size and host load change nothing on the correct path. The
   only channels through which the host reaches the trace are the measured time shift (§7.2), the
-  interleaving of parallel vCPUs, and the opt-in wall-clock dead latch (§8.5).
+  interleaving of parallel vCPUs, and the opt-in wall-clock dead latch (§8.5). The body streams to
+  disk as records are produced and is never buffered whole `[01 §3.12]`.
+
+### 9.6 The page mappings at the moment a segment starts `[ruling 2026-11-04]`
+- **Intent.** A segment may begin part-way through a program. A consuming simulator must know which
+  pages are mapped at that moment, and so which accesses would page-fault (a fault that is invisible
+  in user mode). From that initial content the simulator tracks its own allocations as the trace
+  runs, and in system mode the physical mappings.
+- **Operation.** The page mappings in force when the segment opens are recorded as a separate
+  member of the trace container, alongside the templates and the body, in a page-table-like
+  encoding that says which virtual pages are allocated. In system mode, where the information is
+  available, the physical frames allocated to them are included. The encoding is generic, so it can
+  initialize any page table a consumer keeps.

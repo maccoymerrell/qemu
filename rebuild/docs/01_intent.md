@@ -199,7 +199,7 @@ deferrable. `[rule][concepts: system-mode][arch: system-mode]`
   address-space change the tracer re-reads the marker sequence's bytes at each
   latched window vaddr through the live context; a context that maps them is
   traced. **No page-table root, ASID, or process id is ever stored or compared
-  as an identity** — that was tried repeatedly and failed; content-at-vaddr is
+  as the identity of what is traced** — that was tried repeatedly and failed; content-at-vaddr is
   the mechanism that holds. There is no recycling exposure, no re-bind rule, no
   proof-of-life probe. `[rule, G-CORRECTION][limits: content-at-vaddr][arch:
   cp-flow gate]`
@@ -212,13 +212,15 @@ deferrable. `[rule][concepts: system-mode][arch: system-mode]`
 - **Asynchronous interrupts are excluded by default** as OS noise uncorrelated
   with the workload (opt-in with `interrupts=1`). `[concepts][arch:
   async-exclusion]`
-- **Privilege and strand.** Every record carries `(thread_id, asid)` and a
+- **Privilege and strand.** Every record carries `(thread_id, address space)` and a
   per-insn `SYSTEM` bit; `thread_id` is a **guest-thread identity, never a vCPU
-  id**, stable across vCPU migration, read value-blind from the
-  architecture's per-thread pointer register at every privilege, or, where that is degenerate,
-  from the user stack pointer at the true endpoints of kernel excursions, never through any OS's
-  conventions. KPTI-off is the canonical configuration (kernel shares the
-  process's ASID). `[arch: multi-vCPU, single-address-space][concepts:
+  id**, stable across vCPU migration, named value-blind by the user stack pointer at the true
+  endpoints of kernel excursions, in its address space; a kernel write that changes the
+  architecture's per-thread pointer register shows where a switch inside the kernel is, and never
+  names a thread; never through any OS's conventions. The address space is carried as the page
+  table root (MIPS without the hardware walker: the EntryHi ASID), decided by the accuracy review
+  the maintainer delegated it to (2026-11-03). KPTI-off is the canonical configuration (kernel
+  shares the process's page tables). `[arch: multi-vCPU, single-address-space][concepts:
   KPTI][limits: kernel-strand]`
 - **The wrong path crosses the privilege boundary** under the same MMU rules a
   real speculative fetch obeys. `[concepts]`

@@ -249,15 +249,18 @@ researcher actually captures. `[quickstart: segmentation]`
   `[rule, 2026-08-02]`
 
 ### 3.8 Time transparency
-The tracer is an instrument on the vCPU thread, **not part of the machine**. Its
-host wall-clock cost is never charged to guest time: correct-path
-instrumentation and the entire wrong-path excursion add no guest time per guest
-instruction (on one vCPU the guest virtual clock is frozen while they run), and on exit every architectural clock, timer and interrupt line
-agrees with the architectural registers, and nothing the excursion did has
-changed them. A wrong path consumes **exactly zero guest time**, so
-speculation depth is a modelling choice, not a budget. **Time is never offered
-as the cause** of a guest that stops progressing — a frozen clock cannot be
-starved by host time; such a case is a state defect on the WP restore.
+The tracer is an instrument on the vCPU thread, **not part of the machine**. The
+hard requirement is the timers: **the wrong path never disturbs a timer.** After
+an excursion every architectural clock, timer, comparator and interrupt line
+agrees with the architectural registers, nothing the excursion did has changed
+them, and no timer interrupt is lost, fabricated or re-phased because it ran.
+Guest time keeps progressing for every vCPU; the tracer's own cost
+(instrumentation and excursions) shifts guest-visible time **as little as
+possible**, and the remaining shift is measured, so speculation depth is a
+modelling choice, not a budget. How time progresses during an excursion is
+otherwise free: the earlier "no time on the wrong path" rule came from the timer
+failures, not from a principle `[rule, 2026-11-03]`. **Time is never offered as
+the cause** of a guest that stops progressing; such a case is a state defect.
 `[limits: wp-transparency][arch: time-transparency][rule]`
 
 ### 3.9 Determinism and faithful capture

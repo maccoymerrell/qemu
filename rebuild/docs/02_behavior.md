@@ -204,6 +204,12 @@ work the frontend and sequencer deliver (§6.6).
 
 Every block that ends in a branch carries its **resolved direction and target** `[01 §3.5]`.
 
+**Branch types.** Every instruction carries one branch type: none, conditional direct, direct jump,
+direct call, indirect jump, indirect call, **return**, syscall, exception return, and the `REP`/MOPS
+self-loop (§1.7). A conditional call is a call with the conditional flag. A return is its own type,
+never an indirect jump: a frontend steers it by its return-address stack, not by its indirect
+predictor, and the consumer models exactly that.
+
 ### 2.1 Conditional branch
 - **Trace.** Taken or not taken, and the landing PC.
 
@@ -215,16 +221,20 @@ Every block that ends in a branch carries its **resolved direction and target** 
 - **Trace.** Taken, and the target. A call is a call; a conditional call is distinct from an
   unconditional one.
 
-### 2.4 Indirect jump, indirect call, return
-- **Reality.** A return-address stack acts on the ISA's architected hint, which is fixed by the
-  encoding and its register fields: AArch64 `RET Xn` is a return for any n and `BR X30` is not;
-  RISC-V's link-register table over `rd` and `rs1` in {x1, x5}, including the case that pops and then
-  pushes; MIPS `JR $31` is a return and `JALR` a call by its `rd`; x86 `CALL` and `RET`.
-- **Trace.** The branch class is that architected hint. The execution supplies the direction and the
-  target, which is the value the instruction used.
-- **Never.** A class that contradicts the ISA's architected hint.
+### 2.4 Indirect jump and indirect call
+- **Trace.** Taken, and the target, which is the value the instruction used.
 
-### 2.5 MIPS delay slots
+### 2.5 Return
+- **Reality.** A return pops the frontend's return-address stack. Which instructions are calls and
+  returns is the ISA's architected hint, fixed by the encoding and its register fields: AArch64
+  `RET Xn` is a return for any n and `BR X30` is not; RISC-V's link-register table over `rd` and
+  `rs1` in {x1, x5}, including the case that pops and then pushes; MIPS `JR $31` is a return and
+  `JALR` a call by its `rd`; x86 `CALL` and `RET`.
+- **Trace.** Branch type return, taken, and the target, which is the value the instruction used.
+  Calls and returns are typed by that architected hint.
+- **Never.** A return typed as an indirect jump; a type that contradicts the ISA's architected hint.
+
+### 2.6 MIPS delay slots
 - **Reality.** The instruction after a branch (its slot) executes before the transfer. A
   branch-likely executes its slot only if taken; if not taken, the slot is annulled. A fault in a slot
   re-executes the branch.
@@ -234,14 +244,14 @@ Every block that ends in a branch carries its **resolved direction and target** 
   the block's prefix ends before the branch.
 - **Never.** The slot before the branch; an annulled slot with any effect.
 
-### 2.6 Syscalls, traps and exception returns as block ends
+### 2.7 Syscalls, traps and exception returns as block ends
 - **Reality.** `syscall`, `svc`, `ecall`, `int n`, `break`, breakpoints, and every exception return
   (`eret`, `sret`, `mret`, `iret`, `sysret`, `sysexit`, `deret`, `mnret`) redirect at commit, by the
   exception mechanism.
 - **Trace.** The block ends there, with the redirect's target as its successor. An exception return
   is classified as an exception return, distinct from a return.
 
-### 2.7 Conditional traps
+### 2.8 Conditional traps
 - **Reality.** A conditional trap (MIPS `teq` and its family, x86 `into` and `bound`) is a compare
   that raises an exception when true. It is not a branch.
 - **Trace.** It is classified as a conditional trap. If it fires, the exception follows (§3.2).
@@ -483,11 +493,12 @@ Every block that ends in a branch carries its **resolved direction and target** 
   | A conditional branch was not taken | it predicted taken | the taken target |
   | A conditional branch was taken | it predicted not taken | the fall-through |
   | A direct jump or call was taken | a BTB miss: the frontend did not know a branch was there | the fall-through: "It replicates a BTB miss which is the only way a call would be mispredicted" `[ruling 2026-11-02]` |
-  | An indirect jump, call or return went to *t* | the target was predicted wrong | the target this branch has gone to most often on the correct path, other than *t*; a tie goes to the most recent. "Choosing no wrong path is worse" `[ruling 2026-11-02]` |
+  | An indirect jump or indirect call went to *t* | the target was predicted wrong | the target this branch has gone to most often on the correct path, other than *t*; a tie goes to the most recent. "Choosing no wrong path is worse" `[ruling 2026-11-02]` |
+  | A return went to *t* | the return-address stack's prediction was wrong | the target this return has gone to most often on the correct path, other than *t*; a tie goes to the most recent |
   | A syscall instruction (`syscall`, `sysenter`, `int n`, `svc`, `ecall`, MIPS `syscall`), in system mode | the frontend cannot steer into the kernel, so it fetched on sequentially past it | the fall-through `[ruling 2026-11-03]` |
 
-  - An indirect branch with no correct-path target other than *t* so far is mispredicted only by a
-    BTB miss: its wrong path is the fall-through.
+  - An indirect branch or return with no correct-path target other than *t* so far is mispredicted
+    only by a BTB miss: its wrong path is the fall-through.
   - The target history is the segment's own, from correct-path executions only, kept per branch
     (per template position), and exact: no capacity and no replacement policy, which would be
     predictor state `[01 §1]`.

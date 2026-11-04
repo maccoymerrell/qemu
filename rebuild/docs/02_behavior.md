@@ -26,7 +26,8 @@ and are not restated or widened here.*
   interrupt returned to the PC where the cut happened and the block ran on from there. It names the
   same template and declares the range it covers `[01 §3.6]`. A fault or interrupt at a block's
   first instruction cuts no entry: nothing of that block is emitted, and the resumption is a fresh
-  entry. A window that opens part-way through a block begins with a continuation entry.
+  entry. A window opens at a block entry, where the BBV plugin's count crosses its start (§8.5), so
+  its first entry is a whole block.
 - A **thread** is one guest thread. `thread_id` is a guest-thread identity, never a vCPU id
   `[01 §3.6]`.
 - A **segment** is one stand-alone trace: one window, or one SimPoint region. Its header records
@@ -57,7 +58,8 @@ fault in a probe environment is never proof of non-reachability `[01 §0]`. Each
 carries `[01 §0, §3]`: its generic opcode and
 branch type; its source and destination registers as generic register IDs; each memory access with
 effective address, size, direction, its value when data capture is on, and in system mode with
-`physaddr=1` the physical page it touched; with register capture
+`physaddr=1` the physical page it touched (an access with no RAM translation, a device or an
+absent page on the wrong path, carries none); with register capture
 on, each destination's value after the instruction; its intra-instruction dependencies; its vector
 lane masks and the lane each access fills or drains; its context (`thread_id`, address space,
 `SYSTEM` bit, exception-nesting depth); and whether it is on the wrong path.
@@ -165,7 +167,9 @@ block. The combinations that occur:
 | conditional trap | syscall | conditional |
 | exception return | exception return | |
 
-- **Conditional branch:** taken or not, and the landing PC. A **conditional trap** (MIPS `teq` and
+- **Conditional branch:** taken or not, and the landing PC. The direction is the one that executed,
+  never inferred from the successor: a branch whose target is its own fall-through still has a
+  direction, as the golden records it. A **conditional trap** (MIPS `teq` and
   its family) ends its block like a conditional branch: taken when it fires, not taken when it
   falls through `[ruling 2026-11-03]`. Its kind is syscall with the conditional flag, so a consumer
   tells it from an ordinary conditional branch.
@@ -202,7 +206,11 @@ block. The combinations that occur:
   in program order; the handler's blocks follow at depth +1 under the same thread; after the return
   the rest of the block is a continuation entry of the same template `[01 §3.6]`. Iterations and
   elements that completed before the fault are recorded; the faulting attempt is not a retired
-  access. The handler is recorded in system mode; in user mode the OS is outside the trace.
+  access. The handler is recorded in system mode; in user mode the OS is outside the trace. An
+  **instruction-fetch fault** inside a block (its tail on a page not yet present) has no instruction:
+  the entry's range ends before it, and the block's template, known so far only up to there, is
+  completed under the same id when the rest is fetched after the handler returns. It is one block
+  (§0), never two.
 
 ### 3.2 An exception taken after the instruction completes (syscall, unconditional trap, firing conditional trap)
 - **Reality.** The instruction retires and the handler runs one level deeper; control returns after
@@ -229,8 +237,9 @@ block. The combinations that occur:
   No register change the consumer cannot see is ever left out `[01 §4.6]`.
 
 ### 3.5 Exit
-- **Behaviour.** In user mode `exit`/`exit_group` retire and the thread's end is recorded there.
-  In system mode a thread's end is not architecturally visible (§5.3).
+- **Behaviour.** In user mode `exit`/`exit_group` retire and the thread's end is recorded there;
+  the block they end is sealed at that terminator and carries no wrong path, since the process no
+  longer exists to fetch from. In system mode a thread's end is not architecturally visible (§5.3).
 
 ---
 
@@ -264,7 +273,11 @@ block. The combinations that occur:
   traced `[01 §3.6]`. An unreadable marker page gates the context off until the next address-space
   event; residency of the marker page is the user's contract `[ruling 2026-10-28]`. With KPTI on, the kernel's own tables still map the
   process's user pages, so kernel work is traced; KPTI off is the canonical configuration
-  `[01 §3.6]`.
+  `[01 §3.6]`. The write that changes the address space sits inside a kernel block, so the verdict
+  can change mid-block. When it turns off, the entry is emitted at the range that ran traced, with
+  its terminator unresolved: the successor is on the far side of an untraced span, and the trace
+  never fabricates one `[01 §4.7]`, as the golden does (emit-at-departure). When it turns on
+  mid-block, the trace begins with a continuation entry of that block.
 
 ### 5.2 Which thread an instruction belongs to
 - **Reality.** Threads are software. What every OS must go through: the user stack pointer at the
@@ -534,8 +547,11 @@ traced whole, from process start to exit.
 ### 8.4 Markers
 - **Behaviour.** START latches the marker's virtual address and opens the window there for the
   process that ran it; the position starts counting there. Under `policy=latch` (default) every
-  process that runs START is traced until its own END; under `policy=trace-all` the first START
-  widens capture to every context. **END kills the tracer**, regardless of SimPoints, just as a
+  START latches its marker's address, and every context mapping those bytes is traced (§5.1) until
+  an END closes that window: identity is content, so an END closes the window for every context
+  that maps the same bytes at that address, two instances of one image included. The segment
+  closes when every latched window is closed. Under `policy=trace-all` the first START widens
+  capture to every context. **END kills the tracer**, regardless of SimPoints, just as a
   program ending in user mode would `[ruling 2026-08-02]`; the block END fired in is recorded whole
   `[ruling 2026-08-15]`. END is looked for only in a latched process `[ruling 2026-11-04]`. An END that closes no window is a trace-invalidating defect `[01 §3.7]`.
   A marker is a property of the bytes, detected whole and only on the correct path; a jump into the
@@ -558,8 +574,11 @@ traced whole, from process start to exit.
   with that thread's last entry at the range it executed and its terminator unresolved, so nothing
   observed is lost, it is marked incomplete, and the run exits with an error naming the cause.
   A system capture with the stall ceiling
-  disabled and no dead latch cannot end and is refused at install `[01 §3.7]`. Before a window
-  opens nothing is recorded, but the position and thread identity are kept exactly.
+  disabled and no dead latch cannot end and is refused at install `[01 §3.7]`. A window opens at
+  the block entry at which the BBV plugin's count crosses its start, and that block is traced whole,
+  as the golden does, so the window lands exactly where a BBV-cut schedule put it; it closes on the
+  whole block that completes its budget. Before a window opens nothing is recorded, but the position
+  and thread identity are kept exactly.
 
 ### 8.6 What the user sets
 - **Behaviour.** The user-facing surface is the golden's, as `quickstart` and `reference` document

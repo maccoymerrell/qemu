@@ -29,7 +29,8 @@ and are not restated or widened here.*
   entry. A window that opens part-way through a block begins with a continuation entry.
 - A **thread** is one guest thread. `thread_id` is a guest-thread identity, never a vCPU id
   `[01 §3.6]`.
-- A **segment** is one stand-alone trace: one window, or one SimPoint region.
+- A **segment** is one stand-alone trace: one window, or one SimPoint region. Its header records
+  the ISA, one of the four targets: x86-64, AArch64, RV64 and 32-bit little-endian MIPS.
 - The **wrong path** is the stream a mispredicting frontend would have fetched from a block's
   terminator; an **excursion** is one wrong path, from the terminator to where it stops, recorded
   with why it stopped (§6.4).
@@ -88,9 +89,16 @@ lane masks and the lane each access fills or drains; its context (`thread_id`, a
 ### 1.3 Vectors
 - **Behaviour.** The lane masks of this execution are computed from the active-lane state at this
   execution (predicate, mask, `vl`); the opcode kind only says where to read them `[01 §3.4]`.
-  Each element access is recorded with the register lane it fills or drains. The deliberate bounds
-  of 01 §3.10 (SME accumulator, SVE predicate value, FPSR/`fflags` accumulation, RVV
-  `vstart`/tail-undisturbed) stand exactly as stated there.
+  Each element access is recorded with the register lane it fills or drains. A vector instruction
+  reads the vector configuration (`vl`/`vtype`, `ZCR`/`FFR`) that decides how many elements it
+  processes, so it is ordered against the `vsetvli` that set it, as the golden records. The
+  deliberate bounds of 01 §3.10 (SME accumulator, SVE predicate value, FPSR/`fflags` accumulation,
+  RVV `vstart`/tail-undisturbed) stand exactly as stated there.
+- **Floating-point control, settled once.** FP arithmetic that rounds by the dynamic rounding mode
+  (RISC-V `rm=DYN`, every AArch64 FP form, x86 MXCSR.RC, MIPS FCSR.RM) reads the FP control
+  register as a source, as the golden's reference documents and as hardware does. The cumulative
+  exception-status half (FPSR, `fflags`) is 01 §3.10's bound: it is not modelled as a
+  per-instruction write. Both statements stand; neither is revisited.
 
 ### 1.4 `REP` strings and AArch64 MOPS
 - **Reality.** These instructions iterate and are interruptible between iterations; the registers
@@ -289,7 +297,8 @@ block. The combinations that occur:
   system mode; a later thread returning at a dead thread's stack pointer continues that id, a stated
   bound. A vfork child runs on its parent's stack while the parent is suspended, so no two threads
   are live under one id. In user mode each `clone` is its own thread and its exit is recorded; a
-  `fork` child is the same program by content and is traced as its own process, in its own trace.
+  `fork` child is the same program by content and is traced as its own process, in its own trace;
+  under the `-pid` reproducibility pin QEMU refuses the `fork` instead, naming the option.
 
 ### 5.4 The address space
 - **Reality.** An address space is a set of page tables. The ASID tags its TLB entries and equals
@@ -297,15 +306,20 @@ block. The combinations that occur:
 - **Behaviour.** Every record carries its address space, as 01 §3.6 states it: the page-table root.
   A MIPS core without a hardware page walker has no root register, only an 8-bit ASID, which is not
   what a consumer expecting an address space can use; such cores are refused at install
-  `[ruling 2026-11-04]`. A change is recorded where it happens, so a
+  `[ruling 2026-11-04]`. A core that has the register while the guest left it unprogrammed (a MIPS
+  kernel booted without its walker enabled) is refused at the START marker, before any window
+  opens. A change is recorded where it happens, so a
   consumer re-establishes its TLB model there `[ruling 2026-08-21]`. The value keeps processes apart
   and says which address space a virtual address maps into; it never decides what is traced (§5.1).
   Kernel work a thread does under KPTI's kernel tables stays that thread's.
 
 ### 5.5 Device I/O (`devio=1`)
 - **Behaviour.** Each disk request is recorded at its start (id, direction, length, block number)
-  and at its completion, attributed to the thread whose store published it. The data moved is not
-  recorded `[ruling 2026-11-03]`.
+  and at its completion, attributed to the thread whose store published it. A request whose
+  publishing store was not observed (a device path that bypasses the vCPU) has an absent owner; an
+  owner is never guessed from stream position `[01 §4.7]`. The data moved is not recorded
+  `[ruling 2026-11-03]`. Without disk traffic there are no such records, and the trace is otherwise
+  identical.
 
 ### 5.6 Firmware and hypervisor
 - **Behaviour.** Firmware or hypervisor work entered synchronously from a traced thread (SBI calls,
@@ -401,7 +415,10 @@ deliver, chosen from the execution's own facts, never from a predictor or BTB mo
   stack pointer name nothing, and the records carry the context of the block they follow.
 
 ### 6.4 Where the wrong path stops: exactly three reasons `[ruling 2026-11-01]`
-1. **The budget** `wpdepth` is spent (instructions executed, a `REP`/MOPS of M counting M).
+1. **The budget** `wpdepth` is spent (instructions executed, a `REP`/MOPS of M counting M). The
+   excursion ends at the instruction that spends it, inside a block if that is where it falls; the
+   golden ran the in-flight block out past the budget, a stated departure. The cut block's template
+   is still its full static extent (§0); only the entry's executed range is short.
 2. **User mode: the fetch falls outside the binary's actual code**, where a real fetch would fault.
 3. **System mode: the fetch would fault under the address space's real mappings** at the
    excursion's privilege. **The wrong path fetches only from executable RAM or ROM**: a
@@ -483,7 +500,8 @@ refusals stated there: `icount` (start/stop), `symbol` (Nth occurrence), `simpoi
 file), all user mode; and `marker`, in both modes, optionally with a SimPoint schedule composed onto
 it. **System mode is marker plus something**: "having a marked program is a hard requirement"
 `[ruling 2026-11-01]`; a bare clock window is refused at install `[01 §3.7]`. A run that cannot end
-is refused at install (§8.5). Nothing is refused mid-run.
+is refused at install (§8.5). Nothing is refused mid-run. With no `trace_window` a user-mode run is
+traced whole, from process start to exit.
 
 ### 8.2 The position
 - **Behaviour.** The position counts correct-path instructions exactly as the BBV plugin counts
@@ -519,7 +537,10 @@ is refused at install (§8.5). Nothing is refused mid-run.
   guest shutdown; guest reset (the rebooted world is never recorded into the old window); the stall
   ceiling `stall_ceiling_any` (the traced program's clock has not advanced for that many guest
   instructions in any context); or a dead latch (`latch_idle_insns`, or the opt-in wall-clock
-  `latch_timeout`). Each is recorded as its own reason. A system capture with the stall ceiling
+  `latch_timeout`). Each is recorded as its own reason. A budget or END close ends on a sealed
+  entry with its branch resolved; a close that stops a thread where no block boundary is coming (the
+  ceiling, a shutdown, a reset) emits that thread's last entry at the range it executed, with its
+  terminator unresolved. A system capture with the stall ceiling
   disabled and no dead latch cannot end and is refused at install `[01 §3.7]`. Before a window
   opens nothing is recorded, but the position and thread identity are kept exactly.
 
@@ -528,7 +549,14 @@ is refused at install (§8.5). Nothing is refused mid-run.
   it, options and defaults alike: capture (`memdata`, `regdata`, `faults`, `interrupts`, `devio`,
   `physaddr`), wrong path (`wp`, `wpdepth`, `wp_memdata`, `wp_regdata`, `wpprune`), windows and
   ending, `static_templates`/`static_depth`, outputs (`outfile`, `compress`, the stats log,
-  `histogram`), provenance in every header, and the offline tools `[ruling 2026-11-03: "keep"]`.
+  `histogram`), validation records (`iframe_rate`: every Nth observation of a template is followed
+  by an absolute copy of its entry, so a decoder checks its own state; default every 100,000th, 0
+  disables), provenance in every header (`program`, `comment`, the QEMU command line, the ISA), and
+  the offline tools `[ruling 2026-11-03: "keep"]`. A SimPoint region's file is
+  `<basename>-<positionB>.cst`, the position in billions with `_` for the decimal point.
+  **Output never loses a byte:** a sink that reads slowly slows the run; a write that fails (a full
+  filesystem, a compressor that exits) is reported, and a trace that lost bytes never presents as
+  complete.
   Two are removed: the SMC revision cap (§1.7) and `curtask_off` (a Linux tie, §5.2). The memory
   limit on wrong-path-minted templates frees their state rather than letting it grow; a block whose
   state was freed is the same template when seen again, and nothing on the correct path changes.
@@ -566,7 +594,10 @@ is refused at install (§8.5). Nothing is refused mid-run.
 ### 9.3 Canonical flags
 - **Behaviour.** Where an instruction writes condition flags, its record carries the common flags
   (zero, negative, carry, overflow, parity) in one ISA-independent form, so a consumer reads flag
-  values without knowing the ISA `[ruling 2026-11-03]`.
+  values without knowing the ISA `[ruling 2026-11-03]`. Carry is the unsigned carry or borrow;
+  parity exists on x86 only and is 0 elsewhere; RISC-V and MIPS have no integer flags register and
+  carry no such byte. The byte is derived from the captured flags value, so it is present when
+  register values are captured.
 
 ### 9.4 Context records
 - **Behaviour.** The trace records thread switches, every address-space change, each thread's full

@@ -1,8 +1,9 @@
 # ChampSim Tracer — Layer 1: INTENT
 
-*The design of record for the fresh rebuild, layer 1 of 3. This layer says
+*The design of record for the fresh rebuild, layer 1 of 4. This layer says
 **why** every part of the tracer exists and what it must preserve. It says
-nothing about **how** — module shape is Layer 2, function behaviour is Layer 3.
+nothing about **how** — the behaviour in each scenario is Layer 2, module shape
+is Layer 3, function detail is Layer 4.
 It is written small on purpose: it rides in **every dispatched agent's context
 at all times**, so that no line of the rebuild is ever written without its
 intent in view. That omission — writing code and docs with the mechanism in
@@ -331,7 +332,7 @@ cost and decode memory are judged the same way. `[rule, 2026-09-25][rule,
      **always** readable, in every phase.
    - *Writing* (producing rebuild code): reading **or** copying the golden
      tracer's **code** — the plugin's `.cc`/`.h`, the offline tools' source, any
-     golden-producing source — is **FORBIDDEN**. The plan (Layers 1–3) is the sole
+     golden-producing source — is **FORBIDDEN**. The plan (Layers 1–4) is the sole
      source. A felt need to peek is a **gap in the plan**, to be filled in the
      plan, never a licence to open the file.
 
@@ -374,10 +375,13 @@ and `quickstart` ("Capstone: not used"). This INTENT follows the current ruling:
 **classification is QEMU-derived; Capstone is the offline referee only** (§3.1,
 §3.11). The rebuild's own docs must not carry the stale framing forward.
 
-**Companion layers (planned, this same design of record).** Layer 2
-(`02_shape.md`) is the block diagram — the modules, what each needs from QEMU,
-where, and when. Layer 3 (`03_plan.md`) is the per-function behaviour, detailed
-enough that even a weak model implements it correctly. Alongside them: a
+**Companion layers (this same design of record).** Layer 2
+(`02_behavior.md`) is the functional description: what the tracer does in each
+scenario, derived from reality, with no mechanism. Layer 3 (`03_shape.md`,
+planned) is the block diagram — the modules, what each needs from QEMU, where,
+and when — and must produce exactly Layer 2's behaviour. Layer 4 (`04_plan.md`,
+planned) is the per-function detail, enough that even a weak model implements it
+correctly. Alongside them: a
 **validation** doc (the external and current reference sources — gem5, PIN, Spike,
 Capstone, LLVM, and the golden tracer — and how each stage is checked), and a
 **lessons** doc recording the major issues the last attempt hit. The lessons doc

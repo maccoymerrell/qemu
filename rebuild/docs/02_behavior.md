@@ -270,8 +270,10 @@ block. The combinations that occur:
   space governing execution is not one); a context that maps them is traced: concurrent instances, successors, fork children,
   and kernel work running in that address space, including kernel threads that borrow it, each as
   its own thread `[ruling 2026-08-21]`. No page-table root, ASID or process id decides what is
-  traced `[01 §3.6]`. An unreadable marker page gates the context off until the next address-space
-  event; residency of the marker page is the user's contract `[ruling 2026-10-28]`. With KPTI on, the kernel's own tables still map the
+  traced `[01 §3.6]`. The bytes are read as a debugger reads them: a privilege restriction on the
+  running context's own accesses (PAN, SMAP) never makes the marker unreadable, since the read is
+  the tracer's, not the guest's. An unreadable marker page gates the context off until the next
+  address-space event; residency of the marker page is the user's contract `[ruling 2026-10-28]`. With KPTI on, the kernel's own tables still map the
   process's user pages, so kernel work is traced; KPTI off is the canonical configuration
   `[01 §3.6]`. The write that changes the address space sits inside a kernel block, so the verdict
   can change mid-block. When it turns off, the entry is emitted at the range that ran traced, with

@@ -269,39 +269,97 @@ e. **The encoding is separable from the tracer.**  Capture produces
 f. **Templates are written as they are first referenced**, not buffered
    until the segment closes (rebuild Layer 3, T2/T9).  The memory limit
    on wrong-path-minted templates drops a written template's content
-   from memory and keeps only its id, so the templates member must
-   already hold it.  Templates for code that never executed
-   (``static_templates=1``) are still written at the close.
+   from memory and keeps only its id, so the member must already hold
+   it.  Byte level: the archive gains a third member,
+   ``templates.cst[.<codec>]``, written beside the body and placed
+   second in the archive (body, templates, header, mappings)::
 
-g. **Branch type is the kind; call and return are flags.**  ``branch_type``
-   takes the values NONE, DIRECT, INDIRECT, SYSCALL, ERET (exception
-   return, new) and REP; the kind's CONDITIONAL flag is the existing
-   ``CST_INSN_FLAG_BRANCH_COND``, and ``CST_INSN_FLAG_CALL`` and
-   ``CST_INSN_FLAG_RETURN`` join it in the ``insn_flag`` map, so a return
-   is INDIRECT+RETURN, a call DIRECT+CALL or INDIRECT+CALL, RISC-V's
-   pop-then-push ``jalr`` INDIRECT+RETURN+CALL, and a conditional trap
-   SYSCALL+BRANCH_COND (maintainer, 2026-11-04).  Additive through the maps.
+      templates member:
+        CST_MAGIC                 u32
+        repeat, in first-reference order:
+          tmpl_len                ULEB
+          tmpl_bytes[tmpl_len]    the §6 template payload WITHOUT
+                                  n_targets / target_pc[] and WITHOUT the
+                                  profile block (both are close-time sums)
+        CST_MAGIC                 u32     trailing magic; truncation marker
 
-h. **A third container member carries the page mappings in force when the
-   segment opened** (rebuild 02 §9.6): the virtual pages mapped, their
-   permissions and, in system mode where known, their physical frames, in
-   a page-table-like encoding a consumer can initialise any page table
-   from.
+   The header's ``templates_section`` becomes the close-time trailer::
 
-i. **DEVIO ``attr = 0`` means the owner is unknown**, not "attribute by
-   stream position" (rebuild 02 §5.5): an owner is never guessed.
+      templates_section (header member):
+        num_templates             ULEB    equals the member's payload count
+        repeat num_templates times:
+          template_id             ULEB
+          n_targets               ULEB    as Step 4.3
+          target_pc               ULEB x n_targets
+          profile_block                   only if CST_FLAG_PROFILE (§6)
 
-j. **``CST_FID_BB_FAULT_INSN`` becomes a family** ``BB_FAULT_INSN{k}`` in the
-   block-level cell structure, one per wrong-path instruction that raised
-   or consumed a value the session did not read (rebuild 02 §6.3), in
-   position order; ``CST_BB_FLAG_SYNTHETIC_FAULT`` is set when there is at
-   least one.  The existing field is ``k = 0``.
+   A decoder reads the header (maps, trailer), then the templates member,
+   joining by ``template_id``; a template present in the member and absent
+   from the trailer, or the reverse, is a malformed trace.  Templates for
+   code that never executed (``static_templates=1``) are appended to the
+   member at the close.
+
+g. **Branch type is the kind; call, return and conditional are flags.**
+   ``branch_type`` takes the values ``BRANCH_NONE``, ``BRANCH_DIRECT``,
+   ``BRANCH_INDIRECT``, ``BRANCH_SYSCALL``, ``BRANCH_ERET`` (exception
+   return, new) and ``BRANCH_REP``; the former flavour names
+   (``DIRECT_JUMP``, ``COND_DIRECT``, ``DIRECT_CALL``, ``INDIRECT_JUMP``,
+   ``INDIRECT_CALL``, ``RETURN``, ``SYSCALL_TYPE``) leave the map.  The
+   kind's CONDITIONAL flag is the existing ``CST_INSN_FLAG_BRANCH_COND``;
+   ``CST_INSN_FLAG_CALL`` takes the reserved bit 3 and
+   ``CST_INSN_FLAG_RETURN`` bit 7, both resolved through the ``insn_flag``
+   map.  So a return is INDIRECT+RETURN, a call DIRECT+CALL or
+   INDIRECT+CALL, RISC-V's pop-then-push ``jalr`` INDIRECT+RETURN+CALL,
+   and a conditional trap SYSCALL+BRANCH_COND (maintainer, 2026-11-04).  A
+   reader wanting the old flavours derives them from kind and flags.
+
+h. **A fourth member carries the page mappings in force when the
+   segment opened** (rebuild 02 §9.6), ``mappings.cst[.<codec>]``, last in
+   the archive::
+
+      mappings member:
+        CST_MAGIC                 u32
+        page_shift                u8      log2 of the page size the leaves use
+        n_leaves                  ULEB
+        repeat n_leaves times, in ascending virtual order:
+          vpage_delta             ULEB    first page of this leaf minus the end
+                                          page of the previous leaf (0 for the first)
+          n_pages                 ULEB    leaf length in pages
+          perms                   u8      bit0 R, bit1 W, bit2 X, bit3 user-accessible
+          has_ppage               u8      1 when the physical frame is known
+          ppage                   ULEB    first physical page; present iff has_ppage
+        CST_MAGIC                 u32
+
+   A leaf is a run of pages with equal permissions and, where known,
+   contiguous physical frames.  User-mode traces carry ``has_ppage = 0``
+   throughout.  A consumer initialises any page table from this list.
+
+i. **DEVIO ``attr = 0`` means the owner is unknown** (``CST_DEVIO_ATTR_
+   UNKNOWN``), not "attribute by stream position" (rebuild 02 §5.5): an
+   owner is never guessed.  The record layout of §4.1b is unchanged
+   (``attr = 1`` carries the inline owner); ``owner_asid`` is renamed
+   ``owner_space`` under (k).
+
+j. **The raised instructions of a block are a block-level family.**  In
+   the block-level cell structure (§5.7) ``CST_FID_BB_FAULT_INSN`` becomes
+   ``CST_FID_BB_FAULT_INSN{k}``, ``k ∈ [0, CST_FID_SLOT_COUNT)``, one per
+   wrong-path instruction that raised or consumed a value the session did
+   not read (rebuild 02 §6.3), in ascending position order, with a new
+   block singleton ``CST_FID_BB_N_FAULTS`` carrying the count (baseline
+   ``0``; a block with more raised positions than slots reports the
+   ceiling, as ``N_LOADS`` does).  ``CST_BB_FLAG_SYNTHETIC_FAULT`` is set
+   when the count is non-zero.  The existing field is ``k = 0``.  The
+   family's numeric ids sit after the branch-outcome block; a trace that
+   predates it names neither the family nor the count.
 
 k. **Address spaces are page-table roots, not ASIDs** (rebuild 01 §3.6,
    02 §5.4).  ``BODY_TAG_ASID_SWITCH`` is renamed ``BODY_TAG_SPACE_SWITCH``
-   with the same payload (an index, and the root on a space's first
-   sighting); ``asid`` in field and option names reads as "address
-   space" throughout.
+   (tag 5, same layout): ``space_index_delta`` SLEB, then on the index's
+   first sighting ``root`` u64 LE — the page-table root in force — and
+   ``sig`` u64 LE reserved 0.  ``owner_asid`` in §4.1b becomes
+   ``owner_space``.  "asid" in field and option names reads as "address
+   space" throughout; a MIPS core without a hardware page walker has no
+   root and is refused at install, so no trace carries an ASID label.
 
 Part I: Decoder Recipe
 ----------------------

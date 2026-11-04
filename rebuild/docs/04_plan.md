@@ -31,9 +31,12 @@ file is a gap in Layers 3–4 and is filled there first.
 ### 0.2 The tree
 
 Work lands on `tracer-rebuild`. Its first milestone establishes the base: every file outside
-`rebuild/docs/` and `contrib/plugins/champsim_tracer/docs/` is reset to upstream `master` (the
-base QEMU of this fork), so the branch carries no golden code and no golden QEMU modification —
-only the design of record and the readable docs. The specification PDFs under
+`rebuild/docs/` and `contrib/plugins/champsim_tracer/docs/` is reset to the upstream commit this
+fork is based on — `7c949c53e9` (v10.0.0), the merge base of `origin/master` and `champsim-trace`
+(there is no local `master`; `origin` is upstream QEMU) — so the branch carries no golden code and
+no golden QEMU modification — only the design of record and the readable docs. The instrument
+defects the golden branch fixed in upstream QEMU (`lessons.md` §2) are re-fixed from their
+descriptions as the milestones reach them. The specification PDFs under
 `contrib/plugins/champsim_tracer/` are reference material and stay. From that base the instrument
 (§2), the plugin (§3) and the tools (§7 M7) are written under the names of §1. The golden stays on
 `champsim-trace` for the acceptance comparison 01 §3.11 describes.
@@ -201,6 +204,28 @@ word is stated with the same rule on every ISA.
 The RISC-V link-register rule is the spec's return-address-stack hint over `rd`/`rs1` (02 §2). The
 return flag never comes from a mnemonic alias.
 
+**Enumerating the decode sites** — how "every instruction reachable in QEMU is classified" (01 §0)
+is made checkable. A decode site is the unit that states facts; the set of sites per target is
+closed and enumerable from the base's own sources, and the rows a site needs live in two tables
+per target: `insn-facts-words.tsv` (site → word) and `insn-facts-implicit.tsv` (site → implicit
+reads, implicit writes, and for each system register the writability decision with its reason;
+a site with none says `none` explicitly).
+
+| Target | Sites | How they are enumerated | On the base (`7c949c53e9`) |
+| --- | --- | --- | --- |
+| AArch64 | the `trans_*` functions decodetree generates calls to, from `a64.decode`, `sve.decode`, `sme.decode` and the VFP/NEON tables reachable in 64-bit mode | parse the `.decode` files' pattern names | 156 `trans_` in `translate-a64.c` plus the SVE/SME/vector files' |
+| RISC-V | the `trans_*` functions from `insn32.decode`, `insn16.decode` and the vendor `.decode` files the build enables | parse the `.decode` files | 557 `trans_` across `insn_trans/` |
+| x86-64 | the rows of `decode-new.c.inc` (`X86_OP_ENTRY*`, `X86_OP_GROUP*`) plus the legacy `disas_insn` opcode cases still in `translate.c` | parse the table macros and the `case` labels | 846 table rows; the legacy cases |
+| MIPS | the `case OPC_*` arms of `translate.c` and the companion `*_translate.c*` files, plus the `.decode` files (`rel6`, `msa`, `octeon`, …) the 32-bit little-endian build reaches | parse the `case` labels and the `.decode` files | 705 `OPC_` cases in `translate.c` plus the companions' |
+
+`tools/sites_check.py` (new, internal: it reads only this tree) enumerates the sites per target as
+the table says and fails the build when a site has no row in either table, or a row names a site
+that does not exist. At run time a translated instruction whose site never stated a word is a
+statement gap and aborts the translation naming the site (the same refusal as a missing word: the
+emulator and the statement disagree). The *content* of the rows — that the stated operand set is
+the architecture's — is checked offline by the referee against LLVM and Capstone
+(`validation.md` §2); no external decoder is part of the tracer, its build or a trace run.
+
 ### 2.2 P2 — execution delivery
 
 **Pending `after`.** `CPUState` gains `plugin_after` { `const InsnFacts *facts`, `void *udata`,
@@ -367,25 +392,89 @@ All new. The parts, each a function or a gate in the file named:
   `Cause.IP7..2` during a session are logged outside the snapshot and re-applied over the restore;
   the guest's own writes roll back.
 
+**Containment, one row per place a squashed path could reach the machine** (02a §5's list; each
+row is a function or gate above and a validator cell that drives a wrong path at exactly that leak
+and compares the machine with a `wp=0` run — the cell must fail with the gate removed):
+
+| Leak | Gate (function, file) | Cell |
+| --- | --- | --- |
+| a wrong-path store reaches guest memory | `spec_store` from `do_st*` (`cputlb.c`, `user-exec.c`) | WP stores to a probe page; page unchanged |
+| a wrong-path atomic mutates memory | `atomic_mmu_lookup` → shadow line | WP `lock xadd`/`amoadd`/`cas` on a probe word |
+| an inline TLB-hit store bypasses the helpers | `CF_FORCE_SLOW` in `prepare_host_addr`; `TLB_FORCE_SLOW` + install log | same cells on a backend host; TLB log non-empty |
+| a bulk helper writes through a host pointer | `probe_access`, `tlb_vaddr_to_host` → `NULL` under the mode | WP `rep movs`, MOPS, `DC ZVA`, `CBO.ZERO`, `FXSAVE` |
+| a wrong-path fault reaches the guest as a signal or handler | `plugin_deliver_raise` under the mode; `cpu_loop_exit_sigsegv/sigbus`, `host_sigbus_handler` leave by the landing pad; `raise_interrupt2`-class helpers report | WP load from an unmapped page; process continues; no handler block |
+| a wrong-path syscall is performed | the `do_syscall` barrier (counter must read 0); the target helpers redirect and perform nothing | WP `write(2)` to a pipe; nothing arrives |
+| a device register is written | x86 port I/O, `cr8`/APIC, MSR gates; Arm `ARM_CP_IO`; RISC-V `riscv_cpu_interrupt`, `timecmp`; MIPS Count/Compare, VPE, `Random` | WP writes to each; device state read back unchanged |
+| a device read changes the device | absent-read rule (no access, value 0, `absent` set) | WP load from a FIFO-style device register; device unchanged, `absent` on the destination |
+| page-table accessed/dirty bits written | the A/D writeback gates per target | WP touches an untouched page; PTE unchanged |
+| a register past the snapshot marker is written | x86 MTRR/MC bank gate; Arm PMSA/SAU gate | WP `wrmsr` to an MTRR; value unchanged |
+| a TLB entry survives the session | the install log, invalidated at `spec_end` | WP touches a new page; a later CP access to it misses the TLB |
+| an interrupt asserted during the session is lost | the line replay | device asserts during a long WP; interrupt delivered after |
+| the halt state persists | `hlt`/`wfi`/`wait` set no `halted` under the mode | WP reaches `hlt`; vCPU keeps running |
+| a code-buffer flush unwinds the correct-path block | the reserve and `RERUN` | small `tb-size`, deep `wpdepth`; no cut, `RERUN` counter > 0, trace identical to a large-buffer run |
+| a timer fires or moves because the session ran | P6 | the timer cell of `validation.md` §3 |
+
 ### 2.6 P6 — time
 
-All new, in the files §1.2 names:
-- `cpu_plugin_vclock_pause/resume` (nesting): the virtual clock's value stands still around every
-  plugin callback dispatch; `qemu_clock_plugin_stall_set`: while a session is open the clock is
-  also not evaluated — the four deadline reads in `util/qemu-timer.c` report none and run no
-  virtual-timer callback — and timers stay armed, so each fires once after the thaw.
-- `-icount`: the per-vCPU and global instruction counters are checkpointed at `spec_begin` and
-  restored at `spec_end`.
-- `TCGCPUOps::spec_clock_resync(cpu)`, run at every thaw: re-derive each architectural counter from
-  the frozen clock (x86 locks the TSC to the virtual clock once), re-arm every host timer from its
-  compare register, re-derive the interrupt-request line from the restored pending state;
-  idempotent. The MIPS Compare-behind-Count rescue (arming an early interrupt when Compare is programmed at or behind Count) is implemented as the counted deviation 02 §7.1 names.
-- Deadline agency (system mode): while a plugin is loaded the vCPU evaluates virtual-clock
-  deadlines at its own instruction-slice boundaries and the iothread does not (02a §6); a timer
-  callback that re-arms at a time not strictly later than the time it fired for is deferred and
-  named (upstream defect, fixed here).
-- User mode: one deterministic tick per process (`cpu_plugin_user_det_ticks`), advancing on every
-  read, served by `RDTSC`, `CNTVCT_EL0`/`PMCCNTR_EL0`, `rdcycle`/`rdtime`/`rdinstret`.
+Derived from 02 §7 rather than from the golden's mechanism. The requirements: (1) after an
+excursion every counter, comparator, deadline, status bit and interrupt line agrees with the
+architectural registers, no deadline moved relative to its counter, no timer interrupt lost,
+duplicated, invented or re-phased (02 §7.1); (2) the tracer's own cost shifts guest-visible time as
+little as possible and the shift is measured and reported (02 §7.2); (3) both the host-derived
+clock and `-icount` are served (02 §7.3); (4) QEMU's translation time is not changed; (5) user
+mode: one deterministic time base per process (02 §7.4). The simplest regime that satisfies (1) is
+02a §5's: inside a session time does not move and no deadline is evaluated; at exit the clocks are
+reconciled to the architectural registers once. The functions:
+
+- `cpu_plugin_vclock_pause(cpu)` / `cpu_plugin_vclock_resume(cpu)` (`accel/tcg/cpu-exec.c`,
+  nesting depth per vCPU): the virtual clock's *value* stands still around every plugin callback
+  dispatch (translation, `after`, memory, event drain) and across a session. This is (2): the
+  instrumentation's wall time never reaches the guest clock. Composes with `vm_stop`; never
+  re-enables a clock the run state owns.
+- `qemu_clock_plugin_stall_set(bool)` (`util/qemu-timer.c`): while a session is open the
+  virtual clock is also not *evaluated* — `timerlist_expired`, `timerlist_deadline_ns`,
+  `qemu_clock_deadline_ns_all` and `timerlist_run_timers` report no virtual deadline and run no
+  virtual-timer callback; timers stay on the active list, so every armed deadline is still armed
+  at the thaw and fires exactly once afterwards against the clock value it was armed against.
+  Taken before the value freeze and released after it, with a reader/releaser handoff so a
+  deadline hidden from a waiting main loop is re-notified. This is (1) for the host-derived clock.
+- `icount_plugin_checkpoint(cpu)` / `icount_plugin_restore(cpu)` (`accel/tcg/icount-common.c`):
+  under `-icount` guest time is a function of retired instructions, so the per-vCPU and global
+  instruction counters are checkpointed at `spec_begin` and restored at `spec_end`. This is (1)
+  and (3) for `-icount`; the shift there is zero by construction.
+- `TCGCPUOps::spec_clock_resync(cpu)`, run at every thaw of either freeze, idempotent: re-derive
+  each architectural counter from the frozen clock; re-arm every host timer from its restored
+  compare register and deliver any expiry whose deadline passed during the freeze, once; re-derive
+  the interrupt-request line from the restored pending state. Per target: x86 locks the TSC to the
+  virtual clock once (two oscillators cannot be frozen together; the ratio is measured at start),
+  Arm re-arms the generic timers, RISC-V re-arms `timecmp` and replays externally caused `mip`
+  bits, MIPS re-arms Count/Compare and replays `Cause.IP`. The MIPS Compare-behind-Count rescue
+  (an early interrupt when Compare is programmed at or behind Count) is implemented as the counted
+  deviation 02 §7.1 names, until a measurement shows its cause gone.
+- `vclock_agency_*` (`accel/tcg/cpu-exec.c`, `system/cpus.c`; system mode, host-derived clock):
+  while a plugin is loaded the vCPU evaluates virtual-clock deadlines at its own instruction-slice
+  boundaries and the iothread does not (`qemu_clock_use_for_deadline(VIRTUAL)` reads false; the
+  halt rule lifts the exclusion when every vCPU is parked). This is 02a §6's single evaluator: no
+  deadline is evaluated concurrently with execution or inside a session, so nothing can race the
+  freeze.
+- The timer re-arm bound (`util/qemu-timer.c`): a callback that re-arms its timer at a time not
+  strictly later than the one it fired for is deferred to the next pass and named (`lessons.md`
+  I3); with a frozen clock this latent upstream defect becomes a hard hang, so it is fixed at the
+  source.
+- `cpu_plugin_user_det_ticks(cpu)` (`accel/tcg/cpu-exec-common.c`): one counter per process
+  (shared by its threads under `clone_lock`), strictly increasing, advancing on every read,
+  served by `RDTSC`/`RDTSCP`, `CNTVCT_EL0`/`CNTVCTSS_EL0`/`PMCCNTR_EL0`, `rdcycle`/`rdtime`/
+  `rdinstret`; MIPS `RDHWR $2` reads `CP0_Count`, already constant in user mode. This is (5).
+- **Measurement** (2): `time_shift_ns` = the sum of every frozen interval in a run (both freezes),
+  reported in the stats sidecar beside run and close time; the validator's timer cell compares a
+  guest's own clock reads across a dense-excursion region between `wp=0` and `wp=1` and requires
+  agreement within the reported shift, and equal counts of timer interrupts (`dmesg`).
+
+Task #520 (interrupts and timers across an excursion) closes with this section: the open question
+was how a real interrupt that arrives during a session is neither lost nor fabricated, and the
+answer is the pair *stall the evaluation, replay the line*: the timer stays armed and fires once at
+the thaw, and a device's line change is logged outside the snapshot and re-applied over the
+restore (P5). Nothing is synthesised.
 
 ### 2.7 P7–P9
 
@@ -628,36 +717,10 @@ separately (01 §3.12).
 
 ### 4.1 Verification sources
 
-Six external sources stand behind every check (01 §3.11; maintainer, 2026-11-04). Each is
-fallible; together they are the indicator of what a program's trace must contain — templates,
-correct path and wrong path. When they conflict with each other or with the trace, realism,
-correctness and accuracy decide, from the architecture's definition of the instruction, and the
-adjudication is written down (the lessons doc for a golden defect, the referee's workaround table
-for a Capstone or LLVM defect).
-
-| Source | What it verifies | Where it is wrong or silent |
-| --- | --- | --- |
-| **LLVM** (MC layer: instruction info, implicit uses/defs, `mayLoad`/`mayStore`, operand classes) | templates: the architectural operand set per instruction (the full `src`/`dst`, implicit registers, both operands of a conditional move, zero registers), the opcode class, branch flavour | models what a compiler needs; a few system registers and ISA-specific implicit operands are missing or folded |
-| **Capstone** (Python bindings, `cst_referee.py`) | templates: `regs_read`/`regs_write`, operand access, memory operands, branch classification; a second opinion on LLVM | per-ISA decode defects (the referee's workaround table); no runtime state |
-| **PIN** (x86-64) | correct path: instruction stream, memory addresses and sizes, register values after each instruction, branch outcomes | x86 only; its own instruction splitting (REP) must be normalised to 02 §1.4 |
-| **Spike** (RISC-V) | correct path: the committed instruction stream with register writes and memory accesses, CSR reads | RISC-V only; no wrong path |
-| **gem5** (x86, Arm, RISC-V, MIPS) | correct path on all four ISAs; **the only arbiter of wrong-path content** — which value a wrong-path instruction computes, instruction by instruction, under its own speculation; also the micro-op view of what a real OoO core reads and writes | its speculation depth and squash points differ from a fixed `wpdepth` walk, so it is never compared on the wrong-path instruction *stream*, only on content |
-| **The golden tracer** | everything, as a flawed reference: the shape to compare against for templates, entries, wrong paths, context records | its known defects (REP/MOPS, WP loop de-duplication, identity by root, host stops) are listed in the lessons doc and never the reference |
-
-**The template checklist** every referee run applies, from the architecture's definition
-(02 §1.1): the operand set is the full possible set — a conditional move lists both sources and its
-destination; `x0`/`$zero`/`xzr` reads and writes are present; a folded idiom still reads its
-operands; nothing is dropped without an architectural reason; a system register appears as a
-source exactly when the architecture lets software write it at any time, and the implicit-operand
-table records that decision per register; widths and extents match the architecture's; the kind
-and flags match 02 §2's table. These are examples of the rule, not its extent: the check is
-whether the template says what the architecture says the instruction does.
-
-**Per milestone:** M1 templates against LLVM, Capstone and the golden; M2 correct path against
-PIN (x86), Spike (RISC-V), gem5 (all four) and the golden; M3 system-mode correct path against gem5
-full-system where it boots the guest and the golden; M4 wrong-path content against gem5 and the
-wrong-path shape against 02 §6 (never against gem5's stream); M5–M6 against the golden and the
-validator's own invariants.
+The six external sources (gem5, PIN, Spike, LLVM, Capstone, the golden tracer), what each
+vouches for, the conflict rule and the template checklist are in `validation.md`. They are
+**offline, reference-only**: never part of the tracer, its build, or a trace run (validation.md
+§0). The build gates below are internal.
 
 ### 4.2 The instruments
 
@@ -670,7 +733,7 @@ Each milestone's check is named with it in §7. The instruments, all rebuilt (T1
   entry's outcome against the entry where its context resumes. **`cst_audit`** (new): byte budget
   by section, rolling up to 100 %. **`cst_visualize`** (new): the metrics of the golden's
   `visualizer.rst`. **`cst_attach`** (new): writes the marker sequence into a program at its entry.
-- **`cst_referee.py`** (new): Capstone through the Python bindings over a trace's recorded bytes,
+- **`cst_referee.py`** (new, offline): LLVM MC and Capstone, through their Python bindings, over a trace's recorded bytes,
   scoring opcode class, register sets and access rows against the trace (01 §3.11); the per-ISA
   Capstone defects `qemu_modifications.rst` lists are its workarounds.
 - **Validator** (new, `validator/`): the seed-driven generator and checks of the golden's
@@ -738,14 +801,14 @@ Each milestone's check is named with it in §7. The instruments, all rebuilt (T1
 
 | M | Lands | Check that must fail before and pass after |
 | --- | --- | --- |
-| M0 | The base (§0.2): the tree outside the two docs directories reset to upstream `master`; the build configured per CLAUDE.md; build skeleton: the plugin's files compile to `libchampsim_tracer.so` with `qemu_plugin_install` parsing options and refusing as §3.1; `tools/vocab_check.py` | `git diff master --stat` shows only `rebuild/docs/`, the tracer docs, the PDFs and the new skeleton; the refusal cells (each bad option string exits non-zero with its cause); the vocab check fails on a planted missing word |
+| M0 | The base (§0.2): the tree outside the two docs directories reset to `7c949c53e9`; the build configured per CLAUDE.md; build skeleton: the plugin's files compile to `libchampsim_tracer.so` with `qemu_plugin_install` parsing options and refusing as §3.1; `tools/vocab_check.py`, `tools/sites_check.py` | `git diff 7c949c53e9 --stat` shows only `rebuild/docs/`, the tracer docs, the PDFs and the new skeleton; the refusal cells (each bad option string exits non-zero with its cause); the vocab and sites checks each fail on a planted missing row |
 | M1 | P1 (`InsnFacts`, statements written at every decode site of all four targets, `decode_at`) + T1 + T2 + the encoder's `template` and header paths (templates only, no body) | a user-mode run of each ISA's corpus produces templates the referee scores; every reachable instruction has a word (no `UNDEFINED` except real undefined encodings) |
 | M2 | P2 (`after`, raise delivery, user-mode syscall completion) + T3 correct path + T9 entries/writer + M7's `cst_decode` and `cst_audit` | validator correct-path cells on four ISAs; REP/MOPS one entry per iteration; determinism (two runs identical); `cst_audit` 100 % |
 | M3 | P3 + P4 + T4 + T7 markers and gate; system mode: faults, interrupts, threads, spaces, `SYSTEM`, continuations | system cells: marked process traced whole; fault continuation ranges; thread ids stable across a `clone`-heavy guest; `interrupts=0` excludes handlers; PAN read passes |
-| M4 | P5 + P6 + T5 + T6 wrong path (user and system), `wpprune`, kernel-block excursions | WP cells: chain stops only by budget or fetch fault (counters for every former host stop read 0); squash (guest memory and registers unchanged by `wp=1`: a `wp=0`/`wp=1` pair's correct paths identical); timer agreement cell; `wpdepth` changes nothing on the correct path |
+| M4 | P5 + P6 + T5 + T6 wrong path (user and system), `wpprune`, kernel-block excursions | WP cells: chain stops only by budget or fetch fault (counters for every former host stop read 0); every row of §2.5's containment table (each cell fails with its gate removed); timer agreement cell; `wpdepth` changes nothing on the correct path |
 | M5 | T7 windows (`icount`, `symbol`, `simpoint`, marker + schedule), closes (`BUDGET`, `END`, `EXIT`, `SHUTDOWN`, `RESET`, `CEILING`, `IDLE`), T8 static templates, P8 devio | SimPoint region identity; every close reason produced by a cell and read back; `static_templates=1` leaves the body byte-identical; devio owners exact or absent, never positional |
 | M6 | Performance (inline tick, arenas), the stats sidecar, docs under `docs/` rewritten in the documentarian voice for the rebuilt tracer | 20M instructions in a few minutes per ISA; the memory limit cell; the doc build |
-| M7 | The tools, new (§4): `cst_decode` and `cst_audit` first (needed by M2), then the validator, `cst_referee.py`, `cst_visualize`, `cst_attach` | every trace of M2–M5 decodes and audits; a planted wrong byte in a trace is caught by the decoder's magic/validation checks; the referee scores a corpus and reports its disagreements; the validator's cells each fail on a planted defect before they pass |
+| M7 | The tools, new (§4, validation.md §4): `cst_decode` and `cst_audit` first (needed by M2), then the validator, `cst_referee.py`, the PIN/Spike/gem5/golden comparison harnesses, `cst_visualize`, `cst_attach` | every trace of M2–M5 decodes and audits; a planted wrong byte in a trace is caught by the decoder's magic/validation checks; the referee scores a corpus and reports its disagreements; the validator's cells each fail on a planted defect before they pass |
 
 M7 starts with M1 and runs beside the plugin milestones; a tool is landed when its check passes. Nothing is handed between milestones uncommitted (CLAUDE.md
 "land it or lose it").

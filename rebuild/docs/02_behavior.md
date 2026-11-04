@@ -20,8 +20,8 @@ and are not restated or widened here.*
   solely by its start PC `[ruling 2026-11-03]`. The one way a second block appears at a PC is
   self-modifying code changing the bytes there, which mints a new revision `[01 §3.2]`.
 - A **template** is a block's static content (01 §3.2). An **entry** is one execution of a block,
-  with the range of it that executed. A fault, an interrupt, a window edge or a wrong-path stop
-  shortens an entry's range; it never changes the block.
+  with the range of it that executed. A fault, an interrupt, a window edge or a wrong-path fetch
+  fault shortens an entry's range; it never changes the block.
 - A **continuation entry** is the rest of a block after an entry of it was cut: the fault or
   interrupt returned to the PC where the cut happened and the block ran on from there. It names the
   same template and declares the range it covers `[01 §3.6]`. A fault or interrupt at a block's
@@ -416,9 +416,9 @@ deliver, chosen from the execution's own facts, never from a predictor or BTB mo
 
 ### 6.4 Where the wrong path stops: exactly three reasons `[ruling 2026-11-01]`
 1. **The budget** `wpdepth` is spent (instructions executed, a `REP`/MOPS of M counting M). The
-   excursion ends at the instruction that spends it, inside a block if that is where it falls; the
-   golden ran the in-flight block out past the budget, a stated departure. The cut block's template
-   is still its full static extent (§0); only the entry's executed range is short.
+   block in flight when the budget is spent runs out to its terminator, as the golden does: the
+   budget never cuts a block, and a budget-ended excursion ends on a whole block with its branch
+   resolved.
 2. **User mode: the fetch falls outside the binary's actual code**, where a real fetch would fault.
 3. **System mode: the fetch would fault under the address space's real mappings** at the
    excursion's privilege. **The wrong path fetches only from executable RAM or ROM**: a
@@ -537,10 +537,12 @@ traced whole, from process start to exit.
   guest shutdown; guest reset (the rebooted world is never recorded into the old window); the stall
   ceiling `stall_ceiling_any` (the traced program's clock has not advanced for that many guest
   instructions in any context); or a dead latch (`latch_idle_insns`, or the opt-in wall-clock
-  `latch_timeout`). Each is recorded as its own reason. A budget or END close ends on a sealed
-  entry with its branch resolved; a close that stops a thread where no block boundary is coming (the
-  ceiling, a shutdown, a reset) emits that thread's last entry at the range it executed, with its
-  terminator unresolved. A system capture with the stall ceiling
+  `latch_timeout`). Each is recorded as its own reason. A budget or END close ends on a whole
+  block with its branch resolved. A close that stops a thread where no block boundary is coming
+  (the ceiling, a shutdown or a reset with a window open) is a hard error: the segment is finalised
+  with that thread's last entry at the range it executed and its terminator unresolved, so nothing
+  observed is lost, it is marked incomplete, and the run exits with an error naming the cause.
+  A system capture with the stall ceiling
   disabled and no dead latch cannot end and is refused at install `[01 §3.7]`. Before a window
   opens nothing is recorded, but the position and thread identity are kept exactly.
 
@@ -594,10 +596,10 @@ traced whole, from process start to exit.
 ### 9.3 Canonical flags
 - **Behaviour.** Where an instruction writes condition flags, its record carries the common flags
   (zero, negative, carry, overflow, parity) in one ISA-independent form, so a consumer reads flag
-  values without knowing the ISA `[ruling 2026-11-03]`. Carry is the unsigned carry or borrow;
-  parity exists on x86 only and is 0 elsewhere; RISC-V and MIPS have no integer flags register and
-  carry no such byte. The byte is derived from the captured flags value, so it is present when
-  register values are captured.
+  values without knowing the ISA `[ruling 2026-11-03]`. It is carried on the ISAs that have an
+  integer flags register, x86 (EFLAGS) and AArch64 (NZCV); RISC-V and MIPS have none, so no byte.
+  Carry is the unsigned carry or borrow; parity exists on x86 only and reads 0 on AArch64. The byte
+  is derived from the captured flags value, so it is present when register values are captured.
 
 ### 9.4 Context records
 - **Behaviour.** The trace records thread switches, every address-space change, each thread's full

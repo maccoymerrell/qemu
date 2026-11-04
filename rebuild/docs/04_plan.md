@@ -16,26 +16,27 @@ are not restated; a field named here is a field 03 declares.*
 
 ### 0.1 The one source
 
-The implementer reads 01, 02, 02a, 03, this layer, `format.rst`, and the QEMU tree. The golden
-tracer's code is closed (01 §4.8): nothing under `contrib/plugins/champsim_tracer/` as it stands on
-`champsim-trace` — plugin sources, headers, offline-tool sources, scripts, generated tables — is
-opened by anyone writing the plugin. The golden's docs remain readable. The QEMU base is the
-**instrument**, not the golden: its current plugin-facing code (`plugins/`, `accel/tcg/`,
-`include/qemu/qemu-plugin*.h`, `include/exec/insn-dataflow*.h`, the per-target translators and
-helpers) is read and reshaped to the interfaces of 03 §2, because that code is being edited, and
-editing requires reading. Two walls keep the phases apart: an agent working on the plugin never
-opens QEMU's plugin implementation to learn what the golden did, and no logic that lives on the
-QEMU side today is moved into the plugin by copying it. A felt need to look at golden plugin code is
-a gap in Layers 3–4 and is filled there first.
+The implementer reads 01, 02, 02a, 03, this layer, `format.rst`, the golden's other docs, and
+**upstream QEMU** (`master`). Everything the golden produced is closed (01 §4.8): the plugin's
+sources and headers, the offline tools, the validator, the scripts, the generated tables, **and
+the golden's modifications to QEMU** — the dataflow extractor, the plugin API additions, the
+per-target statements and hooks, the session machinery, the clock freeze. They are
+golden-producing source. 02a and 03 mark where such a mechanism existed ("Golden: present") only
+as an indicator of where in the emulator the work lies; the docs under
+`contrib/plugins/champsim_tracer/docs/` (`qemu_modifications.rst` among them) remain readable for
+the same purpose. The QEMU side is rebuilt from 02a and 03 against upstream, exactly as the plugin
+is rebuilt from 02 and 03, and the tools from `format.rst` and 03. A felt need to open any golden
+file is a gap in Layers 3–4 and is filled there first.
 
 ### 0.2 The tree
 
-Work lands on `tracer-rebuild`. The plugin is rebuilt in place: the first milestone removes every
-golden source file under `contrib/plugins/champsim_tracer/` except `docs/`, `tools/`, `validator/`,
-`regmap/` and the specification PDFs, and the new sources are created under the names of §1. The
-offline tools and the validator (03 T11) are consumers of the container and are updated for the
-wire's planned changes in their own milestone (§7, M7) by an agent whose brief is the decoder
-alone.
+Work lands on `tracer-rebuild`. Its first milestone establishes the base: every file outside
+`rebuild/docs/` and `contrib/plugins/champsim_tracer/docs/` is reset to upstream `master` (the
+base QEMU of this fork), so the branch carries no golden code and no golden QEMU modification —
+only the design of record and the readable docs. The specification PDFs under
+`contrib/plugins/champsim_tracer/` are reference material and stay. From that base the instrument
+(§2), the plugin (§3) and the tools (§7 M7) are written under the names of §1. The golden stays on
+`champsim-trace` for the acceptance comparison 01 §3.11 describes.
 
 ### 0.3 The loop every function goes through
 
@@ -81,19 +82,22 @@ one function that prints the cause and exits non-zero. No environment variable c
 | File | Part | Holds |
 | --- | --- | --- |
 | `include/qemu/qemu-plugin.h` | P1–P9 | the public interface: `InsnFacts`, `InsnExec`, `Event`, the state view, the session, hooks; `QEMU_PLUGIN_VERSION` bumped once for the rebuild |
-| `include/exec/insn-dataflow.h`, `accel/tcg/insn-dataflow.c` | P1 | the decode-statement collector: per-translation scratch, the op-walk that derives register sets and the dependency map, the statement entry points the translators call |
-| `accel/tcg/plugin-gen.c`, `include/exec/plugin-gen.h` | P1, P2 | emission of the `after` call at every instruction end and before every block exit; the memory callback emission (existing) |
+| `include/exec/insn-facts.h`, `accel/tcg/insn-facts.c` | P1 | new: the decode-statement collector — per-translation scratch, the op-walk that derives register sets and the dependency map, the statement entry points the translators call |
+| `accel/tcg/plugin-gen.c`, `include/exec/plugin-gen.h` | P1, P2 | emission of the `after` call at every instruction end and before every block exit; the memory callback emission (upstream's, extended with the value and the address-only form) |
 | `tcg/tcg-op.c` | P2 | the three block-exit emitters (`tcg_gen_exit_tb`, `tcg_gen_goto_tb`, `tcg_gen_lookup_and_goto_ptr`) call `plugin_gen_before_exit()` when a plugin `after` is pending |
-| `accel/tcg/translator.c` | P7 | the never-split continue-through (existing) |
+| `accel/tcg/translator.c` | P7 | the never-split continue-through |
 | `accel/tcg/cpu-exec.c`, `accel/tcg/cpu-exec-common.c` | P2, P5, P6 | raise delivery into the pending `after`; the session loop; the clock freeze; the deterministic per-process tick |
 | `plugins/core.c`, `plugins/api.c`, `plugins/api-system.c`, `plugins/api-user.c` | P3, P4, P5, P8 | the event queue, the state view, the session entry points, the lifecycle hooks |
-| `include/hw/core/cpu.h` | P3, P5 | the per-vCPU plugin fields: pending `after`, event queue, session, store buffer, TLB log, deferred lines |
+| `include/hw/core/cpu.h` | P3, P5 | the per-vCPU plugin fields: pending `after`, event queue, session, store buffer, TLB log, deferred lines, `plugin_spec_mode` |
 | `include/accel/tcg/cpu-ops.h` | P4, P6 | `TCGCPUOps` hooks each target fills: `plugin_state` (priv, root, programmed, paging), `probe_fetch`, `walk_page_tables`, `vaddr_is_kernel`, `exception_class`, `spec_clock_resync`, `syscall_vector`, `thread_ptr_write` sites |
 | `target/i386/tcg/{translate.c,decode-new.c.inc,emit.c.inc,seg_helper.c,excp_helper.c,misc_helper.c,system/*}` | P1–P6 | x86 statements and hooks |
 | `target/arm/tcg/{translate-a64.c,translate.c,helper-a64.c,op_helper.c}`, `target/arm/{helper.c,ptw.c,cpu.c}` | P1–P6 | AArch64 statements and hooks |
 | `target/riscv/{translate.c,insn_trans/*.c.inc,cpu_helper.c,csr.c,op_helper.c,time_helper.c}` | P1–P6 | RISC-V statements and hooks |
 | `target/mips/tcg/{translate.c,*_translate.c*,system/*}`, `target/mips/{cpu.c,system/physaddr.c}` | P1–P6 | MIPS statements and hooks |
-| `linux-user/{syscall.c,signal.c,main.c,mmap.c,<arch>/cpu_loop.c}` | P2, P3, P9 | user-mode syscall completion, the user-mode events, the pins |
+| `linux-user/{syscall.c,signal.c,main.c,mmap.c,elfload.c,<arch>/cpu_loop.c}` | P2, P3, P9 | user-mode syscall completion, the user-mode events, the pins (`-seed` for `getrandom`, `-pid`, guest-driven `mmap` placement) |
+| `util/qemu-timer.c`, `system/cpu-timers.c`, `accel/tcg/icount-common.c` | P6 | the virtual-clock freeze and processing stall, the `-icount` checkpoint, the deadline agency, the re-arm bound |
+| `contrib/plugins/champsim_tracer/tools/` | T11 | new: `cst_decode`, `cst_audit`, `cst_visualize`, `cst_attach`, `cst_referee.py` |
+| `contrib/plugins/champsim_tracer/validator/` | T11 | new: the seed-driven multi-ISA validator |
 | `contrib/plugins/meson.build` | build | the plugin's sources and the tools |
 
 ---
@@ -101,7 +105,11 @@ one function that prints the cause and exits non-zero. No environment variable c
 ## 2. The instrument, function by function
 
 Every function here is `static` to its file unless it is a plugin entry point (`QEMU_PLUGIN_API`)
-or a `TCGCPUOps` hook. Names of existing upstream functions are the upstream names.
+or a `TCGCPUOps` hook. Every function and field named here is **new** against upstream unless it
+is named as upstream's (`translator_loop`, `cpu_exec`, `tb_gen_code`, `do_syscall`, the targets'
+translate and exception functions). Where `qemu_modifications.rst` describes the golden's
+mechanism for the same fact, that description is a map of where the problem lives and what it
+touches — the leak list of 02a §5 is the clearest case — and nothing more.
 
 ### 2.1 P1 — decode statements
 
@@ -158,9 +166,14 @@ inside the translation callback; `qemu_plugin_decode_at(vcpu, vaddr, max, out[])
 same translator in decode-only mode (`CF_NO_GOTO_TB`, no code generation retained, no execution) and
 returns the facts up to and including the first `kind != NONE` instruction and, on MIPS, its slot.
 
-**Per-ISA statement rules** (the kind/flags table of 02 §2 and 03 P1 applied at the decode sites;
-the word tables already present in each target, `insn-df-words.tsv`, are kept as the source of
-`word`):
+**Words.** Each target carries one table `target/<isa>/insn-facts-words.tsv` (new): one row per
+decode site, naming the generic word that site states. The table is the source of the
+`insn_df_word` strings and of T1's build gate (§3.2). The vocabulary is the one 01 §3.1 names
+(reference.rst "Generic opcodes" lists the opcode classes; the words are `domain.operation` names
+such as `int.add`, `fp.mul`, `mem.load`, `branch`, `sys.call`, `fence`), fixed by T1's table; a
+word is stated with the same rule on every ISA.
+
+**Per-ISA statement rules** (the kind/flags table of 02 §2 and 03 P1 applied at the decode sites):
 
 | ISA | DIRECT / DIRECT\|CONDITIONAL | DIRECT\|CALL | INDIRECT | INDIRECT\|CALL | INDIRECT\|RETURN | SYSCALL | SYSCALL\|CONDITIONAL | ERET | SELFLOOP | delay slot |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -221,19 +234,20 @@ it fires the pending `after` of the syscall instruction with `dst_values` = ever
 value differs from a snapshot taken before `do_syscall` (the snapshot is the declared regfile,
 taken only when a plugin `after` is armed), `outcome = { taken = false, target = NONE }`.
 
-**Memory callback.** Existing `qemu_plugin_register_vcpu_mem_cb` emission; the callback receives
+**Memory callback.** Upstream's `qemu_plugin_register_vcpu_mem_cb` emission; the callback receives
 `Access { dir, addr, size, value (≤ 64 bytes: the `qemu_plugin_mem_value` for ≤ 16 bytes, else a
 read-back of the bytes just transferred), phys_page? }`. Address-only operations fire one callback
 with `size = 0` at the synthesized address (the target computes it where it stated the position:
 prefetch, cache and TLB maintenance by address). A bulk-memory instruction reports one iteration
-per `after` (the repeat helpers' existing per-iteration shape).
+per `after` (the repeat helper publishes the count register's own decrement per iteration).
 
 ### 2.3 P3 — events
 
-**Queue.** The existing per-vCPU grow-only queue (`cpu_plugin_evq_push`) carries 03 P3's `Event`
-with its stamp `{ vcpu, priv, root }` read at the push through `TCGCPUOps::plugin_state`. Pushes
-are suppressed inside a session (P5). `qemu_plugin_cpu_events_set`, `qemu_plugin_drain_cpu_events`
-as in 03.
+**Queue.** A per-vCPU grow-only array (`cpu_plugin_event_push(cpu, Event)`) carrying 03 P3's
+`Event` with its stamp `{ vcpu, priv, root }` read at the push through `TCGCPUOps::plugin_state`;
+single producer and single consumer, both the owning vCPU thread; never drops; a push inside a
+session (P5) is not made. `qemu_plugin_cpu_events_set`, `qemu_plugin_drain_cpu_events` as in 03;
+a drain hands out the array and resets its length.
 
 **Producers** (each a one-line call at the site named):
 
@@ -241,9 +255,9 @@ as in 03.
 | --- | --- |
 | `EXC_ENTER {kind, resume_pc, user_sp?}` | each target's synchronous exception delivery (x86 `do_interrupt_all` for faults/traps, Arm `arm_cpu_do_interrupt` synchronous classes, RISC-V `riscv_cpu_do_interrupt` non-interrupt causes, MIPS `mips_cpu_do_interrupt` non-interrupt codes); `kind` by `exception_class`; `user_sp` = the user stack pointer register when the entering privilege was `PRIV_USER` |
 | `EXC_RETURN {target_pc, user_sp?}` | each target's exception-return instruction helper (`helper_iret_protected`/`helper_sysret`/`helper_sysexit`, `helper_exception_return`, `helper_sret`/`helper_mret`, `helper_eret`) after the new state is in place; `user_sp` when the new privilege is `PRIV_USER` |
-| `INT_ENTER {departure_pc, user_sp?}` | the same delivery functions for asynchronous classes (the existing async-window sites) |
-| `INT_RETURN {}` | `cpu_exec`'s fetch of the departure PC in the departed context (existing comparison of PC, thread pointer and root) |
-| `AS_CHANGE {new_root}` | the committed root write: x86 `cpu_x86_update_cr3`; Arm `TTBR0_EL1` write (`vmsa_ttbr_write`) and `TTBCR`/`TCR` where the root in force changes; RISC-V `satp` write; MIPS `PWBase` write while the walker is on and `PWCtl.PWEn` rising (existing sites) |
+| `INT_ENTER {departure_pc, user_sp?}` | the same delivery functions for asynchronous classes; the vCPU records `{departure_pc, root, thread pointer}` |
+| `INT_RETURN {}` | `cpu_exec`'s block lookup, when the PC about to run equals the recorded departure PC and the root and thread pointer equal the recorded ones (the departed context) |
+| `AS_CHANGE {new_root}` | the committed root write: x86 `cpu_x86_update_cr3`; Arm `TTBR0_EL1` write (`vmsa_ttbr_write`) and `TTBCR`/`TCR` where the root in force changes; RISC-V `satp` write; MIPS `PWBase` write while the walker is on and `PWCtl.PWEn` rising |
 | `TP_WRITE {new_value}` | at kernel privilege: x86 `FS_BASE` write (`wrmsr`, `wrfsbase`); Arm `TPIDR_EL0` write; RISC-V a GPR write to `x4` (`tp`) emitted by the translator at S/M privilege, excluding the `csrrw tp, sscratch, tp` trap-entry/exit swap (the same instruction reads and writes `tp` with `sscratch`); MIPS `mtc0 UserLocal`. Pushed only when the new value differs |
 | `THREAD_CREATE/EXIT`, `EXEC` | `linux-user/syscall.c`: `do_fork` with `CLONE_VM` (new thread), `exit`/`exit_group`, successful `execve` |
 | `SIGNAL {target_pc, changed}` | `linux-user/signal.c` `handle_pending_signal` after `setup_frame`/`setup_rt_frame`: `changed` = registers differing from the pre-delivery snapshot |
@@ -269,10 +283,11 @@ P4, returning user-mode constants where the hook is absent (`priv = PRIV_USER`, 
   gains). `qemu_plugin_fetchable` = the walk succeeds, `prot & PAGE_EXEC`, and
   `address_space_translate` of `paddr` lands in a RAM or ROM `MemoryRegion`
   (`memory_region_is_ram || memory_region_is_romd`). User mode: `page_get_flags(vaddr) & PAGE_EXEC`.
-- `vaddr_is_kernel(cpu, vaddr)`: existing per-target split.
+- `vaddr_is_kernel(cpu, vaddr)`: the target's own kernel/user split of the virtual address space (x86 canonical halves, Arm `TTBR1` range, RISC-V the sign of the virtual address under the active mode, MIPS kseg vs useg), needing no walk.
 - `phys_page(cpu, vaddr)`: the data walk for a read at the current privilege; false on a device or
   no translation.
-- `read_memory_debug`: `cpu_memory_rw_debug`; the Arm `in_debug` PAN exemption stays.
+- `read_memory_debug`: `cpu_memory_rw_debug`; on Arm, `get_S1prot` skips the PAN/PAN3/EPAN clauses
+  when `ptw->in_debug` (02 §5.1: the tracer's read, never the guest's).
 - `walk_page_tables(cpu, root, cb)`: per target, a leaf walk of the tables at `root` (x86 4/5
   level, Arm stage-1 of the regime, RISC-V Sv39/48/57 by `satp.MODE`, MIPS the walker's tables)
   calling `cb(vaddr, size, perms, ppage)` per leaf; user mode: `walk_memory_regions` with page
@@ -282,57 +297,92 @@ P4, returning user-mode constants where the hook is absent (`priv = PRIV_USER`, 
 
 ### 2.5 P5 — the session
 
-Existing machinery kept where it already delivers 02a §5 (the store buffer with line forwarding,
-the atomic redirect, `CF_FORCE_SLOW` / `TLB_FORCE_SLOW` routing, the TLB-install log, the
-per-target device gates, the A/D writeback gates, the interrupt-line replay, `end_reset_fields`,
-the flush reserve, the user-mode signal suppression and `tlb_vaddr_to_host` gate). Reworked:
+All new. The parts, each a function or a gate in the file named:
 
-- `qemu_plugin_spec_begin(vcpu)`: refuse if `!paging`; save the architectural state
-  (`end_reset_fields`); mark the clock (P6); set `plugin_spec_mode`; return the session.
-- `qemu_plugin_spec_set_pc(s, pc)`: write the PC.
-- `qemu_plugin_spec_exec_block(s)`: loop `cpu_plugin_exec_tb` (one translation block per step,
-  `CF_FORCE_SLOW | CF_NO_GOTO_TB | CF_SINGLE_STEP`-shaped cflags so each step ends at the
-  instruction boundary the plugin needs) until one of: the `after` of a `kind != NONE` instruction
-  delivered (`TERMINATOR`); a translation-time fetch fault (`IFETCH_FAULT`); the code buffer
-  overflowed into the reserve and a flush is owed (`RERUN`). `insns_executed` counts delivered
-  `after`s (one per bulk-memory iteration).
-- Raises inside the session (`plugin_deliver_raise` with `plugin_spec_mode`): the `after` is
-  delivered with `raise` and `dst_values` absent, then execution **continues at `pc + len`** by
-  writing the PC and looping — nothing is delivered to the guest, no signal is queued, no handler
-  entered (02a §5). An `IFETCH` raise ends the block instead.
-- A `SYSCALL`/`ERET` instruction inside the session: the target's syscall/trap/return helper, under
-  `plugin_spec_mode`, performs nothing and sets the PC to the evaluated target
-  (`TCGCPUOps::syscall_vector(cpu, insn)` in system mode: the handler address for that trap at the
-  current privilege and mode — x86 the IDT gate target / `LSTAR` / `SYSENTER_EIP`, Arm `VBAR_ELx`
-  + the synchronous offset, RISC-V `stvec`/`mtvec` by delegation, MIPS `EBase + 0x180`; for an
-  exception-return the restored PC), then exits the block so the `after` delivers the outcome. In
-  user mode the target is `NONE`.
-- Absent reads: a load that would reach a device (`memory_region_is_ram` false and not ROM), an
-  interrupt acknowledge, an entropy read, or an unmapped page: no access is performed, the value
-  0 is supplied, and the load position is recorded in the session's `absent_loads` for this
-  instruction; `helper_plugin_after` turns it into `exec.absent` = every `dst[d]` whose
-  `dep.dst_dep[d]` names that load position.
-- The halt family, SVM/SMM mode switches, and every other instruction the base aborted the walk
-  for become ordinary instructions or raises: `hlt`/`wfi`/`wait` set no `halted` under
-  `plugin_spec_mode` and retire; a mode switch is a raise of kind `TRAP` with its outcome the
-  evaluated target. No stuck-PC guard, no store soft budget, no MOPS clamp (03 §6).
-- `qemu_plugin_spec_end(s)`: restore state; invalidate the logged TLB entries; discard the store
-  buffer; thaw the clock and run the resync hook (P6); replay deferred interrupt-line changes;
-  clear `plugin_spec_mode`.
+- **State save and restore**: `cpu_plugin_state_save(cpu)` / `_restore` copy `CPUArchState` up to
+  the `end_reset_fields` marker each target already has (RISC-V gains one, placed after its
+  architectural registers and CSRs and before its timers and pointers). Registers past the marker
+  that a wrong path could write are gated at their writers instead (x86 MTRR and machine-check
+  banks; Arm PMSA/SAU).
+- **Store buffer** (`accel/tcg/plugin-spec.c`, new): per vCPU, a hash of 64-byte lines `{bytes[64],
+  valid[64]}`; `spec_store(cpu, addr, bytes, n)` writes lines; `spec_load(cpu, addr, n, out)` fills
+  from valid line bytes and then memory. Every store and every atomic read-modify-write under
+  `plugin_spec_mode` goes through it: the softmmu and user-mode `do_st*` helpers call `spec_store`
+  and return; `do_ld*` call `spec_load`; `atomic_mmu_lookup` returns a pointer into a line
+  pre-filled from memory (aligned so host atomics work). No cap and no soft budget: the session's
+  footprint is bounded by the plugin's budget (02a §5).
+- **Slow-path routing**: session translations carry `CF_FORCE_SLOW`, honoured in the host backend's
+  address preparation (`tcg/i386/tcg-target.c.inc`: an unconditional branch to the slow path), and
+  in system mode every TLB entry a session installs carries `TLB_FORCE_SLOW` and is logged
+  (`cpu->plugin_spec_tlb_log`) for invalidation at `spec_end`. `probe_access` and
+  `tlb_vaddr_to_host` return `NULL` under `plugin_spec_mode` so every bulk helper takes its
+  instrumented slow path.
+- **Device and global gates**, per target at the writers 02a §5's leak list names: x86 port I/O,
+  `cr8`/APIC, MSRs; Arm `ARM_CP_IO` system registers; RISC-V `riscv_cpu_interrupt`, `timecmp`;
+  MIPS Count/Compare, VPE control, `Random`; page-table A/D writeback on all four. Each applies the
+  architectural-register half (rolled back) and skips the device half.
+- **Absent reads**: a load whose translation lands outside RAM/ROM, an interrupt acknowledge, an
+  entropy read, an unmapped page: no access, value 0, the load position recorded in
+  `cpu->plugin_spec_absent` for the instruction; `helper_plugin_after` turns it into `exec.absent`
+  = every `dst[d]` whose `dep.dst_dep[d]` names that position.
+- **Raises**: `plugin_deliver_raise` under `plugin_spec_mode` delivers the `after` with `raise` and
+  then **continues at `pc + len`** (the PC is written and `spec_exec_block`'s loop resumes); no
+  signal is queued (`cpu_loop_exit_sigsegv/sigbus` and `host_sigbus_handler` leave by the
+  session's landing pad), no handler is entered, no triple fault. An `IFETCH` raise ends the block
+  with `IFETCH_FAULT`.
+- **Syscall and exception-return instructions**: each target's helper, under `plugin_spec_mode`,
+  performs nothing and sets the PC to `TCGCPUOps::syscall_vector(cpu, insn)` (system mode: the
+  handler address — x86 the IDT gate / `LSTAR` / `SYSENTER_EIP`, Arm `VBAR_ELx` + the synchronous
+  offset, RISC-V `stvec`/`mtvec` by delegation, MIPS `EBase + 0x180`; for an exception return the
+  restored PC) and exits the block; user mode: `outcome.target = NONE`. `do_syscall` carries a
+  barrier that refuses a call reached under `plugin_spec_mode` and counts it (must read 0).
+- **No host stops**: `hlt`/`wfi`/`wait` set no `halted` and retire; SVM/SMM mode switches raise
+  `TRAP`; a code-buffer overflow during a session opens the region's reserve
+  (`tcg_region_open_spec_reserve`), records the owed flush, and `spec_exec_block` returns `RERUN`;
+  the flush runs at `cpu_exec_loop`'s next safe point after `spec_end`.
+- **Entry points** (`plugins/api.c`): `qemu_plugin_spec_begin(vcpu)` (refuse if `!paging`; save;
+  mark the clock; set `plugin_spec_mode`), `qemu_plugin_spec_set_pc`, `qemu_plugin_spec_exec_block`
+  (loop `cpu_plugin_exec_tb` — one translation block per step with `CF_FORCE_SLOW | CF_NO_GOTO_TB`
+  and a one-instruction budget shape — until `TERMINATOR`, `IFETCH_FAULT` or `RERUN`;
+  `insns_executed` = delivered `after`s), `qemu_plugin_spec_end` (restore; invalidate the logged
+  TLB entries; discard the buffer; thaw and resync the clock (P6); replay deferred interrupt-line
+  changes; clear the mode).
+- **Interrupt-line replay**: externally caused changes to Arm `irq_line_state`, RISC-V `mip`, MIPS
+  `Cause.IP7..2` during a session are logged outside the snapshot and re-applied over the restore;
+  the guest's own writes roll back.
 
 ### 2.6 P6 — time
 
-Existing: the correct-path callback freeze, the session freeze with processing stall, the
-`-icount` checkpoint, `spec_clock_resync` per target, the vCPU-owned deadline agency, the timer
-re-arm bound, the MIPS Compare rescue (counted). Reworked: the user-mode deterministic tick is one
-counter per process (shared by its threads under the existing `clone_lock`), advancing on every
-read.
+All new, in the files §1.2 names:
+- `cpu_plugin_vclock_pause/resume` (nesting): the virtual clock's value stands still around every
+  plugin callback dispatch; `qemu_clock_plugin_stall_set`: while a session is open the clock is
+  also not evaluated — the four deadline reads in `util/qemu-timer.c` report none and run no
+  virtual-timer callback — and timers stay armed, so each fires once after the thaw.
+- `-icount`: the per-vCPU and global instruction counters are checkpointed at `spec_begin` and
+  restored at `spec_end`.
+- `TCGCPUOps::spec_clock_resync(cpu)`, run at every thaw: re-derive each architectural counter from
+  the frozen clock (x86 locks the TSC to the virtual clock once), re-arm every host timer from its
+  compare register, re-derive the interrupt-request line from the restored pending state;
+  idempotent. The MIPS Compare-behind-Count rescue (arming an early interrupt when Compare is programmed at or behind Count) is implemented as the counted deviation 02 §7.1 names.
+- Deadline agency (system mode): while a plugin is loaded the vCPU evaluates virtual-clock
+  deadlines at its own instruction-slice boundaries and the iothread does not (02a §6); a timer
+  callback that re-arms at a time not strictly later than the time it fired for is deferred and
+  named (upstream defect, fixed here).
+- User mode: one deterministic tick per process (`cpu_plugin_user_det_ticks`), advancing on every
+  read, served by `RDTSC`, `CNTVCT_EL0`/`PMCCNTR_EL0`, `rdcycle`/`rdtime`/`rdinstret`.
 
 ### 2.7 P7–P9
 
-P7 existing (`qemu_plugin_register_nosplit_sequences`). P8 existing hooks with 03's signatures;
-the devio issue callback carries `doorbell_vcpu?` from the per-vCPU doorbell FIFO and nothing
-positional. P9 existing (`-seed`, `-pid`, guest-driven `mmap`).
+All new. P7: `qemu_plugin_register_nosplit_sequences` stores the patterns; `translator_loop`, at a
+clean block-end decision (`DISAS_TOO_MANY`), checks whether the block's final bytes are a proper
+prefix of a pattern and continues through it, extending `max_insns`; where it cannot extend it ends
+the block before the sequence's first instruction so the sequence opens the next block whole. P8:
+`qemu_plugin_register_vm_shutdown_cb`/`vm_reset_cb` dispatched on a vCPU thread before teardown
+with `in_guest_insn`; `qemu_plugin_register_devio_cb` from the block backend with the per-vCPU
+doorbell FIFO matched by device token, owner absent when no doorbell was observed. P9: `-seed`
+serves `getrandom` and `AT_RANDOM`; `-pid` names the thread group and refuses `fork`; every
+non-fixed guest `mmap` is placed by `mmap_find_vma` (guest-driven placement); `tcg_cflags_set_pcrel`
+withholds `CF_PCREL` while a plugin is loaded so a block's identity carries its virtual PC.
 
 ---
 
@@ -360,9 +410,9 @@ positional. P9 existing (`-seed`, `-pid`, guest-driven `mmap`).
 
 - `Vocab::lookup(word_id) → opcode`: a sorted static table of `(word, GenericOpcode)` rows
   (reference.rst "Generic opcodes" is the opcode set); a word with no row **fails the build**: the
-  build step runs `tools/vocab_check.py`, which diffs every target's `insn-df-words.tsv` against
-  the table and exits non-zero on a missing row (CLAUDE.md: a check without a subject must fail —
-  the script also fails when a words file is missing).
+  build step runs `tools/vocab_check.py` (new), which diffs every target's `insn-facts-words.tsv`
+  against the table and exits non-zero on a missing row (CLAUDE.md: a check without a subject must
+  fail — the script also fails when a words file is missing).
 - `RegMap::generic(RegRef) → id`: per ISA, by `role`: `GPR n → REG_GPR{n}` (RISC-V `x0`, MIPS
   `$zero`, AArch64 `xzr` → `REG_ZERO`; the architected `SP`, `LR`, frame pointer → their
   singletons), `FPR n → REG_FPR{n}`, `VEC n → REG_VEC{n}`, `PRED n → REG_PRED{n}`, `FLAGS →
@@ -535,18 +585,23 @@ separately (01 §3.12).
 
 ## 4. Checks
 
-Each milestone's check is named with it in §7. The instruments:
+Each milestone's check is named with it in §7. The instruments, all rebuilt (T11):
 
 - **Build gates:** `tools/vocab_check.py` (every stated word has a row); the plugin API version
   check (`QEMU_PLUGIN_VERSION` as declared by the plugin equals the base's).
-- **Decoder round trip:** `cst_decode` (updated, M7) decodes every trace a check produces;
-  `cst_audit` rolls up to 100 %.
-- **Validator cells** (`validator/`, existing harness, cells added per milestone): correct-path
-  attribution, memop counts, branch outcome consistency (`--verify-branch`), REP/MOPS one entry per
-  iteration (02 §1.4), metaflags reconstruction, multi-thread isolation, SMC revisions, SimPoint
-  per-region identity (a region traced alone equals the same region traced as one of N, 02 §8.3),
-  determinism (two seeded single-vCPU runs byte-identical, wrong path included, 02 §9.5).
-- **Referee:** `tools/cst_referee.py` over each ISA's corpus (01 §3.11).
+- **`cst_decode`** (new, from `format.rst` Part I step by step, with planned changes (f)–(k)):
+  objdump-style text and `--format=legacy` for the validator; `--verify-branch` cross-checks each
+  entry's outcome against the entry where its context resumes. **`cst_audit`** (new): byte budget
+  by section, rolling up to 100 %. **`cst_visualize`** (new): the metrics of the golden's
+  `visualizer.rst`. **`cst_attach`** (new): writes the marker sequence into a program at its entry.
+- **`cst_referee.py`** (new): Capstone through the Python bindings over a trace's recorded bytes,
+  scoring opcode class, register sets and access rows against the trace (01 §3.11); the per-ISA
+  Capstone defects `qemu_modifications.rst` lists are its workarounds.
+- **Validator** (new, `validator/`): the seed-driven generator and checks of the golden's
+  `validator.rst`, written to 02: correct-path attribution, memop counts, branch outcome
+  consistency, REP/MOPS one entry per iteration (02 §1.4), metaflags reconstruction, multi-thread
+  isolation, SMC revisions, SimPoint per-region identity (02 §8.3), determinism (two seeded
+  single-vCPU runs byte-identical, wrong path included, 02 §9.5), and the system-mode cells below.
 - **System-mode cells:** a marked guest process under each `*-softmmu` target: content gate,
   thread naming across `clone`/`exec`/signals, fault continuations, `interrupts=0/1`, devio
   owners, wrong path from kernel blocks, `fetchable` stops, timer agreement after excursions
@@ -554,6 +609,9 @@ Each milestone's check is named with it in §7. The instruments:
   `wp=0` within the measured shift; no lost tick in `dmesg`).
 - **Performance:** 20M instructions in a few minutes per ISA, run and close reported separately
   (01 §3.12), measured at M6 and kept as a regression number.
+- **Acceptance against the golden** (01 §1, §3.11): the golden's trace of the same corpus is
+  compared offline as a flawed reference; a difference is adjudicated on correctness and, where
+  the golden is wrong, recorded in the lessons doc.
 
 ---
 
@@ -596,7 +654,7 @@ Each milestone's check is named with it in §7. The instruments:
 | T8 | 3.8 |
 | T9 | 3.9, 3.10, 3.11 |
 | T10 | 3.12 |
-| T11 | §7 M7 |
+| T11 | §4, §7 M7 |
 
 ---
 
@@ -604,32 +662,31 @@ Each milestone's check is named with it in §7. The instruments:
 
 | M | Lands | Check that must fail before and pass after |
 | --- | --- | --- |
-| M0 | Tree prepared (§0.2); build skeleton: the plugin's files compile to `libchampsim_tracer.so` with `qemu_plugin_install` parsing options and refusing as §3.1; `tools/vocab_check.py` | the refusal cells (each bad option string exits non-zero with its cause); the vocab check fails on a planted missing word |
-| M1 | P1 (`InsnFacts`, statements reshaped on all four targets, `decode_at`) + T1 + T2 + the encoder's `template` and header paths (templates only, no body) | a user-mode run of each ISA's corpus produces templates the referee scores; every reachable instruction has a word (no `UNDEFINED` except real undefined encodings) |
-| M2 | P2 (`after`, raise delivery, user-mode syscall completion) + T3 correct path + T9 entries/writer + M7's decoder update for (f)–(k) | validator correct-path cells on four ISAs; REP/MOPS one entry per iteration; determinism (two runs identical); `cst_audit` 100 % |
+| M0 | The base (§0.2): the tree outside the two docs directories reset to upstream `master`; the build configured per CLAUDE.md; build skeleton: the plugin's files compile to `libchampsim_tracer.so` with `qemu_plugin_install` parsing options and refusing as §3.1; `tools/vocab_check.py` | `git diff master --stat` shows only `rebuild/docs/`, the tracer docs, the PDFs and the new skeleton; the refusal cells (each bad option string exits non-zero with its cause); the vocab check fails on a planted missing word |
+| M1 | P1 (`InsnFacts`, statements written at every decode site of all four targets, `decode_at`) + T1 + T2 + the encoder's `template` and header paths (templates only, no body) | a user-mode run of each ISA's corpus produces templates the referee scores; every reachable instruction has a word (no `UNDEFINED` except real undefined encodings) |
+| M2 | P2 (`after`, raise delivery, user-mode syscall completion) + T3 correct path + T9 entries/writer + M7's `cst_decode` and `cst_audit` | validator correct-path cells on four ISAs; REP/MOPS one entry per iteration; determinism (two runs identical); `cst_audit` 100 % |
 | M3 | P3 + P4 + T4 + T7 markers and gate; system mode: faults, interrupts, threads, spaces, `SYSTEM`, continuations | system cells: marked process traced whole; fault continuation ranges; thread ids stable across a `clone`-heavy guest; `interrupts=0` excludes handlers; PAN read passes |
 | M4 | P5 + P6 + T5 + T6 wrong path (user and system), `wpprune`, kernel-block excursions | WP cells: chain stops only by budget or fetch fault (counters for every former host stop read 0); squash (guest memory and registers unchanged by `wp=1`: a `wp=0`/`wp=1` pair's correct paths identical); timer agreement cell; `wpdepth` changes nothing on the correct path |
 | M5 | T7 windows (`icount`, `symbol`, `simpoint`, marker + schedule), closes (`BUDGET`, `END`, `EXIT`, `SHUTDOWN`, `RESET`, `CEILING`, `IDLE`), T8 static templates, P8 devio | SimPoint region identity; every close reason produced by a cell and read back; `static_templates=1` leaves the body byte-identical; devio owners exact or absent, never positional |
 | M6 | Performance (inline tick, arenas), the stats sidecar, docs under `docs/` rewritten in the documentarian voice for the rebuilt tracer | 20M instructions in a few minutes per ISA; the memory limit cell; the doc build |
-| M7 | `cst_decode`/`cst_audit`/`cst_visualize` for planned changes (f)–(k) (`SPACE_SWITCH`, `CALL`/`RETURN`/`ERET`, `BB_FAULT_INSN{k}`, templates member, mappings member, DEVIO `attr` unknown) | every trace of M2–M5 decodes and audits; an old-format trace is refused with its magic named |
+| M7 | The tools, new (§4): `cst_decode` and `cst_audit` first (needed by M2), then the validator, `cst_referee.py`, `cst_visualize`, `cst_attach` | every trace of M2–M5 decodes and audits; a planted wrong byte in a trace is caught by the decoder's magic/validation checks; the referee scores a corpus and reports its disagreements; the validator's cells each fail on a planted defect before they pass |
 
-M7 starts with M2 and runs beside it. Nothing is handed between milestones uncommitted (CLAUDE.md
+M7 starts with M1 and runs beside the plugin milestones; a tool is landed when its check passes. Nothing is handed between milestones uncommitted (CLAUDE.md
 "land it or lose it").
 
 ---
 
 ## 8. Decisions this layer makes (derived; each is vetoable)
 
-1. The reading boundary of §0.1: golden = `contrib/plugins/champsim_tracer/**` on `champsim-trace`;
-   the QEMU base is the instrument and is reshaped in place.
-2. The plugin is rebuilt in place under `contrib/plugins/champsim_tracer/` with the file names of
-   §1.1; `docs/`, `tools/`, `validator/`, `regmap/` stay.
-3. T1 holds the register map beside the vocabulary (03 T1 names only `Vocab`; the generic id of a
-   `RegRef` needs a home, and 01 §3.1 puts classification in one small vocabulary).
+1. The base of the rebuild is upstream `master`; the QEMU side, the plugin and the tools are all
+   written new from Layers 2–3 and `format.rst` (01 §4.5, §4.8). The golden's docs are the only
+   golden material read.
+2. The rebuilt code lives under the golden's paths (`contrib/plugins/champsim_tracer/` with
+   `tools/` and `validator/`), under the file names of §1.1.
+3. T1 holds the register map beside the vocabulary (03 T1).
 4. The templates are a container member of their own (planned change (f) made concrete), and the
    writer patches ustar sizes at close, so `outfile` must be seekable.
-5. The `after` for a branch is emitted before each block-exit op through the three TCG exit
-   emitters, so rule 1 of 03 §0 holds at the instruction without touching every target's branch
-   emitter.
+5. The `after` for a branch is delivered at the block exit through the three TCG exit emitters, so
+   rule 1 of 03 §0 holds at the instruction without touching every target's branch emitter.
 6. The profile block and `warmup_end_trace_insn_idx` are the encoder's sums (03 T9), not captured
    state.

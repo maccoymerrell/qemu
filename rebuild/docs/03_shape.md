@@ -95,7 +95,10 @@ InsnFacts {
 ```
 
 Each fact has one home: a self-loop is `kind == SELFLOOP`; an undefined encoding is `word ==
-UNDEFINED`; the slot instruction is the one with `delay_slot`.
+UNDEFINED`; the slot instruction is the one with `delay_slot`. `src`, `dst` and the architectural
+dependencies are the decode rule's statement (02a §1: the architecture's full operand set); the
+emulator's own operations supply the dependency map's provenance (which load feeds which
+destination, what an address depends on) and cross-check the statement, never shrink it.
 
 - `kind`/`flags` come from the decode rule: a conditional branch is `DIRECT|CONDITIONAL`; a call is
   `DIRECT|CALL` or `INDIRECT|CALL`; a return is `INDIRECT|RETURN` by the architected hint (`RET Xn`,

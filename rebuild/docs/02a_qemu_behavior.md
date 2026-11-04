@@ -42,8 +42,12 @@ that do not change between executions (02 §1, §2):
   by the translator itself. An unconditional trap is syscall kind; a conditional trap is syscall
   kind with the conditional flag; a return and a return-and-call are named by the architected hint
   `[rulings 2026-11-03]`.
-- **Registers:** every architectural register the instruction reads and every one it writes, as
-  the rule states them, with the width and extent of each write (02 §1.1). System and control
+- **Registers:** every architectural register the instruction may read and every one it may
+  write — the architecture's full set, stated by the decode rule, independent of which of them
+  the emulator's implementation of the instruction happens to touch (02 §1.1: both operands of a
+  conditional move, the zero register, the operands of an idiom the translator folds away) —
+  with the width and extent of each write. A dependency the architecture defines between a
+  destination and a source is stated with them where the implementation does not exhibit it. System and control
   registers come through the same statement with their architectural role (flags, FP control,
   vector configuration, thread pointer, other), so the plugin can map them to generic IDs by the
   rule of 01 §3.4. A read-modify-write that keeps part of a register (a merge) names the old value

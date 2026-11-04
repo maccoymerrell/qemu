@@ -74,7 +74,18 @@ lane masks and the lane each access fills or drains; its context (`thread_id`, a
 - **Reality.** An instruction reads its sources and writes its destinations. Every architectural
   write happens whether or not anything reads it: flags an ALU operation sets are written even when
   no later instruction consumes them.
-- **Behaviour.** Every architectural write is a destination. Registers are generic IDs: two
+- **Behaviour.** An instruction's sources and destinations are the **architecture's full set** for
+  that instruction: every register it may read and every register it may write, whether or not
+  this execution used it. A conditional move lists both sources and its destination even when the
+  condition left the destination unchanged; the zero register (`x0`, `$zero`, `xzr`) is a real
+  register the architecture names, so a read or write of it is recorded; a register leaves the set
+  only for an architectural reason, never because the emulator's translation elided it (an
+  idiomatic `xor r, r` still reads `r`; treating such cases specially is a microarchitectural
+  optimisation and no business of the tracer). A system or control register is a source exactly
+  when the architecture lets software write it at any time, so that a dependency on its last
+  writer is real (a rounding-mode register is; a read-only identification register such as
+  `vlenb` is not); how a microarchitecture would rename or special-case it is no part of the
+  question `[ruling 2026-11-04]`. Every architectural write is a destination. Registers are generic IDs: two
   architectural registers share one ID exactly when a consumer ordering one against the other is
   right, and have separate IDs when it is not, since a false dependency costs a consumer as much as
   a missing one `[01 §3.4]`. A narrow write (`AL`, a `W` register, one lane) is the same register as

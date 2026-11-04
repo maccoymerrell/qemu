@@ -123,6 +123,20 @@ which load positions), and the `InsnFacts` being filled.
 
 - `insn_df_word(ctx, const char *word)` — the generic word. Exactly one per instruction; a second
   call is a translator bug and aborts.
+- `insn_df_operands(ctx, const RegRef src[], n_src, const RegRef dst[], n_dst)` — the
+  **architecture's full operand set** for this instruction (02 §1.1, 02a §1): every register the
+  instruction may read and may write, from the decode rule — the register fields of the encoding
+  (decodetree arguments on AArch64, RISC-V and MIPS; the ModRM/REX/VEX fields on x86) plus the
+  class's implicit operands from a per-target table (`target/<isa>/insn-facts-implicit.tsv`, new:
+  one row per decode site naming the registers the class reads or writes implicitly — flags, the
+  stack pointer, `rCX`/`rSI`/`rDI` for string ops, the FP control register for a rounding
+  operation, the vector configuration for a vector operation, the link register for a call). Both
+  sources of a conditional move; the zero register when the encoding names it; a system register
+  only when the architecture lets software write it at any time (the implicit table records that
+  decision per register, with its reason). Width and extent of each write as the rule gives them.
+- `insn_df_dep(ctx, dst_index, src_mask, load_mask)` — an architectural dependency the
+  implementation does not exhibit (the untaken source of a conditional move, an operand the
+  translator folded): the op-walk ORs these into `dep.dst_dep`.
 - `insn_df_branch(ctx, Kind kind, Flags flags, uint64_t static_target, bool has_static)` — the
   kind, flags and, for a DIRECT kind, the target the translator computed for its own block
   chaining (03 P1). The default when never called is `kind = NONE, flags = 0`.
@@ -140,26 +154,28 @@ which load positions), and the `InsnFacts` being filled.
   declaration is an emulator-internal temporary and is not an operand (02 §1.1).
 
 **The op-walk** `insn_df_finish(ctx)` runs at each `insn_start` boundary over the ops of the
-instruction just translated:
+instruction just translated. It supplies the dependency map's provenance and cross-checks the
+statement; it never adds to or removes from `src`/`dst` on its own:
 1. Walk the ops in order. A `ld_i32/i64` from `env` at a declared offset makes the result
-   temporary carry that register as a source term; a `qemu_ld` op opens load position `L` (in
-   order) and its result carries the term "load L"; arithmetic propagates the union of its
-   inputs' terms; a `qemu_st` op closes store position `S` with `store_addr_dep[S]` = the address
-   temporary's register terms and `store_data_dep[S]` = the data temporary's terms (registers and
-   loads); a `st_i32/i64` to `env` at a declared offset records a destination with
-   `dst_dep[d]` = the stored temporary's terms and the write's width and extent (a sub-word store
-   is a partial write of the whole register: `extent` = the stored bytes, the register listed once).
-2. Add the helper-stated positions after the op-walk's positions (their order is the order of the
-   statements). `n_loads`, `n_stores` are the totals.
-3. A read of a register by the op-walk that is only the merge read of a partial write (a
-   `ld` from an offset the same instruction `st`s with a narrower extent, feeding only that `st`)
-   is dropped from `src` (02 §1.1); every other read is a source.
-4. Drop the PC-update `st` that ends a translated block (the translator's epilogue), and every
-   `env` offset that is not a declared register.
-5. Order `src` and `dst` by first appearance; fill `InsnFacts` (`pc`, `len`, `bytes`, `word`,
-   `kind`, `flags`, `static_target`, `delay_slot`, `src`, `dst`, `imm`, `n_loads`, `n_stores`,
-   `dep`, `vec`). An instruction whose decode produced no ops but an exception raise (an
-   undefined encoding) gets `word = UNDEFINED` with its length.
+   temporary carry that register as a term; a `qemu_ld` op opens load position `L` (in order) and
+   its result carries the term "load L"; arithmetic propagates the union of its inputs' terms; a
+   `qemu_st` op closes store position `S` with `store_addr_dep[S]` = the address temporary's
+   register terms and `store_data_dep[S]` = the data temporary's terms; a `st_i32/i64` to `env` at
+   a declared offset records, for the stated destination at that offset, `dst_dep[d]` = the stored
+   temporary's terms.
+2. Add the helper-stated positions after the op-walk's positions (statement order); `n_loads`,
+   `n_stores` are the totals. OR the `insn_df_dep` statements into `dst_dep`.
+3. Cross-check. A register the op-walk read that is not in the stated `src`, or wrote that is not
+   in the stated `dst`, is a **statement gap**: the translation aborts naming the decode site, the
+   register and the PC — the same refusal as a word with no row, because the emulator and the
+   statement disagree about the instruction. Exempt: the merge read of a partial write (a `ld`
+   from an offset the same instruction `st`s with a narrower extent, feeding only that `st`), and
+   the PC-update `st` that ends a translated block (02 §1.1). A stated register the op-walk never
+   touched is kept: that is the zero register, the untaken operand, the folded idiom.
+4. Fill `InsnFacts` (`pc`, `len`, `bytes`, `word`, `kind`, `flags`, `static_target`, `delay_slot`,
+   `src`, `dst` in statement order, `imm`, `n_loads`, `n_stores`, `dep`, `vec`). An instruction
+   whose decode produced no ops but an exception raise (an undefined encoding) gets `word =
+   UNDEFINED` with its length and no operands.
 
 **Accessor.** `const InsnFacts *qemu_plugin_insn_facts(const struct qemu_plugin_insn *)`, valid
 inside the translation callback; `qemu_plugin_decode_at(vcpu, vaddr, max, out[])` (P4) runs the
@@ -384,6 +400,31 @@ serves `getrandom` and `AT_RANDOM`; `-pid` names the thread group and refuses `f
 non-fixed guest `mmap` is placed by `mmap_find_vma` (guest-driven placement); `tcg_cflags_set_pcrel`
 withholds `CF_PCREL` while a plugin is loaded so a block's identity carries its virtual PC.
 
+### 2.8 Inventory: the instrument's public interface
+
+Every `qemu_plugin_*` entry point the plugin calls, upstream's or new. Nothing else crosses the
+boundary.
+
+| Entry point | Status | Part | Defined in |
+| --- | --- | --- | --- |
+| `qemu_plugin_install`, `qemu_plugin_bool_parse`, `qemu_plugin_outs`, `qemu_plugin_num_vcpus` | upstream | entry | — |
+| `qemu_plugin_register_vcpu_init_cb`, `_vcpu_tb_trans_cb`, `_vcpu_tb_exec_cb`, `_vcpu_tb_exec_inline_per_vcpu`, `_vcpu_tb_exec_cond_cb`, `_atexit_cb`; `qemu_plugin_scoreboard_*`, `qemu_plugin_u64_*` | upstream | T2, T7 | — |
+| `qemu_plugin_tb_n_insns`, `_tb_get_insn`, `_insn_vaddr`, `_insn_size`, `_insn_data`, `_insn_symbol` | upstream | T2 | — |
+| `qemu_plugin_insn_facts` | new | P1 | §2.1 |
+| `qemu_plugin_register_after_insn_cb` | new | P2 | §2.2 |
+| `qemu_plugin_register_vcpu_mem_cb`, `_mem_is_store`, `_mem_size_shift`, `_mem_get_value` | upstream, extended: the value up to 64 bytes, `size = 0` for an address-only operation | P2 | §2.2 |
+| `qemu_plugin_cpu_events_set`, `qemu_plugin_drain_cpu_events` | new | P3 | §2.3 |
+| `qemu_plugin_priv_level`, `_addr_space_root`, `_paging_enabled`, `_fetchable`, `_vaddr_is_kernel`, `_phys_page`, `_decode_at`, `_walk_mappings` | new | P4 | §2.4 |
+| `qemu_plugin_read_memory_vaddr` | upstream (the debug read; Arm PAN exemption added) | P4 | §2.4 |
+| `qemu_plugin_get_registers`, `qemu_plugin_read_register` | upstream (the declared regfile is what they enumerate) | P4 | §2.4 |
+| `qemu_plugin_async_run_on_vcpu` | new | T4.refresh | §2.4 |
+| `qemu_plugin_spec_begin`, `_spec_set_pc`, `_spec_exec_block`, `_spec_end` | new | P5 | §2.5 |
+| `qemu_plugin_register_nosplit_sequences` | new | P7 | §2.7 |
+| `qemu_plugin_register_vm_shutdown_cb`, `_vm_reset_cb`, `_devio_cb` | new | P8 | §2.7 |
+| `QEMU_PLUGIN_VERSION` | bumped once | — | `qemu-plugin.h` |
+
+The internal functions behind them are those §2.1–§2.7 name; the per-target sites are §5.
+
 ---
 
 ## 3. The plugin, function by function
@@ -584,6 +625,41 @@ separately (01 §3.12).
 ---
 
 ## 4. Checks
+
+### 4.1 Verification sources
+
+Six external sources stand behind every check (01 §3.11; maintainer, 2026-11-04). Each is
+fallible; together they are the indicator of what a program's trace must contain — templates,
+correct path and wrong path. When they conflict with each other or with the trace, realism,
+correctness and accuracy decide, from the architecture's definition of the instruction, and the
+adjudication is written down (the lessons doc for a golden defect, the referee's workaround table
+for a Capstone or LLVM defect).
+
+| Source | What it verifies | Where it is wrong or silent |
+| --- | --- | --- |
+| **LLVM** (MC layer: instruction info, implicit uses/defs, `mayLoad`/`mayStore`, operand classes) | templates: the architectural operand set per instruction (the full `src`/`dst`, implicit registers, both operands of a conditional move, zero registers), the opcode class, branch flavour | models what a compiler needs; a few system registers and ISA-specific implicit operands are missing or folded |
+| **Capstone** (Python bindings, `cst_referee.py`) | templates: `regs_read`/`regs_write`, operand access, memory operands, branch classification; a second opinion on LLVM | per-ISA decode defects (the referee's workaround table); no runtime state |
+| **PIN** (x86-64) | correct path: instruction stream, memory addresses and sizes, register values after each instruction, branch outcomes | x86 only; its own instruction splitting (REP) must be normalised to 02 §1.4 |
+| **Spike** (RISC-V) | correct path: the committed instruction stream with register writes and memory accesses, CSR reads | RISC-V only; no wrong path |
+| **gem5** (x86, Arm, RISC-V, MIPS) | correct path on all four ISAs; **the only arbiter of wrong-path content** — which value a wrong-path instruction computes, instruction by instruction, under its own speculation; also the micro-op view of what a real OoO core reads and writes | its speculation depth and squash points differ from a fixed `wpdepth` walk, so it is never compared on the wrong-path instruction *stream*, only on content |
+| **The golden tracer** | everything, as a flawed reference: the shape to compare against for templates, entries, wrong paths, context records | its known defects (REP/MOPS, WP loop de-duplication, identity by root, host stops) are listed in the lessons doc and never the reference |
+
+**The template checklist** every referee run applies, from the architecture's definition
+(02 §1.1): the operand set is the full possible set — a conditional move lists both sources and its
+destination; `x0`/`$zero`/`xzr` reads and writes are present; a folded idiom still reads its
+operands; nothing is dropped without an architectural reason; a system register appears as a
+source exactly when the architecture lets software write it at any time, and the implicit-operand
+table records that decision per register; widths and extents match the architecture's; the kind
+and flags match 02 §2's table. These are examples of the rule, not its extent: the check is
+whether the template says what the architecture says the instruction does.
+
+**Per milestone:** M1 templates against LLVM, Capstone and the golden; M2 correct path against
+PIN (x86), Spike (RISC-V), gem5 (all four) and the golden; M3 system-mode correct path against gem5
+full-system where it boots the guest and the golden; M4 wrong-path content against gem5 and the
+wrong-path shape against 02 §6 (never against gem5's stream); M5–M6 against the golden and the
+validator's own invariants.
+
+### 4.2 The instruments
 
 Each milestone's check is named with it in §7. The instruments, all rebuilt (T11):
 

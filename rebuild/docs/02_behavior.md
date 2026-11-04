@@ -717,6 +717,31 @@ it by its return-address stack, not by its indirect predictor, and the consumer 
 - **Trace.** The wrong path's thread-pointer writes, stack pointers and returns change no thread
   identity, and its records carry the context of the block whose terminator it follows.
 
+### 6.10 The wrong path from a kernel block
+The rules above do not change with privilege; they follow from it. Stated case by case, since a
+kernel (system) block is where they are easiest to misread:
+- **Every traced kernel block has its wrong path** by the same table (§6.1): kernel code
+  (syscall handlers, fault handlers, kernel threads in a marked address space, and interrupt handlers
+  under `interrupts=1`) is steered by the same frontend. Excluded handlers (§4) are not traced, so
+  they have no wrong path.
+- **It runs at kernel privilege, in the same address space**, the privilege and ASID of its
+  terminator (§6.5), and never changes either.
+- **What its fetches may reach** is judged at kernel privilege (§6.6): kernel pages are executable;
+  a user page is not where the architecture forbids the kernel to execute it (x86 SMEP, AArch64 PXN,
+  RISC-V's S-mode rule), and the wrong path stops there; where it allows it (SMEP off, MIPS kernel
+  fetching kuseg), it continues into user code still at kernel privilege, never dropping to user.
+- **A kernel block ending in an exception return** (`sysret`, `eret`, `sret`, `iret`) has no wrong
+  path (§6.1), the same as anywhere else: the return is not a steering decision.
+- **A kernel block ending in a syscall-type instruction** (a kernel's `hvc`, `smc`, `ecall` to
+  firmware, `vmcall`) has the fall-through as its wrong path, the same as a user syscall: the frontend
+  cannot steer into the higher privilege.
+- **Inside the wrong path**, a syscall-type instruction or an exception return is fetched, recorded,
+  never performed, and the walk continues at its fall-through (§6.5), whether the walk is at user or
+  kernel privilege. So a user wrong path never enters the kernel, and a kernel wrong path never
+  returns to user.
+- **A user wrong path that reaches a kernel address** fetches it at user privilege, where kernel
+  pages are not executable, so it stops there.
+
 ---
 
 ## 7. Time

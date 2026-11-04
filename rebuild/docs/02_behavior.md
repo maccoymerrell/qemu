@@ -34,6 +34,10 @@ and are not restated or widened here.*
   terminator; an **excursion** is one wrong path, from the terminator to where it stops, recorded
   with why it stopped (§6.4).
 
+**Order.** Entries are recorded in commit order within each thread, with each block's wrong path
+attached to the entry that retired its terminator. The trace says what executed, never when: no
+timing, no pipeline state `[01 §2]`.
+
 **What a value can be.** A recorded value is what the tracer observed. A fact the tracer could not
 see is recorded as absent or unresolved, never guessed and never a placeholder `[01 §4.7]`.
 
@@ -61,9 +65,11 @@ lane masks and the lane each access fills or drains; its context (`thread_id`, a
 - **Reality.** An instruction reads its sources and writes its destinations. Every architectural
   write happens whether or not anything reads it: flags an ALU operation sets are written even when
   no later instruction consumes them.
-- **Behaviour.** Every architectural write is a destination. A narrow write (`AL`, a `W` register,
-  one lane) is the same register as the wide one, with the extent written recorded; the consumer
-  applies its own merge. Nothing the emulator does to implement an instruction (a merge read to
+- **Behaviour.** Every architectural write is a destination. Registers are generic IDs: two
+  architectural registers share one ID exactly when a consumer ordering one against the other is
+  right, and have separate IDs when it is not, since a false dependency costs a consumer as much as
+  a missing one `[01 §3.4]`. A narrow write (`AL`, a `W` register, one lane) is the same register as
+  the wide one, with the extent written recorded; the consumer applies its own merge. Nothing the emulator does to implement an instruction (a merge read to
   build a partial write, an internal temporary, a PC write at the end of a translated block) is an
   architectural operand and none appears. A branch's write of the PC is architectural: it is the
   branch's resolved target (§2).
@@ -374,7 +380,8 @@ deliver, chosen from the execution's own facts, never from a predictor or BTB mo
   instruction is marked, its result is absent, and the walk continues at the next instruction. What
   younger wrong-path instructions compute from an absent value is recorded as what the walk did and
   marked as derived from an absent value; wrong-path control flow and addresses are exact wherever
-  nothing they depend on is absent `[01 §3.5]`. A wrong-path instruction that would fault or raise
+  nothing they depend on is absent, while the identity of instructions decoded down an arbitrary
+  byte stream is best-effort by design `[01 §3.5]`. A wrong-path instruction that would fault or raise
   an exception is marked as such, so the consuming simulator never lets it finish execution and
   stalls every instruction dependent on its outcome from attempting to commit speculatively.
 - **Privilege, translation and system state do not change.** An excursion runs under the privilege
@@ -572,8 +579,9 @@ is refused at install (§8.5). Nothing is refused mid-run.
   wrong path on, `wpdepth`, host code size and host load change nothing on the correct path. The
   only channels through which the host reaches the trace are the measured time shift (§7.2), the
   interleaving of parallel vCPUs, and the opt-in wall-clock dead latch (§8.5). The body streams to
-  disk as records are produced and is never buffered whole; cost to the user is part of
-  correctness, measured on every battery against 01 §3.12's target `[01 §3.12]`.
+  disk as records are produced and is never buffered whole. The tracer must be fast enough to use:
+  20M instructions traced in a few minutes or less, measured on every battery with run and close
+  reported separately; trace size and decode cost are judged the same way `[01 §3.12]`.
 
 ### 9.6 The page mappings at the moment a segment starts `[ruling 2026-11-04]`
 - **Intent.** A segment may begin part-way through a program. A consuming simulator must know which

@@ -430,9 +430,9 @@ deliver, chosen from the execution's own facts, never from a predictor or BTB mo
 3. **System mode: the fetch would fault under the address space's real mappings** at the
    excursion's privilege. **The wrong path fetches only from executable RAM or ROM**: a
    non-executable page stops it; a device region stops it, since reading a device can change it; an
-   address with no memory behind it stops it, since that fetch faults `[ruling 2026-11-03]`. With
-   address translation off (before the guest enables paging, RISC-V bare mode) there are no
-   permissions, so only a device region or a hole stops it, as for a real fetch.
+   address with no memory behind it stops it, since that fetch faults `[ruling 2026-11-03]`. A
+   wrong path needs a valid address space to judge fetches in: while address translation is off
+   (the pre-paging boot path, RISC-V bare mode) there is no wrong path `[ruling 2026-11-04]`.
 
 "Would fault" is a fact of the mappings, never of an emulator cache. "THIS SHOULD NEVER BE CONFLATED
 WITH THE TLB … THE QEMU TRANSLATION BUFFER" `[ruling 2026-11-01]`. An excursion whose first fetch

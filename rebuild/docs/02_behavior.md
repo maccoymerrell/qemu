@@ -19,15 +19,21 @@ and are not restated or widened here.*
   static: its extent follows from its bytes, it is never minted at another length, and it is keyed
   solely by its start PC `[ruling 2026-11-03]`. The one way a second block appears at a PC is
   self-modifying code changing the bytes there, which mints a new revision `[01 §3.2]`.
-- A **template** is a block's static content (01 §3.2). An **entry** is one execution of a block,
-  with the range of it that executed. A fault, an interrupt, a window edge or a wrong-path fetch
-  fault shortens an entry's range; it never changes the block.
-- A **continuation entry** is the rest of a block after an entry of it was cut: the fault or
-  interrupt returned to the PC where the cut happened and the block ran on from there. It names the
-  same template and declares the range it covers `[01 §3.6]`. A fault or interrupt at a block's
-  first instruction cuts no entry: nothing of that block is emitted, and the resumption is a fresh
-  entry. A window opens at a block entry, where the BBV plugin's count crosses its start (§8.5), so
-  its first entry is a whole block.
+- A **template** is a block's static content (01 §3.2). An **entry** is one uninterrupted stretch
+  of one execution of a block, declaring the range it covers `[01 §3.6]`.
+
+**The entry rule.** Everything about cut blocks follows from one statement: *an entry is emitted
+when execution leaves the block, at the range that ran, and the block itself never changes.*
+- Whatever takes execution away mid-block (a fault, an interrupt, an address-space change, a close
+  with no boundary coming, a wrong-path fetch fault) ends the entry there. If the block resumes at
+  that PC, the rest is a **continuation entry** of the same template at the next index; a stretch
+  that executed nothing is not an entry.
+- An entry whose range does not reach the terminator has no direction, no target and no wrong path;
+  these ride the entry that retires the terminator. Where the successor was never observed (the
+  block departed into an untraced span, or the run stopped) the terminator is **unresolved**, never
+  fabricated `[01 §4.7]`.
+- A window opens at the block entry at which the position (§8.2) crosses its start, so a window's
+  first entry is a whole block (§8.5).
 - A **thread** is one guest thread. `thread_id` is a guest-thread identity, never a vCPU id
   `[01 §3.6]`.
 - A **segment** is one stand-alone trace: one window, or one SimPoint region. Its header records
@@ -75,9 +81,7 @@ lane masks and the lane each access fills or drains; its context (`thread_id`, a
   the wide one, with the extent written recorded; the consumer applies its own merge. Nothing the emulator does to implement an instruction (a merge read to
   build a partial write, an internal temporary, a PC write at the end of a translated block) is an
   architectural operand and none appears. A branch's write of the PC is architectural: it is the
-  branch's resolved target (§2), and a trap's redirect is the trap's. The golden attributed the PC
-  write of a translator-forced block exit (`vsetvli`, `fence.i`, `sfence.vma`) to that instruction;
-  that is the emulator's block policy, not the architecture, and is not kept.
+  branch's resolved target (§2), and a trap's redirect is the trap's.
 
 ### 1.2 Memory accesses
 - **Reality.** The memory system sees an address, a size and a direction per access.
@@ -202,14 +206,12 @@ block. The combinations that occur:
   one nesting level deeper. On return the instruction executes again. Where the architecture commits
   part of the instruction before the fault (vector element progress, `REP` iterations), the
   re-execution continues rather than repeats.
-- **Behaviour.** The entry's executed range up to the faulting instruction is emitted at the fault,
-  in program order; the handler's blocks follow at depth +1 under the same thread; after the return
-  the rest of the block is a continuation entry of the same template `[01 §3.6]`. Iterations and
-  elements that completed before the fault are recorded; the faulting attempt is not a retired
-  access. The handler is recorded in system mode; in user mode the OS is outside the trace. An
-  **instruction-fetch fault** inside a block (its tail on a page not yet present) has no instruction:
-  the entry's range ends before it, and the block's template, known so far only up to there, is
-  completed under the same id when the rest is fetched after the handler returns. It is one block
+- **Behaviour.** The entry rule (§0): the stretch before the fault is emitted at the fault, the
+  handler's blocks follow at depth +1 under the same thread, and the resumption is a continuation.
+  Iterations and elements that completed before the fault are recorded; the faulting attempt is not
+  a retired access. The handler is recorded in system mode; in user mode the OS is outside the
+  trace. An **instruction-fetch fault** inside a block has no instruction: the block's template,
+  known only up to there, is completed under the same id when the rest is fetched. It is one block
   (§0), never two.
 
 ### 3.2 An exception taken after the instruction completes (syscall, unconditional trap, firing conditional trap)
@@ -249,12 +251,10 @@ block. The combinations that occur:
   timers, uncorrelated with the workload. Its handler can preempt the task; other threads run; the
   task is resumed later, possibly on another CPU.
 - **Behaviour (default, `interrupts=0`).** The handler and everything it runs are excluded, from
-  delivery to the return to the interrupted PC `[01 §3.6]`. The interrupted entry is emitted at the
-  range it executed with the departure PC as its successor; when the thread resumes there the rest
-  of the block is a continuation entry. What runs in between belongs to whichever threads run (§5).
-  The handler's return can go elsewhere (a signal, a thread change): the thread continues at the
-  actual target, and every register that differs from the departure state is recorded as a
-  register-file update.
+  delivery to the return to the interrupted PC `[01 §3.6]`; the interrupted block follows the entry
+  rule (§0). What runs in between belongs to whichever threads run (§5). The handler's return can go
+  elsewhere (a signal, a thread change): the thread continues at the actual target, and every
+  register that differs from the departure state is recorded as a register-file update.
 - **`interrupts=1`.** The handler is recorded under the interrupted thread, one level deeper.
 - **`faults=0`.** A synchronous handler is excluded the same way an asynchronous one is.
 - No interrupt or event is ever fabricated or lost `[01 §3.8]`.
@@ -265,21 +265,17 @@ block. The combinations that occur:
 
 ### 5.1 Content is the identity
 - **Behaviour.** The traced program is whatever maps the marker's bytes at the latched virtual
-  address `[01 §3.6]`. At every committed address-space change the bytes at that address are read
-  through the live context (a transient write during TLB maintenance that does not switch the address
-  space governing execution is not one); a context that maps them is traced: concurrent instances, successors, fork children,
-  and kernel work running in that address space, including kernel threads that borrow it, each as
-  its own thread `[ruling 2026-08-21]`. No page-table root, ASID or process id decides what is
-  traced `[01 §3.6]`. The bytes are read as a debugger reads them: a privilege restriction on the
-  running context's own accesses (PAN, SMAP) never makes the marker unreadable, since the read is
-  the tracer's, not the guest's. An unreadable marker page gates the context off until the next
-  address-space event; residency of the marker page is the user's contract `[ruling 2026-10-28]`. With KPTI on, the kernel's own tables still map the
-  process's user pages, so kernel work is traced; KPTI off is the canonical configuration
-  `[01 §3.6]`. The write that changes the address space sits inside a kernel block, so the verdict
-  can change mid-block. When it turns off, the entry is emitted at the range that ran traced, with
-  its terminator unresolved: the successor is on the far side of an untraced span, and the trace
-  never fabricates one `[01 §4.7]`, as the golden does (emit-at-departure). When it turns on
-  mid-block, the trace begins with a continuation entry of that block.
+  address `[01 §3.6]`. At every committed change of the address space governing execution, the
+  bytes at that address are read through the live context, as the tracer's own read and not the
+  guest's (so the guest's access restrictions, PAN or SMAP, never apply to it); a context that maps
+  them is traced: concurrent instances, successors, fork children, and kernel work running in that
+  address space, including kernel threads that borrow it, each as its own thread
+  `[ruling 2026-08-21]`. No page-table root, ASID or process id decides what is traced `[01 §3.6]`.
+  An unreadable marker page gates the context off until the next address-space event; residency of
+  the marker page is the user's contract `[ruling 2026-10-28]`. With KPTI on, the kernel's own
+  tables still map the process's user pages, so kernel work is traced; KPTI off is the canonical
+  configuration `[01 §3.6]`. The change happens inside a kernel block, so the verdict can turn
+  mid-block; the block follows the entry rule (§0), its terminator unresolved when it turns off.
 
 ### 5.2 Which thread an instruction belongs to
 - **Reality.** Threads are software. What every OS must go through: the user stack pointer at the
@@ -377,10 +373,8 @@ deliver, chosen from the execution's own facts, never from a predictor or BTB mo
 | direct jump or call, taken | a BTB miss: it did not know a branch was there, the only way a direct branch is mispredicted `[ruling 2026-11-02]` | the fall-through |
 | indirect jump, indirect call or return-and-call went to *t* | it predicted another target | the most common *wrong* target: the target this branch PC has gone to most often on the correct path other than *t*; a tie goes to the most recent. "Choosing no wrong path is worse" `[ruling 2026-11-02]` |
 | return went to *t* | its return-address stack was wrong | the most common wrong target, as for an indirect branch |
-| syscall-type instruction, either mode | fetch did not know what it was until decode, so it fetched on sequentially; where its target is at another privilege, that target cannot be fetched in any case | the fall-through `[ruling 2026-11-03]` |
-| exception-return instruction | fetch did not know what it was until decode, so it fetched on sequentially; where its target is at another privilege, that target cannot be fetched in any case | the fall-through `[ruling 2026-11-04]` |
-| conditional trap, fired | it predicted not taken | the fall-through |
-| conditional trap, did not fire | its other side is the handler | from user code none: the handler is at a higher privilege and cannot be fetched; from kernel code the handler, at the same privilege |
+| syscall-type or exception-return instruction, either mode | fetch did not know what it was until decode, so it fetched on sequentially (and where its target is at another privilege, that target cannot be fetched in any case) | the fall-through `[rulings 2026-11-03, 11-04]` |
+| conditional trap | the conditional rows above; its taken side is the handler, which cannot be fetched from user code | fired: the fall-through; not fired: the handler from kernel code, none from user code |
 
 - An indirect branch or return with no correct-path target other than *t* so far is mispredicted
   only by a BTB miss: its wrong path is the fall-through. The history is the segment's own,
@@ -402,16 +396,24 @@ deliver, chosen from the execution's own facts, never from a predictor or BTB mo
 - A wrong path that loops records every iteration it fetches until it stops. The golden's
   de-duplication of wrong-path loops is a golden bug `[ruling 2026-11-02]`.
 - Code first seen on the wrong path gets templates like any other code `[ruling 2026-11-01]`.
-- **Registers and memory.** Speculative writes are renamed and speculative stores sit in the store
-  queue: a younger wrong-path instruction sees every older wrong-path register write, and a
-  wrong-path load of bytes an older wrong-path store wrote reads that store's data: "its written
-  data must be forwarded to any future wrong-path instruction that may read that data"
-  `[ruling 2026-11-02]`. Nothing the wrong path writes reaches memory, a device or the guest
-  `[ruling 2026-11-03]`. Instruction fetch never sees a wrong-path store.
-- **What is not read.** A device load, a side-effecting read, an entropy read: not performed, the
-  value absent: "if reading it can change the device, then wrong-path doesn't read it"
-  `[ruling 2026-11-03]`. A time or counter read is a read of architectural state and is recorded
-  as such; what it reads follows §7. A load from a page that is absent or unreadable has no value.
+- **The squash principle.** A squashed path commits nothing. Everything below follows from it:
+  "Allow it to speculate, do not allow it to write" `[ruling 2026-11-03]`.
+  - A younger wrong-path instruction sees every older wrong-path write, register or memory: "its
+    written data must be forwarded to any future wrong-path instruction that may read that data"
+    `[ruling 2026-11-02]`. Instruction fetch never sees a wrong-path store.
+  - Nothing the wrong path writes reaches memory, a device, a translation or system register, a
+    TLB, an interrupt mask, a timer or the guest; a younger wrong-path read of such a register sees
+    the renamed value. Privilege and translation regime stay as they were at the terminator.
+  - A read that would itself change the machine (a device load, an interrupt acknowledge, an entropy
+    read) is not made and its value is absent: "if reading it can change the device, then
+    wrong-path doesn't read it" `[ruling 2026-11-03]`. A read of plain architectural state,
+    counters included, is made and recorded; what a counter reads follows §7.
+  - A load from a page that is absent or unreadable has no value.
+  - After the excursion every architectural register, every byte of memory, every device, interrupt
+    line, timer, TLB entry, monitor and counter is what it would be had it not run; real events
+    that arrive during it are neither lost nor fabricated and take effect where they would have
+    `[01 §3.8]`. Turning the wrong path on, or changing `wpdepth`, changes nothing on the correct
+    path.
 - **A back-end fault is never taken on a squashed path**: the squash beats it to commit. The
   instruction is marked, its result is absent, and the walk continues at the next instruction. What
   younger wrong-path instructions compute from an absent value is recorded as what the walk did and
@@ -420,11 +422,6 @@ deliver, chosen from the execution's own facts, never from a predictor or BTB mo
   byte stream is best-effort by design `[01 §3.5]`. A wrong-path instruction that would fault or raise
   an exception is marked as such, so the consuming simulator never lets it finish execution and
   stalls every instruction dependent on its outcome from attempting to commit speculatively.
-- **Privilege, translation and system state do not change.** An excursion runs under the privilege
-  and translation regime in force at its terminator. A wrong-path write to a translation register,
-  a mode bit, a TLB, an interrupt mask or a timer comparator is recorded and not performed; younger
-  wrong-path reads of it see the renamed value. "Allow it to speculate, do not allow it to write"
-  `[ruling 2026-11-03]`.
 - **A wrong-path syscall or exception-return instruction** is fetched, recorded with its branch
   type, and takes its evaluated path, as every wrong-path branch does `[ruling 2026-11-03, 11-04]`.
   Where that path is at another privilege level it cannot be fetched, and the wrong path stops there
@@ -433,8 +430,8 @@ deliver, chosen from the execution's own facts, never from a predictor or BTB mo
   kernel's own `ebreak` or `int3` trapping to the kernel, a nested exception return within the
   kernel), fetch continues there. The call itself is
   never performed and nothing it would write reaches the guest.
-- **Thread identity on the wrong path** does not change: wrong-path writes of the thread pointer or
-  stack pointer name nothing, and the records carry the context of the block they follow.
+- **Thread identity on the wrong path** does not change (the squash principle again): the records
+  carry the context of the block they follow.
 
 ### 6.4 Where the wrong path stops: exactly three reasons `[ruling 2026-11-01]`
 1. **The budget** `wpdepth` is spent (instructions executed, a `REP`/MOPS of M counting M). The
@@ -456,30 +453,15 @@ recorded, and the excursion records which of the three stopped it. No host reaso
 buffer, host time, a host limit) ever stops a wrong path.
 
 ### 6.5 The wrong path from a kernel block `[ruling 2026-11-03]`
-The rules do not change with privilege; they follow from it:
-- Every traced kernel block (syscall and fault handlers, kernel threads in a marked address space,
-  interrupt handlers under `interrupts=1`) has its wrong path by the same table (§6.2). Excluded
-  handlers are not traced and have none.
-- The excursion runs at kernel privilege in the same address space and never changes either. Its
-  fetches are judged at kernel privilege (§6.4): kernel pages are executable; a user page is not
-  where the architecture forbids kernel execution of it (SMEP, PXN, RISC-V S-mode), and the wrong
-  path stops there; where the architecture allows it, the walk continues into user code still at
-  kernel privilege.
-- A kernel block ending in an exception-return instruction, or in a syscall-type instruction
-  (`hvc`, `smc`, a kernel's `ebreak`), has the fall-through as its wrong path: fetch did not know the
-  instruction until decode, and where its target is at another privilege that target cannot be
-  fetched.
-- Inside any wrong path a syscall or exception-return instruction takes its evaluated path, and
-  the walk stops where that path is at another privilege (§6.3). So a user wrong path never enters
-  the kernel, and a kernel wrong path never returns to user. A user wrong path that reaches a kernel
-  address fetches it at user privilege, where kernel pages are not executable, and stops.
-
-### 6.6 The wrong path leaves no trace in the machine
-- **Behaviour.** After an excursion every architectural register, every byte of memory, every
-  device, interrupt line, timer and deadline, every TLB entry, exclusive monitor and counter is what
-  it would be had the excursion not run. Real events that arrive during it are neither lost nor
-  fabricated; they take effect where they would have `[01 §3.8]`. Turning the wrong path on, or
-  changing `wpdepth`, changes nothing on the correct path.
+Nothing above changes with privilege; stated here because it is where the rules are easiest to
+misread. Every traced kernel block has its wrong path by the same table (§6.2); excluded handlers
+have none. The excursion runs at kernel privilege in the same address space and its fetches are
+judged there (§6.4): a user page stops it where the architecture forbids kernel execution of it
+(SMEP, PXN, RISC-V S-mode) and is walked, still at kernel privilege, where it does not. So a kernel
+block ending in `eret` or in `hvc`/`smc` has the fall-through as its wrong path like any block
+ending in such an instruction; inside any wrong path such an instruction takes its evaluated path
+and stops where that path is at another privilege (§6.3): a user wrong path never enters the
+kernel, a kernel wrong path never returns to user.
 
 ---
 
@@ -488,11 +470,11 @@ The rules do not change with privilege; they follow from it:
 ### 7.1 Timers: the hard requirement
 - **Reality.** A guest's timers fire from comparators against counters, and the OS relies on every
   timer interrupt arriving, once, when its comparator is reached.
-- **Behaviour.** The wrong path never disturbs a timer: "timers must be synced to the architectural
-  registers" `[ruling 2026-11-02]`. After an excursion every counter, comparator, deadline, status
-  bit and interrupt line agrees with the architectural registers; no deadline is moved relative to
-  its counter; no timer interrupt is lost, duplicated, invented or re-phased because the excursion
-  ran `[01 §3.8]`. One declared, counted
+- **Behaviour.** The squash principle (§6.3) applied to timers, named separately because it is the
+  hard requirement: "timers must be synced to the architectural registers" `[ruling 2026-11-02]`.
+  After an excursion every counter, comparator, deadline, status bit and interrupt line agrees with
+  the architectural registers; no deadline is moved relative to its counter; no timer interrupt is
+  lost, duplicated, invented or re-phased because the excursion ran `[01 §3.8]`. One declared, counted
   deviation stands until a measurement shows its cause gone: the golden's MIPS rescue, which arms
   an early interrupt when the guest programs Compare at or behind Count, where real hardware waits
   for the wrap `[ruling 2026-11-02]`.
@@ -559,9 +541,8 @@ traced whole, from process start to exit.
   A marker is a property of the bytes, detected whole and only on the correct path; a jump into the
   middle of the sequence is not a marker, and a wrong path never fires one. In a user-mode window
   that is not a marker window, the marker bytes are ordinary instructions `[ruling 2026-08-01]`.
-  `cst_attach` writes the marker into a program that has none, at its entry point, after `exec` has
-  mapped it; it runs inside the guest, exists for the four targets on Linux guests, and refuses an
-  ISA or guest it does not cover rather than mis-inject. A compiled-in marker works everywhere.
+  `cst_attach` writes the marker into a program that has none, at its entry point once `exec` has
+  mapped it, and refuses a guest it does not cover rather than mis-inject.
 
 ### 8.5 How a run ends
 - **Behaviour.** A segment closes by exactly one of: its budget; END; program exit (user mode);
@@ -570,17 +551,14 @@ traced whole, from process start to exit.
   instructions in any context); or a dead latch (`latch_idle_insns`, or the opt-in wall-clock
   `latch_timeout`), which closes the segment once no traced context has executed for the threshold:
   identity is content, so there is no per-process window to age separately. Each is recorded as its
-  own reason. A budget or END close ends on a whole
-  block with its branch resolved. A close that stops a thread where no block boundary is coming
-  (the ceiling, a shutdown or a reset with a window open) is a hard error: the segment is finalised
-  with that thread's last entry at the range it executed and its terminator unresolved, so nothing
-  observed is lost, it is marked incomplete, and the run exits with an error naming the cause.
-  A system capture with the stall ceiling
-  disabled and no dead latch cannot end and is refused at install `[01 §3.7]`. A window opens at
-  the block entry at which the BBV plugin's count crosses its start, and that block is traced whole,
-  as the golden does, so the window lands exactly where a BBV-cut schedule put it; it closes on the
-  whole block that completes its budget. Before a window opens nothing is recorded, but the position
-  and thread identity are kept exactly.
+  own reason. A window opens at the block entry at which the position crosses its start and closes
+  on the whole block that completes its budget, so it lands exactly where a BBV-cut schedule put it
+  (§8.2); END closes on the whole block it fired in. A close that stops a thread where no block
+  boundary is coming (the ceiling, a shutdown or a reset with a window open) is a hard error: the
+  segment is finalised by the entry rule (§0), marked incomplete, and the run exits with an error
+  naming the cause. A system capture with the stall ceiling disabled and no dead latch cannot end
+  and is refused at install `[01 §3.7]`. Before a window opens nothing is recorded, but the
+  position and thread identity are kept exactly.
 
 ### 8.6 What the user sets
 - **Behaviour.** The user-facing surface is the golden's, as `quickstart` and `reference` document
@@ -608,15 +586,11 @@ traced whole, from process start to exit.
 ### 9.1 Templates and entries
 - **Behaviour.** A template is a block's static content, as 01 §3.2 lists it, plus the
   run-aggregated profile block a consumer may discard `[01 §3.2]`. An entry carries what changes per
-  execution: the executed range, accesses, values, directions, context. Field values are encoded as
-  accumulating deltas against the running state, as the golden does. Branch direction and target
-  take the lowest field IDs `[tester (a)]`. The wrong path is a lazy delta overlay on the
-  correct-path state, decoded only when wanted `[tester (c)]`; a wrong-path block that has no
-  correct-path state to delta against is encoded immediately, as the golden's discarded-overlay
-  model does. Tester (b), initial field values carried in each template as a delta base, is
-  forgone `[ruling 2026-11-04]`: storing a first delta per block is expensive, and the custom
-  encoding is expected to give way to a database structure after the rebuild `[tester (e)]`, which
-  makes the change moot. MOPS unrolling, `[tester (d)]`, is §1.4.
+  execution: the executed range, accesses, values, directions, context. The wrong path is a layer
+  over the correct path that a consumer decodes only when it wants it `[tester (c)]`. How any of
+  this is encoded is the encoding layer's, separable from capture `[tester (e)]`, and is stated in
+  `format.rst` (its "Planned changes": (a) hot fields low, (b) forgone, (c), (d) is §1.4), never
+  here.
 
 ### 9.2 Templates for code that never executed (`static_templates=1`, off by default)
 - **Intent.** A consumer that builds its own wrong paths from its own branch predictor fetches code
@@ -662,3 +636,39 @@ traced whole, from process start to exit.
   encoding that says which virtual pages are allocated. In system mode, where the information is
   available, the physical frames allocated to them are included. The encoding is generic, so it can
   initialize any page table a consumer keeps.
+
+---
+
+## 10. What is here for a reason other than reality
+
+Every rule above is derived from reality, 01 or a ruling, except the items below, which exist
+because of the emulator, the host, or the golden's user surface. Each is kept only for the reason
+stated; Layer 3 incorporates nothing from this list beyond what that reason requires.
+
+**Shaped by QEMU or the host, kept because the purpose needs them:**
+- The position's granularity (§8.2): the BBV plugin counts at QEMU translation-block entry, so a
+  window opens at a block entry and user-mode counts are per thread. Required by ruling #35, since
+  SimPoint schedules are cut from that count.
+- No wrong path while address translation is off (§6.4): a ruling, whose origin is that without
+  translation nothing bounds a fetch.
+- The 64-byte value width and the 512-slot bound (§1.2): wire bounds, chosen contracts in 01 §3.10.
+- The memory limit on wrong-path-minted templates (§8.6): a host-memory backstop for executable data
+  pages (MIPS kseg0, NX off); it must change nothing on the wire.
+- The wall-clock dead latch `latch_timeout` (§8.5): a host-time channel, opt-in and named as such;
+  the instruction-count form `latch_idle_insns` is the one that is load-invariant.
+- The MIPS Compare-behind-Count rescue (§7.1): a deviation of the emulator's timer, kept by ruling
+  until measured.
+- The refusal of a core with an unprogrammed root (§5.4): without the value there is no address
+  space to carry.
+
+**Carried from the golden's user surface, kept by the 2026-11-03 "keep" ruling, not derived:**
+- `wpprune` (§6.2), `icount` and `symbol` windows (§8.1), `histogram`, `iframe_rate` and the stats
+  log (§8.6), the SimPoint file naming (§8.6), `cst_attach` (§8.4). `iframe_rate` validates the
+  custom delta encoding and goes with it when tester (e) replaces the encoding.
+- The opcode vocabulary, including how atomics and exclusives are classified (§1.5): a convention
+  of the generic vocabulary (01 §3.1), consistent with hardware but not forced by it.
+
+**Carried from the golden and also true of hardware (kept on the second ground):** the vector
+configuration as a source (§1.3), the coincident-edge direction (§2), the whole-block window open
+and END close (§8.5), first-seen templates on the wrong path (§6.3).
+

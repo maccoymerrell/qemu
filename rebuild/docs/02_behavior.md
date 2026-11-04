@@ -97,14 +97,9 @@ MOPS of M iterations counting M (§6.6).
   destination is written in every execution: a renamed core implements it as a three-input
   operation. Where the architecture always writes a selected value (AArch64 `CSEL`, RISC-V `czero`),
   there is no such source.
-- **Floating-point status and control.** An FP operation that accrues exception flags (`fflags`,
-  FPSR, MXCSR's status bits) writes them; it does not read them, since real cores accumulate these
-  flags without serializing on them. That is 01 §3.10's stated bound on flag accumulation. An FP
-  operation that rounds by the dynamic rounding mode (RISC-V `rm=DYN`, MXCSR.RC, FCSR.RM,
-  AArch64 FPCR.RMode) reads that control as a source, so a write of the mode (`ldmxcsr`, `fsrm`,
-  `ctc1`, `msr fpcr`) orders the FP operations after it. Where one register holds both (MXCSR, FCSR,
-  `fcsr`), the control field and the status field are separate for dependency purposes, so a flag
-  accrual never orders against a rounding-mode read.
+- **Floating-point status.** An FP operation that accrues exception flags (`fflags`, FPSR, MXCSR's
+  status bits) writes them; it does not read them, since real cores accumulate these flags without
+  serializing on them. That is 01 §3.10's stated bound on flag accumulation.
 - **Never.** An emulator artifact presented as architecture: a merge read the emulator does to
   build a partial write, an internal temporary, a program-counter write the emulator makes at the end
   of a block.
@@ -148,10 +143,6 @@ MOPS of M iterations counting M (§6.6).
   - **Merging predication** (SVE `/M`, RVV masked operations with mask-undisturbed policy): an
     inactive lane keeps its old value, so it is not written, and the old destination is a source.
   - **RVV tail-undisturbed policy:** the tail lanes keep their old value, so `vd` is a source.
-  - **RVV agnostic policies** (`ta`, `ma`): the architecture lets agnostic elements keep their value or
-    be set to all 1s. The trace records what this execution did: elements left unchanged are not
-    written and the extent says so; elements set to all 1s are written. Old `vd` is a source only
-    where elements kept their old value.
   - **AVX2 gathers** (`VPGATHER*`, `VGATHER*`) merge: elements whose mask bit is clear keep their old
     value, so they are not written, and the old destination is a source.
   - **01 §3.10's bounds hold:** the SVE predicate *value* and RVV `vstart` are stated bounds. `vstart`
@@ -513,8 +504,10 @@ it by its return-address stack, not by its indirect predictor, and the consumer 
 - **Trace.**
   - **A thread is named by its user stack pointer at the true endpoints of its kernel excursions,
     in its address space (§5.6).** The return to user at stack pointer S in address space A resumes
-    the thread that most recently entered the kernel from user at S in A. A return that resumes no
-    thread names a new thread, recorded with its full register file. At every return to user, every
+    the thread that most recently entered the kernel from user at S in A. A return at a stack pointer
+    no thread entered at is the entering thread, sent elsewhere by the kernel, when no switch was
+    seen since its entry; it is a new thread, recorded with its full register file, when a switch
+    was seen. At every return to user, every
     register that differs from the thread's state at its entry is recorded as a register-file update.
   - **User code** belongs to the thread the last return to user on that CPU resumed. Only the kernel
     switches threads: a stack switch in user mode (user-level threads, fibers, `longjmp`) changes no
@@ -532,12 +525,15 @@ it by its return-address stack, not by its indirect predictor, and the consumer 
     reaches another seen switch before any return to user (a kernel thread) is a thread of its own.
   - **No kernel work is recorded under a thread while that thread runs on another CPU**; that work is
     a thread of its own.
-  - **A return the kernel sends to a stack pointer the thread did not enter at** (signal delivery,
-    `sigaltstack`, a context the kernel installs) names a new thread; the thread's id resumes when
-    the kernel returns it to the stack pointer it entered at (`sigreturn`).
+  - **A signal handler runs on its thread.** Signal delivery (onto the signal frame or the
+    `sigaltstack`) and a context the kernel installs return the same thread to a stack pointer it
+    did not enter at, with no switch between, so the handler keeps the thread's id; `sigreturn` and
+    a `longjmp` out of the handler keep it too. A stack pointer change the kernel makes is never a
+    new thread `[ruling 2026-08-18]`.
   - **Bounds**, each counted: a switch that writes no per-thread pointer register to a different
-    value is not seen, and the kernel work after it stays with the entering thread; a signal handler
-    runs under an id of its own; a kernel thread is a new id at each stretch it runs; a thread that
+    value is not seen, and the kernel work after it stays with the entering thread; a `clone` child
+    with no new per-thread pointer value is not told from its parent until the parent returns at its
+    own entry stack pointer, where the join is proved and alerted (§5.3); a kernel thread is a new id at each stretch it runs; a thread that
     returns at a stack pointer a dead thread last entered at continues that dead thread's id; a
     program that holds a non-stack value in its stack pointer at an entry from user is outside the
     rule. On MIPS without the hardware walker, a return resumes only a thread that entered on the
@@ -917,7 +913,7 @@ kernel (system) block is where they are easiest to misread:
 
 ### 7.4 Both clocks
 - **Behaviour.** Both guest clocks are supported `[ruling 2026-11-02]`: the host-derived virtual
-  clock, and instruction-count time (`-icount`) with a fixed shift. The trace records which ran. Under
+  clock, and instruction-count time (`-icount`), with a fixed shift or `shift=auto`. The trace records which ran. Under
   instruction-count time the wrong path and the instrumentation advance no time, since they retire no
   guest instructions.
 
@@ -1031,8 +1027,8 @@ kernel (system) block is where they are easiest to misread:
   - When the segment closes by END, the run ends, whatever simpoints remain: "END kills the tracer,
     regardless of simpoints, just like a program ending in user mode would do" `[ruling 2026-08-02]`.
     END closes at the end of the block it fired in `[ruling 2026-08-15]`: that block is recorded
-    whole, with its terminator's wrong path like any other block, and nothing after it. END wins even
-    in an untraced context. An END that closes no window is a hard failure.
+    whole, with its terminator's wrong path like any other block, and nothing after it. END is acted on
+    only in a latched process. An END that closes no window is a hard failure.
   - A marker is detected whole, never in pieces, and only in correct-path code; a wrong path never
     fires a marker. A jump into the middle of the sequence is not a marker.
   - In a user-mode window that is not a marker window, marker bytes are just instructions and close
@@ -1063,8 +1059,7 @@ kernel (system) block is where they are easiest to misread:
 
   A marker or SimPoint system capture with the stall ceiling disabled and no dead latch is refused at
   install: it cannot end. The reason is in the trace. Shutdown and reset close the trace while the
-  machine can still be read. If the user-mode windows all end before the program, the run ends with a
-  documented exit status.
+  machine can still be read.
 - **Never.** A run that cannot end accepted at install; a close mislabelled.
 
 ### 8.8 What the user sets and gets
@@ -1101,8 +1096,8 @@ The user-facing surface is kept, with these defaults and meanings:
 ## 9. The record as the consumer sees it
 
 ### 9.1 Templates and entries
-- **Behaviour.** A template holds a block's static content: each instruction's PC, length and raw
-  bytes, its facts (§0) that do not change between executions, its immediate, whether a dependency includes the immediate, the
+- **Behaviour.** A template holds a block's static content: each instruction's facts (§0) that do not
+  change between executions, its immediate, whether a dependency includes the immediate, the
   template's symbol name, and the field slots its instructions can populate with the first value each
   slot was given, with that value's state `[tester (b)]`. A first value that is `TAINTED` is not an
   initial value. Each template is written before its first use in the segment.
@@ -1140,8 +1135,7 @@ The user-facing surface is kept, with these defaults and meanings:
   - **When.** Coverage accumulates over the run: a branch that is never evaluated contributes
     nothing, and a rarely taken branch's untaken side appears when it is first evaluated. The binary
     is never swept up front.
-  - **Bound.** A per-segment budget limits how many blocks are added, with counters for checks,
-    additions, depth additions, skipped addresses and budget hits.
+  - **Counted:** checks, additions, depth additions and skipped addresses.
 - **In the record.** Each block added is an ordinary template: the same true basic block execution
   would produce (§0), with no executions and every value `ABSENT`, and no flag distinguishing it,
   because a block that never ran is exactly what it is. Its id comes from a range above the executed

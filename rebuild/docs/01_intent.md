@@ -131,14 +131,15 @@ wire-level form is in `format.rst`, "Planned changes"):
   emitted on nearly every record, so they take the lowest field IDs, and 16-bit
   field-ID encodings are rarely needed. That is the same discipline the current
   field ordering applies to other hot fields.
-- **(b) Templates carry initial field slots and their first values.** Each template
-  declares the field slots its instructions can populate, with the first value each
-  slot was given, so a consumer pre-allocates space per field.
+- **(b) Forgone** `[ruling 2026-11-04]`. Templates were to carry initial field slots and
+  their first values as a delta base for wrong-path blocks never seen on the correct
+  path. Storing a first delta per block is expensive, and the custom encoding is
+  expected to give way to a database structure after the rebuild (e), which makes the
+  change moot. Deltas accumulate against the running state as the golden does; a
+  wrong-path block with no correct-path state is encoded immediately.
 - **(c) The wrong path is a lazy overlay.** Wrong-path state is a delta overlay
   applied, and flushed, on top of the correct-path state, so a consumer that does not
-  want the wrong path never decodes it, and decodes it only when needed. The
-  templates' initial values (b) keep the state cost low for wrong-path entries that
-  never see a correct-path visit to base their deltas on.
+  want the wrong path never decodes it, and decodes it only when needed.
 - **(e) The encoding is separable from the tracer.** Capture produces records; how
   they are encoded is a separate, replaceable layer. Database files, using
   well-understood, maintained open-source formats and libraries, are to be tried in

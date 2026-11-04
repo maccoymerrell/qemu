@@ -24,7 +24,9 @@ and are not restated or widened here.*
   shortens an entry's range; it never changes the block.
 - A **continuation entry** is the rest of a block after an entry of it was cut: the fault or
   interrupt returned to the PC where the cut happened and the block ran on from there. It names the
-  same template and declares the range it covers `[01 §3.6]`.
+  same template and declares the range it covers `[01 §3.6]`. A fault or interrupt at a block's
+  first instruction cuts no entry: nothing of that block is emitted, and the resumption is a fresh
+  entry. A window that opens part-way through a block begins with a continuation entry.
 - A **thread** is one guest thread. `thread_id` is a guest-thread identity, never a vCPU id
   `[01 §3.6]`.
 - A **segment** is one stand-alone trace: one window, or one SimPoint region.
@@ -44,8 +46,10 @@ executes; a `REP` or MOPS of M iterations counts M `[ruling 2026-11-03]`.
 
 ## 1. Instructions on the correct path
 
-Every instruction QEMU can execute is classified; a fault in a probe environment is never proof of
-non-reachability `[01 §0]`. Each instruction record carries `[01 §0, §3]`: its generic opcode and
+Every instruction QEMU can execute is classified, from QEMU's own decode and never from a second
+decoder: what the emulator refuses to execute is what the tracer refuses to record `[01 §3.1]`. A
+fault in a probe environment is never proof of non-reachability `[01 §0]`. Each instruction record
+carries `[01 §0, §3]`: its generic opcode and
 branch type; its source and destination registers as generic register IDs; each memory access with
 effective address, size, direction, its value when data capture is on, and in system mode with
 `physaddr=1` the physical page it touched; with register capture
@@ -182,8 +186,10 @@ block. The combinations that occur:
 ### 3.2 An exception taken after the instruction completes (syscall, unconditional trap, firing conditional trap)
 - **Reality.** The instruction retires and the handler runs one level deeper; control returns after
   the instruction.
-- **Behaviour.** The instruction retires and ends its block; in system mode the handler follows at
-  depth +1 and the return after the instruction is the ordinary end of that level. In user mode the
+- **Behaviour.** The instruction retires and ends its block; its own architectural writes (x86
+  `SYSCALL` writes RCX and R11) are its destinations in either mode. In system mode the handler
+  follows at depth +1 and the return after the instruction is the ordinary end of that level. In
+  user mode the
   OS services the call outside the trace, so with register capture on the registers it changed (the
   return value and whatever else it wrote) are recorded as the syscall's destinations; the memory the
   OS wrote is outside the trace.
@@ -229,8 +235,9 @@ block. The combinations that occur:
 
 ### 5.1 Content is the identity
 - **Behaviour.** The traced program is whatever maps the marker's bytes at the latched virtual
-  address `[01 §3.6]`. At every address-space change the bytes at that address are read through the
-  live context; a context that maps them is traced: concurrent instances, successors, fork children,
+  address `[01 §3.6]`. At every committed address-space change the bytes at that address are read
+  through the live context (a transient write during TLB maintenance that does not switch the address
+  space governing execution is not one); a context that maps them is traced: concurrent instances, successors, fork children,
   and kernel work running in that address space, including kernel threads that borrow it, each as
   its own thread `[ruling 2026-08-21]`. No page-table root, ASID or process id decides what is
   traced `[01 §3.6]`. An unreadable marker page gates the context off until the next address-space
@@ -251,6 +258,10 @@ block. The combinations that occur:
     entered the kernel at S. A stack-pointer change the kernel makes (a signal frame, `sigaltstack`,
     `sigreturn`) is never a new thread: only true endpoints are read, never a trampoline
     `[ruling 2026-08-18]`.
+  - User code on a CPU belongs to the thread the last return to user on that CPU resumed; an entry
+    to the kernel is that thread's, at whatever stack pointer it enters. So a stack switch in user
+    mode (user-level threads, fibers, `longjmp`) changes no thread, and a thread whose stack migrated
+    is simply resumed at its new stack pointer on its next return `[ruling 2026-08-17]`.
   - Kernel work entered from user belongs to the entering thread; the kernel taking over a thread
     never changes its id `[ruling 2026-07-30]`. Where the kernel writes the per-thread pointer
     register to a different value, a switch happened there; the work after it belongs to the thread
@@ -271,7 +282,8 @@ block. The combinations that occur:
   reused stack) is recorded with its full register file. Thread end is not architecturally visible in
   system mode; a later thread returning at a dead thread's stack pointer continues that id, a stated
   bound. A vfork child runs on its parent's stack while the parent is suspended, so no two threads
-  are live under one id. In user mode each `clone` is its own thread and its exit is recorded.
+  are live under one id. In user mode each `clone` is its own thread and its exit is recorded; a
+  `fork` child is the same program by content and is traced as its own process, in its own trace.
 
 ### 5.4 The address space
 - **Reality.** An address space is a set of page tables. The ASID tags its TLB entries and equals
@@ -342,7 +354,8 @@ deliver, chosen from the execution's own facts, never from a predictor or BTB mo
 
 ### 6.3 What the wrong path records
 - Each wrong-path instruction is recorded with the same facts as a correct-path one (§1), marked
-  wrong-path, in blocks with their own resolved directions and targets. A branch inside the wrong
+  wrong-path, in blocks with their own resolved directions and targets. Addresses are always
+  recorded; values under `wp_memdata` and `wp_regdata`. A branch inside the wrong
   path follows its own evaluated direction; there are no nested wrong paths.
 - A wrong path that loops records every iteration it fetches until it stops. The golden's
   de-duplication of wrong-path loops is a golden bug `[ruling 2026-11-02]`.
@@ -430,7 +443,8 @@ The rules do not change with privilege; they follow from it:
 - **Behaviour.** The wrong path never disturbs a timer: "timers must be synced to the architectural
   registers" `[ruling 2026-11-02]`. After an excursion every counter, comparator, deadline, status
   bit and interrupt line agrees with the architectural registers; no deadline is moved relative to
-  its counter; no timer interrupt is lost, duplicated or invented `[01 §3.8]`. One declared, counted
+  its counter; no timer interrupt is lost, duplicated, invented or re-phased because the excursion
+  ran `[01 §3.8]`. One declared, counted
   deviation stands until a measurement shows its cause gone: the golden's MIPS rescue, which arms
   an early interrupt when the guest programs Compare at or behind Count, where real hardware waits
   for the wrap `[ruling 2026-11-02]`.
@@ -487,7 +501,7 @@ is refused at install (§8.5). Nothing is refused mid-run.
   process that runs START is traced until its own END; under `policy=trace-all` the first START
   widens capture to every context. **END kills the tracer**, regardless of SimPoints, just as a
   program ending in user mode would `[ruling 2026-08-02]`; the block END fired in is recorded whole
-  `[ruling 2026-08-15]`. An END that closes no window is a trace-invalidating defect `[01 §3.7]`.
+  `[ruling 2026-08-15]`. END is looked for only in a latched process `[ruling 2026-11-04]`. An END that closes no window is a trace-invalidating defect `[01 §3.7]`.
   A marker is a property of the bytes, detected whole and only on the correct path; a jump into the
   middle of the sequence is not a marker, and a wrong path never fires one. In a user-mode window
   that is not a marker window, the marker bytes are ordinary instructions `[ruling 2026-08-01]`.
@@ -519,22 +533,23 @@ is refused at install (§8.5). Nothing is refused mid-run.
 ## 9. The record as the consumer sees it
 
 ### 9.1 Templates and entries
-- **Behaviour.** A template is a block's static content, as 01 §3.2 lists it, plus the field slots
-  its instructions can populate with the first value each slot was given, so a consumer
-  pre-allocates per field `[tester (b)]`, and the run-aggregated profile block a consumer may discard
-  `[01 §3.2]`. An entry carries what changes per execution: the executed range, accesses, values,
-  directions, context. Branch direction and target take the lowest field IDs `[tester (a)]`. The
-  wrong path is a lazy delta overlay on the correct path, decoded only when wanted `[tester (c)]`.
-  The encoding is separable from the capture `[tester (e)]`. The initial allocation of every field
-  is in the template, and every delta, correct-path and wrong-path overlay alike, is based off that
-  initial value, so the wrong-path overlays stay compact `[tester (b), (c)]`. MOPS unrolling,
-  `[tester (d)]`, is §1.4.
+- **Behaviour.** A template is a block's static content, as 01 §3.2 lists it, plus the
+  run-aggregated profile block a consumer may discard `[01 §3.2]`. An entry carries what changes per
+  execution: the executed range, accesses, values, directions, context. Field values are encoded as
+  accumulating deltas against the running state, as the golden does. Branch direction and target
+  take the lowest field IDs `[tester (a)]`. The wrong path is a lazy delta overlay on the
+  correct-path state, decoded only when wanted `[tester (c)]`; a wrong-path block that has no
+  correct-path state to delta against is encoded immediately, as the golden's discarded-overlay
+  model does. Tester (b), initial field values carried in each template as a delta base, is
+  forgone `[ruling 2026-11-04]`: storing a first delta per block is expensive, and the custom
+  encoding is expected to give way to a database structure after the rebuild `[tester (e)]`, which
+  makes the change moot. MOPS unrolling, `[tester (d)]`, is §1.4.
 
 ### 9.2 Templates for code that never executed (`static_templates=1`, off by default)
 - **Intent.** A consumer that builds its own wrong paths from its own branch predictor fetches code
   the traced run never executed, and needs its templates to decode it.
-- **Operation.** At every branch the correct path or a wrong path evaluates, the untaken side's true
-  block is decoded and added to the dictionary if no template covers it yet; from each block added,
+- **Operation.** In both modes, at every branch the correct path or a wrong path evaluates, the
+  untaken side's true block is decoded and added to the dictionary if no template covers it yet; from each block added,
   its statically known successors (the fall-through, a direct branch's target) are followed
   `static_depth` blocks deep. Only bytes a fetch could reach are decoded (§6.4); an address that
   would fault is skipped and counted. Nothing is executed: a minted template is exactly a block that
@@ -557,7 +572,8 @@ is refused at install (§8.5). Nothing is refused mid-run.
   wrong path on, `wpdepth`, host code size and host load change nothing on the correct path. The
   only channels through which the host reaches the trace are the measured time shift (§7.2), the
   interleaving of parallel vCPUs, and the opt-in wall-clock dead latch (§8.5). The body streams to
-  disk as records are produced and is never buffered whole `[01 §3.12]`.
+  disk as records are produced and is never buffered whole; cost to the user is part of
+  correctness, measured on every battery against 01 §3.12's target `[01 §3.12]`.
 
 ### 9.6 The page mappings at the moment a segment starts `[ruling 2026-11-04]`
 - **Intent.** A segment may begin part-way through a program. A consuming simulator must know which

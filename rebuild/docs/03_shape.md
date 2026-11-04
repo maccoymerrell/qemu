@@ -47,7 +47,7 @@ Three boundary rules every interface below obeys:
 ```
 Kind  = { NONE, DIRECT, INDIRECT, SYSCALL, ERET, SELFLOOP }        -- 02 §2
 Flags = bitset { CONDITIONAL, CALL, RETURN }                        -- 02 §2
-StopReason = { BUDGET, FETCH_FAULT_USER, FETCH_FAULT_SYSTEM }       -- 02 §6.4
+StopReason = { BUDGET, FETCH_FAULT }      -- 02 §6.4: one fact, "the fetch would fault", however the mode derives it
 Access = { dir ∈ {LOAD, STORE}, addr, size, value?, phys_page?, absent: bool }
 ```
 
@@ -447,17 +447,17 @@ Budget: wpdepth
 
 **Procedure T6.run(vcpu, entry, start)**:
 1. If `!paging_enabled` → no excursion (02 §6.4). `priv = ctx.priv`; `space` as the entry's.
-2. `ex = Excursion{ insns = 0 }`. If `!fetchable(start, priv)`: `ex.stop = FETCH_FAULT_{USER|SYSTEM}`
-   by mode, attach, return (an empty excursion).
+2. `ex = Excursion{ insns = 0 }`. If `!fetchable(start, priv)`: `ex.stop = FETCH_FAULT`, attach,
+   return (an empty excursion).
 3. `s = spec_begin(vcpu)`; `spec_set_pc(s, start)`; `mode = WP`.
 4. Loop: `r = spec_exec_block(s)`; T3's callbacks have built and sealed the block's entry (templates
    first seen here are created with `origin = WP`); `ex.insns += r.insns_executed` (each SELFLOOP
    iteration counted one); append the sealed entry.
    - `r.ended_by == RERUN`: `spec_end(s)`; discard `ex.entries`; go to 2 (same `start`).
-   - `r.ended_by == IFETCH_FAULT`: `ex.stop = FETCH_FAULT_*`; break.
+   - `r.ended_by == IFETCH_FAULT`: `ex.stop = FETCH_FAULT`; break.
    - `ex.insns >= wpdepth`: `ex.stop = BUDGET`; break (the block ran out to its terminator; the
      budget never cuts a block).
-   - `next = entry.outcome.target`; if `!fetchable(next, priv)`: `ex.stop = FETCH_FAULT_*`; break.
+   - `next = entry.outcome.target`; if `!fetchable(next, priv)`: `ex.stop = FETCH_FAULT`; break.
    - `spec_set_pc(s, next)`.
 5. `spec_end(s)`; `mode = CP`; `entry.excursion = ex`.
 

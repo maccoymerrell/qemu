@@ -448,7 +448,10 @@ deliver, chosen from the execution's own facts, never from a predictor or BTB mo
 "Would fault" is a fact of the mappings, never of an emulator cache. "THIS SHOULD NEVER BE CONFLATED
 WITH THE TLB … THE QEMU TRANSLATION BUFFER" `[ruling 2026-11-01]`. An excursion whose first fetch
 would fault is empty, and that is correct output. Instructions fetched before a stop are always
-recorded, and the excursion records which of the three stopped it. No host reason (contention, a
+recorded, and the excursion records what stopped it: the budget, or that the fetch would fault.
+Reasons 2 and 3 are one fact stated per mode: in user mode the process's mappings say so directly,
+in system mode it is derived from the address space's mappings at the excursion's privilege; the
+record does not distinguish them `[ruling 2026-11-05]`. No host reason (contention, a
 buffer, host time, a host limit) ever stops a wrong path.
 
 ### 6.5 The wrong path from a kernel block `[ruling 2026-11-03]`

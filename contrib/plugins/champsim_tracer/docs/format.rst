@@ -226,6 +226,45 @@ absence by the same gate:
    * - Validation IFRAMEs
      - record simply absent (pure redundancy)
 
+Planned changes (tester requirements)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Testers asked for the following changes to the record (2026-11-02).
+They are requirements on the rebuild's format, not yet produced by
+the current writer; the rest of this document describes the current
+format.  The intent each serves is in the rebuild's design of record,
+``rebuild/docs/01_intent.md`` §3.2–§3.3.
+
+a. **Branch direction and branch target take the lowest field IDs.**
+   Both are emitted on nearly every record, so the writer assigns them
+   the IDs whose ULEB128 encoding is one byte, and 16-bit field-ID
+   encodings are rarely needed.  This is the encoding-cost discipline
+   §5.1 already applies to the other hot fields.
+
+b. **Templates carry their initial field slots and first values.**  A
+   template declares every field slot its instructions can populate,
+   with the first value each slot was given, so a consumer can
+   pre-allocate space for each field's data before reading the body.
+
+c. **The wrong path is a lazy overlay.**  Wrong-path field state is a
+   delta overlay applied, and flushed, on top of the correct-path state,
+   so a reader that does not want the wrong path never decodes it, and
+   one that does decodes it only when needed.  Template initial values
+   (b) keep the state cost low for wrong-path entries that never see a
+   correct-path visit to base their deltas on.
+
+d. **AArch64 MOPS is unrolled exactly as x86 ``REP`` is**: one iteration
+   per body entry, as a one-instruction self-loop.  A MOPS copy
+   iteration carries one load and one store.  The golden writer's
+   ``REP``/MOPS unrolling was not correct; validation must not treat its
+   shape as the reference.
+
+e. **The encoding is separable from the tracer.**  Capture produces
+   records, and the encoding is a separate, replaceable layer.  Database
+   files in well-understood, maintained open-source formats and
+   libraries are to be tried in place of this custom encoding, so that
+   size and read efficiency are that library's job.
+
 Part I: Decoder Recipe
 ----------------------
 

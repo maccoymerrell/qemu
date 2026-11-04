@@ -120,6 +120,26 @@ is its `template_id`, **never its `start_pc`** — self-modifying code mints a n
 revision at the same address, and a decoder resolves by id. `[concepts][limits:
 SMC]` The dictionary is what keeps a million-iteration loop one template.
 
+**Tester requirements on the record** `[tester feedback, 2026-11-02T00:53]` (the
+wire-level form is in `format.rst`, "Planned changes"):
+- **(a) Hot fields get the low field IDs.** Branch direction and branch target are
+  emitted on nearly every record, so they take the lowest field IDs, and 16-bit
+  field-ID encodings are rarely needed. That is the same discipline the current
+  field ordering applies to other hot fields.
+- **(b) Templates carry initial field slots and their first values.** Each template
+  declares the field slots its instructions can populate, with the first value each
+  slot was given, so a consumer pre-allocates space per field.
+- **(c) The wrong path is a lazy overlay.** Wrong-path state is a delta overlay
+  applied, and flushed, on top of the correct-path state, so a consumer that does not
+  want the wrong path never decodes it, and decodes it only when needed. The
+  templates' initial values (b) keep the state cost low for wrong-path entries that
+  never see a correct-path visit to base their deltas on.
+- **(e) The encoding is separable from the tracer.** Capture produces records; how
+  they are encoded is a separate, replaceable layer. Database files, using
+  well-understood, maintained open-source formats and libraries, are to be tried in
+  place of the custom encoding, so that size and read efficiency are that library's
+  job rather than the tracer's.
+
 ### 3.3 Memory operands
 Every load and store carries its **effective address**; with data capture on,
 its **value**; always its **size**. Addresses and sizes are always recorded even
@@ -131,7 +151,11 @@ memory fan-out (x86 `REP`, AArch64 FEAT_MOPS) is rendered **one iteration per bo
 entry** (a synthetic 1-insn self-loop), so no slot table is ever overrun. For many
 instructions an iteration is just a load or a store; an AArch64 MOPS copy iteration
 has both a load and a store.
-`[arch: self-loop][limits: bulk-memory]`
+`[arch: self-loop][limits: bulk-memory]` **(d)** AArch64 MOPS is unrolled exactly as
+`REP` is, one iteration per body entry `[tester feedback, 2026-11-02T00:53]`. The
+golden tracer did not unroll `REP` and MOPS loops correctly; that is a golden bug,
+recorded so that validation never mistakes the golden's shape for the reference.
+
 
 ### 3.4 Dataflow dependencies and vector lanes
 The trace carries the **intra-instruction dependencies** and the **vector lane**

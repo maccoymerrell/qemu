@@ -52,8 +52,9 @@ that do not change between executions (02 §1, §2):
   each load, which registers its address depends on; for each store, which registers its address
   and its data depend on (01 §3.4). Static facts list what MAY occur (registers, dependencies);
   memory accesses are dynamic and are reported only as they occur (§2). The map therefore names
-  load and store *positions* for the dependency bits to refer to, never a list of accesses the
-  instruction will perform, and nothing outside the map treats those positions as accesses. Accesses
+  load and store *positions* — their number stated by the rule as the most the instruction may
+  perform — for the dependency bits to refer to, never a list of accesses the instruction will
+  perform, and nothing outside the map treats those positions as accesses. Accesses
   an implementation performs behind the op stream (bulk memory, state saves, atomics under parallel
   translation) are covered by the map like any other, and an address-only operation (prefetch,
   cache or TLB maintenance by address) has an address dependency and no data `[note 2026-11-05]`.

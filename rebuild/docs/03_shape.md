@@ -79,13 +79,15 @@ InsnFacts {
   word: generic word id                 -- what the decode rule names (T1 maps it); UNDEFINED for bytes that decode to nothing
   kind: Kind, flags: Flags
   static_target?: PC                    -- DIRECT kinds only; translator-resolved
-  slot_follows: bool                    -- MIPS branch with a delay slot (the next instruction is its slot)
+  delay_slot: bool                      -- MIPS: this instruction is the preceding branch's delay slot
   src: [RegRef], dst: [RegRef]          -- RegRef { arch reg id, role, width, extent }
                                         -- role ∈ {GPR, FPR, VEC, PRED, FLAGS, FPCTRL, VECCTRL, THREADPTR, SP, PC, LR, SYS, ...}
   imm?
-  dep {                                 -- the dependency map; its array lengths ARE the load/store positions it refers to
-    dst_dep[len(dst)], store_data_dep[n_store_pos],
-    load_addr_dep[n_load_pos], store_addr_dep[n_store_pos]
+  n_loads, n_stores                     -- the memory positions the instruction may fill: stated by the decode rule,
+                                        --   the most it can perform (02a §1); the dependency map is sized by them
+  dep {                                 -- the dependency map
+    dst_dep[len(dst)], store_data_dep[n_stores],
+    load_addr_dep[n_loads], store_addr_dep[n_stores]
   }                                     -- bits index src[], then load positions, then imm
   vec? { elem_width, lanes_per_operand[], pos_operand[]: load/store position → operand index,
          lane_parallel: bool }
@@ -93,7 +95,7 @@ InsnFacts {
 ```
 
 Each fact has one home: a self-loop is `kind == SELFLOOP`; an undefined encoding is `word ==
-UNDEFINED`; the slot instruction is the one after a `slot_follows` branch.
+UNDEFINED`; the slot instruction is the one with `delay_slot`.
 
 - `kind`/`flags` come from the decode rule: a conditional branch is `DIRECT|CONDITIONAL`; a call is
   `DIRECT|CALL` or `INDIRECT|CALL`; a return is `INDIRECT|RETURN` by the architected hint (`RET Xn`,
@@ -228,8 +230,11 @@ per-process user-mode counter.
 
 ### P7 Never-split sequences (02a §7)
 
-`qemu_plugin_register_nosplit_sequences(patterns[], n, len)`: a translation block never ends
-inside a registered byte pattern. **Golden:** present.
+`qemu_plugin_register_nosplit_sequences(patterns[], n, len)`, called by T7 at install with the
+START and END sequences: a translation block never ends inside a registered byte pattern. The
+marker is therefore indivisible at delivery: it reaches T2.6 whole, inside one translation block,
+so the plugin matches it with no state carried across translation blocks, and a sequence that a
+translation boundary would otherwise have cut in two cannot be missed. **Golden:** present.
 
 ### P8 Lifecycle hooks (02a §8)
 
@@ -262,9 +267,9 @@ Vocab: word id → opcode              -- one sorted static table; a word with n
 RegRef   { id, width, extent }           -- generic register id (01 §3.4); width and extent as decoded
 Insn {
   pc, bytes, opcode                      -- opcode from T1
-  kind, flags { CONDITIONAL, CALL, RETURN }, static_target?, slot_follows
+  kind, flags { CONDITIONAL, CALL, RETURN }, static_target?, delay_slot
   src: [RegRef], dst: [RegRef], imm?
-  dep                                    -- the dependency map: positions per dep bit, as P1 delivers it
+  n_loads, n_stores, dep                 -- the dependency map and its positions, as P1 delivers them
   vec?                                   -- lane geometry, as P1 delivers it
 }
 Template {
@@ -295,8 +300,8 @@ fall-through), so taken and not-taken counts are these counts; no separate count
 
 **Procedure T2.translate(vcpu, tb)** — at the plugin's translation callback, for each instruction
 `f = insn_facts(i)` in order:
-1. If `VcpuDecode.open` exists and `f.pc == open.next_pc()` (the PC after `open`'s last insn):
-   append to `open` (step 4).
+1. If `VcpuDecode.open` exists and `f.pc == open.next_pc()` (the PC after `open`'s last insn) and
+   (`open` is not complete or `f.delay_slot`): append to `open` (step 4).
 2. Else if `f.pc` is the first instruction of the translation block: look up `by_start[f.pc]`; if
    a revision whose bytes match the bytes at `f.pc` exists and is complete, select it (the
    execution callbacks will be keyed into it); if one exists and is not complete, it becomes
@@ -308,11 +313,12 @@ fall-through), so taken and not-taken counts are these counts; no separate count
    target inside a known block is a block start of its own).
 4. Append `f` as an `Insn` (`opcode = Vocab[f.word]`) to the template; register `after` and memory
    callbacks on the instruction with `key = (template.id, index)`.
-5. If `f.kind != NONE` and (`!f.slot_follows` or the next decoded instruction, its slot, is
-   appended too): the template is complete; compute `hash`; `by_terminator[f.pc] += template`;
-   `system`, `symbol` from P4; `open = none`.
-6. Marker test (T7.marker): compare the translation block's byte stream against the START and END
-   patterns; a match registers the matching instruction index for T7.
+5. If `f.kind != NONE` and no delay slot follows it (MIPS branches and jumps have one; traps,
+   syscalls and exception returns do not), or `f.delay_slot`: the template is complete; compute
+   `hash`; `by_terminator[terminator pc] += template`; `system`, `symbol` from P4; `open = none`.
+6. Marker test (T7.marker): the START and END sequences arrive whole inside one translation block
+   (P7), so the test is a comparison of this block's byte stream against them, and nothing is kept
+   across translation blocks; a match registers the matching instruction index for T7.
 7. Memory limit: if `origin == WP`, add the template's size to `wp_bytes`; if `wp_bytes > wp_limit`,
    drop `insns` of written WP templates (keep `start_pc`, `hash`, `id`); a later encounter with equal bytes at `start_pc` reuses the id (step 2's byte match uses
    the hash). Nothing on the correct path changes.

@@ -656,11 +656,11 @@ it by its return-address stack, not by its indirect predictor, and the consumer 
   - A wrong-path write to a system register with a side effect on the machine (an interrupt mask, a
     timer comparator, a device-backed register): the register's value is renamed for younger wrong-path
     instructions, and the effect is not performed.
-  - A wrong-path syscall-type instruction: its direction is a privilege escalation, which cannot
-    happen speculatively. A wrong-path exception return: its privilege, regime and return-context
-    switch happens at commit. A wrong-path halt: idling happens at commit. Each is recorded with its
-    branch type, as not taken, with the fall-through as its successor, never performed, and the walk
-    continues there `[ruling 2026-09-25][ruling 2026-11-03]`. A wrong-path conditional trap follows
+  - A wrong-path syscall-type instruction or exception return: fetch cannot follow it. The frontend
+    fetches at the privilege it is at and cannot fetch into another, so it fetches on sequentially past
+    it, exactly as past a correct-path syscall (§6.1). A wrong-path halt does not stop fetch either.
+    Each is recorded with its branch type, as not taken, with the fall-through as its successor, and
+    the walk continues there `[ruling 2026-09-25][ruling 2026-11-03]`. A wrong-path conditional trap follows
     its evaluated direction when it does not fire, and is recorded as not taken when it would.
   - A back-end fault (a bad load, a divide by zero, an illegal instruction) is never taken on a
     squashed path: the squash beats it to commit `[ruling 2026-07-12]`. The instruction is marked, a
@@ -731,13 +731,13 @@ kernel (system) block is where they are easiest to misread:
   RISC-V's S-mode rule), and the wrong path stops there; where it allows it (SMEP off, MIPS kernel
   fetching kuseg), it continues into user code still at kernel privilege, never dropping to user.
 - **A kernel block ending in an exception return** (`sysret`, `eret`, `sret`, `iret`) has no wrong
-  path (§6.1), the same as anywhere else: the return is not a steering decision.
+  path (§6.1) `[ruling 2026-11-03]`.
 - **A kernel block ending in a syscall-type instruction** (a kernel's `hvc`, `smc`, `ecall` to
   firmware, `vmcall`) has the fall-through as its wrong path, the same as a user syscall: the frontend
   cannot steer into the higher privilege.
-- **Inside the wrong path**, a syscall-type instruction or an exception return is fetched, recorded,
-  never performed, and the walk continues at its fall-through (§6.5), whether the walk is at user or
-  kernel privilege. So a user wrong path never enters the kernel, and a kernel wrong path never
+- **Inside the wrong path**, a syscall-type instruction or an exception return is fetched and
+  recorded, and fetch, which cannot follow it into another privilege, continues sequentially at its
+  fall-through (§6.5), whether the walk is at user or kernel privilege. So a user wrong path never enters the kernel, and a kernel wrong path never
   returns to user.
 - **A user wrong path that reaches a kernel address** fetches it at user privilege, where kernel
   pages are not executable, so it stops there.

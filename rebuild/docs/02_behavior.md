@@ -73,7 +73,7 @@ A value is never zero, never a placeholder and never a guess because it was not 
 - whether it is on the wrong path.
 
 **Two counts, never mixed.** The *position* and every window budget count retired correct-path
-instructions, a `REP` or MOPS instruction counted as the basic-block-vector producer bills it (§8.2). The
+instructions, exactly as the BBV plugin counts them (§8.2). The
 wrong-path budget, `wpdepth`, counts the records the wrong path delivers, each `REP` or MOPS iteration
 included, because each is work the frontend and sequencer deliver (§6.6).
 
@@ -799,10 +799,8 @@ it by its return-address stack, not by its indirect predictor, and the consumer 
     it. Under `policy=latch` it counts every latched process cumulatively `[decision 4, 2026-07-13]`.
     Under `policy=trace-all` it counts the first marker process only: capture widens, the clock does
     not, as the golden does.
-  - The position ticks in the units the basic-block-vector generator bills, so a schedule lands where
-    it was cut: "simpoint positioning must match the bbv generator" `[ruling 2026-07-29]`. That
-    generator bills each translation-block execution, so a `REP` of N iterations ticks
-    1 + floor((N−2)/65536), its chunk-boundary re-entries keeping their tick, as the golden does.
+  - The position counts instructions exactly as the BBV plugin counts them, so a schedule lands where
+    it was cut: "simpoint positioning must match the bbv generator" `[ruling 2026-07-29]`.
   - A SimPoint schedule is single-program: "SimPoints are SINGLE-PROGRAM-ONLY — invalid with >1 marker
     program" `[decision 4, 2026-07-13]`. A SimPoint window in which two different marked programs are
     traced is marked invalid in its segment and warned.
@@ -812,7 +810,7 @@ it by its return-address stack, not by its indirect predictor, and the consumer 
 
 ### 8.3 Opening and closing a window
 - **Behaviour.** A window opens at the instruction whose retirement crosses its start, and closes at
-  the instruction that completes its budget, counted in position units (§8.2). A window that opens
+  the instruction that completes its budget, counted as the position is (§8.2). A window that opens
   part-way through a block begins with a continuation entry of that block (§0). A `REP` or MOPS
   instruction is never split by a close. Every segment states why it closed.
 

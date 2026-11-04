@@ -27,8 +27,8 @@ appears only where its output for a scenario is a known bug.*
 - A **strand** is one guest thread's program-ordered stream. A strand is named by its `thread_id`
   together with its address-space label (01 §3.6).
 - A **segment** is one stand-alone trace (one window, or one SimPoint region).
-- The **wrong path** is the stream a frontend fetches past an instruction whose real successor it did
-  not follow; an **excursion** is one wrong path, from that instruction to its stop.
+- The **wrong path** is the stream a frontend fetches when it mispredicts a block's terminator; an
+  **excursion** is one wrong path, from that terminator to its stop.
 
 **Value states.** Every recorded fact has exactly one state, and the trace never shows one as
 another:
@@ -468,41 +468,44 @@ Every block that ends in a branch carries its **resolved direction and target** 
 ## 6. The wrong path
 
 ### 6.1 When there is a wrong path, and where it goes
-- **Reality.** A frontend fetches ahead of resolution. When the real successor of an instruction is
-  not the stream the frontend fetched, that stream is squashed. The trace records the single stream a
-  frontend would have fetched in that case, chosen from facts of the execution, never from a
-  predictor `[01 §1, §3.5]`.
-- **Trace.** For each correct-path instruction with a wrong side, one excursion, attached to that
-  instruction's record:
+- **Reality.** A frontend makes one steering decision per basic block, at the instruction that ends
+  it: where to fetch next. When that decision differs from where execution really went, the stream it
+  fetched is squashed. That stream is the wrong path. Faults, illegal instructions, traps and
+  exception returns are not steering decisions: they are events of the back end, and the flush they
+  cause is not a misprediction. The trace records the single stream a mispredict of the block's
+  terminator would deliver, chosen from facts of the execution, never from a predictor
+  `[01 §1, §3.5]`.
+- **Trace.** **Exactly one wrong path per correct-path block, at its terminator**, attached to the
+  block's record:
 
-  | Correct path | Why the frontend fetched elsewhere | Wrong path |
+  | The block's terminator, on the correct path | Why the frontend fetched elsewhere | Wrong path |
   | --- | --- | --- |
   | A conditional branch was not taken | it predicted taken | the taken target |
   | A conditional branch was taken | it predicted not taken | the fall-through |
   | A direct jump or call was taken | a BTB miss: the frontend did not know a branch was there | the fall-through: "It replicates a BTB miss which is the only way a call would be mispredicted" `[ruling 2026-11-02]` |
   | An indirect jump, call or return went to *t* | the target was predicted wrong | the target this branch has gone to most often on the correct path, other than *t*; a tie goes to the most recent. "Choosing no wrong path is worse" `[ruling 2026-11-02]` |
-  | An instruction whose commit redirects to an exception vector or a return target: a syscall, a trap or breakpoint, a conditional trap that fires, a faulting or illegal instruction, an exception return | the redirect happens at commit, so the frontend fetched on sequentially past it | the fall-through, whenever the successor that actually ran is not the fall-through `[ruling 2026-11-03]` |
+  | A syscall instruction (`syscall`, `sysenter`, `int n`, `svc`, `ecall`, MIPS `syscall`), in system mode | the frontend cannot steer into the kernel, so it fetched on sequentially past it | the fall-through `[ruling 2026-11-03]` |
 
   - An indirect branch with no correct-path target other than *t* so far is mispredicted only by a
     BTB miss: its wrong path is the fall-through.
   - The target history is the segment's own, from correct-path executions only, kept per branch
     (per template position), and exact: no capacity and no replacement policy, which would be
     predictor state `[01 §1]`.
-  - **No excursion** for: a coincident edge; a wrong side equal to the stream actually taken (in user
-    mode a syscall's successor is its fall-through, so none there); a conditional trap that does not
-    fire; a `REP` or MOPS iteration (its loop-back is the sequencer's, not a fetch redirect); an
-    instruction on the wrong path itself.
+  - **No wrong path** for: a coincident edge; a wrong side equal to the stream actually taken (in user
+    mode a syscall's successor is its fall-through, so none there); a block that ends for any other
+    reason (a fault, an illegal instruction, a trap, an exception return, an interrupt, a page
+    boundary); a `REP` or MOPS iteration (its loop-back is the sequencer's, not a fetch redirect); a
+    block on the wrong path itself.
   - **Delay slots.** A normal delay slot executes on both sides, so the wrong path starts after it. A
     taken branch-likely's wrong path is the not-taken side: its slot is annulled, so its first record
     is at branch + 8 and the slot is never recorded. A not-taken branch-likely's wrong path runs the
     slot and then the taken target.
-  - **Redirecting instructions.** The excursion starts from the state the instruction left, with the
-    redirect not performed: its own register writes are visible to the wrong path (x86 `SYSCALL`
-    writes RCX and R11), and its privilege change, vector and saved context are not. A faulting
-    instruction wrote nothing.
-  - If the instruction that requested an excursion does not, after all, take the path it was
-    requested for (its slot faults, or an interrupt is taken before it completes), the excursion is
-    discarded and counted; the real squash discards it too.
+  - **A syscall's wrong path** starts from the state the syscall left, with the kernel entry not
+    performed: its own register writes are visible (x86 `SYSCALL` writes RCX and R11), and its
+    privilege change and saved context are not.
+  - If the terminator does not retire after all (a branch-likely's slot faults, or an interrupt is
+    taken before the branch completes), its wrong path is discarded and counted; the real squash
+    discards it too.
 - **Never.** A wrong path chosen by any predictor or capacity policy; a wrong path that depends on an
   earlier segment.
 
@@ -611,7 +614,7 @@ Every block that ends in a branch carries its **resolved direction and target** 
 
 ### 6.9 Identity on the wrong path
 - **Trace.** The wrong path's thread-pointer writes, stack pointers and returns change no thread
-  identity, and its records carry the context of the instruction that requested it.
+  identity, and its records carry the context of the block whose terminator it follows.
 
 ---
 
@@ -753,7 +756,7 @@ Every block that ends in a branch carries its **resolved direction and target** 
   stop.
 
 ### 9.3 The wrong path in the record
-- **Behaviour.** An excursion is attached to the correct-path record that requested it, with its stop
+- **Behaviour.** An excursion is attached to the correct-path block whose terminator it follows, with its stop
   reason. It is a layer over the correct path, so a consumer that does not want it never decodes it
   `[tester (c)]`. Capture settings for the wrong path (its memory and register data) are stated, and
   data not captured never decodes as a value.

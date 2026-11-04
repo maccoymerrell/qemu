@@ -652,7 +652,10 @@ traced whole, from process start to exit.
   persists across the whole run: nothing is reset at a segment boundary, so a segment's member holds
   every page valid at its open whether it was mapped before the first segment, during an earlier
   one or between segments, and each segment's member is complete on its own (§8.3)
-  `[ruling 2026-11-04]`.
+  `[ruling 2026-11-04]`. The member answers one question — which pages fault and which do not,
+  at the open — and carries nothing else: in system mode a page is present when the live page
+  tables translate it (an absent page faults, and that fault is a real event the trace records); in
+  user mode when the guest's own map holds it `[ruling 2026-11-04]`.
 
 ---
 

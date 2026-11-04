@@ -390,11 +390,12 @@ and `quickstart` ("Capstone: not used"). This INTENT follows the current ruling:
 
 **Companion layers (this same design of record).** Layer 2
 (`02_behavior.md`) is the functional description: what the tracer does in each
-scenario, derived from reality, with no mechanism. Layer 3 (`03_shape.md`,
-planned) is the block diagram — the modules, what each needs from QEMU, where,
-and when — and must produce exactly Layer 2's behaviour. Layer 4 (`04_plan.md`,
-planned) is the per-function detail, enough that even a weak model implements it
-correctly. Alongside them: a
+scenario, derived from reality, with no mechanism; Layer 2a
+(`02a_qemu_behavior.md`) is the same for the instrument: what the modified QEMU
+must observe, deliver and do. Layer 3 (`03_shape.md`) is the block diagram — the
+parts on both sides of the plugin boundary, their data, and how they connect —
+and must produce exactly Layer 2's behaviour. Layer 4 (`04_plan.md`, planned) is
+the per-function detail, enough that even a weak model implements it correctly. Alongside them: a
 **validation** doc (the external and current reference sources — gem5, PIN, Spike,
 Capstone, LLVM, and the golden tracer — and how each stage is checked), and a
 **lessons** doc recording the major issues the last attempt hit. The lessons doc

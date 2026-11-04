@@ -64,10 +64,8 @@ A value is never zero, never a placeholder and never a guess because it was not 
 **What every instruction record carries** `[01 §0, §3]`:
 - its generic opcode and branch type, classified for every instruction QEMU can execute;
 - its source and destination registers, as generic register IDs (01 §3.4);
-- each memory access: effective address, size, direction, its kind (plain, atomic read-modify-write,
-  exclusive) and its ordering (none, acquire, release, or both), with data capture on its value; a
-  fence is recorded with the access sets it orders and no address; with `physaddr=1`
-  in system mode the physical page it touched (user mode has no physical addresses);
+- each memory access: effective address, size, direction, with data capture on its value, and with
+  `physaddr=1` in system mode the physical page it touched (user mode has no physical addresses);
 - with register capture on, each destination's committed value, its width and the extent written;
 - its intra-instruction dependencies: which inputs produce each destination, each store's data and
   each access's address;
@@ -168,11 +166,11 @@ MOPS of M iterations counting M (§6.6).
 ### 1.6 Atomics, exclusives and fences
 - **Reality.** An atomic read-modify-write is one indivisible access that reads and writes. A
   load-exclusive opens a monitor; a store-exclusive succeeds or fails and writes a status. A fence
-  orders accesses and touches no data. An acquire or release orders one access.
-- **Trace.** The access with its kind and its ordering, both (`LDAXR`, `lr.w.aq` and `sc.w.rl` are
-  exclusive and ordered; `LDADDAL`, `CASAL` and `amoadd.d.aqrl` are atomic and ordered both ways; an
-  x86 `LOCK`ed instruction is atomic with full-fence ordering). A store-exclusive that fails writes its
-  status and no memory: its store is `NOT-PRODUCED`. A successful one is a store, not a
+  orders accesses and touches no data.
+- **Trace.** The opcode says what the instruction does, as the golden classifies it: an atomic
+  read-modify-write is its arithmetic operation, an exchange or compare-and-swap is an exchange, and
+  a load- or store-exclusive is a load or a store, each flagged atomic; a fence is a fence opcode
+  with no access. A store-exclusive that fails writes its status and no memory: its store is `NOT-PRODUCED`. A successful one is a store, not a
   read-modify-write. A compare-and-swap that fails its comparison follows its ISA: x86 `CMPXCHG`
   writes the destination back, so its store is performed with the old value; AArch64 `CAS*` and RISC-V
   `amocas` perform no store, so it is `NOT-PRODUCED`.

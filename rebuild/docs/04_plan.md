@@ -249,7 +249,10 @@ instrumented emulator sees the same shape, which is what 02 §8.2 requires.
 
 **`helper_plugin_after(env)`** (the emitted call):
 1. `dst_values[i]` = the current value of `facts->dst[i]` read from `env` at its declared offset,
-   up to 64 bytes.
+   up to 64 bytes. A register the target keeps lazily (x86 `EFLAGS` behind `cc_op`/`cc_src`/
+   `cc_dst`) is materialised first: the translator emits `gen_update_cc_op` at every instruction
+   boundary while a plugin is loaded, and the read goes through `cpu_compute_eflags`
+   (`lessons.md` I8).
 2. `lanes` = the active-lane state the target reports for this instruction's vector operands
    (`TCGCPUOps::active_lanes`: SVE predicate bits, AVX-512 mask, RVV `vl`), when `facts->vec`.
 3. `outcome` when delivered at an exit: `target` = the PC now in `env` (every exit emitter is
@@ -817,7 +820,11 @@ Each milestone's check is named with it in §7. The instruments, all rebuilt (T1
 | M6 | Performance (inline tick, arenas), the stats sidecar, docs under `docs/` rewritten in the documentarian voice for the rebuilt tracer | 20M instructions in a few minutes per ISA; the memory limit cell; the doc build |
 | M7 | The tools, new (§4, validation.md §4): `cst_decode` and `cst_audit` first (needed by M2), then the validator, `cst_referee.py`, the PIN/Spike/gem5/golden comparison harnesses, `cst_visualize`, `cst_attach` | every trace of M2–M5 decodes and audits; a planted wrong byte in a trace is caught by the decoder's magic/validation checks; the referee scores a corpus and reports its disagreements; the validator's cells each fail on a planted defect before they pass |
 
-M7 starts with M1 and runs beside the plugin milestones; a tool is landed when its check passes.
+M1 and M2 run **one ISA end to end first** — RISC-V, whose decode sites are all decodetree, and
+for which Spike and gem5 both exist — so a checked correct-path trace exists before the other
+three targets' statements are written; x86-64, AArch64 and MIPS then each repeat M1–M2 against
+their own sources, and M3 onward run on all four. M7 starts with M1 and runs beside the plugin
+milestones; a tool is landed when its check passes.
 Every milestone's close includes the 1-to-1 comparison of `validation.md` §3 against each source
 that covers its content; a difference is either a recorded correct choice or a defect to fix
 before the milestone closes. Nothing is handed between milestones uncommitted (CLAUDE.md

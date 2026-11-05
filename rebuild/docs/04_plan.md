@@ -817,7 +817,10 @@ Each milestone's check is named with it in §7. The instruments, all rebuilt (T1
 | M6 | Performance (inline tick, arenas), the stats sidecar, docs under `docs/` rewritten in the documentarian voice for the rebuilt tracer | 20M instructions in a few minutes per ISA; the memory limit cell; the doc build |
 | M7 | The tools, new (§4, validation.md §4): `cst_decode` and `cst_audit` first (needed by M2), then the validator, `cst_referee.py`, the PIN/Spike/gem5/golden comparison harnesses, `cst_visualize`, `cst_attach` | every trace of M2–M5 decodes and audits; a planted wrong byte in a trace is caught by the decoder's magic/validation checks; the referee scores a corpus and reports its disagreements; the validator's cells each fail on a planted defect before they pass |
 
-M7 starts with M1 and runs beside the plugin milestones; a tool is landed when its check passes. Nothing is handed between milestones uncommitted (CLAUDE.md
+M7 starts with M1 and runs beside the plugin milestones; a tool is landed when its check passes.
+Every milestone's close includes the 1-to-1 comparison of `validation.md` §3 against each source
+that covers its content; a difference is either a recorded correct choice or a defect to fix
+before the milestone closes. Nothing is handed between milestones uncommitted (CLAUDE.md
 "land it or lose it").
 
 ---

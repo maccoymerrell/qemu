@@ -58,6 +58,28 @@ architecture says the instruction does.
 
 ## 3. How each stage is checked
 
+**The discipline (maintainer, 2026-11-04).** Every milestone closes with a comparison against every
+source that covers its content; it is not a one-time acceptance at the end. What is implemented
+must **match** the sources, or differ only by a correct choice the tracer makes that the source does
+not — and each such difference is written down once (the adjudication list below) and then expected,
+so a run passes when every difference is a recorded choice and fails on any other. The sources all
+produce instruction traces, so the comparison is 1-to-1 on equivalent content: `cst_compare.py`
+aligns the two streams instruction by instruction (by PC and order within a thread) and reports
+every field that disagrees — opcode class, operand sets, access addresses and sizes, values where
+both carry them, branch direction and target, and for gem5 the wrong-path values of instructions
+both executed. Against the golden the wires are nearly identical, so the comparison is direct;
+PIN, Spike and gem5 need their own setup (a reader per source's trace format, the same binary and
+inputs, the pins of 01 §3.9), after which the comparison is as direct. That setup is part of M7 and
+is in place before the milestone that first needs each source.
+
+**Recorded correct choices** (the differences a comparison expects; each cites its ruling): the
+full architectural operand set where a source lists only the operands used (02 §1.1); one entry per
+`REP`/MOPS iteration where a source reports the instruction once (02 §1.4); a conditional trap as a
+block terminator (02 §2); exception return as its own kind (02 §2); the return flag from the
+architected hint (02 §2); wrong-path shape fixed by `wpdepth` where gem5 speculates by its own
+machine (01 §3.11); and every golden defect of `lessons.md` §1. A difference not on this list is a
+defect in the tracer until shown otherwise and recorded here.
+
 | Stage (04 §7) | Internal checks | Offline sources |
 | --- | --- | --- |
 | M0 base, skeleton | `git diff` to the base shows only the design docs, the tracer docs, the PDFs and the skeleton; option refusals; `vocab_check.py` and `sites_check.py` fail on a planted gap | — |

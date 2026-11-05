@@ -51,6 +51,13 @@ step in 03 and §2–§3 here, each template, entry and chain against the source
 names for the milestone, each difference against the recorded correct choices and `lessons.md`.
 The milestone closes on that agent's report, not the implementer's (maintainer, 2026-11-04).
 
+**One iteration, then escalate.** The checker's findings go to the implementer once; the
+implementer answers them in one pass and the checker re-runs once. If the milestone does not close
+there, it is not passed back again: it goes to the orchestrator, who resolves each open finding
+(a ruling, a correction to these documents, or a decision) and re-issues the milestone. Reviewer and
+implementer never exchange a second round (maintainer, 2026-11-04: the last attempt's agents
+passed verdicts back and forth and made no progress).
+
 Write the function to its steps; build (`ninja -C build contrib-plugins`, under Slurm as CLAUDE.md
 requires); run the check named for its milestone; land it. A check that cannot fail is not a check
 (CLAUDE.md, standards of evidence). Every run carries `ulimit -v` and `timeout`; every output goes

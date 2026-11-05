@@ -71,9 +71,9 @@ architecture says the instruction does.
 
 ## 4. Where the comparison harnesses live
 
-`tools/cst_referee.py` (LLVM and Capstone over recorded bytes), `tools/compare_pin.py`,
-`tools/compare_spike.py`, `tools/compare_gem5.py` (correct-path and wrong-path-content
-comparisons from each tool's own trace format), `tools/compare_golden.py` (template, entry and
-chain comparison against a `champsim-trace` trace of the same corpus), and the validator's cells.
+`tools/cst_referee.py` (LLVM and Capstone over recorded bytes), `tools/cst_compare.py --against
+pin|spike|gem5|golden` (one comparison harness with a reader per source: correct path and
+wrong-path content from each tool's own trace format; templates, entries and chains against a
+`champsim-trace` trace of the same corpus), and the validator's cells.
 All run under Slurm as CLAUDE.md requires, after the trace exists, and none is reachable from the
 plugin, the emulator or the build.

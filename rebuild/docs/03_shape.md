@@ -176,10 +176,10 @@ bool   qemu_plugin_paging_enabled(vcpu)
 bool   qemu_plugin_fetchable(vcpu, vaddr, PRIV)          -- translates for execute at PRIV to RAM or ROM
 bool   qemu_plugin_vaddr_is_kernel(vcpu, vaddr)
 bool   qemu_plugin_phys_page(vcpu, vaddr, &ppage)        -- false for a device or no translation
-bool   qemu_plugin_read_memory_debug(vcpu, vaddr, buf, n) -- the tracer's read; PAN/SMAP do not apply
+bool   qemu_plugin_read_memory_vaddr(vcpu, vaddr, buf, n) -- upstream's debug read, the tracer's own; PAN/SMAP do not apply
 int    qemu_plugin_decode_at(vcpu, vaddr, max, InsnFacts out[])   -- decode only, no execution, stops at kind != NONE
 void   qemu_plugin_walk_mappings(vcpu, cb(vaddr, size, perms, ppage?))
-void   qemu_plugin_read_registers(vcpu, cb(RegRef, value))
+       qemu_plugin_get_registers / qemu_plugin_read_register   -- upstream's pair, over the declared register file
 ```
 
 `fetchable` is decided from the real mappings at `PRIV` (U/S permission, execute permission, the
@@ -397,9 +397,10 @@ LatchSet    { vaddrs: set, policy ∈ {LATCH, TRACE_ALL} }                      
 ```
 
 `gated` (the content gate) is recomputed by **T4.refresh(vcpu)**: `gated = (policy == TRACE_ALL &&
-vaddrs ≠ ∅) || ∃ v ∈ LatchSet.vaddrs : read_memory_debug(v, buf, len(START)) && buf == START_pattern`.
+vaddrs ≠ ∅) || ∃ v ∈ LatchSet.vaddrs : read_memory_vaddr(v, buf, len(START)) && buf == START_pattern`.
 A thread's full register file is emitted when the thread is minted, so no flag records it. It is called
-at every `AS_CHANGE`, at every latch change, and at vCPU start. Only a gated context is traced
+at every `AS_CHANGE`, at vCPU start, and at the vCPU's next tick after a latch change (T7 marks every
+vCPU `refresh_owed`; the read runs on the owning vCPU through its own context). Only a gated context is traced
 (entries, excursions, clock); an ungated context's `after` callbacks apply events and return.
 
 **Procedure T4.apply(vcpu, e)**:
@@ -436,7 +437,7 @@ at every `AS_CHANGE`, at every latch change, and at vCPU start. Only a gated con
    the entry: alert "return resumes a different thread with no switch seen" (02 §5.3).
    `ctx.thread = t`.
 3. If not found: **mint thread**: `t = Thread{ id = next_id++, space }`; its full register file
-   (`read_registers`) goes to T9; if a `PendingSpan` is present: attribute it to `t` and emit.
+   (`read_register` over the declared file) goes to T9; if a `PendingSpan` is present: attribute it to `t` and emit.
    `ctx.thread = t`. If the vCPU's previous thread still has an `entry_sp` and no switch was seen:
    alert.
 
@@ -518,7 +519,7 @@ before the tick and `c' = c + n`:
 
 **Markers** (`MARKER` mode; T2.translate found the pattern at instruction `k` of a block):
 - START's `after` (correct path, `k` is the last instruction of the sequence): `LatchSet.add(v)`
-  where `v` is the sequence's vaddr; `refresh` on every vCPU; zero the process clock; open the
+  where `v` is the sequence's vaddr; mark every vCPU `refresh_owed`; zero the process clock; open the
   window here (`TRACE_ALL`: the non-empty `LatchSet` gates every context). A refusal: the core reports no programmed
   root → refuse before the window opens (02 §5.4).
 - END's `after` (correct path, `gated`): close the window at the end of the block END fired in:

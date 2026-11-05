@@ -31,10 +31,11 @@ file is a gap in Layers 3–4 and is filled there first.
 ### 0.2 The tree
 
 Work lands on `tracer-rebuild`. Its first milestone establishes the base: every file outside
-`rebuild/docs/` and `contrib/plugins/champsim_tracer/docs/` is reset to the upstream commit this
-fork is based on — `7c949c53e9` (v10.0.0), the merge base of `origin/master` and `champsim-trace`
-(there is no local `master`; `origin` is upstream QEMU) — so the branch carries no golden code and
-no golden QEMU modification — only the design of record and the readable docs. The instrument
+`rebuild/docs/` and `contrib/plugins/champsim_tracer/docs/` is reset to **`fcaf5a461c` (v10.0.8)**,
+the newest release of the `stable-10.0` series the fork is based on (the golden's merge base with
+upstream is v10.0.0, `7c949c53e9`, an ancestor of it; `origin` is upstream QEMU and there is no
+local `master`) — so the branch carries no golden code and no golden QEMU modification — only the
+design of record and the readable docs. The instrument
 defects the golden branch fixed in upstream QEMU (`lessons.md` §2) are re-fixed from their
 descriptions as the milestones reach them. The specification PDFs under
 `contrib/plugins/champsim_tracer/` are reference material and stay. From that base the instrument
@@ -92,7 +93,7 @@ one function that prints the cause and exits non-zero. No environment variable c
 | `accel/tcg/cpu-exec.c`, `accel/tcg/cpu-exec-common.c` | P2, P5, P6 | raise delivery into the pending `after`; the session loop; the clock freeze; the deterministic per-process tick |
 | `plugins/core.c`, `plugins/api.c`, `plugins/api-system.c`, `plugins/api-user.c` | P3, P4, P5, P8 | the event queue, the state view, the session entry points, the lifecycle hooks |
 | `include/hw/core/cpu.h` | P3, P5 | the per-vCPU plugin fields: pending `after`, event queue, session, store buffer, TLB log, deferred lines, `plugin_spec_mode` |
-| `include/accel/tcg/cpu-ops.h` | P4, P6 | `TCGCPUOps` hooks each target fills: `plugin_state` (priv, root, programmed, paging), `probe_fetch`, `walk_page_tables`, `vaddr_is_kernel`, `exception_class`, `spec_clock_resync`, `syscall_vector`, `thread_ptr_write` sites |
+| `include/accel/tcg/cpu-ops.h` | P2, P4, P5, P6 | `TCGCPUOps` hooks each target fills: `plugin_state` (priv, root, programmed, paging), `probe_translate`, `walk_page_tables`, `vaddr_is_kernel`, `exception_class`, `active_lanes`, `syscall_vector`, `spec_clock_resync` |
 | `target/i386/tcg/{translate.c,decode-new.c.inc,emit.c.inc,seg_helper.c,excp_helper.c,misc_helper.c,system/*}` | P1–P6 | x86 statements and hooks |
 | `target/arm/tcg/{translate-a64.c,translate.c,helper-a64.c,op_helper.c}`, `target/arm/{helper.c,ptw.c,cpu.c}` | P1–P6 | AArch64 statements and hooks |
 | `target/riscv/{translate.c,insn_trans/*.c.inc,cpu_helper.c,csr.c,op_helper.c,time_helper.c}` | P1–P6 | RISC-V statements and hooks |
@@ -116,7 +117,7 @@ touches — the leak list of 02a §5 is the clearest case — and nothing more.
 
 ### 2.1 P1 — decode statements
 
-**Scratch.** `InsnDfCtx` hangs off `TCGContext` (allocated on first translation, reused, never a
+**Scratch.** `InsnFactsCtx` hangs off `TCGContext` (allocated on first translation, reused, never a
 thread-local). It holds, for the instruction being translated: the statement fields a decode site
 wrote (`word`, `kind`, `flags`, `static_target`, `delay_slot`, the helper-access positions, the
 vector geometry), the op-walk tables (which TCG temporaries derive from which `env` offsets and
@@ -124,9 +125,9 @@ which load positions), and the `InsnFacts` being filled.
 
 **Statement entry points** (called by the translators; each a no-op when `plugin_enabled` is off):
 
-- `insn_df_word(ctx, const char *word)` — the generic word. Exactly one per instruction; a second
+- `insn_facts_word(ctx, const char *word)` — the generic word. Exactly one per instruction; a second
   call is a translator bug and aborts.
-- `insn_df_operands(ctx, const RegRef src[], n_src, const RegRef dst[], n_dst)` — the
+- `insn_facts_operands(ctx, const RegRef src[], n_src, const RegRef dst[], n_dst)` — the
   **architecture's full operand set** for this instruction (02 §1.1, 02a §1): every register the
   instruction may read and may write, from the decode rule — the register fields of the encoding
   (decodetree arguments on AArch64, RISC-V and MIPS; the ModRM/REX/VEX fields on x86) plus the
@@ -137,26 +138,26 @@ which load positions), and the `InsnFacts` being filled.
   sources of a conditional move; the zero register when the encoding names it; a system register
   only when the architecture lets software write it at any time (the implicit table records that
   decision per register, with its reason). Width and extent of each write as the rule gives them.
-- `insn_df_dep(ctx, dst_index, src_mask, load_mask)` — an architectural dependency the
+- `insn_facts_dep(ctx, dst_index, src_mask, load_mask)` — an architectural dependency the
   implementation does not exhibit (the untaken source of a conditional move, an operand the
   translator folded): the op-walk ORs these into `dep.dst_dep`.
-- `insn_df_branch(ctx, Kind kind, Flags flags, uint64_t static_target, bool has_static)` — the
+- `insn_facts_branch(ctx, Kind kind, Flags flags, uint64_t static_target, bool has_static)` — the
   kind, flags and, for a DIRECT kind, the target the translator computed for its own block
   chaining (03 P1). The default when never called is `kind = NONE, flags = 0`.
-- `insn_df_delay_slot(ctx)` — MIPS: this instruction is the preceding branch's slot.
-- `insn_df_helper_access(ctx, dir, width, src_terms, data_terms, ea_ext)` — one load or store
+- `insn_facts_delay_slot(ctx)` — MIPS: this instruction is the preceding branch's slot.
+- `insn_facts_helper_access(ctx, dir, width, src_terms, data_terms, ea_ext)` — one load or store
   position the instruction performs inside a helper, invisible to the op-walk (bulk memory, state
   saves, atomics under `CF_PARALLEL`, address-only operations with `width = 0`): the registers its
   address depends on (`src_terms`, a bitset over the instruction's sources, with the folded-PC and
   bit-offset transforms as flags) and, for a store, the registers and loads its data depends on.
-- `insn_df_vec(ctx, elem_width, lanes_per_operand[], pos_operand[], lane_parallel)` — the vector
+- `insn_facts_vec(ctx, elem_width, lanes_per_operand[], pos_operand[], lane_parallel)` — the vector
   geometry.
-- `insn_df_regfile_role(env_offset, role, arch_id, width)` — called once at target init for every
+- `insn_facts_regfile_role(env_offset, role, arch_id, width)` — called once at target init for every
   architectural register the target keeps in `env`, so the op-walk can name a register from an
   `env` offset and give it its role (03 P1 `RegRef`). A write to an `env` offset with no
   declaration is an emulator-internal temporary and is not an operand (02 §1.1).
 
-**The op-walk** `insn_df_finish(ctx)` runs at each `insn_start` boundary over the ops of the
+**The op-walk** `insn_facts_finish(ctx)` runs at each `insn_start` boundary over the ops of the
 instruction just translated. It supplies the dependency map's provenance and cross-checks the
 statement; it never adds to or removes from `src`/`dst` on its own:
 1. Walk the ops in order. A `ld_i32/i64` from `env` at a declared offset makes the result
@@ -167,7 +168,7 @@ statement; it never adds to or removes from `src`/`dst` on its own:
    a declared offset records, for the stated destination at that offset, `dst_dep[d]` = the stored
    temporary's terms.
 2. Add the helper-stated positions after the op-walk's positions (statement order); `n_loads`,
-   `n_stores` are the totals. OR the `insn_df_dep` statements into `dst_dep`.
+   `n_stores` are the totals. OR the `insn_facts_dep` statements into `dst_dep`.
 3. Cross-check. A register the op-walk read that is not in the stated `src`, or wrote that is not
    in the stated `dst`, is a **statement gap**: the translation aborts naming the decode site, the
    register and the PC — the same refusal as a word with no row, because the emulator and the
@@ -187,7 +188,7 @@ returns the facts up to and including the first `kind != NONE` instruction and, 
 
 **Words.** Each target carries one table `target/<isa>/insn-facts-words.tsv` (new): one row per
 decode site, naming the generic word that site states. The table is the source of the
-`insn_df_word` strings and of T1's build gate (§3.2). The vocabulary is the one 01 §3.1 names
+`insn_facts_word` strings and of T1's build gate (§3.2). The vocabulary is the one 01 §3.1 names
 (reference.rst "Generic opcodes" lists the opcode classes; the words are `domain.operation` names
 such as `int.add`, `fp.mul`, `mem.load`, `branch`, `sys.call`, `fence`), fixed by T1's table; a
 word is stated with the same rule on every ISA.
@@ -211,7 +212,7 @@ per target: `insn-facts-words.tsv` (site → word) and `insn-facts-implicit.tsv`
 reads, implicit writes, and for each system register the writability decision with its reason;
 a site with none says `none` explicitly).
 
-| Target | Sites | How they are enumerated | On the base (`7c949c53e9`) |
+| Target | Sites | How they are enumerated | Count (taken on `origin/master` when written; the gate counts the base) |
 | --- | --- | --- | --- |
 | AArch64 | the `trans_*` functions decodetree generates calls to, from `a64.decode`, `sve.decode`, `sme.decode` and the VFP/NEON tables reachable in 64-bit mode | parse the `.decode` files' pattern names | 156 `trans_` in `translate-a64.c` plus the SVE/SME/vector files' |
 | RISC-V | the `trans_*` functions from `insn32.decode`, `insn16.decode` and the vendor `.decode` files the build enables | parse the `.decode` files | 557 `trans_` across `insn_trans/` |
@@ -271,9 +272,10 @@ alignment / illegal instruction on the current PC is `REEXEC`; a syscall-type or
 
 **User-mode syscall completion.** Each `linux-user/<arch>/cpu_loop.c` calls
 `plugin_syscall_completed(cpu)` after `do_syscall` returns and the result registers are written:
-it fires the pending `after` of the syscall instruction with `dst_values` = every register whose
-value differs from a snapshot taken before `do_syscall` (the snapshot is the declared regfile,
-taken only when a plugin `after` is armed), `outcome = { taken = false, target = NONE }`.
+it fires the pending `after` of the syscall instruction with `dst_values` = `regfile_diff(cpu,
+snapshot)` — every declared register whose value differs from a snapshot taken before
+`do_syscall` (taken only when a plugin `after` is armed) — and `outcome = { taken = false, target
+= NONE }`. The same `regfile_diff` serves the `SIGNAL`/`SIGRETURN` events (P3).
 
 **Memory callback.** Upstream's `qemu_plugin_register_vcpu_mem_cb` emission; the callback receives
 `Access { dir, addr, size, value (≤ 64 bytes: the `qemu_plugin_mem_value` for ≤ 16 bytes, else a
@@ -317,24 +319,25 @@ P4, returning user-mode constants where the hook is absent (`priv = PRIV_USER`, 
   `Config3.PW && PWCtl.PWEn` (else not programmed), paging = the walker on. A core without
   `Config3.PW` reports "no root register" at install (`qemu_plugin_addr_space_root` returns false
   with `programmed = false` and a static reason), which T7 refuses (02 §5.4).
-- `probe_fetch(cpu, vaddr, priv, &paddr, &prot)`: a side-effect-free walk of the real page tables
-  for an instruction fetch at the `mmu_idx` of `priv` — each target's own translate function
+- `probe_translate(cpu, vaddr, access ∈ {FETCH, DATA}, priv, &paddr, &prot)`: one side-effect-free
+  walk of the real page tables at the `mmu_idx` of `priv` — each target's own translate function
   (`get_physical_address` on x86/RISC-V/MIPS, `get_phys_addr` on Arm) called with a flag that
   forbids accessed/dirty writeback and TLB install (the `in_debug`-style flag each already has or
-  gains). `qemu_plugin_fetchable` = the walk succeeds, `prot & PAGE_EXEC`, and
-  `address_space_translate` of `paddr` lands in a RAM or ROM `MemoryRegion`
-  (`memory_region_is_ram || memory_region_is_romd`). User mode: `page_get_flags(vaddr) & PAGE_EXEC`.
+  gains). Two plugin functions wrap it: `qemu_plugin_fetchable` = the FETCH walk succeeds,
+  `prot & PAGE_EXEC`, and `address_space_translate` of `paddr` lands in a RAM or ROM `MemoryRegion`
+  (`memory_region_is_ram || memory_region_is_romd`); `qemu_plugin_phys_page` = the DATA walk at the
+  current privilege succeeds and lands in RAM (false for a device or no translation). User mode:
+  `page_get_flags(vaddr) & PAGE_EXEC` for `fetchable`; no `phys_page`.
 - `vaddr_is_kernel(cpu, vaddr)`: the target's own kernel/user split of the virtual address space (x86 canonical halves, Arm `TTBR1` range, RISC-V the sign of the virtual address under the active mode, MIPS kseg vs useg), needing no walk.
-- `phys_page(cpu, vaddr)`: the data walk for a read at the current privilege; false on a device or
-  no translation.
-- `read_memory_debug`: `cpu_memory_rw_debug`; on Arm, `get_S1prot` skips the PAN/PAN3/EPAN clauses
-  when `ptw->in_debug` (02 §5.1: the tracer's read, never the guest's).
+- `qemu_plugin_read_memory_vaddr` (upstream): `cpu_memory_rw_debug`; on Arm, `get_S1prot` skips the
+  PAN/PAN3/EPAN clauses when `ptw->in_debug` (02 §5.1: the tracer's read, never the guest's).
 - `walk_page_tables(cpu, root, cb)`: per target, a leaf walk of the tables at `root` (x86 4/5
   level, Arm stage-1 of the regime, RISC-V Sv39/48/57 by `satp.MODE`, MIPS the walker's tables)
   calling `cb(vaddr, size, perms, ppage)` per leaf; user mode: `walk_memory_regions` with page
   flags and no `ppage`.
-- `read_registers(cpu, cb)`: the declared regfile (P1's `insn_df_regfile_role` table) read from
-  `env`, `cb(RegRef, value)` each.
+- `qemu_plugin_get_registers` / `qemu_plugin_read_register` (upstream): in this build they
+  enumerate and read the declared regfile (P1's `insn_facts_regfile_role` table) — one register
+  declaration serves the op-walk, the `after` values and the register-file records.
 
 ### 2.5 P5 — the session
 
@@ -372,7 +375,8 @@ All new. The parts, each a function or a gate in the file named:
   session's landing pad), no handler is entered, no triple fault. An `IFETCH` raise ends the block
   with `IFETCH_FAULT`.
 - **Syscall and exception-return instructions**: each target's helper, under `plugin_spec_mode`,
-  performs nothing and sets the PC to `TCGCPUOps::syscall_vector(cpu, insn)` (system mode: the
+  performs nothing and sets the PC to `TCGCPUOps::syscall_vector(cpu, insn)` — the one hook that
+  also supplies `InsnExec.vector` for an unfired conditional trap (P2) — (system mode: the
   handler address — x86 the IDT gate / `LSTAR` / `SYSENTER_EIP`, Arm `VBAR_ELx` + the synchronous
   offset, RISC-V `stvec`/`mtvec` by delegation, MIPS `EBase + 0x180`; for an exception return the
   restored PC) and exits the block; user mode: `outcome.target = NONE`. `do_syscall` carries a
@@ -506,7 +510,6 @@ boundary.
 | `qemu_plugin_priv_level`, `_addr_space_root`, `_paging_enabled`, `_fetchable`, `_vaddr_is_kernel`, `_phys_page`, `_decode_at`, `_walk_mappings` | new | P4 | §2.4 |
 | `qemu_plugin_read_memory_vaddr` | upstream (the debug read; Arm PAN exemption added) | P4 | §2.4 |
 | `qemu_plugin_get_registers`, `qemu_plugin_read_register` | upstream (the declared regfile is what they enumerate) | P4 | §2.4 |
-| `qemu_plugin_async_run_on_vcpu` | new | T4.refresh | §2.4 |
 | `qemu_plugin_spec_begin`, `_spec_set_pc`, `_spec_exec_block`, `_spec_end` | new | P5 | §2.5 |
 | `qemu_plugin_register_nosplit_sequences` | new | P7 | §2.7 |
 | `qemu_plugin_register_vm_shutdown_cb`, `_vm_reset_cb`, `_devio_cb` | new | P8 | §2.7 |
@@ -592,16 +595,17 @@ The internal functions behind them are those §2.1–§2.7 name; the per-target 
 
 ### 3.5 T4 context (`champsim_tracer_context.cc`)
 
-- `refresh(vcpu)` (03 T4): the debug read of `len(START)` bytes at each latched vaddr;
-  `gated` as defined; called from `apply(AS_CHANGE)`, from T7 on every latch change (via
-  `qemu_plugin_async_run_on_vcpu` so the read goes through that vCPU's own context), and at vCPU
-  start.
+- `refresh(vcpu)` (03 T4): the debug read of `len(START)` bytes at each latched vaddr through
+  `qemu_plugin_read_memory_vaddr`; `gated` as defined. Called from `apply(AS_CHANGE)`, at vCPU
+  start, and at the vCPU's next `tick` when its `refresh_owed` flag is set — T7 sets the flag on
+  every vCPU at each latch change, so the read always runs on the owning vCPU through its own live
+  context, with no cross-vCPU call.
 - `apply(vcpu, const Event *e)`: the per-type arms of 03 T4.apply, in that order, each one block
   of code. `EXC_ENTER` with `faults=0` and `INT_ENTER` with `interrupts=0` set `Exclusion`.
 - `return_to_user(vcpu, sp, target_pc)`: 03's four steps; `by_entry` is a hash map keyed by
   `(space, sp)`.
-- `mint_thread(vcpu, space) → Thread*`: `next_id++`, `qemu_plugin_read_registers` → `emit::regfile
-  (thread, full)`.
+- `mint_thread(vcpu, space) → Thread*`: `next_id++`; `qemu_plugin_get_registers` /
+  `qemu_plugin_read_register` over the declared regfile → `emit::regfile(thread, full)`.
 - Alerts (03 T4) each increment a counter (T10) and print one line per segment.
 
 ### 3.6 T6 wrong path (`champsim_tracer_wrongpath.cc`)
@@ -697,7 +701,7 @@ The internal functions behind them are those §2.1–§2.7 name; the per-target 
 
 ### 3.11 T9 writer (`champsim_tracer_writer.cc`)
 
-- One writer thread per segment; a bounded SPSC queue of buffers; `push(member, buf)` blocks when
+- One writer thread per segment; a bounded SPSC queue of buffers; `write(member, buf)` blocks when
   full (02 §8.6: a slow sink slows the run).
 - The container is a ustar archive written to `<name>.cst`: for each member the writer reserves
   the 512-byte header, streams the (compressed) bytes, and at `finish` seeks back to patch the
@@ -732,7 +736,7 @@ Each milestone's check is named with it in §7. The instruments, all rebuilt (T1
 - **Build gates:** `tools/vocab_check.py` (every stated word has a row); the plugin API version
   check (`QEMU_PLUGIN_VERSION` as declared by the plugin equals the base's).
 - **`cst_decode`** (new, from `format.rst` Part I step by step, with planned changes (f)–(k)):
-  objdump-style text and `--format=legacy` for the validator; `--verify-branch` cross-checks each
+  objdump-style text and a machine-readable `--format=tsv` for the validator; `--verify-branch` cross-checks each
   entry's outcome against the entry where its context resumes. **`cst_audit`** (new): byte budget
   by section, rolling up to 100 %. **`cst_visualize`** (new): the metrics of the golden's
   `visualizer.rst`. **`cst_attach`** (new): writes the marker sequence into a program at its entry.
@@ -771,7 +775,7 @@ Each milestone's check is named with it in §7. The instruments, all rebuilt (T1
 | session gates | port I/O, `cr8`, APIC MSRs, MTRR/MCE, `SYSCALL/SYSENTER` redirect, `raise_interrupt2` report | `ARM_CP_IO`, PMSA/SAU, `wfi`, `svc/hvc/smc` redirect | `riscv_cpu_interrupt`, `timecmp`, `wfi`, `ecall` redirect | Count/Compare, VPE, `Random`, `wait`, `syscall` redirect |
 | syscall vector | IDT gate / `LSTAR` / `SYSENTER_EIP` | `VBAR_ELx` + 0x0/0x200/0x400/0x600 by source EL | `stvec`/`mtvec` by `medeleg` | `EBase + 0x180` (`0x200` when `Cause.IV`) |
 | state hook | `tcg-cpu.c` | `cpu.c` | `tcg/tcg-cpu.c` | `cpu.c` |
-| fetch probe | `get_physical_address` (`excp_helper.c`) | `get_phys_addr` (`ptw.c`) | `get_physical_address` (`cpu_helper.c`) | `get_physical_address` + `page_table_walk` (`tlb_helper.c`) |
+| `probe_translate` | `get_physical_address` (`excp_helper.c`) | `get_phys_addr` (`ptw.c`) | `get_physical_address` (`cpu_helper.c`) | `get_physical_address` + `page_table_walk` (`tlb_helper.c`) |
 | page walk | 4/5-level by `CR4.LA57` | stage-1 by `TCR` | by `satp.MODE` | the walker's `PWSize`/`PWField` layout |
 | clock resync | `x86_spec_clock_resync` (TSC lock) | generic timer re-arm | `timecmp` re-arm, `mip` replay | Count/Compare re-arm, `Cause.IP` replay |
 
@@ -781,7 +785,7 @@ Each milestone's check is named with it in §7. The instruments, all rebuilt (T1
 
 | 03 part | §3 / §2 function(s) |
 | --- | --- |
-| P1 | 2.1 statement entry points, `insn_df_finish`, `qemu_plugin_insn_facts`, `decode_at` |
+| P1 | 2.1 statement entry points, `insn_facts_finish`, `qemu_plugin_insn_facts`, `decode_at` |
 | P2 | 2.2 `helper_plugin_after`, `plugin_deliver_raise`, `plugin_syscall_completed`, mem callback |
 | P3 | 2.3 producers table, queue |
 | P4 | 2.4 hooks |
@@ -804,7 +808,7 @@ Each milestone's check is named with it in §7. The instruments, all rebuilt (T1
 
 | M | Lands | Check that must fail before and pass after |
 | --- | --- | --- |
-| M0 | The base (§0.2): the tree outside the two docs directories reset to `7c949c53e9`; the build configured per CLAUDE.md; build skeleton: the plugin's files compile to `libchampsim_tracer.so` with `qemu_plugin_install` parsing options and refusing as §3.1; `tools/vocab_check.py`, `tools/sites_check.py` | `git diff 7c949c53e9 --stat` shows only `rebuild/docs/`, the tracer docs, the PDFs and the new skeleton; the refusal cells (each bad option string exits non-zero with its cause); the vocab and sites checks each fail on a planted missing row |
+| M0 | The base (§0.2): the tree outside the two docs directories reset to `fcaf5a461c` (v10.0.8); the build configured per CLAUDE.md; build skeleton: the plugin's files compile to `libchampsim_tracer.so` with `qemu_plugin_install` parsing options and refusing as §3.1; `tools/vocab_check.py`, `tools/sites_check.py` | `git diff fcaf5a461c --stat` shows only `rebuild/docs/`, the tracer docs, the PDFs and the new skeleton; the refusal cells (each bad option string exits non-zero with its cause); the vocab and sites checks each fail on a planted missing row |
 | M1 | P1 (`InsnFacts`, statements written at every decode site of all four targets, `decode_at`) + T1 + T2 + the encoder's `template` and header paths (templates only, no body) | a user-mode run of each ISA's corpus produces templates the referee scores; every reachable instruction has a word (no `UNDEFINED` except real undefined encodings) |
 | M2 | P2 (`after`, raise delivery, user-mode syscall completion) + T3 correct path + T9 entries/writer + M7's `cst_decode` and `cst_audit` | validator correct-path cells on four ISAs; REP/MOPS one entry per iteration; determinism (two runs identical); `cst_audit` 100 % |
 | M3 | P3 + P4 + T4 + T7 markers and gate; system mode: faults, interrupts, threads, spaces, `SYSTEM`, continuations | system cells: marked process traced whole; fault continuation ranges; thread ids stable across a `clone`-heavy guest; `interrupts=0` excludes handlers; PAN read passes |

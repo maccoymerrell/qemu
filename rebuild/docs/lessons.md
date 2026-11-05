@@ -43,7 +43,7 @@ naming, `cst_attach` (02 §10, the 2026-11-03 "keep" ruling).
 
 ## 2. Instrument defects the golden branch fixed upstream QEMU for
 
-The rebuild's base is upstream (`7c949c53e9`, v10.0.0). These defects are upstream QEMU's; the
+The rebuild's base is upstream `fcaf5a461c` (v10.0.8, `stable-10.0`). These defects are upstream QEMU's; the
 golden branch fixed them, and the rebuild re-fixes each from its description in
 `qemu_modifications.rst` (readable) rather than from the golden's code (closed). Each is a cell in
 the validator before it is fixed.

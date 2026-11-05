@@ -44,6 +44,13 @@ descriptions as the milestones reach them. The specification PDFs under
 
 ### 0.3 The loop every function goes through
 
+Every agent brief points at this set — 01, 02, 02a, 03, 04, `format.rst`, `validation.md`,
+`lessons.md` — and at nothing else of the golden's. At the close of every milestone an agent
+**other than the implementer** checks the landed work against that set: each function against its
+step in 03 and §2–§3 here, each template, entry and chain against the sources `validation.md` §3
+names for the milestone, each difference against the recorded correct choices and `lessons.md`.
+The milestone closes on that agent's report, not the implementer's (maintainer, 2026-11-04).
+
 Write the function to its steps; build (`ninja -C build contrib-plugins`, under Slurm as CLAUDE.md
 requires); run the check named for its milestone; land it. A check that cannot fail is not a check
 (CLAUDE.md, standards of evidence). Every run carries `ulimit -v` and `timeout`; every output goes

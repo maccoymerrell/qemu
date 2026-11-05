@@ -72,6 +72,10 @@ PIN, Spike and gem5 need their own setup (a reader per source's trace format, th
 inputs, the pins of 01 §3.9), after which the comparison is as direct. That setup is part of M7 and
 is in place before the milestone that first needs each source.
 
+**Who checks.** The comparison at a milestone's close is run by an agent other than the one that
+implemented the milestone, pointed at Layers 1–4, this document and `lessons.md`, and its report is
+what closes the milestone (04 §0.3).
+
 **Recorded correct choices** (the differences a comparison expects; each cites its ruling): the
 full architectural operand set where a source lists only the operands used (02 §1.1); one entry per
 `REP`/MOPS iteration where a source reports the instruction once (02 §1.4); a conditional trap as a

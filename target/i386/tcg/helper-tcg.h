@@ -22,7 +22,6 @@
 
 #include "exec/exec-all.h"
 #include "qemu/host-utils.h"
-#include "exec/insn-dataflow.h"
 
 /* Maximum instruction code size */
 #define TARGET_MAX_INSN_SIZE 16
@@ -60,12 +59,6 @@ static inline target_long lshift(target_long x, int n)
 
 /* translate.c */
 void tcg_x86_init(void);
-
-/*
- * Install the helper-usage table: what each helper does through a pointer
- * argument that names a register.  Called once, from tcg_x86_init().
- */
-void x86_insn_df_declare_helper_usage(void);
 void x86_translate_code(CPUState *cs, TranslationBlock *tb,
                         int *max_insns, vaddr pc, void *host_pc);
 
@@ -119,33 +112,6 @@ void do_interrupt_all(X86CPU *cpu, int intno, int is_int,
 void handle_even_inj(CPUX86State *env, int intno, int is_int,
                      int error_code, int is_hw, int rm);
 int exception_has_error_code(int intno);
-
-/* fpu_helper.c: the accesses a state-area helper can perform. */
-typedef enum X86StateArea {
-    X86_STATE_AREA_FXSAVE,
-    X86_STATE_AREA_FXRSTOR,
-    X86_STATE_AREA_XSAVE,       /* helper_xsave: XSAVE and XSAVEOPT */
-    X86_STATE_AREA_XRSTOR,
-} X86StateArea;
-
-/*
- * The register a state-area access moves, as the row's .datum (1 + an index
- * into the atom list the decode site builds in this order), or 0 where the
- * access moves no one register (see x86_state_area_accesses()).
- */
-enum {
-    X86_AREA_DATUM_NONE = 0,
-    X86_AREA_DATUM_FPUC,            /* "fpuc"       */
-    X86_AREA_DATUM_FPUS,            /* "fpus"       */
-    X86_AREA_DATUM_FPTAG,           /* "fptag"      */
-    X86_AREA_DATUM_XMM0,            /* "xmm0".."xmm15" */
-    X86_AREA_DATUM_BND0 = X86_AREA_DATUM_XMM0 + 16,  /* bnd0_lb, bnd0_ub, ... */
-    X86_AREA_DATUM_COUNT = X86_AREA_DATUM_BND0 + 8,
-};
-
-unsigned x86_state_area_accesses(X86StateArea kind, bool code64,
-                                 uint64_t xcr0_supported,
-                                 InsnDataflowHelperAccess *out, unsigned max);
 
 /* smm_helper.c */
 void do_smm_enter(X86CPU *cpu);

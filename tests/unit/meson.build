@@ -50,15 +50,6 @@ tests = {
   'test-fifo': [],
 }
 
-# util/qemu-timer.c is only in libqemuutil when the block layer or the guest
-# agent is built (util/meson.build), so a linux-user-only configure has no
-# timer list for this test to link against.
-if have_block or have_ga
-  tests += {
-    'test-timer-rearm-bound': [],
-  }
-endif
-
 if have_system or have_tools
   tests += {
     'test-qmp-event': [testqapi],

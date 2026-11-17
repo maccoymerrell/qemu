@@ -34,7 +34,6 @@ static bool gen_lr(DisasContext *ctx, arg_atomic *a, MemOp mop)
 {
     TCGv src1;
 
-    insn_dataflow_note_property(INSN_DF_P_ATOMIC);
     decode_save_opc(ctx, 0);
     src1 = get_address(ctx, a->rs1, 0);
     if (a->rl) {
@@ -62,40 +61,9 @@ static bool gen_sc(DisasContext *ctx, arg_atomic *a, MemOp mop)
     TCGLabel *l1 = gen_new_label();
     TCGLabel *l2 = gen_new_label();
 
-    insn_dataflow_note_property(INSN_DF_P_ATOMIC);
     decode_save_opc(ctx, 0);
-    {
-        /*
-         * sc stores rs2 when the reservation holds; the nonatomic cmpxchg
-         * below picks between rs2 and the loaded value (its movcond), so the
-         * loaded value is a source of the stored datum, and rd -- the
-         * success/fail flag -- is a function of the loaded value too.
-         */
-        int srcs[1] = { a->rs2 };
-
-        riscv_note_atomic_rmw(ctx, a->rs1, memop_size(mop), srcs, 1, true);
-    }
     src1 = get_address(ctx, a->rs1, 0);
     tcg_gen_brcond_tl(TCG_COND_NE, load_res, src1, l1);
-
-    /*
-     * THE STORE'S ADDRESS IS rs1, WHICH THE RESERVATION CHECK FOLDS AWAY.
-     *
-     * The access below addresses load_res -- the address the matching LR
-     * reserved -- because the branch above has just proved the two equal.
-     * Right for emulation, wrong for the account: load_res is a reservation
-     * global no architecture names, so sc.w's load and store addresses
-     * resolved to a register the wire cannot spell and published EMPTY
-     * (`laddr0=[] saddr0=[]' beside lr.w's `laddr0=[%gp11]').  The
-     * instruction's address operand is rs1; the equality is what lets QEMU
-     * substitute.  Stated where the fold happens, as aarch64's STXR states
-     * Xn over cpu_exclusive_addr: the binding attaches to the value load_res
-     * holds from here on and dies with the write below that clears the
-     * reservation, so no later instruction in the block inherits it.
-     */
-    insn_dataflow_bind(tcgv_tl_temp(load_res),
-                       a->rs1 == 0 ? insn_df_zero()
-                                   : insn_df_reg(riscv_int_regnames[a->rs1]));
 
     /*
      * Note that the TCG atomic primitives are SC,

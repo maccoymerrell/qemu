@@ -26,8 +26,6 @@
 #include "translate.h"
 #include "internal.h"
 #include "exec/helper-proto.h"
-#include "exec/insn-dataflow.h"
-#include "exec/plugin-gen.h"
 #include "exec/translation-block.h"
 #include "semihosting/semihost.h"
 #include "trace.h"
@@ -36,209 +34,6 @@
 #define HELPER_H "helper.h"
 #include "exec/helper-info.c.inc"
 #undef  HELPER_H
-
-/*
- * The rule each case label of each instrumented dispatch names, keyed by the
- * value the switch dispatches on.  Generated from this file's own switches
- * and target/mips/tcg/insn-df-words.tsv by scripts/mips-df-ident.py.
- */
-#include "insn-df-ident.h.inc"
-
-/*
- * THE ARCHITECTURAL ZERO REGISTER (fact 10).
- *
- * $zero is not storage, so QEMU allocates it no TCG global at all:
- * mips_tcg_init() leaves cpu_gpr[0] NULL and every access has to be special-
- * cased.  A read of it becomes a constant and a write of it is skipped
- * outright, so in both directions the op stream names no register and an
- * instruction that genuinely touches none is indistinguishable from one whose
- * operand was $zero.  The decode site is the only place that still holds the
- * number.
- *
- * Stated at the accessors, because on MIPS the accessor IS the role --
- * gen_load_gpr() is a read, gen_store_gpr() a write, and register 0 is $zero
- * in every form, unlike aarch64's register 31 which is sometimes SP.  The
- * decode sites that bypass the accessors and index cpu_gpr[] directly state it
- * where the fold happens; those are marked individually.
- *
- * THE FOLDED CONSTANT IS DELIBERATELY NOT BOUND to the atom, the same reading
- * riscv64 took: the value a read of $zero produces is a plain zero that later
- * ops cannot be distinguished from any other zero, and giving it the zero
- * register's provenance would put $zero into the inputs of values that never
- * read it.  The ACCESS is what the decoder holds; the provenance of a folded
- * constant is not.
- */
-static void note_zero_reg(int reg, unsigned dir)
-{
-    if (reg != 0) {
-        return;
-    }
-    if (dir == INSN_DF_RD) {
-        insn_dataflow_state_read(insn_df_zero());
-    } else {
-        insn_dataflow_state_write(insn_df_zero());
-    }
-}
-
-/*
- * A GENERAL-PURPOSE READ THE OP STREAM WILL NOT SHOW.
- *
- * Several arms of this translator take a "destination is $zero, so emit
- * nothing" shortcut.  The shortcut is correct emulation -- the result is
- * discarded, so producing it is wasted work -- but it also skips the
- * gen_load_gpr() calls that would have named the SOURCES, and an instruction
- * that architecturally reads $t1 reads it whether or not the answer is kept.
- * R3 and J2.3 have ruled that shape: a QEMU optimisation is not the machine.
- *
- * So the read is stated here, from the register NUMBER the decode site still
- * holds.  Register 0 goes through the zero atom for the reason note_zero_reg()
- * gives (there is no TCG global for it); every other number names its global.
- * Capture only: no op is emitted, altered or suppressed.
- */
-static void note_gpr_read(int reg)
-{
-    if (reg == 0) {
-        insn_dataflow_state_read(insn_df_zero());
-    } else {
-        insn_dataflow_state_read(insn_df_reg(regnames[reg]));
-    }
-}
-
-/*
- * THE FOLDED PROGRAM COUNTER (fact 11).
- *
- * A branch target and a link value are computed from this instruction's own
- * address while it is being translated and materialised as constants, so the
- * op that would have named cpu_PC is never emitted: `bal` writes a return
- * address that is nothing but the program counter plus eight, and a branch
- * computes its target from the program counter and its own displacement, and
- * an op-stream reader sees neither read.
- *
- * Not for gen_save_pc() and its callers: that is QEMU keeping its own program
- * counter correct across a block edge or before a helper that may fault, not
- * an instruction computing a value from it.
- */
-static void note_folded_pc(void)
-{
-    insn_dataflow_state_read(insn_df_reg("PC"));
-}
-
-/*
- * THE LINE LENGTH OF A CACHE OPERATION (part of fact 18).
- *
- * MIPS leaves the line length implementation-defined and QEMU models no cache
- * hierarchy, so there is no access whose size could be read off.  What QEMU
- * does hold is what this CPU model tells the guest: Config1.IL and Config1.DL.
- * A field reading 0 means the model advertises no cache of that kind, and the
- * note then carries 0 -- the length QEMU has -- rather than one invented here.
- */
-static uint32_t mips_cache_line_bytes(DisasContext *ctx, bool icache)
-{
-    uint32_t l = ((uint32_t)ctx->CP0_Config1 >>
-                  (icache ? CP0C1_IL : CP0C1_DL)) & 7;
-
-    return l == 0 ? 0 : 2u << l;
-}
-
-/*
- * AN ADDRESS THE EMULATION COMPUTES NOTHING FOR (fact 18).
- *
- * PREF, PREFX, PREFE, CACHE and SYNCI name an address in their encoding and
- * QEMU lowers them to nothing at all -- there is no memop, so there is nothing
- * for the op-stream reader to walk, and a consumer is handed an instruction
- * that plainly addresses memory and whose record touches none.  The decode
- * site holds the operands, so it states them.
- *
- * The direction is a READ, the reading aarch64's PRFM already gets.  MIPS's
- * PREF carries a hint field that the architecture divides into load and store
- * forms, but QEMU performs no access for any of them and holds no table saying
- * which is which; a direction taken from the printed manual would be invention
- * rather than report.
- *
- * EVERY COMPONENT IS UNSHIFTED AND UNEXTENDED, which is a fact about MIPS and
- * not a field left out: PREFX adds base and index directly and every other
- * form here is base plus displacement, so there is no scale in the encoding
- * for the row to carry.
- */
-static void note_addr_only(DisasContext *ctx, int base, int index,
-                           int64_t disp, uint32_t size)
-{
-    InsnDataflowEaPart parts[2];
-    unsigned n = 0;
-
-    parts[n++] = insn_df_ea(base == 0 ? insn_df_zero()
-                                      : insn_df_reg(regnames[base]),
-                            0, INSN_DF_EA_EXT_NONE);
-    if (index >= 0) {
-        parts[n++] = insn_df_ea(index == 0 ? insn_df_zero()
-                                           : insn_df_reg(regnames[index]),
-                                0, INSN_DF_EA_EXT_NONE);
-    }
-    insn_dataflow_note_synthetic_ea(INSN_DF_RD, size, parts, n, disp);
-}
-
-/*
- * AN ACCESS A HELPER PERFORMS AND NO OP NAMES (the second shape
- * insn_dataflow_note_synthetic_ea documents).  LL's softmmu form, SWL/SWR in
- * both modes and SC under CF_PARALLEL do their guest access inside a helper
- * -- the op stream shows a call and no qemu_ld/qemu_st -- so without a
- * statement the template says the instruction cannot touch memory while the
- * runtime callback delivers the access.  The decode site holds the operands,
- * so it states the rows, in the shape the helper really performs them.
- */
-static InsnDataflowEaPart helper_ea_base(int base)
-{
-    return insn_df_ea(base == 0 ? insn_df_zero() : insn_df_reg(regnames[base]),
-                      0, INSN_DF_EA_EXT_NONE);
-}
-
-/* One access of @size bytes at base + @disp: LL's load, SC's load. */
-static void note_helper_access(DisasContext *ctx, unsigned dir, int base,
-                               int64_t disp, uint32_t size)
-{
-    InsnDataflowEaPart part = helper_ea_base(base);
-
-    insn_dataflow_note_synthetic_ea(dir, size, &part, 1, disp);
-}
-
-/* One store of @size bytes at base + @disp whose datum is GPR @rt: SC's. */
-static void note_helper_store(int base, int64_t disp, uint32_t size, int rt)
-{
-    InsnDataflowEaPart part = helper_ea_base(base);
-
-    insn_dataflow_note_helper_store(size, &part, 1, disp, 0,
-                                    rt == 0 ? insn_df_zero()
-                                            : insn_df_reg(regnames[rt]));
-}
-
-/*
- * SWL/SWR, AS THE HELPER PERFORMS THEM: helper_swl/helper_swr
- * (ldst_helper.c) issue one to four SINGLE-BYTE stores, each delivered to
- * plugins on its own, at EA, EA+s, EA+2s and EA+3s in that order, where s is
- * +1 for SWL and -1 for SWR on a big-endian CPU and the opposite on a
- * little-endian one.  How many of the four an execution takes depends on
- * EA's alignment, a runtime value, so the template states the helper's
- * MAXIMUM: four byte rows at those four addresses, each carrying rt as its
- * datum.  A dynamic count can then be smaller than the template's maximum and
- * never larger (format.rst's contract), every slot the wire can use has its
- * own address and data masks, and the address the row names is the one the
- * helper writes -- not the word the manual draws around it.
- */
-static void note_helper_partial_word_store(DisasContext *ctx, bool left,
-                                           int base, int64_t disp, int rt)
-{
-    InsnDataflowEaPart part = helper_ea_base(base);
-    int step = disas_is_bigendian(ctx) ? 1 : -1;
-
-    if (!left) {
-        step = -step;
-    }
-    for (int k = 0; k < 4; k++) {
-        insn_dataflow_note_helper_store(1, &part, 1, disp, k * step,
-                                        rt == 0 ? insn_df_zero()
-                                                : insn_df_reg(regnames[rt]));
-    }
-}
 
 
 /*
@@ -1396,7 +1191,6 @@ static const char regnames_LO[][4] = {
 void gen_load_gpr(TCGv t, int reg)
 {
     assert(reg >= 0 && reg <= ARRAY_SIZE(cpu_gpr));
-    note_zero_reg(reg, INSN_DF_RD);
     if (reg == 0) {
         tcg_gen_movi_tl(t, 0);
     } else {
@@ -1407,7 +1201,6 @@ void gen_load_gpr(TCGv t, int reg)
 void gen_store_gpr(TCGv t, int reg)
 {
     assert(reg >= 0 && reg <= ARRAY_SIZE(cpu_gpr));
-    note_zero_reg(reg, INSN_DF_WR);
     if (reg != 0) {
         tcg_gen_mov_tl(cpu_gpr[reg], t);
     }
@@ -1417,7 +1210,6 @@ void gen_store_gpr(TCGv t, int reg)
 void gen_load_gpr_hi(TCGv_i64 t, int reg)
 {
     assert(reg >= 0 && reg <= ARRAY_SIZE(cpu_gpr_hi));
-    note_zero_reg(reg, INSN_DF_RD);
     if (reg == 0) {
         tcg_gen_movi_i64(t, 0);
     } else {
@@ -1428,7 +1220,6 @@ void gen_load_gpr_hi(TCGv_i64 t, int reg)
 void gen_store_gpr_hi(TCGv_i64 t, int reg)
 {
     assert(reg >= 0 && reg <= ARRAY_SIZE(cpu_gpr_hi));
-    note_zero_reg(reg, INSN_DF_WR);
     if (reg != 0) {
         tcg_gen_mov_i64(cpu_gpr_hi[reg], t);
     }
@@ -1561,27 +1352,6 @@ void gen_load_fpr32(DisasContext *ctx, TCGv_i32 t, int reg)
     tcg_gen_extrl_i64_i32(t, fpu_f64[reg]);
 }
 
-/*
- * WRITING 32 BITS OF A 64-BIT GLOBAL IS A MERGE, AND THE MERGE'S READ OF THE
- * DESTINATION IS NOT AN INPUT (R7.1).
- *
- * TCG cannot write part of a global, so every narrow FP write below lowers to
- * a deposit whose other operand is the destination itself.  Read as an
- * ordinary operand that publishes the register as a SOURCE of an instruction
- * that only writes it -- a read-after-write edge on the instruction's own
- * result, which a consumer modelling register rename must not see.
- *
- * Under FR=0 the bits being preserved are not even architectural: the odd
- * halves of fpu_f64[] are unused there (gen_load_fpr64 builds a 64-bit value
- * from the LOW halves of the even/odd pair), so the merge carries emulator
- * padding across.  Under FR=1 they are the register's own upper half, which
- * R7.1 rules is still not a source: the instruction did not take it as one.
- *
- * The note is ANCHORED at the op before the deposit and spent by the deposit's
- * write, so an operand load earlier in the same instruction is untouched --
- * which `mov.s $f0,$f0` needs, because there fd and fs are the same register
- * and only the second read is the merge's.
- */
 void gen_store_fpr32(DisasContext *ctx, TCGv_i32 t, int reg)
 {
     TCGv_i64 t64;
@@ -1590,7 +1360,6 @@ void gen_store_fpr32(DisasContext *ctx, TCGv_i32 t, int reg)
     }
     t64 = tcg_temp_new_i64();
     tcg_gen_extu_i32_i64(t64, t);
-    insn_dataflow_note_preserve_read(insn_df_reg(fregnames[reg]));
     tcg_gen_deposit_i64(fpu_f64[reg], fpu_f64[reg], t64, 0, 32);
 }
 
@@ -1603,47 +1372,13 @@ static void gen_load_fpr32h(DisasContext *ctx, TCGv_i32 t, int reg)
     }
 }
 
-/*
- * @arch_merge SAYS THE ARCHITECTURE COMPOSES, WHICH IS R7.1'S OWN EXCEPTION.
- *
- * R7.1 suppresses the merge's read "unless the instruction specifically takes
- * it as a source", and two instructions do.  `mthc1 rt,fs' is defined as
- *
- *     StoreFPR(fs, UNINTERPRETED_DOUBLEWORD,
- *              GPR[rt]31..0 || ValueFPR(fs, UNINTERPRETED_WORD)31..0)
- *
- * -- the low word is READ, by name, and placed in the result, so the new value
- * of the register is a function of GPR[rt] AND of its own previous contents.
- * The MT ASE's `mttc1 rt,fs' with h=1 is the same sentence.  Everything else
- * that reaches this function writes the half it writes and leaves the other
- * one alone WITHOUT reading it: `movf.ps' branches around the write, and the
- * paired-single shuffles and `alnv.ps' write both halves.  Those stay under
- * R7.1 and pass false.
- *
- * The two regimes need opposite treatment, because they preserve in different
- * places.  Under FR=1 the surviving half is the low half of THIS global, so
- * the deposit's own read of it is the architectural read and the fix is to
- * stop suppressing it: the read set and the destination's provenance then
- * both name it, by construction, with nothing stated by hand.  Under FR=0 the
- * write goes to the ODD register of the pair and the surviving architectural
- * word lives in the EVEN one, which no op in this instruction touches -- so
- * there is nothing to un-suppress and the read is stated.  The name is the
- * even register either way, which is what the pair rule requires.
- */
-static void gen_store_fpr32h(DisasContext *ctx, TCGv_i32 t, int reg,
-                             bool arch_merge)
+static void gen_store_fpr32h(DisasContext *ctx, TCGv_i32 t, int reg)
 {
     if (ctx->hflags & MIPS_HFLAG_F64) {
         TCGv_i64 t64 = tcg_temp_new_i64();
         tcg_gen_extu_i32_i64(t64, t);
-        if (!arch_merge) {
-            insn_dataflow_note_preserve_read(insn_df_reg(fregnames[reg]));
-        }
         tcg_gen_deposit_i64(fpu_f64[reg], fpu_f64[reg], t64, 32, 32);
     } else {
-        if (arch_merge) {
-            insn_dataflow_state_read(insn_df_reg(fregnames[reg & ~1]));
-        }
         gen_store_fpr32(ctx, t, reg | 1);
     }
 }
@@ -1663,11 +1398,9 @@ void gen_store_fpr64(DisasContext *ctx, TCGv_i64 t, int reg)
         tcg_gen_mov_i64(fpu_f64[reg], t);
     } else {
         TCGv_i64 t0;
-        insn_dataflow_note_preserve_read(insn_df_reg(fregnames[reg & ~1]));
         tcg_gen_deposit_i64(fpu_f64[reg & ~1], fpu_f64[reg & ~1], t, 0, 32);
         t0 = tcg_temp_new_i64();
         tcg_gen_shri_i64(t0, t, 32);
-        insn_dataflow_note_preserve_read(insn_df_reg(fregnames[reg | 1]));
         tcg_gen_deposit_i64(fpu_f64[reg | 1], fpu_f64[reg | 1], t0, 0, 32);
     }
 }
@@ -2033,16 +1766,6 @@ static inline void gen_cmp ## type ## _ ## fmt(DisasContext *ctx, int n,      \
     }                                                                         \
     gen_ldcmp_fpr##bits(ctx, fp0, fs);                                        \
     gen_ldcmp_fpr##bits(ctx, fp1, ft);                                        \
-    /*                                                                        \
-     * A FLOATING-POINT COMPARE WRITES THE CONDITION CODE, AND THE OP STREAM  \
-     * DOES NOT SHOW IT.  The architectural destination of c.cond.fmt is      \
-     * FCC[cc], a field of FCR31 -- the wire's REG_FCSR.  Every helper below  \
-     * writes it with SET_FP_COND()/CLEAR_FP_COND() on env->active_fpu.fcr31, \
-     * inside the helper, so fpu_fcr31 is never an op's output here and the   \
-     * destination reached the wire as nothing at all.  Stated once for the   \
-     * whole family, which is the one place every form passes through.        \
-     */                                                                       \
-    insn_dataflow_state_write(insn_df_reg("fcr31"));                          \
     switch (n) {                                                              \
     case  0:                                                                  \
         gen_helper_0e2i(cmp ## type ## _ ## fmt ## _f, fp0, fp1, cc);         \
@@ -2196,25 +1919,12 @@ FOP_CONDNS(s, FMT_S, 32, gen_store_fpr32(ctx, fp0, fd))
 #undef gen_ldcmp_fpr64
 
 /* load/store instructions. */
-
-/*
- * ATOMICITY (fact 13).
- *
- * The ops of a load-linked and the ops of an ordinary load are the same ops:
- * QEMU implements LL as a plain load that records the address and the value,
- * because the indivisibility is only tested when the matching SC runs.  What
- * separates them is the major opcode, which only the decoder holds.  It is
- * stated at the LL half as well as the SC half because LL is the half that
- * takes the reservation, and a consumer looking at LL alone would otherwise
- * see nothing to distinguish it.
- */
 #ifdef CONFIG_USER_ONLY
 #define OP_LD_ATOMIC(insn, memop)                                          \
 static inline void op_ld_##insn(TCGv ret, TCGv arg1, int mem_idx,          \
                                 DisasContext *ctx)                         \
 {                                                                          \
     TCGv t0 = tcg_temp_new();                                              \
-    insn_dataflow_note_property(INSN_DF_P_ATOMIC);                         \
     tcg_gen_mov_tl(t0, arg1);                                              \
     tcg_gen_qemu_ld_tl(ret, arg1, ctx->mem_idx, memop);                    \
     tcg_gen_st_tl(t0, tcg_env, offsetof(CPUMIPSState, lladdr));            \
@@ -2225,7 +1935,6 @@ static inline void op_ld_##insn(TCGv ret, TCGv arg1, int mem_idx,          \
 static inline void op_ld_##insn(TCGv ret, TCGv arg1, int mem_idx,          \
                                 DisasContext *ctx)                         \
 {                                                                          \
-    insn_dataflow_note_property(INSN_DF_P_ATOMIC);                         \
     gen_helper_##insn(ret, tcg_env, arg1, tcg_constant_i32(mem_idx));      \
 }
 #endif
@@ -2237,22 +1946,6 @@ OP_LD_ATOMIC(lld, mo_endian(ctx) | MO_UQ);
 
 void gen_base_offset_addr(DisasContext *ctx, TCGv addr, int base, int offset)
 {
-    /*
-     * THE ENCODED DISPLACEMENT (fact 19).  Every base-plus-offset address on
-     * MIPS is built here -- the loads, the stores, the conditional store, the
-     * coprocessor transfers, the cache operations and MSA's LD and ST all
-     * reach this one helper -- and the offset is folded into the op that
-     * consumes it, so the op stream carries the value with nothing saying it
-     * was a field of the encoding.  A ZERO OFFSET IS STATED and not
-     * suppressed: every MIPS rule reaching here has a displacement field, so
-     * "no field" and "a field holding zero" are not confusable.
-     *
-     * The fold of $zero as the base is stated too, because the `base == 0`
-     * arm below emits a bare constant and cpu_gpr[0] does not exist.
-     */
-    insn_dataflow_note_immediate((uint64_t)(int64_t)offset, INSN_DF_IMM_DISP);
-    note_zero_reg(base, INSN_DF_RD);
-
     if (base == 0) {
         tcg_gen_movi_tl(addr, offset);
     } else if (offset == 0) {
@@ -2456,15 +2149,6 @@ static void gen_ld(DisasContext *ctx, uint32_t opc,
         /* fall through */
     case OPC_LL:
     case R6_OPC_LL:
-#ifndef CONFIG_USER_ONLY
-        /*
-         * The softmmu form is a helper (OP_LD_ATOMIC's #else arm), so the
-         * load is stated here; the user-only form is a real qemu_ld the
-         * op-stream reader records itself, and stating it too would
-         * declare the load twice.
-         */
-        note_helper_access(ctx, INSN_DF_RD, base, offset, 4);
-#endif
         op_ld_ll(t0, t0, mem_idx, ctx);
         gen_store_gpr(t0, rt);
         break;
@@ -2518,14 +2202,12 @@ static void gen_st(DisasContext *ctx, uint32_t opc, int rt,
         mem_idx = MIPS_HFLAG_UM;
         /* fall through */
     case OPC_SWL:
-        note_helper_partial_word_store(ctx, true, base, offset, rt);
         gen_helper_0e2i(swl, t1, t0, mem_idx);
         break;
     case OPC_SWRE:
         mem_idx = MIPS_HFLAG_UM;
         /* fall through */
     case OPC_SWR:
-        note_helper_partial_word_store(ctx, false, base, offset, rt);
         gen_helper_0e2i(swr, t1, t0, mem_idx);
         break;
     }
@@ -2540,79 +2222,11 @@ static void gen_st_cond(DisasContext *ctx, int rt, int base, int offset,
     TCGLabel *l1 = gen_new_label();
     TCGLabel *done = gen_new_label();
 
-    /*
-     * ATOMICITY (fact 13): the store half of the pair.  tcg_gen_atomic_cmpxchg
-     * below is not the discriminator either -- it is only what a target
-     * reaches for when it wants the host to do the access indivisibly -- so
-     * the encoding is stated where the decoder still holds it.
-     */
-    insn_dataflow_note_property(INSN_DF_P_ATOMIC);
-
-    /*
-     * THE STORED VALUE IS A SOURCE, AND THE TWO ARMS OF THIS LOWERING HIDE IT.
-     *
-     * `sc rt, off(base)' reads rt -- it is the datum the store writes -- and
-     * writes rt, which afterwards holds the success flag.  Both happen below,
-     * but in the order the ops are EMITTED the write comes first: the failure
-     * arm's gen_store_gpr(0, rt) is emitted before the success arm's
-     * gen_load_gpr(val, rt), because a branchy lowering lays both arms into
-     * one stream.  A reader walking that stream in order meets the write
-     * first, so when it reaches the read it charges it to this instruction's
-     * OWN RESULT and rt never enters the source set.  MEASURED against gem5:
-     * `sc $t2, 400($s0)' published sources {REG_GPR16} against the
-     * reference's {REG_GPR10, REG_GPR16} -- the base and not the datum.
-     *
-     * Stated here, before any op of either arm exists, so the order cannot
-     * decide it.  This is not the R7.1 case: rt is not being preserved across
-     * a narrow write, it is the operand the instruction was given.
-     */
-    note_gpr_read(rt);
-
-    /*
-     * THE ACCESS, UNDER CF_PARALLEL.  tcg_gen_atomic_cmpxchg_tl below is a
-     * helper call on that route (tcg/tcg-op-ldst.c) and the op stream carries
-     * no qemu_ld/qemu_st, while the helper delivers a load and a store to
-     * plugins (atomic_trace_rmw_post) -- so the template said SC cannot touch
-     * memory.  Stated here in the order the nonatomic expansion performs them,
-     * a load and then a store of the same width with rt as the store's datum,
-     * so one encoding declares one template shape in both translation
-     * regimes.  Without CF_PARALLEL that expansion IS the op stream, a real
-     * qemu_ld/qemu_st pair the reader records itself, and stating it too
-     * would declare every access twice -- the same split as LL's
-     * CONFIG_USER_ONLY one, taken on the flag that decides it here.  The
-     * address stated is base + offset: the ops address cpu_lladdr, and the
-     * access happens only on the arm where the two are equal.
-     */
-    if (tb_cflags(ctx->base.tb) & CF_PARALLEL) {
-        uint32_t size = memop_size(tcg_mo);
-
-        note_helper_access(ctx, INSN_DF_RD, base, offset, size);
-        note_helper_store(base, offset, size, rt);
-    }
-
     t0 = tcg_temp_new();
     addr = tcg_temp_new();
     /* compare the address against that of the preceding LL */
     gen_base_offset_addr(ctx, addr, base, offset);
     tcg_gen_brcond_tl(TCG_COND_EQ, addr, cpu_lladdr, l1);
-
-    /*
-     * THE ACCESS'S ADDRESS IS base + offset, WHICH THE CHECK ABOVE FOLDS
-     * AWAY -- WITHOUT CF_PARALLEL TOO.  The nonatomic expansion of the
-     * cmpxchg below is a real qemu_ld/qemu_st pair the reader records, and
-     * both address cpu_lladdr: equal to base + offset on the only arm that
-     * touches memory, and a reservation global no architecture names, so the
-     * pair's address provenance resolved to a register the wire cannot spell
-     * and was published EMPTY -- while the CF_PARALLEL statement above names
-     * [base] for the same encoding.  Stated where the fold happens, as
-     * aarch64's STXR states Xn over cpu_exclusive_addr, so one encoding
-     * publishes one address account in both regimes.  The binding attaches
-     * to the value cpu_lladdr holds from here on and dies with its next
-     * write; under CF_PARALLEL no op addresses it and it binds nothing.
-     */
-    insn_dataflow_bind(tcgv_tl_temp(cpu_lladdr),
-                       base == 0 ? insn_df_zero()
-                                 : insn_df_reg(regnames[base]));
     gen_store_gpr(tcg_constant_tl(0), rt);
     tcg_gen_br(done);
 
@@ -2697,83 +2311,17 @@ static void gen_cop1_ldst(DisasContext *ctx, uint32_t op, int rt,
     }
 }
 
-/*
- * `move $rX, $rX` -- assembled as `addu $rX,$rX,$zero` or `or $rX,$rX,$zero`
- * -- ERASES ITSELF, and so does every other identity form of it.
- *
- * The register arms below swap the whole operation for a tcg_gen_mov_tl()
- * when one source is register 0, and the immediate arms reach the same
- * tcg_gen_mov_tl() inside tcg_gen_addi/ori/xori_tl() when the immediate is
- * 0: `addiu $a0,$a0,0`, `ori $t0,$t0,0`, `subu $s1,$s1,$zero`.  That move
- * emits NOTHING when its destination and its source are the same TCG
- * global.  The instruction still reads the register and still writes it; the
- * op stream is short of both because of QEMU's lowering, not because the
- * machine skipped them.  note_zero_reg() in each caller has already said what
- * register 0 means there, which is a different fact.  The write is stated
- * without a source on purpose: the reader then sources it from the read set,
- * which is the one register, and the value is read off it at execution like
- * any other destination's.
- *
- * Guarded on exactly the elision: every other route through these arms emits
- * an op naming the register, and a statement there would duplicate the walk
- * rather than restore a lost operand.
- */
-static void note_identity_move(int rd, int src)
-{
-    if (rd != 0 && src != 0 && rd == src) {
-        insn_dataflow_state_read(insn_df_reg(regnames[src]));
-        insn_dataflow_state_write(insn_df_reg(regnames[rd]));
-    }
-}
-
-/*
- * AN OPERATION FOLDED TO A CONSTANT STILL READS ITS OTHER OPERAND.
- *
- * `and $rd,$rs,$zero`, `mul $rd,$rs,$zero` and `andi $rt,$rs,0` produce 0
- * whatever rs holds, so the arms below emit a movi and no op names rs.  The
- * instruction reads rs all the same -- R3/J2.3: a QEMU optimisation is not
- * the machine -- and the register-0 operand is note_zero_reg()'s, a
- * different fact.  Called only on those arms; every other route emits an op
- * that names the register.
- */
-static void note_folded_operands(int rs, int rt)
-{
-    if (rs != 0) {
-        note_gpr_read(rs);
-    }
-    if (rt != 0) {
-        note_gpr_read(rt);
-    }
-}
-
 /* Arithmetic with immediate operand */
 static void gen_arith_imm(DisasContext *ctx, uint32_t opc,
                           int rt, int rs, int imm)
 {
     target_ulong uimm = (target_long)imm; /* Sign extend to 32/64 bits */
 
-    /*
-     * THE ENCODED OPERAND (fact 19) and THE DISCARDED WRITE (fact 10).  The
-     * immediate is folded into the op that consumes it, and a destination of
-     * $zero makes the whole instruction a no-op QEMU emits nothing for -- in
-     * both cases nothing downstream says the encoding carried the field or
-     * named the register.
-     */
-    insn_dataflow_note_immediate((uint64_t)(int64_t)imm, INSN_DF_IMM_OPERAND);
-    note_zero_reg(rt, INSN_DF_WR);
-
     if (rt == 0 && opc != OPC_ADDI && opc != OPC_DADDI) {
         /*
          * If no destination, treat it as a NOP.
          * For addi, we must generate the overflow exception when needed.
          */
-        /*
-         * THE SOURCE IS STILL READ.  The shortcut skips the
-         * gen_load_gpr() calls that would have named it, but the
-         * instruction reads it whether or not the result is kept --
-         * R3/J2.3: a QEMU optimisation is not the machine.
-         */
-        note_gpr_read(rs);
         return;
     }
     switch (opc) {
@@ -2801,21 +2349,9 @@ static void gen_arith_imm(DisasContext *ctx, uint32_t opc,
         break;
     case OPC_ADDIU:
         if (rs != 0) {
-#if TARGET_LONG_BITS == 32
-            /*
-             * Both ops below are moves when uimm is 0 (ext32s of a 32-bit
-             * value is one), so `addiu $a0,$a0,0` emits nothing; on a 64-bit
-             * target the ext32s survives and names the register.
-             */
-            if (uimm == 0) {
-                note_identity_move(rt, rs);
-            }
-#endif
             tcg_gen_addi_tl(cpu_gpr[rt], cpu_gpr[rs], uimm);
             tcg_gen_ext32s_tl(cpu_gpr[rt], cpu_gpr[rt]);
         } else {
-            /* The read of $zero folds into the constant (fact 10). */
-            note_zero_reg(rs, INSN_DF_RD);
             tcg_gen_movi_tl(cpu_gpr[rt], uimm);
         }
         break;
@@ -2842,12 +2378,8 @@ static void gen_arith_imm(DisasContext *ctx, uint32_t opc,
         break;
     case OPC_DADDIU:
         if (rs != 0) {
-            if (uimm == 0) {
-                note_identity_move(rt, rs);
-            }
             tcg_gen_addi_tl(cpu_gpr[rt], cpu_gpr[rs], uimm);
         } else {
-            note_zero_reg(rs, INSN_DF_RD);
             tcg_gen_movi_tl(cpu_gpr[rt], uimm);
         }
         break;
@@ -2859,65 +2391,32 @@ static void gen_arith_imm(DisasContext *ctx, uint32_t opc,
 static void gen_logic_imm(DisasContext *ctx, uint32_t opc,
                           int rt, int rs, int16_t imm)
 {
-    target_ulong uimm = (uint16_t)imm;
-
-    /*
-     * The encoded operand (fact 19) and a destination of $zero (fact 10).
-     *
-     * THE OPERAND IS ZERO-EXTENDED.  ANDI, ORI and XORI combine rs with
-     * the 16-bit field zero-extended to the register width, and LUI's field
-     * is the 16 bits it places in the upper half -- the sign extension LUI
-     * performs happens at bit 31 of the RESULT, not to the field.  @imm is
-     * the int16_t the dispatcher extracted, and stating it as passed
-     * published `ori $t0,$zero,0xc5f5` with an operand of
-     * 0xffffffffffffc5f5, a value the instruction never combines with
-     * anything.  The value stated is the one the arms below emit with.
-     */
-    insn_dataflow_note_immediate((uint64_t)uimm, INSN_DF_IMM_OPERAND);
-    note_zero_reg(rt, INSN_DF_WR);
+    target_ulong uimm;
 
     if (rt == 0) {
         /* If no destination, treat it as a NOP. */
-        /*
-         * THE SOURCE IS STILL READ.  The shortcut skips the
-         * gen_load_gpr() calls that would have named it, but the
-         * instruction reads it whether or not the result is kept --
-         * R3/J2.3: a QEMU optimisation is not the machine.
-         */
-        note_gpr_read(rs);
         return;
     }
+    uimm = (uint16_t)imm;
     switch (opc) {
     case OPC_ANDI:
         if (likely(rs != 0)) {
-            if (uimm == 0) {
-                note_folded_operands(rs, 0);
-            }
             tcg_gen_andi_tl(cpu_gpr[rt], cpu_gpr[rs], uimm);
         } else {
-            note_zero_reg(rs, INSN_DF_RD);
             tcg_gen_movi_tl(cpu_gpr[rt], 0);
         }
         break;
     case OPC_ORI:
         if (rs != 0) {
-            if (uimm == 0) {
-                note_identity_move(rt, rs);
-            }
             tcg_gen_ori_tl(cpu_gpr[rt], cpu_gpr[rs], uimm);
         } else {
-            note_zero_reg(rs, INSN_DF_RD);
             tcg_gen_movi_tl(cpu_gpr[rt], uimm);
         }
         break;
     case OPC_XORI:
         if (likely(rs != 0)) {
-            if (uimm == 0) {
-                note_identity_move(rt, rs);
-            }
             tcg_gen_xori_tl(cpu_gpr[rt], cpu_gpr[rs], uimm);
         } else {
-            note_zero_reg(rs, INSN_DF_RD);
             tcg_gen_movi_tl(cpu_gpr[rt], uimm);
         }
         break;
@@ -2927,12 +2426,6 @@ static void gen_logic_imm(DisasContext *ctx, uint32_t opc,
             tcg_gen_addi_tl(cpu_gpr[rt], cpu_gpr[rs], imm << 16);
             tcg_gen_ext32s_tl(cpu_gpr[rt], cpu_gpr[rt]);
         } else {
-            /*
-             * LUI's source is architecturally $zero on the pre-R6 reading
-             * and the R6 AUI form with rs == $zero is the same instruction;
-             * either way the register is folded into the constant.
-             */
-            note_zero_reg(rs, INSN_DF_RD);
             tcg_gen_movi_tl(cpu_gpr[rt], imm << 16);
         }
         break;
@@ -2949,19 +2442,8 @@ static void gen_slt_imm(DisasContext *ctx, uint32_t opc,
     target_ulong uimm = (target_long)imm; /* Sign extend to 32/64 bits */
     TCGv t0;
 
-    /* The encoded operand (fact 19) and a destination of $zero (fact 10). */
-    insn_dataflow_note_immediate((uint64_t)(int64_t)imm, INSN_DF_IMM_OPERAND);
-    note_zero_reg(rt, INSN_DF_WR);
-
     if (rt == 0) {
         /* If no destination, treat it as a NOP. */
-        /*
-         * THE SOURCE IS STILL READ.  The shortcut skips the
-         * gen_load_gpr() calls that would have named it, but the
-         * instruction reads it whether or not the result is kept --
-         * R3/J2.3: a QEMU optimisation is not the machine.
-         */
-        note_gpr_read(rs);
         return;
     }
     t0 = tcg_temp_new();
@@ -2983,40 +2465,13 @@ static void gen_shift_imm(DisasContext *ctx, uint32_t opc,
     target_ulong uimm = ((uint16_t)imm) & 0x1f;
     TCGv t0;
 
-    /*
-     * The shift amount is a field of the encoding that does not survive as an
-     * op argument at all (fact 19), and a shift into $zero writes the register
-     * QEMU has no global for (fact 10).
-     */
-    insn_dataflow_note_immediate((uint64_t)uimm, INSN_DF_IMM_OPERAND);
-    note_zero_reg(rt, INSN_DF_WR);
-
     if (rt == 0) {
-        /*
-         * QEMU TREATS A SHIFT WITH NO DESTINATION AS A NO-OP AND EMITS
-         * NOTHING, and that is an emulation shortcut rather than a statement
-         * about the encoding.  MIPS defines only the sll $zero,$zero,sa code
-         * points as hints; `sra $zero,$t1,3` is a shift whose result is
-         * discarded, and R3/J2.3 have ruled that shape -- the operation
-         * happens, only the destination is architecturally inert.  So the word
-         * is the SHIFT, which insn_df_mips_ident() below states from the rule,
-         * and the discard is carried by the zero-destination note above; the
-         * hint code points state their own word at the OPC_SLL decode arm,
-         * before the dispatch-site rule word is taken.
-         *
-         * THE SOURCE IS STILL READ.  The shortcut skips gen_load_gpr(), so no
-         * op names rs, but the instruction reads it in every architecture
-         * these bytes belong to.  note_gpr_read() states the access without
-         * emitting anything.
-         */
-        note_gpr_read(rs);
-        insn_df_mips_ident(MIPS_DF_SHIFT_IMM, opc);
+        /* If no destination, treat it as a NOP. */
         return;
     }
 
     t0 = tcg_temp_new();
     gen_load_gpr(t0, rs);
-    insn_df_mips_ident(MIPS_DF_SHIFT_IMM, opc);
     switch (opc) {
     case OPC_SLL:
         tcg_gen_shli_tl(t0, t0, uimm);
@@ -3081,31 +2536,12 @@ static void gen_shift_imm(DisasContext *ctx, uint32_t opc,
 static void gen_arith(DisasContext *ctx, uint32_t opc,
                       int rd, int rs, int rt)
 {
-    /*
-     * A destination of $zero is a write QEMU emits nothing for, and a
-     * source of $zero is a read it folds into a constant -- the arms
-     * below swap the whole operation for a move or a movi when one
-     * operand is register 0.  Both are fact 10, and neither survives
-     * into the op stream.
-     */
-    note_zero_reg(rd, INSN_DF_WR);
-    note_zero_reg(rs, INSN_DF_RD);
-    note_zero_reg(rt, INSN_DF_RD);
-
     if (rd == 0 && opc != OPC_ADD && opc != OPC_SUB
        && opc != OPC_DADD && opc != OPC_DSUB) {
         /*
          * If no destination, treat it as a NOP.
          * For add & sub, we must generate the overflow exception when needed.
          */
-        /*
-         * THE SOURCE IS STILL READ.  The shortcut skips the
-         * gen_load_gpr() calls that would have named it, but the
-         * instruction reads it whether or not the result is kept --
-         * R3/J2.3: a QEMU optimisation is not the machine.
-         */
-        note_gpr_read(rs);
-        note_gpr_read(rt);
         return;
     }
 
@@ -3136,10 +2572,8 @@ static void gen_arith(DisasContext *ctx, uint32_t opc,
             tcg_gen_add_tl(cpu_gpr[rd], cpu_gpr[rs], cpu_gpr[rt]);
             tcg_gen_ext32s_tl(cpu_gpr[rd], cpu_gpr[rd]);
         } else if (rs == 0 && rt != 0) {
-            note_identity_move(rd, rt);
             tcg_gen_mov_tl(cpu_gpr[rd], cpu_gpr[rt]);
         } else if (rs != 0 && rt == 0) {
-            note_identity_move(rd, rs);
             tcg_gen_mov_tl(cpu_gpr[rd], cpu_gpr[rs]);
         } else {
             tcg_gen_movi_tl(cpu_gpr[rd], 0);
@@ -3177,7 +2611,6 @@ static void gen_arith(DisasContext *ctx, uint32_t opc,
             tcg_gen_neg_tl(cpu_gpr[rd], cpu_gpr[rt]);
             tcg_gen_ext32s_tl(cpu_gpr[rd], cpu_gpr[rd]);
         } else if (rs != 0 && rt == 0) {
-            note_identity_move(rd, rs);
             tcg_gen_mov_tl(cpu_gpr[rd], cpu_gpr[rs]);
         } else {
             tcg_gen_movi_tl(cpu_gpr[rd], 0);
@@ -3208,10 +2641,8 @@ static void gen_arith(DisasContext *ctx, uint32_t opc,
         if (rs != 0 && rt != 0) {
             tcg_gen_add_tl(cpu_gpr[rd], cpu_gpr[rs], cpu_gpr[rt]);
         } else if (rs == 0 && rt != 0) {
-            note_identity_move(rd, rt);
             tcg_gen_mov_tl(cpu_gpr[rd], cpu_gpr[rt]);
         } else if (rs != 0 && rt == 0) {
-            note_identity_move(rd, rs);
             tcg_gen_mov_tl(cpu_gpr[rd], cpu_gpr[rs]);
         } else {
             tcg_gen_movi_tl(cpu_gpr[rd], 0);
@@ -3246,7 +2677,6 @@ static void gen_arith(DisasContext *ctx, uint32_t opc,
         } else if (rs == 0 && rt != 0) {
             tcg_gen_neg_tl(cpu_gpr[rd], cpu_gpr[rt]);
         } else if (rs != 0 && rt == 0) {
-            note_identity_move(rd, rs);
             tcg_gen_mov_tl(cpu_gpr[rd], cpu_gpr[rs]);
         } else {
             tcg_gen_movi_tl(cpu_gpr[rd], 0);
@@ -3258,7 +2688,6 @@ static void gen_arith(DisasContext *ctx, uint32_t opc,
             tcg_gen_mul_tl(cpu_gpr[rd], cpu_gpr[rs], cpu_gpr[rt]);
             tcg_gen_ext32s_tl(cpu_gpr[rd], cpu_gpr[rd]);
         } else {
-            note_folded_operands(rs, rt);
             tcg_gen_movi_tl(cpu_gpr[rd], 0);
         }
         break;
@@ -3271,27 +2700,8 @@ static void gen_cond_move(DisasContext *ctx, uint32_t opc,
 {
     TCGv t0, t1, t2;
 
-    /*
-     * A destination of $zero is a write QEMU emits nothing for, and a
-     * source of $zero is a read it folds into a constant -- the arms
-     * below swap the whole operation for a move or a movi when one
-     * operand is register 0.  Both are fact 10, and neither survives
-     * into the op stream.
-     */
-    note_zero_reg(rd, INSN_DF_WR);
-    note_zero_reg(rs, INSN_DF_RD);
-    note_zero_reg(rt, INSN_DF_RD);
-
     if (rd == 0) {
         /* If no destination, treat it as a NOP. */
-        /*
-         * THE SOURCE IS STILL READ.  The shortcut skips the
-         * gen_load_gpr() calls that would have named it, but the
-         * instruction reads it whether or not the result is kept --
-         * R3/J2.3: a QEMU optimisation is not the machine.
-         */
-        note_gpr_read(rs);
-        note_gpr_read(rt);
         return;
     }
 
@@ -3320,27 +2730,8 @@ static void gen_cond_move(DisasContext *ctx, uint32_t opc,
 static void gen_logic(DisasContext *ctx, uint32_t opc,
                       int rd, int rs, int rt)
 {
-    /*
-     * A destination of $zero is a write QEMU emits nothing for, and a
-     * source of $zero is a read it folds into a constant -- the arms
-     * below swap the whole operation for a move or a movi when one
-     * operand is register 0.  Both are fact 10, and neither survives
-     * into the op stream.
-     */
-    note_zero_reg(rd, INSN_DF_WR);
-    note_zero_reg(rs, INSN_DF_RD);
-    note_zero_reg(rt, INSN_DF_RD);
-
     if (rd == 0) {
         /* If no destination, treat it as a NOP. */
-        /*
-         * THE SOURCE IS STILL READ.  The shortcut skips the
-         * gen_load_gpr() calls that would have named it, but the
-         * instruction reads it whether or not the result is kept --
-         * R3/J2.3: a QEMU optimisation is not the machine.
-         */
-        note_gpr_read(rs);
-        note_gpr_read(rt);
         return;
     }
 
@@ -3349,7 +2740,6 @@ static void gen_logic(DisasContext *ctx, uint32_t opc,
         if (likely(rs != 0 && rt != 0)) {
             tcg_gen_and_tl(cpu_gpr[rd], cpu_gpr[rs], cpu_gpr[rt]);
         } else {
-            note_folded_operands(rs, rt);
             tcg_gen_movi_tl(cpu_gpr[rd], 0);
         }
         break;
@@ -3368,10 +2758,8 @@ static void gen_logic(DisasContext *ctx, uint32_t opc,
         if (likely(rs != 0 && rt != 0)) {
             tcg_gen_or_tl(cpu_gpr[rd], cpu_gpr[rs], cpu_gpr[rt]);
         } else if (rs == 0 && rt != 0) {
-            note_identity_move(rd, rt);
             tcg_gen_mov_tl(cpu_gpr[rd], cpu_gpr[rt]);
         } else if (rs != 0 && rt == 0) {
-            note_identity_move(rd, rs);
             tcg_gen_mov_tl(cpu_gpr[rd], cpu_gpr[rs]);
         } else {
             tcg_gen_movi_tl(cpu_gpr[rd], 0);
@@ -3381,10 +2769,8 @@ static void gen_logic(DisasContext *ctx, uint32_t opc,
         if (likely(rs != 0 && rt != 0)) {
             tcg_gen_xor_tl(cpu_gpr[rd], cpu_gpr[rs], cpu_gpr[rt]);
         } else if (rs == 0 && rt != 0) {
-            note_identity_move(rd, rt);
             tcg_gen_mov_tl(cpu_gpr[rd], cpu_gpr[rt]);
         } else if (rs != 0 && rt == 0) {
-            note_identity_move(rd, rs);
             tcg_gen_mov_tl(cpu_gpr[rd], cpu_gpr[rs]);
         } else {
             tcg_gen_movi_tl(cpu_gpr[rd], 0);
@@ -3398,17 +2784,6 @@ static void gen_slt(DisasContext *ctx, uint32_t opc,
                     int rd, int rs, int rt)
 {
     TCGv t0, t1;
-
-    /*
-     * A destination of $zero is a write QEMU emits nothing for, and a
-     * source of $zero is a read it folds into a constant -- the arms
-     * below swap the whole operation for a move or a movi when one
-     * operand is register 0.  Both are fact 10, and neither survives
-     * into the op stream.
-     */
-    note_zero_reg(rd, INSN_DF_WR);
-    note_zero_reg(rs, INSN_DF_RD);
-    note_zero_reg(rt, INSN_DF_RD);
 
     if (rd == 0) {
         /* If no destination, treat it as a NOP. */
@@ -3435,32 +2810,11 @@ static void gen_shift(DisasContext *ctx, uint32_t opc,
 {
     TCGv t0, t1;
 
-    /*
-     * A destination of $zero is a write QEMU emits nothing for, and a
-     * source of $zero is a read it folds into a constant -- the arms
-     * below swap the whole operation for a move or a movi when one
-     * operand is register 0.  Both are fact 10, and neither survives
-     * into the op stream.
-     */
-    note_zero_reg(rd, INSN_DF_WR);
-    note_zero_reg(rs, INSN_DF_RD);
-    note_zero_reg(rt, INSN_DF_RD);
-
     if (rd == 0) {
         /*
-         * QEMU TREATS A SHIFT WITH NO DESTINATION AS A NO-OP AND EMITS
-         * NOTHING.  MIPS does not define srav/rotrv/sllv with rd=$0 as a hint
-         * -- unlike RISC-V's ADDI, where the spec says so -- so the shift
-         * happens and only the destination is architecturally inert.  The word
-         * is therefore the SHIFT, stated by insn_df_mips_ident() from the rule
-         * below, and the discard is carried by the zero-destination note
-         * above; and the two SOURCES are read whether or not the result is
-         * kept, so they are stated without emitting the loads the shortcut
-         * skipped.
+         * If no destination, treat it as a NOP.
+         * For add & sub, we must generate the overflow exception when needed.
          */
-        note_gpr_read(rs);
-        note_gpr_read(rt);
-        insn_df_mips_ident(MIPS_DF_SHIFT_REG, opc);
         return;
     }
 
@@ -3468,7 +2822,6 @@ static void gen_shift(DisasContext *ctx, uint32_t opc,
     t1 = tcg_temp_new();
     gen_load_gpr(t0, rs);
     gen_load_gpr(t1, rt);
-    insn_df_mips_ident(MIPS_DF_SHIFT_REG, opc);
     switch (opc) {
     case OPC_SLLV:
         tcg_gen_andi_tl(t0, t0, 0x1f);
@@ -3596,15 +2949,6 @@ static inline void gen_pcrel(DisasContext *ctx, int opc, target_ulong pc,
     target_long offset;
     target_long addr;
 
-    /*
-     * The Release 6 pc-relative family: the address is computed here from the
-     * program counter and the encoded field, and only the result reaches the
-     * ops (facts 11 and 19).  The displacement is stated in each arm below,
-     * where its width and shift are known.
-     */
-    note_folded_pc();
-
-    insn_df_mips_ident(MIPS_DF_PCREL_TOP2, MASK_OPC_PCREL_TOP2BITS(opc));
     switch (MASK_OPC_PCREL_TOP2BITS(opc)) {
     case OPC_ADDIUPC:
         if (rs != 0) {
@@ -3627,7 +2971,6 @@ static inline void gen_pcrel(DisasContext *ctx, int opc, target_ulong pc,
         break;
 #endif
     default:
-        insn_df_mips_ident(MIPS_DF_PCREL_TOP5, MASK_OPC_PCREL_TOP5BITS(opc));
         switch (MASK_OPC_PCREL_TOP5BITS(opc)) {
         case OPC_AUIPC:
             if (rs != 0) {
@@ -4569,13 +3912,6 @@ static void gen_loongson_multimedia(DisasContext *ctx, int rd, int rs, int rt)
 
             tcg_gen_setcond_i64(cond, t64, t0, t1);
             tcg_gen_extrl_i64_i32(t32, t64);
-            /*
-             * Writing ONE condition-code bit is a merge, and the merge's read
-             * of fcr31 is not an input (R7.1) -- the instruction takes two
-             * vector operands and a condition, not the control register it
-             * deposits into.
-             */
-            insn_dataflow_note_preserve_read(insn_df_reg("fcr31"));
             tcg_gen_deposit_i32(fpu_fcr31, fpu_fcr31, t32,
                                 get_fp_bit(cc), 1);
         }
@@ -5029,20 +4365,6 @@ static void gen_compute_branch(DisasContext *ctx, uint32_t opc,
     TCGv t0 = tcg_temp_new();
     TCGv t1 = tcg_temp_new();
 
-    /*
-     * THE BRANCH'S OWN OPERAND (fact 19) and THE PROGRAM COUNTER IT IS ADDED
-     * TO (fact 11).  The target is computed here, at translation time, from
-     * this instruction's address and the encoded displacement, and reaches
-     * the op stream as a constant; a link value is the program counter plus
-     * the delay slot and reaches it as a constant too.  Neither read is
-     * visible afterwards.  The offset is an OPERAND rather than a
-     * displacement -- the jump's own argument -- which is the reading
-     * aarch64's and riscv64's branch offsets already get.
-     */
-    insn_dataflow_note_immediate((uint64_t)(int64_t)offset,
-                                 INSN_DF_IMM_OPERAND);
-    note_folded_pc();
-
     if (ctx->hflags & MIPS_HFLAG_BMASK) {
 #ifdef MIPS_DEBUG_DISAS
         LOG_DISAS("Branch in delay / forbidden slot at PC 0x%016"
@@ -5111,16 +4433,6 @@ static void gen_compute_branch(DisasContext *ctx, uint32_t opc,
             (uint32_t)offset;
         break;
     case OPC_JR:
-        /*
-         * MIPS has no return instruction: a return is a jump to whatever
-         * register holds the link, and the calling convention makes that
-         * $ra.  Only the decoder holds rs, so the word is stated here and
-         * OPC_JR's own row in insn-df-words.tsv states none -- note_word()
-         * is first-wins and the table has already been consulted.
-         */
-        insn_dataflow_note_word(rs == 31 ? INSN_DF_WORD_RET
-                                         : INSN_DF_WORD_JUMP_REG);
-        /* fall through */
     case OPC_JALR:
         /* Jump to register */
         if (offset != 0 && offset != 16) {
@@ -5278,20 +4590,6 @@ static void gen_compute_branch(DisasContext *ctx, uint32_t opc,
     }
 
     ctx->btarget = btgt;
-    /* Remember the branch instruction's own PC: base.pc_next names the
-     * branch here, but by the time gen_branch() runs the transfer it names
-     * the delay slot.  The plugin conditional-branch stamp needs the branch
-     * PC to identify the branch it describes. */
-    ctx->bbranch_pc = ctx->base.pc_next;
-    /*
-     * Surface the resolved static target to plugins for wrong-path
-     * tracing.  Indirect branches (OPC_JR/OPC_JALR) leave btgt at
-     * its -1 sentinel above — those rely on the plugin's observed-
-     * target history instead, signalled by branch_target_pc == 0.
-     */
-    if (btgt != (target_ulong)-1) {
-        plugin_gen_record_branch_target((uint64_t)btgt);
-    }
 
     switch (delayslot_size) {
     case 2:
@@ -5391,25 +4689,13 @@ static void gen_bshfl(DisasContext *ctx, uint32_t op2, int rt, int rd)
 {
     TCGv t0;
 
-    /* A destination of $zero: the write QEMU emits nothing for (fact 10). */
-    note_zero_reg(rd, INSN_DF_WR);
-    note_zero_reg(rt, INSN_DF_RD);
-
     if (rd == 0) {
         /* If no destination, treat it as a NOP. */
-        /*
-         * THE SOURCE IS STILL READ.  The shortcut skips the
-         * gen_load_gpr() calls that would have named it, but the
-         * instruction reads it whether or not the result is kept --
-         * R3/J2.3: a QEMU optimisation is not the machine.
-         */
-        note_gpr_read(rt);
         return;
     }
 
     t0 = tcg_temp_new();
     gen_load_gpr(t0, rt);
-    insn_df_mips_ident(MIPS_DF_BSHFL, op2);
     switch (op2) {
     case OPC_WSBH:
         {
@@ -6768,14 +6054,7 @@ static void gen_mtc0(DisasContext *ctx, TCGv arg, int reg, int sel)
             break;
         case CP0_REG05__PWBASE:
             check_pw(ctx);
-#if defined(TARGET_MIPS64)
             gen_mtc0_store32(arg, offsetof(CPUMIPSState, CP0_PWBase));
-#else
-            /* A helper, not an inline store: a PWBase move while the
-             * walker is on is a translation-input commit point
-             * (mips_htw_inputs_committed). */
-            gen_helper_mtc0_pwbase(tcg_env, arg);
-#endif
             register_name = "PWBase";
             break;
         case CP0_REG05__PWFIELD:
@@ -9180,16 +8459,8 @@ static void gen_mttr(CPUMIPSState *env, DisasContext *ctx, int rd, int rt,
             } else {
                 TCGv_i32 fp0 = tcg_temp_new_i32();
 
-                /*
-                 * `mttc1 rt,fs' with h=1 composes exactly as `mthc1' does --
-                 * GPR[rt]31..0 || ValueFPR(fs, UNINTERPRETED_WORD)31..0 -- so
-                 * the target thread's FPR is a source of its own new value.
-                 * Stated for the same reason and with no witness of its own:
-                 * no MT ASE encoding appears in the capture corpus, so this
-                 * arm moves nothing that has been measured.
-                 */
                 tcg_gen_trunc_tl_i32(fp0, t0);
-                gen_store_fpr32h(ctx, fp0, rd, true);
+                gen_store_fpr32h(ctx, fp0, rd);
             }
             break;
         case 3:
@@ -9220,7 +8491,6 @@ static void gen_cp0(CPUMIPSState *env, DisasContext *ctx, uint32_t opc,
     const char *opn = "ldst";
 
     check_cp0_enabled(ctx);
-    insn_df_mips_ident(MIPS_DF_CP0, opc);
     switch (opc) {
     case OPC_MFC0:
         if (rt == 0) {
@@ -9417,7 +8687,6 @@ static void gen_compute_branch1(DisasContext *ctx, uint32_t op,
 
     btarget = ctx->base.pc_next + 4 + offset;
 
-    insn_df_mips_ident(MIPS_DF_BC1, op);
     switch (op) {
     case OPC_BC1F:
         tcg_gen_shri_i32(t0, fpu_fcr31, get_fp_bit(cc));
@@ -9499,7 +8768,6 @@ static void gen_compute_branch1(DisasContext *ctx, uint32_t op,
         return;
     }
     ctx->btarget = btarget;
-    plugin_gen_record_branch_target((uint64_t)btarget);
     ctx->hflags |= MIPS_HFLAG_BDS32;
 }
 
@@ -9525,7 +8793,6 @@ static void gen_compute_branch1_r6(DisasContext *ctx, uint32_t op,
 
     btarget = addr_add(ctx, ctx->base.pc_next + 4, offset);
 
-    insn_df_mips_ident(MIPS_DF_BC1_R6, op);
     switch (op) {
     case OPC_BC1EQZ:
         tcg_gen_xori_i64(t0, t0, 1);
@@ -9544,7 +8811,6 @@ static void gen_compute_branch1_r6(DisasContext *ctx, uint32_t op,
     tcg_gen_trunc_i64_tl(bcond, t0);
 
     ctx->btarget = btarget;
-    plugin_gen_record_branch_target((uint64_t)btarget);
 
     switch (delayslot_size) {
     case 2:
@@ -9828,19 +9094,8 @@ static void gen_cp1(DisasContext *ctx, uint32_t opc, int rt, int fs)
         {
             TCGv_i32 fp0 = tcg_temp_new_i32();
 
-            /*
-             * THE LOW WORD SURVIVES AND THE INSTRUCTION READS IT BY NAME.
-             * `mthc1 rt,fs' is StoreFPR(fs, UNINTERPRETED_DOUBLEWORD,
-             * GPR[rt]31..0 || ValueFPR(fs, UNINTERPRETED_WORD)31..0), so FPR
-             * fs is a source of its own new value and the merge stands as an
-             * architectural read.  `mtc1' one case up is the contrast that
-             * makes this a statement and not a habit: it is
-             * StoreFPR(fs, UNINTERPRETED_WORD, GPR[rt]), which leaves the
-             * upper half UNPREDICTABLE rather than composing it, and keeps
-             * R7.1's suppression.
-             */
             tcg_gen_trunc_tl_i32(fp0, t0);
-            gen_store_fpr32h(ctx, fp0, fs, true);
+            gen_store_fpr32h(ctx, fp0, fs);
         }
         break;
     default:
@@ -9940,7 +9195,7 @@ static inline void gen_movcf_ps(DisasContext *ctx, int fs, int fd,
     tcg_gen_andi_i32(t0, fpu_fcr31, 1 << get_fp_bit(cc + 1));
     tcg_gen_brcondi_i32(cond, t0, 0, l2);
     gen_load_fpr32h(ctx, t0, fs);
-    gen_store_fpr32h(ctx, t0, fd, false);
+    gen_store_fpr32h(ctx, t0, fd);
     gen_set_label(l2);
 }
 
@@ -10014,7 +9269,6 @@ static void gen_farith(DisasContext *ctx, enum fopcode op1,
                        int ft, int fs, int fd, int cc)
 {
     uint32_t func = ctx->opcode & 0x3f;
-    insn_df_mips_ident(MIPS_DF_FARITH, op1);
     switch (op1) {
     case OPC_ADD_S:
         {
@@ -11216,7 +10470,7 @@ static void gen_farith(DisasContext *ctx, enum fopcode op1,
 
             gen_load_fpr32(ctx, fp0, fs);
             gen_load_fpr32(ctx, fp1, ft);
-            gen_store_fpr32h(ctx, fp0, fd, false);
+            gen_store_fpr32h(ctx, fp0, fd);
             gen_store_fpr32(ctx, fp1, fd);
         }
         break;
@@ -11229,7 +10483,7 @@ static void gen_farith(DisasContext *ctx, enum fopcode op1,
             gen_load_fpr32(ctx, fp0, fs);
             gen_load_fpr32h(ctx, fp1, ft);
             gen_store_fpr32(ctx, fp1, fd);
-            gen_store_fpr32h(ctx, fp0, fd, false);
+            gen_store_fpr32h(ctx, fp0, fd);
         }
         break;
     case OPC_PUL_PS:
@@ -11241,7 +10495,7 @@ static void gen_farith(DisasContext *ctx, enum fopcode op1,
             gen_load_fpr32h(ctx, fp0, fs);
             gen_load_fpr32(ctx, fp1, ft);
             gen_store_fpr32(ctx, fp1, fd);
-            gen_store_fpr32h(ctx, fp0, fd, false);
+            gen_store_fpr32h(ctx, fp0, fd);
         }
         break;
     case OPC_PUU_PS:
@@ -11253,7 +10507,7 @@ static void gen_farith(DisasContext *ctx, enum fopcode op1,
             gen_load_fpr32h(ctx, fp0, fs);
             gen_load_fpr32h(ctx, fp1, ft);
             gen_store_fpr32(ctx, fp1, fd);
-            gen_store_fpr32h(ctx, fp0, fd, false);
+            gen_store_fpr32h(ctx, fp0, fd);
         }
         break;
     case OPC_CMP_F_PS:
@@ -11381,20 +10635,20 @@ static void gen_flt3_arith(DisasContext *ctx, uint32_t opc,
             gen_load_fpr32(ctx, fp, fs);
             gen_load_fpr32h(ctx, fph, fs);
             gen_store_fpr32(ctx, fp, fd);
-            gen_store_fpr32h(ctx, fph, fd, false);
+            gen_store_fpr32h(ctx, fph, fd);
             tcg_gen_br(l2);
             gen_set_label(l1);
             tcg_gen_brcondi_tl(TCG_COND_NE, t0, 4, l2);
             if (disas_is_bigendian(ctx)) {
                 gen_load_fpr32(ctx, fp, fs);
                 gen_load_fpr32h(ctx, fph, ft);
-                gen_store_fpr32h(ctx, fp, fd, false);
+                gen_store_fpr32h(ctx, fp, fd);
                 gen_store_fpr32(ctx, fph, fd);
             } else {
                 gen_load_fpr32h(ctx, fph, fs);
                 gen_load_fpr32(ctx, fp, ft);
                 gen_store_fpr32(ctx, fph, fd);
-                gen_store_fpr32h(ctx, fp, fd, false);
+                gen_store_fpr32h(ctx, fp, fd);
             }
             gen_set_label(l2);
         }
@@ -11699,16 +10953,8 @@ static void gen_branch(DisasContext *ctx, int insn_bytes)
                 TCGLabel *l1 = gen_new_label();
 
                 tcg_gen_brcondi_tl(TCG_COND_NE, bcond, 0, l1);
-                /* Fall-through arm (bcond == 0): not-taken.  Stamped for
-                 * plugins before the goto_tb so `bgtz/blez rs,.+8`, whose
-                 * delay slot puts the taken edge at the fall-through PC,
-                 * still publishes its real direction. */
-                translator_plugin_cond_branch(&ctx->base,
-                                              (uint64_t)ctx->bbranch_pc, false);
                 gen_goto_tb(ctx, 1, ctx->base.pc_next + insn_bytes);
                 gen_set_label(l1);
-                translator_plugin_cond_branch(&ctx->base,
-                                              (uint64_t)ctx->bbranch_pc, true);
                 gen_goto_tb(ctx, 0, ctx->btarget);
             }
             break;
@@ -11746,11 +10992,6 @@ static void gen_compute_compact_branch(DisasContext *ctx, uint32_t opc,
     TCGv t1 = tcg_temp_new();
     int m16_lowbit = (ctx->hflags & MIPS_HFLAG_M16) != 0;
 
-    /* Same two facts as gen_compute_branch, for the Release 6 forms. */
-    insn_dataflow_note_immediate((uint64_t)(int64_t)offset,
-                                 INSN_DF_IMM_OPERAND);
-    note_folded_pc();
-
     if (ctx->hflags & MIPS_HFLAG_BMASK) {
 #ifdef MIPS_DEBUG_DISAS
         LOG_DISAS("Branch in delay / forbidden slot at PC 0x%016"
@@ -11769,7 +11010,6 @@ static void gen_compute_compact_branch(DisasContext *ctx, uint32_t opc,
         gen_load_gpr(t1, rt);
         bcond_compute = 1;
         ctx->btarget = addr_add(ctx, ctx->base.pc_next + 4, offset);
-        plugin_gen_record_branch_target((uint64_t)ctx->btarget);
         if (rs <= rt && rs == 0) {
             /* OPC_BEQZALC, OPC_BNEZALC */
             tcg_gen_movi_tl(cpu_gpr[31], ctx->base.pc_next + 4 + m16_lowbit);
@@ -11781,7 +11021,6 @@ static void gen_compute_compact_branch(DisasContext *ctx, uint32_t opc,
         gen_load_gpr(t1, rt);
         bcond_compute = 1;
         ctx->btarget = addr_add(ctx, ctx->base.pc_next + 4, offset);
-        plugin_gen_record_branch_target((uint64_t)ctx->btarget);
         break;
     case OPC_BLEZALC: /* OPC_BGEZALC, OPC_BGEUC */
     case OPC_BGTZALC: /* OPC_BLTZALC, OPC_BLTUC */
@@ -11794,12 +11033,10 @@ static void gen_compute_compact_branch(DisasContext *ctx, uint32_t opc,
         gen_load_gpr(t1, rt);
         bcond_compute = 1;
         ctx->btarget = addr_add(ctx, ctx->base.pc_next + 4, offset);
-        plugin_gen_record_branch_target((uint64_t)ctx->btarget);
         break;
     case OPC_BC:
     case OPC_BALC:
         ctx->btarget = addr_add(ctx, ctx->base.pc_next + 4, offset);
-        plugin_gen_record_branch_target((uint64_t)ctx->btarget);
         break;
     case OPC_BEQZC:
     case OPC_BNEZC:
@@ -11808,7 +11045,6 @@ static void gen_compute_compact_branch(DisasContext *ctx, uint32_t opc,
             gen_load_gpr(t0, rs);
             bcond_compute = 1;
             ctx->btarget = addr_add(ctx, ctx->base.pc_next + 4, offset);
-            plugin_gen_record_branch_target((uint64_t)ctx->btarget);
         } else {
             /* OPC_JIC, OPC_JIALC */
             TCGv tbase = tcg_temp_new();
@@ -13743,14 +12979,12 @@ static void decode_opc_special_r6(CPUMIPSState *env, DisasContext *ctx)
     sa = (ctx->opcode >> 6) & 0x1f;
 
     op1 = MASK_SPECIAL(ctx->opcode);
-    insn_df_mips_ident(MIPS_DF_SPECIAL_R6, op1);
     switch (op1) {
     case OPC_MULT:
     case OPC_MULTU:
     case OPC_DIV:
     case OPC_DIVU:
         op2 = MASK_R6_MULDIV(ctx->opcode);
-        insn_df_mips_ident(MIPS_DF_SPECIAL_R6_MULDIV, op2);
         switch (op2) {
         case R6_OPC_MUL:
         case R6_OPC_MUH:
@@ -13815,7 +13049,6 @@ static void decode_opc_special_r6(CPUMIPSState *env, DisasContext *ctx)
     case OPC_DDIVU:
 
         op2 = MASK_R6_MULDIV(ctx->opcode);
-        insn_df_mips_ident(MIPS_DF_SPECIAL_R6_DMULDIV, op2);
         switch (op2) {
         case R6_OPC_DMUL:
         case R6_OPC_DMUH:
@@ -13849,7 +13082,6 @@ static void decode_opc_special_tx79(CPUMIPSState *env, DisasContext *ctx)
     int rd = extract32(ctx->opcode, 11, 5);
     uint32_t op1 = MASK_SPECIAL(ctx->opcode);
 
-    insn_df_mips_ident(MIPS_DF_SPECIAL_TX79, op1);
     switch (op1) {
     case OPC_MOVN:         /* Conditional move */
     case OPC_MOVZ:
@@ -13900,7 +13132,6 @@ static void decode_opc_special_legacy(CPUMIPSState *env, DisasContext *ctx)
     rd = (ctx->opcode >> 11) & 0x1f;
 
     op1 = MASK_SPECIAL(ctx->opcode);
-    insn_df_mips_ident(MIPS_DF_SPECIAL_LEGACY, op1);
     switch (op1) {
     case OPC_MOVN:         /* Conditional move */
     case OPC_MOVZ:
@@ -13975,23 +13206,6 @@ static void decode_opc_special(CPUMIPSState *env, DisasContext *ctx)
     sa = (ctx->opcode >> 6) & 0x1f;
 
     op1 = MASK_SPECIAL(ctx->opcode);
-    /*
-     * THE sll $zero,$zero,sa HINT CODE POINTS, before the rule's own word.
-     *
-     * MIPS spells its no-operation as a shift into $zero from $zero: sa 0 is
-     * nop, 1 is ssnop, 3 is ehb and 5 is pause, and QEMU itself prints those
-     * names.  A hazard barrier and a superscalar no-op perform no shift and
-     * occupy no shifter, so "shl" -- which is the right word for every OTHER
-     * sll -- is false of them.
-     *
-     * The statement has to be made HERE, ahead of insn_df_mips_ident(), and
-     * not where gen_shift_imm() has the destination in hand: note_word() is
-     * first-wins and the dispatch site's rule word is taken first.
-     */
-    if (op1 == OPC_SLL && rd == 0 && rs == 0 && rt == 0) {
-        insn_dataflow_note_word(INSN_DF_WORD_NOP);
-    }
-    insn_df_mips_ident(MIPS_DF_SPECIAL, op1);
     switch (op1) {
     case OPC_SLL:          /* Shift with immediate */
         if (sa == 5 && rd == 0 &&
@@ -14191,7 +13405,6 @@ static void decode_opc_special2_legacy(CPUMIPSState *env, DisasContext *ctx)
     rd = (ctx->opcode >> 11) & 0x1f;
 
     op1 = MASK_SPECIAL2(ctx->opcode);
-    insn_df_mips_ident(MIPS_DF_SPECIAL2, op1);
     switch (op1) {
     case OPC_MADD: /* Multiply and add/sub */
     case OPC_MADDU:
@@ -14248,20 +13461,16 @@ static void decode_opc_special3_r6(CPUMIPSState *env, DisasContext *ctx)
     imm = (int16_t)ctx->opcode >> 7;
 
     op1 = MASK_SPECIAL3(ctx->opcode);
-    insn_df_mips_ident(MIPS_DF_SPECIAL3_R6, op1);
     switch (op1) {
     case R6_OPC_PREF:
         if (rt >= 24) {
             /* hint codes 24-31 are reserved and signal RI */
             gen_reserved_instruction(ctx);
         }
-        /* Treat as NOP -- but the encoding still names an address (fact 18). */
-        note_addr_only(ctx, rs, -1, imm, mips_cache_line_bytes(ctx, false));
+        /* Treat as NOP. */
         break;
     case R6_OPC_CACHE:
         check_cp0_enabled(ctx);
-        note_addr_only(ctx, rs, -1, imm,
-                       mips_cache_line_bytes(ctx, (rt & 3) == 0));
         if (ctx->hflags & MIPS_HFLAG_ITC_CACHE) {
             gen_cache_operation(ctx, rt, rs, imm);
         }
@@ -14279,7 +13488,6 @@ static void decode_opc_special3_r6(CPUMIPSState *env, DisasContext *ctx)
                 break;
             }
             op2 = MASK_BSHFL(ctx->opcode);
-            insn_df_mips_ident(MIPS_DF_SPECIAL3_R6_BSHFL, op2);
             switch (op2) {
             case OPC_ALIGN:
             case OPC_ALIGN_1:
@@ -14327,7 +13535,6 @@ static void decode_opc_special3_r6(CPUMIPSState *env, DisasContext *ctx)
                 break;
             }
             op2 = MASK_DBSHFL(ctx->opcode);
-            insn_df_mips_ident(MIPS_DF_SPECIAL3_R6_DBSHFL, op2);
             switch (op2) {
             case OPC_DALIGN:
             case OPC_DALIGN_1:
@@ -14871,7 +14078,6 @@ static void decode_mmi(CPUMIPSState *env, DisasContext *ctx)
     int rt = extract32(ctx->opcode, 16, 5);
     int rd = extract32(ctx->opcode, 11, 5);
 
-    insn_df_mips_ident(MIPS_DF_MMI, opc);
     switch (opc) {
     case MMI_OPC_MULT1:
     case MMI_OPC_MULTU1:
@@ -14961,7 +14167,6 @@ static void decode_opc_special3(CPUMIPSState *env, DisasContext *ctx)
      * EVA is absent.
      */
     if (ctx->eva) {
-        insn_df_mips_ident(MIPS_DF_SPECIAL3_EVA, op1);
         switch (op1) {
         case OPC_LWLE:
         case OPC_LWRE:
@@ -14989,21 +14194,17 @@ static void decode_opc_special3(CPUMIPSState *env, DisasContext *ctx)
         case OPC_CACHEE:
             check_eva(ctx);
             check_cp0_enabled(ctx);
-            note_addr_only(ctx, rs, -1, imm,
-                           mips_cache_line_bytes(ctx, (rt & 3) == 0));
             if (ctx->hflags & MIPS_HFLAG_ITC_CACHE) {
                 gen_cache_operation(ctx, rt, rs, imm);
             }
             return;
         case OPC_PREFE:
             check_cp0_enabled(ctx);
-            /* Treat as NOP -- the address is stated (fact 18). */
-            note_addr_only(ctx, rs, -1, imm, mips_cache_line_bytes(ctx, false));
+            /* Treat as NOP. */
             return;
         }
     }
 
-    insn_df_mips_ident(MIPS_DF_SPECIAL3, op1);
     switch (op1) {
     case OPC_EXT:
     case OPC_INS:
@@ -15012,7 +14213,6 @@ static void decode_opc_special3(CPUMIPSState *env, DisasContext *ctx)
         break;
     case OPC_BSHFL:
         op2 = MASK_BSHFL(ctx->opcode);
-        insn_df_mips_ident(MIPS_DF_SPECIAL3_BSHFL, op2);
         switch (op2) {
         case OPC_ALIGN:
         case OPC_ALIGN_1:
@@ -15041,7 +14241,6 @@ static void decode_opc_special3(CPUMIPSState *env, DisasContext *ctx)
         break;
     case OPC_DBSHFL:
         op2 = MASK_DBSHFL(ctx->opcode);
-        insn_df_mips_ident(MIPS_DF_SPECIAL3_DBSHFL, op2);
         switch (op2) {
         case OPC_DALIGN:
         case OPC_DALIGN_1:
@@ -15110,7 +14309,6 @@ static bool decode_opc_legacy(CPUMIPSState *env, DisasContext *ctx)
     rd = (ctx->opcode >> 11) & 0x1f;
     sa = (ctx->opcode >> 6) & 0x1f;
     imm = (int16_t)ctx->opcode;
-    insn_df_mips_ident(MIPS_DF_MAJOR, op);
     switch (op) {
     case OPC_SPECIAL:
         decode_opc_special(env, ctx);
@@ -15142,7 +14340,6 @@ static bool decode_opc_legacy(CPUMIPSState *env, DisasContext *ctx)
         break;
     case OPC_REGIMM:
         op1 = MASK_REGIMM(ctx->opcode);
-        insn_df_mips_ident(MIPS_DF_REGIMM, op1);
         switch (op1) {
         case OPC_BLTZL: /* REGIMM branches */
         case OPC_BGEZL:
@@ -15187,13 +14384,7 @@ static bool decode_opc_legacy(CPUMIPSState *env, DisasContext *ctx)
             /*
              * Break the TB to be able to sync copied instructions
              * immediately.
-             *
-             * SYNCI names the instruction-cache line to synchronise and QEMU
-             * performs no access for it; the address is stated here (fact 18)
-             * and its length comes from Config1.IL, the instruction cache
-             * this CPU advertises.
              */
-            note_addr_only(ctx, rs, -1, imm, mips_cache_line_bytes(ctx, true));
             ctx->base.is_jmp = DISAS_STOP;
             break;
         case OPC_BPOSGE32:    /* MIPS DSP branch */
@@ -15270,7 +14461,6 @@ static bool decode_opc_legacy(CPUMIPSState *env, DisasContext *ctx)
                 TCGv t0 = tcg_temp_new();
 
                 op2 = MASK_MFMC0(ctx->opcode);
-                insn_df_mips_ident(MIPS_DF_MFMC0, op2);
                 switch (op2) {
                 case OPC_DMT:
                     check_cp0_mt(ctx);
@@ -15352,22 +14542,12 @@ static bool decode_opc_legacy(CPUMIPSState *env, DisasContext *ctx)
         }
         break;
     case OPC_BOVC: /* OPC_BEQZALC, OPC_BEQC, OPC_ADDI */
-        /*
-         * One major opcode, two unrelated instructions: a compact branch on
-         * Release 6 and the trapping add-immediate before it.  The table this
-         * file consults is keyed by the case VALUE, so it can only name one
-         * of them; only the decoder holds the CPU's ISA revision, so each arm
-         * states its own word and OPC_BOVC's row in insn-df-words.tsv states
-         * none -- note_word() is first-wins and the table has already run.
-         */
         if (ctx->insn_flags & ISA_MIPS_R6) {
             /* OPC_BOVC, OPC_BEQZALC, OPC_BEQC */
-            insn_dataflow_note_word(INSN_DF_WORD_JUMP_COND);
             gen_compute_compact_branch(ctx, op, rs, rt, imm << 2);
         } else {
             /* OPC_ADDI */
             /* Arithmetic with immediate opcode */
-            insn_dataflow_note_word(INSN_DF_WORD_INT_ADD);
             gen_arith_imm(ctx, op, rt, rs, imm);
         }
         break;
@@ -15417,37 +14597,22 @@ static bool decode_opc_legacy(CPUMIPSState *env, DisasContext *ctx)
         }
         break;
     case OPC_BLEZALC: /* OPC_BGEZALC, OPC_BGEUC, OPC_BLEZ */
-        /*
-         * One label, up to four instructions.  With rt = 0 these bytes are
-         * BLEZ on every release: a conditional branch that links nothing.
-         * Only Release 6 gives rt != 0 a meaning, and only two of its three
-         * forms link: rs = 0 is BLEZALC and rs = rt is BGEZALC, while any
-         * other pair is the unsigned compare BGEUC.  The label's table row
-         * can name one word, so it names none and each arm states its own.
-         * OPC_BGTZALC below is the same collision at major opcode 0x07.
-         */
         if (rt == 0) {
             /* OPC_BLEZ */
-            insn_dataflow_note_word(INSN_DF_WORD_JUMP_COND);
             gen_compute_branch(ctx, op, 4, rs, rt, imm << 2, 4);
         } else {
             check_insn(ctx, ISA_MIPS_R6);
             /* OPC_BLEZALC, OPC_BGEZALC, OPC_BGEUC */
-            insn_dataflow_note_word(rs == 0 || rs == rt ? INSN_DF_WORD_CALL
-                                                        : INSN_DF_WORD_JUMP_COND);
             gen_compute_compact_branch(ctx, op, rs, rt, imm << 2);
         }
         break;
     case OPC_BGTZALC: /* OPC_BLTZALC, OPC_BLTUC, OPC_BGTZ */
         if (rt == 0) {
             /* OPC_BGTZ */
-            insn_dataflow_note_word(INSN_DF_WORD_JUMP_COND);
             gen_compute_branch(ctx, op, 4, rs, rt, imm << 2, 4);
         } else {
             check_insn(ctx, ISA_MIPS_R6);
             /* OPC_BGTZALC, OPC_BLTZALC, OPC_BLTUC */
-            insn_dataflow_note_word(rs == 0 || rs == rt ? INSN_DF_WORD_CALL
-                                                        : INSN_DF_WORD_JUMP_COND);
             gen_compute_compact_branch(ctx, op, rs, rt, imm << 2);
         }
         break;
@@ -15493,8 +14658,6 @@ static bool decode_opc_legacy(CPUMIPSState *env, DisasContext *ctx)
     case OPC_CACHE:
         check_cp0_enabled(ctx);
         check_insn(ctx, ISA_MIPS3 | ISA_MIPS_R1);
-        note_addr_only(ctx, rs, -1, imm,
-                       mips_cache_line_bytes(ctx, (rt & 3) == 0));
         if (ctx->hflags & MIPS_HFLAG_ITC_CACHE) {
             gen_cache_operation(ctx, rt, rs, imm);
         }
@@ -15502,8 +14665,7 @@ static bool decode_opc_legacy(CPUMIPSState *env, DisasContext *ctx)
         break;
     case OPC_PREF:
         check_insn(ctx, ISA_MIPS4 | ISA_MIPS_R1 | INSN_R5900);
-        /* Treat as NOP -- the address is stated (fact 18). */
-        note_addr_only(ctx, rs, -1, imm, mips_cache_line_bytes(ctx, false));
+        /* Treat as NOP. */
         break;
 
     /* Floating point (COP1). */
@@ -15517,7 +14679,6 @@ static bool decode_opc_legacy(CPUMIPSState *env, DisasContext *ctx)
     case OPC_CP1:
         op1 = MASK_CP1(ctx->opcode);
 
-        insn_df_mips_ident(MIPS_DF_CP1, op1);
         switch (op1) {
         case OPC_MFHC1:
         case OPC_MTHC1:
@@ -15591,7 +14752,6 @@ static bool decode_opc_legacy(CPUMIPSState *env, DisasContext *ctx)
             int r6_op = ctx->opcode & FOP(0x3f, 0x1f);
             check_cp1_enabled(ctx);
             if (ctx->insn_flags & ISA_MIPS_R6) {
-                insn_df_mips_ident(MIPS_DF_CP1_R6, r6_op);
                 switch (r6_op) {
                 case R6_OPC_CMP_AF_S:
                 case R6_OPC_CMP_UN_S:
@@ -15663,45 +14823,21 @@ static bool decode_opc_legacy(CPUMIPSState *env, DisasContext *ctx)
     /* Compact branches [R6] and COP2 [non-R6] */
     case OPC_BC: /* OPC_LWC2 */
     case OPC_BALC: /* OPC_SWC2 */
-        /*
-         * THE SAME RELEASE-6 COLLISION the OPC_BEQZC pair below carries, at
-         * major opcodes 0x32 and 0x3A: BC and BALC on Release 6, the
-         * coprocessor-2 word load LWC2 and word store SWC2 before it.  A word
-         * keyed on the major opcode alone would state the Release-6 reading
-         * for every CPU model, including the Release-2 models these bytes
-         * actually decode to a coprocessor access on, so each arm states its
-         * own and the table row for the pair says nothing.
-         */
         if (ctx->insn_flags & ISA_MIPS_R6) {
             /* OPC_BC, OPC_BALC */
-            insn_dataflow_note_word(op == OPC_BALC ? INSN_DF_WORD_CALL
-                                                   : INSN_DF_WORD_JUMP);
             gen_compute_compact_branch(ctx, op, 0, 0,
                                        sextract32(ctx->opcode << 2, 0, 28));
         } else if (ctx->insn_flags & ASE_LEXT) {
-            insn_dataflow_note_word(op == OPC_BALC ? INSN_DF_WORD_STORE
-                                                   : INSN_DF_WORD_LOAD);
             gen_loongson_lswc2(ctx, rt, rs, rd);
         } else {
             /* OPC_LWC2, OPC_SWC2 */
             /* COP2: Not implemented. */
-            insn_dataflow_note_word(op == OPC_BALC ? INSN_DF_WORD_STORE
-                                                   : INSN_DF_WORD_LOAD);
             generate_exception_err(ctx, EXCP_CpU, 2);
         }
         break;
     case OPC_BEQZC: /* OPC_JIC, OPC_LDC2 */
     case OPC_BNEZC: /* OPC_JIALC, OPC_SDC2 */
-        /*
-         * The same Release-6 collision, at two more major opcodes: 0x36 is
-         * BEQZC or JIC on R6 and the coprocessor-2 load LDC2 before it, 0x3E
-         * is BNEZC or JIALC on R6 and the coprocessor-2 store SDC2.  Each arm
-         * states its own word for the reason given at OPC_BOVC; the pre-R6
-         * word comes from the major opcode alone, which is what decides
-         * whether these bytes name a load or a store.
-         */
         if (ctx->insn_flags & ISA_MIPS_R6) {
-            insn_dataflow_note_word(INSN_DF_WORD_JUMP_COND);
             if (rs != 0) {
                 /* OPC_BEQZC, OPC_BNEZC */
                 gen_compute_compact_branch(ctx, op, rs, 0,
@@ -15711,14 +14847,10 @@ static bool decode_opc_legacy(CPUMIPSState *env, DisasContext *ctx)
                 gen_compute_compact_branch(ctx, op, 0, rt, imm);
             }
         } else if (ctx->insn_flags & ASE_LEXT) {
-            insn_dataflow_note_word(op == OPC_BNEZC ? INSN_DF_WORD_STORE
-                                                    : INSN_DF_WORD_LOAD);
             gen_loongson_lsdc2(ctx, rt, rs, rd);
         } else {
-            /* OPC_LDC2, OPC_SDC2 */
+            /* OPC_LWC2, OPC_SWC2 */
             /* COP2: Not implemented. */
-            insn_dataflow_note_word(op == OPC_BNEZC ? INSN_DF_WORD_STORE
-                                                    : INSN_DF_WORD_LOAD);
             generate_exception_err(ctx, EXCP_CpU, 2);
         }
         break;
@@ -15732,7 +14864,6 @@ static bool decode_opc_legacy(CPUMIPSState *env, DisasContext *ctx)
         if (ctx->CP0_Config1 & (1 << CP0C1_FP)) {
             check_cp1_enabled(ctx);
             op1 = MASK_CP3(ctx->opcode);
-            insn_df_mips_ident(MIPS_DF_CP3, op1);
             switch (op1) {
             case OPC_LUXC1:
             case OPC_SUXC1:
@@ -15747,9 +14878,7 @@ static bool decode_opc_legacy(CPUMIPSState *env, DisasContext *ctx)
                 break;
             case OPC_PREFX:
                 check_insn(ctx, ISA_MIPS4 | ISA_MIPS_R2);
-                /* Treat as NOP -- base plus index, no displacement (18). */
-                note_addr_only(ctx, rs, rt, 0,
-                               mips_cache_line_bytes(ctx, false));
+                /* Treat as NOP. */
                 break;
             case OPC_ALNV_PS:
                 check_insn(ctx, ISA_MIPS5 | ISA_MIPS_R2);
@@ -15836,14 +14965,7 @@ static bool decode_opc_legacy(CPUMIPSState *env, DisasContext *ctx)
         break;
 #endif
     case OPC_DAUI: /* OPC_JALX */
-        /*
-         * One major opcode, two unrelated instructions: an add of a shifted
-         * immediate on R6, and the call that switches ISA mode before it.
-         * Only the decoder holds the CPU's ISA revision, so the word is
-         * stated on each arm and OPC_DAUI's own row states none.
-         */
         if (ctx->insn_flags & ISA_MIPS_R6) {
-            insn_dataflow_note_word(INSN_DF_WORD_INT_ADD);
 #if defined(TARGET_MIPS64)
             /* OPC_DAUI */
             check_mips_64(ctx);
@@ -15860,7 +14982,6 @@ static bool decode_opc_legacy(CPUMIPSState *env, DisasContext *ctx)
 #endif
         } else {
             /* OPC_JALX */
-            insn_dataflow_note_word(INSN_DF_WORD_CALL);
             check_insn(ctx, ASE_MIPS16 | ASE_MICROMIPS);
             offset = (int32_t)(ctx->opcode & 0x3FFFFFF) << 2;
             gen_compute_branch(ctx, op, 4, rs, rt, offset, 4);
@@ -16016,10 +15137,8 @@ static void mips_tr_translate_insn(DisasContextBase *dcbase, CPUState *cs)
     DisasContext *ctx = container_of(dcbase, DisasContext, base);
     int insn_bytes;
     int is_slot;
-    int in_delay_slot;
 
     is_slot = ctx->hflags & MIPS_HFLAG_BMASK;
-    in_delay_slot = is_slot;
     if (ctx->insn_flags & ISA_NANOMIPS32) {
         ctx->opcode = translator_lduw(env, &ctx->base, ctx->base.pc_next);
         insn_bytes = decode_isa_nanomips(env, ctx);
@@ -16036,18 +15155,6 @@ static void mips_tr_translate_insn(DisasContextBase *dcbase, CPUState *cs)
     } else {
         gen_reserved_instruction(ctx);
         g_assert(ctx->base.is_jmp == DISAS_NORETURN);
-        /*
-         * MIPS_HFLAG_M16 is set on a CPU that implements neither MIPS16e
-         * nor microMIPS, so nothing was fetched and there is no instruction
-         * length to add.  The TB still needs one: translator_loop() derives
-         * tb->size from pc_next, and a zero-length TB trips
-         * assert(tb->size != 0) in setjmp_gen_code(), killing the process
-         * instead of delivering the Reserved Instruction exception just
-         * raised.  Two bytes is the shortest instruction any ISA mode of
-         * this architecture has, and no byte of it was consulted during
-         * translation, so it cannot under-cover the TB's invalidation range.
-         */
-        ctx->base.pc_next += 2;
         return;
     }
 
@@ -16070,43 +15177,7 @@ static void mips_tr_translate_insn(DisasContextBase *dcbase, CPUState *cs)
         }
     }
     if (is_slot) {
-        /*
-         * THE DELAY-SLOT BORROW WINDOW (fact 15).
-         *
-         * MIPS emits a branch's transfer AFTER its delay slot has been
-         * translated, so the ops that perform the branch -- the program
-         * counter write, the conditional edge, the lookup-and-goto -- land
-         * inside the delay-slot instruction's op range.  Attributed where
-         * they were emitted they give the delay slot a program-counter write
-         * it does not perform and take one away from the branch that does.
-         *
-         * @in_delay_slot is the value sampled BEFORE this instruction was
-         * decoded: nonzero means a branch in flight from earlier, so the
-         * lender is the instruction before this one.  When it is zero the
-         * `if` above set is_slot for a Release 6 compact branch or a
-         * forbidden slot, and the transfer belongs to THIS instruction --
-         * there is nothing to borrow.
-         *
-         * When the delay slot BEGINS the block the branch is not in this
-         * translation at all and has no row to lend to.  The window is still
-         * opened, with a lender index the reader cannot resolve, because the
-         * honest answer is that these ops belong to neither instruction here:
-         * giving them to the delay slot is the fabrication this exists to
-         * prevent, and the reader drops the ops of a window whose lender is
-         * out of range.
-         */
-        unsigned lender = INSN_DF_NO_LENDER;
-
-        if (in_delay_slot && ctx->base.num_insns >= 2) {
-            lender = (unsigned)ctx->base.num_insns - 2;
-        }
-        if (in_delay_slot) {
-            insn_dataflow_borrow_begin(lender);
-        }
         gen_branch(ctx, insn_bytes);
-        if (in_delay_slot) {
-            insn_dataflow_borrow_end();
-        }
     }
     if (ctx->base.is_jmp == DISAS_SEMIHOST) {
         generate_exception_err(ctx, EXCP_SEMIHOST, insn_bytes);
@@ -16134,35 +15205,13 @@ static void mips_tr_tb_stop(DisasContextBase *dcbase, CPUState *cs)
 
     switch (ctx->base.is_jmp) {
     case DISAS_STOP:
-        /*
-         * The instruction asked for the block to end and be re-entered
-         * (a CP0 write, an interrupt-mask change).  It does not transfer
-         * control: the program counter written here is the address of the
-         * next instruction, and writing it is what lets the CPU resume
-         * there.  That makes it the block's write, not the instruction's.
-         */
-        insn_dataflow_window_begin(INSN_DF_W_EPILOGUE);
         gen_save_pc(ctx->base.pc_next);
         tcg_gen_lookup_and_goto_ptr();
-        insn_dataflow_window_end();
         break;
     case DISAS_NEXT:
     case DISAS_TOO_MANY:
-        /*
-         * save_cpu_state() is deliberately OUTSIDE the window.  It spills
-         * hflags, and btarget with it, and those are values some instruction
-         * in this block set -- the spill is deferred, not fabricated.  Which
-         * instruction it belongs to is a separate question this window does
-         * not answer, and swallowing the store would answer it with silence.
-         *
-         * gen_goto_tb() is entirely the block's exit: the program counter it
-         * writes names the next instruction, which is not in this
-         * translation.
-         */
         save_cpu_state(ctx, 0);
-        insn_dataflow_window_begin(INSN_DF_W_EPILOGUE);
         gen_goto_tb(ctx, 0, ctx->base.pc_next);
-        insn_dataflow_window_end();
         break;
     case DISAS_EXIT:
         tcg_gen_exit_tb(NULL, 0);
@@ -16174,42 +15223,12 @@ static void mips_tr_tb_stop(DisasContextBase *dcbase, CPUState *cs)
     }
 }
 
-/*
- * v4 repair (maintainer-vetoable): never-split RETREAT support.  The
- * checkpoint captures hflags at each insn boundary; a retreat restores
- * it, so ending the TB at a boundary that re-opens a delay slot (the
- * dropped sequence's first insn was the slot of a kept branch) re-arms
- * the pending-branch state.  saved_hflags is poisoned so save_cpu_state
- * in tb_stop re-emits the hflags (and, under BMASK, btarget) stores —
- * the spills it thinks it already emitted may have been dropped with
- * the retreated ops.  ctx->btarget itself is compile-time state set by
- * the kept branch and is still valid.  The dropped insns are LUI/ORI
- * immediate loads and never touch hflags themselves.
- */
-static uint64_t mips_tr_nosplit_checkpoint(DisasContextBase *dcbase,
-                                           CPUState *cpu)
-{
-    return container_of(dcbase, DisasContext, base)->hflags;
-}
-
-static bool mips_tr_nosplit_retreat(DisasContextBase *dcbase, CPUState *cpu,
-                                    vaddr retreat_pc, uint64_t checkpoint)
-{
-    DisasContext *ctx = container_of(dcbase, DisasContext, base);
-
-    ctx->hflags = (uint32_t)checkpoint;
-    ctx->saved_hflags = ~ctx->hflags;
-    return true;
-}
-
 static const TranslatorOps mips_tr_ops = {
     .init_disas_context = mips_tr_init_disas_context,
     .tb_start           = mips_tr_tb_start,
     .insn_start         = mips_tr_insn_start,
     .translate_insn     = mips_tr_translate_insn,
     .tb_stop            = mips_tr_tb_stop,
-    .nosplit_checkpoint = mips_tr_nosplit_checkpoint,
-    .nosplit_retreat    = mips_tr_nosplit_retreat,
 };
 
 void mips_translate_code(CPUState *cs, TranslationBlock *tb,

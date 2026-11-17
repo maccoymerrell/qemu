@@ -271,36 +271,13 @@ static void r4k_helper_tlbr(CPUMIPSState *env)
     }
 }
 
-/*
- * Wrong-path (speculative) containment.  The emulated MIPS TLB array
- * (env->tlb->mmu...) lives PAST end_reset_fields in CPUMIPSState, so it is
- * NOT part of the register snapshot the wrong-path walk rolls back.  A
- * speculative TLBWI/TLBWR/TLBINV(F) rewrites that array (and may flush the
- * softmmu TLB), and the change survives the walk — corrupting the correct
- * path's address translation.  Suppress these on the discarded path; the
- * CP0 registers they consume (EntryHi/Lo/Index) are in the snapshot and are
- * rolled back regardless.
- */
-#ifdef CONFIG_PLUGIN
-#define MIPS_WP_TLB_GATE(env)                          \
-    do {                                               \
-        if (env_cpu(env)->plugin_spec_mode) {          \
-            return;                                    \
-        }                                              \
-    } while (0)
-#else
-#define MIPS_WP_TLB_GATE(env) do { } while (0)
-#endif
-
 void helper_tlbwi(CPUMIPSState *env)
 {
-    MIPS_WP_TLB_GATE(env);
     env->tlb->helper_tlbwi(env);
 }
 
 void helper_tlbwr(CPUMIPSState *env)
 {
-    MIPS_WP_TLB_GATE(env);
     env->tlb->helper_tlbwr(env);
 }
 
@@ -311,19 +288,16 @@ void helper_tlbp(CPUMIPSState *env)
 
 void helper_tlbr(CPUMIPSState *env)
 {
-    MIPS_WP_TLB_GATE(env);
     env->tlb->helper_tlbr(env);
 }
 
 void helper_tlbinv(CPUMIPSState *env)
 {
-    MIPS_WP_TLB_GATE(env);
     env->tlb->helper_tlbinv(env);
 }
 
 void helper_tlbinvf(CPUMIPSState *env)
 {
-    MIPS_WP_TLB_GATE(env);
     env->tlb->helper_tlbinvf(env);
 }
 
@@ -364,11 +338,6 @@ static void global_invalidate_tlb(CPUMIPSState *env,
 
 void helper_ginvt(CPUMIPSState *env, target_ulong arg, uint32_t type)
 {
-    /*
-     * Wrong-path: global_invalidate_tlb writes tlb->EHINV into the emulated
-     * TLB array of every vCPU (out of this CPU's snapshot). Skip in spec mode.
-     */
-    MIPS_WP_TLB_GATE(env);
     bool invAll = type == 0;
     bool invVA = type == 1;
     bool invMMid = type == 2;
@@ -624,39 +593,13 @@ static void raise_mmu_exception(CPUMIPSState *env, target_ulong address,
  * resulting in a TLB or XTLB Refill exception.
  */
 
-/*
- * @debug: the walk serves a debug translation (mips_htw_translate_debug),
- * not a refill.  The entry is then read exactly where the walker reads it
- * -- the same address translated at the same kernel mmu_idx -- but from
- * guest physical memory directly, so the read installs no softmmu TLB
- * entry and cannot raise: a debug lookup must leave no trace on the CPU.
- */
 static bool get_pte(CPUMIPSState *env, uint64_t vaddr, MemOp op,
-                    uint64_t *pte, unsigned ptw_mmu_idx, bool debug)
+                    uint64_t *pte, unsigned ptw_mmu_idx)
 {
     MemOpIdx oi;
 
     if ((vaddr & (memop_size(op) - 1)) != 0) {
         return false;
-    }
-
-    if (debug) {
-        hwaddr paddr;
-        int prot;
-        uint8_t buf[8];
-
-        if (get_physical_address(env, &paddr, &prot, vaddr, MMU_DATA_LOAD,
-                                 ptw_mmu_idx) != TLBRET_MATCH) {
-            return false;
-        }
-        cpu_physical_memory_read(paddr, buf, memop_size(op));
-        if (op == MO_64) {
-            *pte = mips_env_is_bigendian(env) ? ldq_be_p(buf) : ldq_le_p(buf);
-        } else {
-            *pte = mips_env_is_bigendian(env) ? (uint32_t)ldl_be_p(buf)
-                                              : (uint32_t)ldl_le_p(buf);
-        }
-        return true;
     }
 
     oi = make_memop_idx(op | mo_endian_env(env), ptw_mmu_idx);
@@ -688,7 +631,7 @@ static uint64_t get_tlb_entry_layout(CPUMIPSState *env, uint64_t entry,
 static int walk_directory(CPUMIPSState *env, uint64_t *vaddr,
         int directory_index, bool *huge_page, bool *hgpg_directory_hit,
         uint64_t *pw_entrylo0, uint64_t *pw_entrylo1,
-        MemOp directory_mop, MemOp leaf_mop, int ptw_mmu_idx, bool debug)
+        MemOp directory_mop, MemOp leaf_mop, int ptw_mmu_idx)
 {
     int dph = (env->CP0_PWCtl >> CP0PC_DPH) & 0x1;
     int psn = (env->CP0_PWCtl >> CP0PC_PSN) & 0x3F;
@@ -705,7 +648,7 @@ static int walk_directory(CPUMIPSState *env, uint64_t *vaddr,
         /* wrong base address */
         return 0;
     }
-    if (!get_pte(env, *vaddr, directory_mop, &entry, ptw_mmu_idx, debug)) {
+    if (!get_pte(env, *vaddr, directory_mop, &entry, ptw_mmu_idx)) {
         return 0;
     }
 
@@ -731,7 +674,7 @@ static int walk_directory(CPUMIPSState *env, uint64_t *vaddr,
                                      ptw_mmu_idx) != TLBRET_MATCH) {
                 return 0;
             }
-            if (!get_pte(env, vaddr2, leaf_mop, &entry, ptw_mmu_idx, debug)) {
+            if (!get_pte(env, vaddr2, leaf_mop, &entry, ptw_mmu_idx)) {
                 return 0;
             }
             entry = get_tlb_entry_layout(env, entry, leaf_mop, pf_ptew);
@@ -750,17 +693,8 @@ static int walk_directory(CPUMIPSState *env, uint64_t *vaddr,
     }
 }
 
-/*
- * The walk proper: everything the hardware walker computes for @address
- * -- the EntryLo pair and the PageMask of the entry it would insert --
- * without inserting it.  page_table_walk_refill() installs the result the
- * way TLBWR does; mips_htw_translate_debug() only reads it.  One walk
- * serves both, so the debug translation cannot drift from the refill.
- */
-static bool page_table_walk(CPUMIPSState *env, vaddr address,
-                            int ptw_mmu_idx, bool debug,
-                            uint64_t *out_entrylo0, uint64_t *out_entrylo1,
-                            int32_t *out_pagemask)
+static bool page_table_walk_refill(CPUMIPSState *env, vaddr address,
+                                   int ptw_mmu_idx)
 {
     int gdw = (env->CP0_PWSize >> CP0PS_GDW) & 0x3F;
     int udw = (env->CP0_PWSize >> CP0PS_UDW) & 0x3F;
@@ -776,6 +710,7 @@ static bool page_table_walk(CPUMIPSState *env, vaddr address,
     bool hgpg_mdhit = false;
 
     int32_t pw_pagemask = 0;
+    target_ulong pw_entryhi = 0;
     uint64_t pw_entrylo0 = 0;
     uint64_t pw_entrylo1 = 0;
 
@@ -842,7 +777,7 @@ static bool page_table_walk(CPUMIPSState *env, vaddr address,
         vaddr |= goffset;
         switch (walk_directory(env, &vaddr, pf_gdw, &huge_page, &hgpg_gdhit,
                                &pw_entrylo0, &pw_entrylo1,
-                               directory_mop, leaf_mop, ptw_mmu_idx, debug))
+                               directory_mop, leaf_mop, ptw_mmu_idx))
         {
         case 0:
             return false;
@@ -859,7 +794,7 @@ static bool page_table_walk(CPUMIPSState *env, vaddr address,
         vaddr |= uoffset;
         switch (walk_directory(env, &vaddr, pf_udw, &huge_page, &hgpg_udhit,
                                &pw_entrylo0, &pw_entrylo1,
-                               directory_mop, leaf_mop, ptw_mmu_idx, debug))
+                               directory_mop, leaf_mop, ptw_mmu_idx))
         {
         case 0:
             return false;
@@ -876,7 +811,7 @@ static bool page_table_walk(CPUMIPSState *env, vaddr address,
         vaddr |= moffset;
         switch (walk_directory(env, &vaddr, pf_mdw, &huge_page, &hgpg_mdhit,
                                &pw_entrylo0, &pw_entrylo1,
-                               directory_mop, leaf_mop, ptw_mmu_idx, debug))
+                               directory_mop, leaf_mop, ptw_mmu_idx))
         {
         case 0:
             return false;
@@ -894,7 +829,7 @@ static bool page_table_walk(CPUMIPSState *env, vaddr address,
                              ptw_mmu_idx) != TLBRET_MATCH) {
         return false;
     }
-    if (!get_pte(env, vaddr, leaf_mop, &dir_entry, ptw_mmu_idx, debug)) {
+    if (!get_pte(env, vaddr, leaf_mop, &dir_entry, ptw_mmu_idx)) {
         return false;
     }
     dir_entry = get_tlb_entry_layout(env, dir_entry, leaf_mop, pf_ptew);
@@ -906,7 +841,7 @@ static bool page_table_walk(CPUMIPSState *env, vaddr address,
                              ptw_mmu_idx) != TLBRET_MATCH) {
         return false;
     }
-    if (!get_pte(env, vaddr, leaf_mop, &dir_entry, ptw_mmu_idx, debug)) {
+    if (!get_pte(env, vaddr, leaf_mop, &dir_entry, ptw_mmu_idx)) {
         return false;
     }
     dir_entry = get_tlb_entry_layout(env, dir_entry, leaf_mop, pf_ptew);
@@ -942,24 +877,6 @@ refill:
     }
     pw_pagemask = m >> TARGET_PAGE_BITS;
     pw_pagemask = compute_pagemask(pw_pagemask << CP0PM_MASK);
-    *out_entrylo0 = pw_entrylo0;
-    *out_entrylo1 = pw_entrylo1;
-    *out_pagemask = pw_pagemask;
-    return true;
-}
-
-static bool page_table_walk_refill(CPUMIPSState *env, vaddr address,
-                                   int ptw_mmu_idx)
-{
-    int32_t pw_pagemask;
-    target_ulong pw_entryhi;
-    uint64_t pw_entrylo0;
-    uint64_t pw_entrylo1;
-
-    if (!page_table_walk(env, address, ptw_mmu_idx, false,
-                         &pw_entrylo0, &pw_entrylo1, &pw_pagemask)) {
-        return false;
-    }
     pw_entryhi = (address & ~0x1fff) | (env->CP0_EntryHi & 0xFF);
     {
         target_ulong tmp_entryhi = env->CP0_EntryHi;
@@ -984,58 +901,6 @@ static bool page_table_walk_refill(CPUMIPSState *env, vaddr address,
         env->CP0_EntryLo0 = tmp_entrylo0;
         env->CP0_EntryLo1 = tmp_entrylo1;
     }
-    return true;
-}
-
-/*
- * Debug translation through the hardware page-table walker.
- *
- * A debug read (gdbstub, monitor, qemu_plugin_read_memory_vaddr) resolves
- * through the TLB alone, so on a TLB miss it fails even where the core
- * itself would not: a core with Config3.PW refills a miss from the page
- * table before any exception is taken.  This answers what the core would
- * translate at this instant -- the walk page_table_walk_refill performs,
- * at the same kernel mmu_idx (mips_cpu_tlb_fill's choice, the walker's
- * accesses are kernel-mode loads), followed by exactly the lookup
- * r4k_map_address would make in the entry the refill would install, for
- * a data load -- and changes nothing: no TLB entry, no CP0 write, no
- * softmmu TLB fill, no exception.  The walker's own preconditions apply
- * unchanged, PWCtl.PWEn included: while the guest has the walker
- * stopped, the core would take a refill exception, and so the debug
- * read fails too.
- *
- * The caller invokes this only where mips_cpu_tlb_fill would invoke the
- * walker: a TLBRET_NOMATCH on an R4K-style TLB.
- */
-bool mips_htw_translate_debug(CPUMIPSState *env, vaddr address,
-                              hwaddr *physical)
-{
-    int ptw_mmu_idx = (env->hflags & MIPS_HFLAG_ERL ?
-                       MMU_ERL_IDX : MMU_KERNEL_IDX);
-    uint64_t lo0, lo1, lo;
-    int32_t pagemask;
-    uint64_t pfn_mask;
-    target_ulong mask;
-    int n;
-
-    if (!page_table_walk(env, address, ptw_mmu_idx, true,
-                         &lo0, &lo1, &pagemask)) {
-        return false;
-    }
-    /* r4k_fill_tlb's PFN, then r4k_map_address's even/odd select,
-     * V check and RI check (MMU_DATA_LOAD), for this one entry. */
-    pfn_mask = (uint32_t)pagemask >> (TARGET_PAGE_BITS + 1);
-    mask = (uint32_t)pagemask | ~(TARGET_PAGE_MASK << 1);
-    n = !!(address & mask & ~(mask >> 1));
-    lo = n ? lo1 : lo0;
-    if (!(lo & 2)) {
-        return false;
-    }
-    if ((lo >> CP0EnLo_RI) & 1) {
-        return false;
-    }
-    *physical = ((get_tlb_pfn_from_entrylo(lo) & ~pfn_mask) << 12) |
-                (address & (mask >> 1));
     return true;
 }
 #endif
@@ -1072,20 +937,7 @@ bool mips_cpu_tlb_fill(CPUState *cs, vaddr address, int size,
         return true;
     }
 #if !defined(TARGET_MIPS64)
-    if ((ret == TLBRET_NOMATCH) && (env->tlb->nb_tlb > 1)
-#ifdef CONFIG_PLUGIN
-        /*
-         * Wrong-path (speculative): the hardware page-table walker inserts the
-         * walked entry into the emulated TLB array via r4k_helper_tlbwr (tlbwr
-         * shadow + tlb_in_use), which lives AFTER end_reset_fields and is not
-         * rolled back by the register snapshot.  The forced-probe in
-         * tlb_fill_align only suppresses the final raise, not the walker's
-         * side effect, so skip the HTW refill on the discarded path; the miss
-         * is then reported as a probe failure and aborts the wrong-path chain.
-         */
-        && !cs->plugin_spec_mode
-#endif
-        ) {
+    if ((ret == TLBRET_NOMATCH) && (env->tlb->nb_tlb > 1)) {
         /*
          * Memory reads during hardware page table walking are performed
          * as if they were kernel-mode load instructions.
@@ -1175,39 +1027,6 @@ static inline void set_badinstr_registers(CPUMIPSState *env)
     }
 }
 
-#ifdef CONFIG_PLUGIN
-/*
- * True only for synchronous exceptions whose handler RE-EXECUTES the faulting
- * instruction — i.e. ERET returns to exactly the PC we recorded as the resume
- * PC.  The tracer's fault-excursion stack pops on an exact resume-PC match, so
- * only these may push a frame.  An exception whose handler ADVANCES past the
- * instruction (SYSCALL/BREAK/TRAP/RI/OVERFLOW/FPE, unaligned AdEL/AdES emulated
- * and skipped, …) would push a frame that never pops and leave the depth stuck
- * +1 for the rest of that ASID's execution.  The re-executing set is the whole
- * TLB family (demand paging — the common case, plus LTLBL = TLB-Modified,
- * execute/read-inhibit) and the coprocessor/feature-unusable faults that lazily
- * enable a unit and re-run the instruction.
- */
-static inline bool mips_fault_reexecutes(int excp)
-{
-    switch (excp) {
-    case EXCP_TLBF:     /* TLB refill                       */
-    case EXCP_TLBL:     /* TLB invalid (load/fetch)         */
-    case EXCP_TLBS:     /* TLB invalid (store)              */
-    case EXCP_LTLBL:    /* TLB modified (store to clean pg) */
-    case EXCP_TLBXI:    /* TLB execute-inhibit              */
-    case EXCP_TLBRI:    /* TLB read-inhibit                 */
-    case EXCP_CpU:      /* coprocessor unusable (lazy FP)   */
-    case EXCP_MSADIS:   /* MSA disabled (lazy enable)       */
-    case EXCP_DSPDIS:   /* DSP disabled (lazy enable)       */
-    case EXCP_MDMX:     /* MDMX unusable (lazy enable)      */
-        return true;
-    default:
-        return false;
-    }
-}
-#endif
-
 void mips_cpu_do_interrupt(CPUState *cs)
 {
     MIPSCPU *cpu = MIPS_CPU(cs);
@@ -1215,60 +1034,6 @@ void mips_cpu_do_interrupt(CPUState *cs)
     bool update_badinstr = 0;
     target_ulong offset;
     int cause = -1;
-
-#ifdef CONFIG_PLUGIN
-    /*
-     * System-mode tracing: flag an asynchronous-interrupt excursion (external
-     * hardware interrupt) so the tracer drops the handler (OS noise) while
-     * keeping synchronous exceptions (syscall, TLB/address faults).  Record
-     * the interrupted PC; the generic resume in cpu_exec_loop clears the flag
-     * when execution returns there.  Outermost only; never on wrong path.
-     */
-    /*
-     * Both recorded PCs must be the RESUME pc — where the handler's eret
-     * lands — not the raw trapping pc.  On MIPS they differ whenever the
-     * exception hits a branch DELAY SLOT: EPC points at the branch
-     * (CAUSE.BD=1) and the eret re-executes branch+slot.
-     * exception_resume_pc() backs the pc up to the branch under
-     * MIPS_HFLAG_BMASK, exactly as the CP0_EPC assignment below does.
-     * Recording the raw get_pc() slot address instead leaves the async
-     * flag stuck (the departure pc is never re-executed — only the branch
-     * is) and fault-merge frames unmatched (the resume lands on the
-     * branch, not the slot), dropping the faulting BB from the trace.
-     * Mask the mips16 ISA-mode bit so the value compares against TB PCs.
-     */
-    cpu_plugin_async_probe(cs,
-                           cs->exception_index == EXCP_EXT_INTERRUPT
-                           ? "IRQ" : "EXC", cs->exception_index,
-                           cs->exception_index == EXCP_EXT_INTERRUPT);
-    if (cs->exception_index == EXCP_EXT_INTERRUPT &&
-        !cs->plugin_spec_mode && !cs->plugin_in_async_int) {
-        cpu_plugin_async_enter(cs,
-                               exception_resume_pc(env) & ~(target_ulong)1);
-    } else if (mips_fault_reexecutes(cs->exception_index) &&
-               !cs->plugin_spec_mode) {
-        /*
-         * No !plugin_in_async_int gate here: a window-interior fault is a
-         * real fault whose ERET re-executes its instruction, so the push
-         * keeps the resume-PC stack exactly LIFO and the event stream
-         * complete.  The consumer decides per-mode what an in-window
-         * FAULT_ENTER means (see the x86 twin in seg_helper.c).
-         */
-        /*
-         * Re-executing synchronous FAULT (TLB refill/invalid/modified,
-         * execute/read-inhibit, coprocessor-unusable lazy enable): the ERET
-         * re-executes the faulting instruction (the whole branch+slot pair when
-         * it hit a delay slot), landing on exactly this recorded resume PC so
-         * the tracer's stack pops.  Advance-past exceptions (SYSCALL/BREAK/
-         * TRAP/RI/OVERFLOW/FPE, emulated unaligned AdEL/AdES) are deliberately
-         * NOT pushed — their handler advances CP0_EPC, so a pushed frame would
-         * never match a return PC and would stick the depth +1.  Report the
-         * entry; the tracer owns the stack.
-         */
-        cpu_plugin_fault_push(cs,
-                              exception_resume_pc(env) & ~(target_ulong)1);
-    }
-#endif
 
     if (qemu_loglevel_mask(CPU_LOG_INT)
         && cs->exception_index != EXCP_EXT_INTERRUPT) {
@@ -1330,7 +1095,7 @@ void mips_cpu_do_interrupt(CPUState *cs)
         env->hflags &= ~(MIPS_HFLAG_KSU);
         /* EJTAG probe trap enable is not implemented... */
         if (!(env->CP0_Status & (1 << CP0St_EXL))) {
-            qatomic_and(&env->CP0_Cause, ~(1U << CP0Ca_BD));
+            env->CP0_Cause &= ~(1U << CP0Ca_BD);
         }
         env->active_tc.PC = env->exception_base + 0x480;
         set_hflags_for_handler(env);
@@ -1358,7 +1123,7 @@ void mips_cpu_do_interrupt(CPUState *cs)
         env->hflags |= MIPS_HFLAG_CP0;
         env->hflags &= ~(MIPS_HFLAG_KSU);
         if (!(env->CP0_Status & (1 << CP0St_EXL))) {
-            qatomic_and(&env->CP0_Cause, ~(1U << CP0Ca_BD));
+            env->CP0_Cause &= ~(1U << CP0Ca_BD);
         }
         env->active_tc.PC = env->exception_base;
         set_hflags_for_handler(env);
@@ -1470,8 +1235,8 @@ void mips_cpu_do_interrupt(CPUState *cs)
     case EXCP_CpU:
         cause = 11;
         update_badinstr = 1;
-        mips_cause_set_field(env, 0x3 << CP0Ca_CE,
-                             env->error_code << CP0Ca_CE);
+        env->CP0_Cause = (env->CP0_Cause & ~(0x3 << CP0Ca_CE)) |
+                         (env->error_code << CP0Ca_CE);
         goto set_EPC;
     case EXCP_OVERFLOW:
         cause = 12;
@@ -1529,9 +1294,9 @@ void mips_cpu_do_interrupt(CPUState *cs)
                 set_badinstr_registers(env);
             }
             if (env->hflags & MIPS_HFLAG_BMASK) {
-                qatomic_or(&env->CP0_Cause, 1U << CP0Ca_BD);
+                env->CP0_Cause |= (1U << CP0Ca_BD);
             } else {
-                qatomic_and(&env->CP0_Cause, ~(1U << CP0Ca_BD));
+                env->CP0_Cause &= ~(1U << CP0Ca_BD);
             }
             env->CP0_Status |= (1 << CP0St_EXL);
             if (env->insn_flags & ISA_MIPS3) {
@@ -1557,7 +1322,8 @@ void mips_cpu_do_interrupt(CPUState *cs)
 
         env->active_tc.PC += offset;
         set_hflags_for_handler(env);
-        mips_cause_set_field(env, 0x1f << CP0Ca_EC, cause << CP0Ca_EC);
+        env->CP0_Cause = (env->CP0_Cause & ~(0x1f << CP0Ca_EC)) |
+                         (cause << CP0Ca_EC);
         break;
     default:
         abort();
@@ -1578,23 +1344,6 @@ bool mips_cpu_exec_interrupt(CPUState *cs, int interrupt_request)
     if (interrupt_request & CPU_INTERRUPT_HARD) {
         CPUMIPSState *env = cpu_env(cs);
 
-#ifdef CONFIG_PLUGIN
-        /* #77 line-leak probe (mirror of the riscv CST_IRQ_DIAG): is the
-         * CPU_INTERRUPT_HARD line stuck set with no backing CP0_Cause.IP
-         * (the wrong-path line leak signature)?  Throttled ~1/host-sec. */
-        if (getenv("CST_IRQ_DIAG") && !cs->plugin_spec_mode) {
-            static long last;
-            long now = (long)time(NULL);
-            if (now != last) {
-                last = now;
-                fprintf(stderr, "[mirq] t=%ld ireq=0x%x IP=0x%x en=%d pend=%d\n",
-                        now, interrupt_request,
-                        (env->CP0_Cause & CP0Ca_IP_mask) >> CP0Ca_IP,
-                        cpu_mips_hw_interrupts_enabled(env),
-                        cpu_mips_hw_interrupts_pending(env));
-            }
-        }
-#endif
         if (cpu_mips_hw_interrupts_enabled(env) &&
             cpu_mips_hw_interrupts_pending(env)) {
             /* Raise it */

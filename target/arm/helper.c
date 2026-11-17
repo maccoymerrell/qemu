@@ -16,7 +16,6 @@
 #include "exec/page-protection.h"
 #include "qemu/main-loop.h"
 #include "qemu/timer.h"
-#include "qemu/plugin.h"
 #include "qemu/bitops.h"
 #include "qemu/qemu-print.h"
 #include "exec/cputlb.h"
@@ -724,14 +723,6 @@ static uint64_t cycles_get_count(CPUARMState *env)
     return muldiv64(qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL),
                    ARM_CPU_FREQ, NANOSECONDS_PER_SECOND);
 #else
-    /*
-     * PMCCNTR_EL0's user-mode count is the host oscillator; while a plugin is
-     * loaded, return the deterministic per-vCPU tick so a traced run is
-     * reproducible.  An unplugged qemu-user keeps the host value.
-     */
-    if (qemu_plugin_any_loaded()) {
-        return cpu_plugin_user_det_ticks(env_cpu(env));
-    }
     return cpu_get_host_ticks();
 #endif
 }
@@ -1667,40 +1658,9 @@ static void pmintenclr_write(CPUARMState *env, const ARMCPRegInfo *ri,
     pmu_update_irq(env);
 }
 
-#ifdef CONFIG_PLUGIN
-/*
- * Wrong-path (speculative) containment for the address-translation regime.
- *
- * A write to a system register that reconfigures address translation
- * (TTBR/TCR/SCTLR/TTBCR) or the exception vector base (VBAR) takes effect on
- * the QEMU translation regime *immediately*.  On the discarded wrong path that
- * is a containment hole: a mispredicted WP that lands in the KPTI trampoline
- * (mapped at the fixed 0xffff_fbff_… address) executes `msr TTBR1_EL1` to
- * switch from the restricted user-time page tables to the full kernel tables,
- * then escapes its sandbox and runs away through the exception vectors —
- * millions of speculative insns that never return.  The register's
- * CPUArchState backing is rolled back at walk end, so dropping the speculative
- * reconfiguration is harmless; keeping the WP in the regime it started in is
- * the whole point of containment.
- */
-static inline bool arm_spec_freeze_regime(CPUARMState *env)
-{
-    return unlikely(env_cpu(env)->plugin_spec_mode);
-}
-#else
-static inline bool arm_spec_freeze_regime(CPUARMState *env)
-{
-    (void)env;
-    return false;
-}
-#endif
-
 static void vbar_write(CPUARMState *env, const ARMCPRegInfo *ri,
                        uint64_t value)
 {
-    if (arm_spec_freeze_regime(env)) {
-        return;
-    }
     /*
      * Note that even though the AArch64 view of this register has bits
      * [10:0] all RES0 we can only mask the bottom 5, to comply with the
@@ -2497,18 +2457,6 @@ uint64_t gt_get_countervalue(CPUARMState *env)
 static void gt_update_irq(ARMCPU *cpu, int timeridx)
 {
     CPUARMState *env = &cpu->env;
-#ifdef CONFIG_PLUGIN
-    /*
-     * Wrong-path (speculative) containment: never drive the generic-timer
-     * IRQ line on the discarded path.  qemu_set_irq() mutates the GIC's
-     * pending state, which lives outside the CPUArchState register snapshot
-     * the wrong-path walk rolls back, so a speculative toggle leaks into the
-     * correct path's interrupt delivery.
-     */
-    if (unlikely(CPU(cpu)->plugin_spec_mode)) {
-        return;
-    }
-#endif
     uint64_t cnthctl = env->cp15.cnthctl_el2;
     ARMSecuritySpace ss = arm_security_space(env);
     /* ISTATUS && !IMASK */
@@ -2629,31 +2577,7 @@ uint64_t gt_direct_access_timer_offset(CPUARMState *env, int timeridx)
 static void gt_recalc_timer(ARMCPU *cpu, int timeridx)
 {
     ARMGenericTimer *gt = &cpu->env.cp15.c14_timer[timeridx];
-#ifdef CONFIG_PLUGIN
-    /*
-     * Wrong-path (speculative) containment: never reprogram the host
-     * QEMUTimer (timer_mod) or touch the IRQ line on the discarded path.
-     * The QEMUTimer's armed deadline is external state, not part of the
-     * CPUArchState register snapshot the walk rolls back; a single
-     * speculative reprogram (reached e.g. via an ungated CNTVOFF/CNTHCTL
-     * writefn) leaves the kernel's virtual-timer deadline wrong after the
-     * walk unwinds, which wedged the aarch64 system-mode timer subsystem
-     * (the IRQ then fired without end and the guest never returned to
-     * userspace).  The c14_timer[].ctl ISTATUS this would recompute is in
-     * CPUArchState and is restored regardless.
-     *
-     * This call may be the host timer's own (iothread) callback firing during
-     * the walk, which hits this gate and returns without re-arming, leaving
-     * the one-shot timer dead.  Nothing is recorded about that here, because
-     * nothing needs to be: arm_cpu_plugin_resync_timers() re-runs
-     * gt_recalc_timer over every present timer at excursion exit
-     * unconditionally, so the host timer is reconciled with the restored
-     * registers whether or not this gate was ever taken.
-     */
-    if (unlikely(CPU(cpu)->plugin_spec_mode)) {
-        return;
-    }
-#endif
+
     if (gt->ctl & 1) {
         /*
          * Timer enabled: calculate and set current ISTATUS, irq, and
@@ -3209,64 +3133,6 @@ void arm_gt_hvtimer_cb(void *opaque)
     gt_recalc_timer(cpu, GTIMER_HYPVIRT);
 }
 
-#ifdef CONFIG_PLUGIN
-/*
- * Re-synchronise the host generic-timer QEMUTimers with the architected timer
- * registers at the end of a wrong-path (speculative) excursion.  Part of the
- * TCGCPUOps::spec_clock_resync contract; see arm_spec_clock_resync in cpu.c.
- *
- * Arm's guest-observable time sources are the generic timers, and every one
- * of them is a (ctl, cval) register pair inside CPUARMState shadowed by a
- * host QEMUTimer outside it — plus the CNTVOFF_EL2 / CNTPOFF_EL2 offsets and
- * CNTFRQ, also inside.  The wrong-path register restore rolls the registers
- * back; the host timers do not follow.  Two ways that wedges the guest:
- *
- *   - the timer expired during the excursion's host wall-clock window and its
- *     callback advanced ctl.ISTATUS to 1, which the restore then reverts; the
- *     one-shot host timer has already fired and is left parked (at INT64_MAX
- *     for a disabled/expired timer) and never fires again;
- *   - a speculative write to CNTV_CVAL/CNTV_CTL (or to CNTVOFF) reprogrammed
- *     the host timer for a deadline the correct path never asked for.
- *
- * Either way the guest's clockevent stops arriving: the aarch64 system-mode
- * storm.  gt_recalc_timer recomputes ISTATUS from the restored registers plus
- * the current (thawed, and therefore frozen-time-consistent) count and
- * re-arms or re-fires the host timer, so it is exactly the reconciliation the
- * contract asks for, for every source at once.
- *
- * Run over every present timer UNCONDITIONALLY.  This used to be gated on a
- * flag the spec gates set, i.e. on having observed one of the two mechanisms
- * above; anything that desynced a timer without tripping that flag — a
- * rolled-back CNTVOFF, an expiry racing excursion entry before the gates are
- * visible to the iothread, a timer reprogrammed from a path with no spec gate
- * — was silently missed.  gt_recalc_timer is idempotent on an already
- * consistent timer, so the only cost of dropping the gate is the recompute
- * itself; correctness no longer depends on having enumerated every way a
- * timer can drift.
- *
- * Called after spec mode has ended, so gt_recalc_timer's own spec gate is
- * open, and with the BQL held (it drives the timer IRQ line).
- */
-void arm_cpu_plugin_resync_timers(CPUState *cs)
-{
-    ARMCPU *cpu = ARM_CPU(cs);
-    bool held;
-
-    held = bql_locked();
-    if (!held) {
-        bql_lock();
-    }
-    for (int i = 0; i < NUM_GTIMERS; i++) {
-        if (cpu->gt_timer[i]) {
-            gt_recalc_timer(cpu, i);
-        }
-    }
-    if (!held) {
-        bql_unlock();
-    }
-}
-#endif
-
 static const ARMCPRegInfo generic_timer_cp_reginfo[] = {
     /*
      * Note that CNTFRQ is purely reads-as-written for the benefit
@@ -3537,17 +3403,7 @@ static uint64_t gt_virt_cnt_read(CPUARMState *env, const ARMCPRegInfo *ri)
      * Currently we have no support for QEMUTimer in linux-user so we
      * can't call gt_get_countervalue(env), instead we directly
      * call the lower level functions.
-     *
-     * CNTVCT_EL0 / CNTVCTSS_EL0 are the counters the aarch64 vDSO reads for
-     * a fast clock_gettime, so a program dereferencing their result on the
-     * correct path, or one speculated on the wrong path, otherwise carries
-     * the host clock into the trace.  While a plugin is loaded, return the
-     * deterministic per-vCPU tick instead; an unplugged qemu-user keeps the
-     * host-clock-derived count.
      */
-    if (qemu_plugin_any_loaded()) {
-        return cpu_plugin_user_det_ticks(env_cpu(env));
-    }
     return cpu_get_clock() / gt_cntfrq_period_ns(cpu);
 }
 
@@ -4050,40 +3906,13 @@ static uint64_t pmsav7_read(CPUARMState *env, const ARMCPRegInfo *ri)
     return *u32p;
 }
 
-/*
- * Wrong-path (plugin speculative execution): the MPU and SAU register files
- * are not rollback-eligible, so a discarded path must not write them.
- *
- * The plugin's speculative snapshot copies CPUArchState[0 ..
- * end_reset_fields) -- that is what cpu_plugin_arch_state_size() returns --
- * and every PMSAv7/PMSAv8/SAU field sits past that marker, most of them in
- * heap arrays the struct only holds a pointer to.  It cannot move: those
- * pointers must survive a CPU reset, which is exactly what the marker
- * delimits.  So a speculative MPU programming write is never undone, and a
- * discarded path would permanently rewrite the guest's memory-protection
- * configuration -- which the correct path then keeps, with a tlb_flush()
- * already performed against it.  Drop the write instead; the same reasoning
- * covers every writer in this family.
- *
- * The reads are deliberately left alone.  A wrong path is entitled to read
- * architectural state and act on what it finds; only the escape matters.
- */
-static bool arm_pmsa_write_discarded(CPUARMState *env)
-{
-#ifdef CONFIG_PLUGIN
-    return env_cpu(env)->plugin_spec_mode;
-#else
-    return false;
-#endif
-}
-
 static void pmsav7_write(CPUARMState *env, const ARMCPRegInfo *ri,
                          uint64_t value)
 {
     ARMCPU *cpu = env_archcpu(env);
     uint32_t *u32p = *(uint32_t **)raw_ptr(env, ri);
 
-    if (!u32p || arm_pmsa_write_discarded(env)) {
+    if (!u32p) {
         return;
     }
 
@@ -4095,11 +3924,6 @@ static void pmsav7_write(CPUARMState *env, const ARMCPRegInfo *ri,
 static void pmsav7_rgnr_write(CPUARMState *env, const ARMCPRegInfo *ri,
                               uint64_t value)
 {
-    /* Wrong-path: not rollback-eligible, see arm_pmsa_write_discarded(). */
-    if (arm_pmsa_write_discarded(env)) {
-        return;
-    }
-
     ARMCPU *cpu = env_archcpu(env);
     uint32_t nrgs = cpu->pmsav7_dregion;
 
@@ -4116,11 +3940,6 @@ static void pmsav7_rgnr_write(CPUARMState *env, const ARMCPRegInfo *ri,
 static void prbar_write(CPUARMState *env, const ARMCPRegInfo *ri,
                           uint64_t value)
 {
-    /* Wrong-path: not rollback-eligible, see arm_pmsa_write_discarded(). */
-    if (arm_pmsa_write_discarded(env)) {
-        return;
-    }
-
     ARMCPU *cpu = env_archcpu(env);
 
     tlb_flush(CPU(cpu)); /* Mappings may have changed - purge! */
@@ -4135,11 +3954,6 @@ static uint64_t prbar_read(CPUARMState *env, const ARMCPRegInfo *ri)
 static void prlar_write(CPUARMState *env, const ARMCPRegInfo *ri,
                           uint64_t value)
 {
-    /* Wrong-path: not rollback-eligible, see arm_pmsa_write_discarded(). */
-    if (arm_pmsa_write_discarded(env)) {
-        return;
-    }
-
     ARMCPU *cpu = env_archcpu(env);
 
     tlb_flush(CPU(cpu)); /* Mappings may have changed - purge! */
@@ -4154,11 +3968,6 @@ static uint64_t prlar_read(CPUARMState *env, const ARMCPRegInfo *ri)
 static void prselr_write(CPUARMState *env, const ARMCPRegInfo *ri,
                            uint64_t value)
 {
-    /* Wrong-path: not rollback-eligible, see arm_pmsa_write_discarded(). */
-    if (arm_pmsa_write_discarded(env)) {
-        return;
-    }
-
     ARMCPU *cpu = env_archcpu(env);
 
     /*
@@ -4175,11 +3984,6 @@ static void prselr_write(CPUARMState *env, const ARMCPRegInfo *ri,
 static void hprbar_write(CPUARMState *env, const ARMCPRegInfo *ri,
                           uint64_t value)
 {
-    /* Wrong-path: not rollback-eligible, see arm_pmsa_write_discarded(). */
-    if (arm_pmsa_write_discarded(env)) {
-        return;
-    }
-
     ARMCPU *cpu = env_archcpu(env);
 
     tlb_flush(CPU(cpu)); /* Mappings may have changed - purge! */
@@ -4194,11 +3998,6 @@ static uint64_t hprbar_read(CPUARMState *env, const ARMCPRegInfo *ri)
 static void hprlar_write(CPUARMState *env, const ARMCPRegInfo *ri,
                           uint64_t value)
 {
-    /* Wrong-path: not rollback-eligible, see arm_pmsa_write_discarded(). */
-    if (arm_pmsa_write_discarded(env)) {
-        return;
-    }
-
     ARMCPU *cpu = env_archcpu(env);
 
     tlb_flush(CPU(cpu)); /* Mappings may have changed - purge! */
@@ -4213,11 +4012,6 @@ static uint64_t hprlar_read(CPUARMState *env, const ARMCPRegInfo *ri)
 static void hprenr_write(CPUARMState *env, const ARMCPRegInfo *ri,
                           uint64_t value)
 {
-    /* Wrong-path: not rollback-eligible, see arm_pmsa_write_discarded(). */
-    if (arm_pmsa_write_discarded(env)) {
-        return;
-    }
-
     uint32_t n;
     uint32_t bit;
     ARMCPU *cpu = env_archcpu(env);
@@ -4254,11 +4048,6 @@ static uint64_t hprenr_read(CPUARMState *env, const ARMCPRegInfo *ri)
 static void hprselr_write(CPUARMState *env, const ARMCPRegInfo *ri,
                            uint64_t value)
 {
-    /* Wrong-path: not rollback-eligible, see arm_pmsa_write_discarded(). */
-    if (arm_pmsa_write_discarded(env)) {
-        return;
-    }
-
     ARMCPU *cpu = env_archcpu(env);
 
     /*
@@ -4275,11 +4064,6 @@ static void hprselr_write(CPUARMState *env, const ARMCPRegInfo *ri,
 static void pmsav8r_regn_write(CPUARMState *env, const ARMCPRegInfo *ri,
                           uint64_t value)
 {
-    /* Wrong-path: not rollback-eligible, see arm_pmsa_write_discarded(). */
-    if (arm_pmsa_write_discarded(env)) {
-        return;
-    }
-
     ARMCPU *cpu = env_archcpu(env);
     uint8_t index = (extract32(ri->opc0, 0, 1) << 4) |
                     (extract32(ri->crm, 0, 3) << 1) | extract32(ri->opc2, 2, 1);
@@ -4494,38 +4278,13 @@ static void vmsa_tcr_el12_write(CPUARMState *env, const ARMCPRegInfo *ri,
 static void vmsa_ttbr_write(CPUARMState *env, const ARMCPRegInfo *ri,
                             uint64_t value)
 {
-    if (arm_spec_freeze_regime(env)) {
-        return;
-    }
     /* If the ASID changes (with a 64-bit write), we must flush the TLB.  */
     if (cpreg_field_is_64bit(ri) &&
         extract64(raw_read(env, ri) ^ value, 48, 16) != 0) {
         ARMCPU *cpu = env_archcpu(env);
         tlb_flush(CPU(cpu));
     }
-#if defined(CONFIG_PLUGIN) && !defined(CONFIG_USER_ONLY)
-    /*
-     * Address-space switch observation.  This writefn serves several
-     * TTBR banks and aliases (TTBR0/TTBR1_EL1, their AArch32 views, and
-     * the memdup'd TTBR0_EL12 redirect), so rather than decode which
-     * cpreg is being written, bracket the write with a compare of the
-     * one backing field arm_get_plugin_state reports — TTBR0_EL1, i.e.
-     * cp15.ttbr0_el[1] — and emit only when its value changed.  The
-     * event's pc slot carries the OLD value; the push itself stamps the
-     * just-committed NEW value as the event's asid (and is a no-op on
-     * the wrong path — additionally unreachable here through the
-     * spec-freeze gate above — or while the queue is disabled).
-     */
-    uint64_t old_ttbr0_el1 = env->cp15.ttbr0_el[1];
     raw_write(env, ri, value);
-    if (env->cp15.ttbr0_el[1] != old_ttbr0_el1) {
-        cpu_plugin_evq_push(env_cpu(env), QEMU_PLUGIN_CPU_EVENT_ASID_WRITE,
-                            old_ttbr0_el1,
-                            env_cpu(env)->plugin_fault_depth);
-    }
-#else
-    raw_write(env, ri, value);
-#endif
 }
 
 static void vmsa_tcr_ttbr_el2_write(CPUARMState *env, const ARMCPRegInfo *ri,
@@ -5280,12 +5039,12 @@ static const ARMCPRegInfo v8_cp_reginfo[] = {
      */
     { .name = "IC_IALLUIS", .state = ARM_CP_STATE_AA64,
       .opc0 = 1, .opc1 = 0, .crn = 7, .crm = 1, .opc2 = 0,
-      .access = PL1_W, .type = ARM_CP_NOP | ARM_CP_CACHEOP_NOT_VA,
+      .access = PL1_W, .type = ARM_CP_NOP,
       .fgt = FGT_ICIALLUIS,
       .accessfn = access_ticab },
     { .name = "IC_IALLU", .state = ARM_CP_STATE_AA64,
       .opc0 = 1, .opc1 = 0, .crn = 7, .crm = 5, .opc2 = 0,
-      .access = PL1_W, .type = ARM_CP_NOP | ARM_CP_CACHEOP_NOT_VA,
+      .access = PL1_W, .type = ARM_CP_NOP,
       .fgt = FGT_ICIALLU,
       .accessfn = access_tocu },
     { .name = "IC_IVAU", .state = ARM_CP_STATE_AA64,
@@ -5294,10 +5053,10 @@ static const ARMCPRegInfo v8_cp_reginfo[] = {
       .fgt = FGT_ICIVAU,
       .accessfn = access_tocu,
 #ifdef CONFIG_USER_ONLY
-      .type = ARM_CP_NO_RAW | ARM_CP_CACHEOP_VA_I,
+      .type = ARM_CP_NO_RAW,
       .writefn = ic_ivau_write
 #else
-      .type = ARM_CP_NOP | ARM_CP_CACHEOP_VA_I
+      .type = ARM_CP_NOP
 #endif
     },
     /* Cache ops: all NOPs since we don't emulate caches */
@@ -5305,37 +5064,34 @@ static const ARMCPRegInfo v8_cp_reginfo[] = {
       .opc0 = 1, .opc1 = 0, .crn = 7, .crm = 6, .opc2 = 1,
       .access = PL1_W, .accessfn = aa64_cacheop_poc_access,
       .fgt = FGT_DCIVAC,
-      .type = ARM_CP_NOP | ARM_CP_CACHEOP_VA_D },
+      .type = ARM_CP_NOP },
     { .name = "DC_ISW", .state = ARM_CP_STATE_AA64,
       .opc0 = 1, .opc1 = 0, .crn = 7, .crm = 6, .opc2 = 2,
       .fgt = FGT_DCISW,
-      .access = PL1_W, .accessfn = access_tsw,
-      .type = ARM_CP_NOP | ARM_CP_CACHEOP_NOT_VA },
+      .access = PL1_W, .accessfn = access_tsw, .type = ARM_CP_NOP },
     { .name = "DC_CVAC", .state = ARM_CP_STATE_AA64,
       .opc0 = 1, .opc1 = 3, .crn = 7, .crm = 10, .opc2 = 1,
-      .access = PL0_W, .type = ARM_CP_NOP | ARM_CP_CACHEOP_VA_D,
+      .access = PL0_W, .type = ARM_CP_NOP,
       .fgt = FGT_DCCVAC,
       .accessfn = aa64_cacheop_poc_access },
     { .name = "DC_CSW", .state = ARM_CP_STATE_AA64,
       .opc0 = 1, .opc1 = 0, .crn = 7, .crm = 10, .opc2 = 2,
       .fgt = FGT_DCCSW,
-      .access = PL1_W, .accessfn = access_tsw,
-      .type = ARM_CP_NOP | ARM_CP_CACHEOP_NOT_VA },
+      .access = PL1_W, .accessfn = access_tsw, .type = ARM_CP_NOP },
     { .name = "DC_CVAU", .state = ARM_CP_STATE_AA64,
       .opc0 = 1, .opc1 = 3, .crn = 7, .crm = 11, .opc2 = 1,
-      .access = PL0_W, .type = ARM_CP_NOP | ARM_CP_CACHEOP_VA_D,
+      .access = PL0_W, .type = ARM_CP_NOP,
       .fgt = FGT_DCCVAU,
       .accessfn = access_tocu },
     { .name = "DC_CIVAC", .state = ARM_CP_STATE_AA64,
       .opc0 = 1, .opc1 = 3, .crn = 7, .crm = 14, .opc2 = 1,
-      .access = PL0_W, .type = ARM_CP_NOP | ARM_CP_CACHEOP_VA_D,
+      .access = PL0_W, .type = ARM_CP_NOP,
       .fgt = FGT_DCCIVAC,
       .accessfn = aa64_cacheop_poc_access },
     { .name = "DC_CISW", .state = ARM_CP_STATE_AA64,
       .opc0 = 1, .opc1 = 0, .crn = 7, .crm = 14, .opc2 = 2,
       .fgt = FGT_DCCISW,
-      .access = PL1_W, .accessfn = access_tsw,
-      .type = ARM_CP_NOP | ARM_CP_CACHEOP_NOT_VA },
+      .access = PL1_W, .accessfn = access_tsw, .type = ARM_CP_NOP },
 #ifndef CONFIG_USER_ONLY
     /* 64 bit address translation operations */
     { .name = "AT_S1E1R", .state = ARM_CP_STATE_AA64,
@@ -7027,13 +6783,13 @@ static const ARMCPRegInfo rme_reginfo[] = {
       .access = PL3_RW, .fieldoffset = offsetof(CPUARMState, cp15.mfar_el3) },
     { .name = "DC_CIPAPA", .state = ARM_CP_STATE_AA64,
       .opc0 = 1, .opc1 = 6, .crn = 7, .crm = 14, .opc2 = 1,
-      .access = PL3_W, .type = ARM_CP_NOP | ARM_CP_CACHEOP_NOT_VA },
+      .access = PL3_W, .type = ARM_CP_NOP },
 };
 
 static const ARMCPRegInfo rme_mte_reginfo[] = {
     { .name = "DC_CIGDPAPA", .state = ARM_CP_STATE_AA64,
       .opc0 = 1, .opc1 = 6, .crn = 7, .crm = 14, .opc2 = 5,
-      .access = PL3_W, .type = ARM_CP_NOP | ARM_CP_CACHEOP_NOT_VA },
+      .access = PL3_W, .type = ARM_CP_NOP },
 };
 
 static void aa64_allint_write(CPUARMState *env, const ARMCPRegInfo *ri,
@@ -7422,8 +7178,7 @@ static void dccvap_writefn(CPUARMState *env, const ARMCPRegInfo *opaque,
 static const ARMCPRegInfo dcpop_reg[] = {
     { .name = "DC_CVAP", .state = ARM_CP_STATE_AA64,
       .opc0 = 1, .opc1 = 3, .crn = 7, .crm = 12, .opc2 = 1,
-      .access = PL0_W,
-      .type = ARM_CP_NO_RAW | ARM_CP_SUPPRESS_TB_END | ARM_CP_CACHEOP_VA_D,
+      .access = PL0_W, .type = ARM_CP_NO_RAW | ARM_CP_SUPPRESS_TB_END,
       .fgt = FGT_DCCVAP,
       .accessfn = aa64_cacheop_poc_access, .writefn = dccvap_writefn },
 };
@@ -7431,8 +7186,7 @@ static const ARMCPRegInfo dcpop_reg[] = {
 static const ARMCPRegInfo dcpodp_reg[] = {
     { .name = "DC_CVADP", .state = ARM_CP_STATE_AA64,
       .opc0 = 1, .opc1 = 3, .crn = 7, .crm = 13, .opc2 = 1,
-      .access = PL0_W,
-      .type = ARM_CP_NO_RAW | ARM_CP_SUPPRESS_TB_END | ARM_CP_CACHEOP_VA_D,
+      .access = PL0_W, .type = ARM_CP_NO_RAW | ARM_CP_SUPPRESS_TB_END,
       .fgt = FGT_DCCVADP,
       .accessfn = aa64_cacheop_poc_access, .writefn = dccvap_writefn },
 };
@@ -7548,44 +7302,38 @@ static const ARMCPRegInfo mte_reginfo[] = {
       .access = PL0_RW, .readfn = tco_read, .writefn = tco_write },
     { .name = "DC_IGVAC", .state = ARM_CP_STATE_AA64,
       .opc0 = 1, .opc1 = 0, .crn = 7, .crm = 6, .opc2 = 3,
-      .type = ARM_CP_NOP | ARM_CP_CACHEOP_VA_D, .access = PL1_W,
+      .type = ARM_CP_NOP, .access = PL1_W,
       .fgt = FGT_DCIVAC,
       .accessfn = aa64_cacheop_poc_access },
     { .name = "DC_IGSW", .state = ARM_CP_STATE_AA64,
       .opc0 = 1, .opc1 = 0, .crn = 7, .crm = 6, .opc2 = 4,
       .fgt = FGT_DCISW,
-      .type = ARM_CP_NOP | ARM_CP_CACHEOP_NOT_VA,
-      .access = PL1_W, .accessfn = access_tsw },
+      .type = ARM_CP_NOP, .access = PL1_W, .accessfn = access_tsw },
     { .name = "DC_IGDVAC", .state = ARM_CP_STATE_AA64,
       .opc0 = 1, .opc1 = 0, .crn = 7, .crm = 6, .opc2 = 5,
-      .type = ARM_CP_NOP | ARM_CP_CACHEOP_VA_D, .access = PL1_W,
+      .type = ARM_CP_NOP, .access = PL1_W,
       .fgt = FGT_DCIVAC,
       .accessfn = aa64_cacheop_poc_access },
     { .name = "DC_IGDSW", .state = ARM_CP_STATE_AA64,
       .opc0 = 1, .opc1 = 0, .crn = 7, .crm = 6, .opc2 = 6,
       .fgt = FGT_DCISW,
-      .type = ARM_CP_NOP | ARM_CP_CACHEOP_NOT_VA,
-      .access = PL1_W, .accessfn = access_tsw },
+      .type = ARM_CP_NOP, .access = PL1_W, .accessfn = access_tsw },
     { .name = "DC_CGSW", .state = ARM_CP_STATE_AA64,
       .opc0 = 1, .opc1 = 0, .crn = 7, .crm = 10, .opc2 = 4,
       .fgt = FGT_DCCSW,
-      .type = ARM_CP_NOP | ARM_CP_CACHEOP_NOT_VA,
-      .access = PL1_W, .accessfn = access_tsw },
+      .type = ARM_CP_NOP, .access = PL1_W, .accessfn = access_tsw },
     { .name = "DC_CGDSW", .state = ARM_CP_STATE_AA64,
       .opc0 = 1, .opc1 = 0, .crn = 7, .crm = 10, .opc2 = 6,
       .fgt = FGT_DCCSW,
-      .type = ARM_CP_NOP | ARM_CP_CACHEOP_NOT_VA,
-      .access = PL1_W, .accessfn = access_tsw },
+      .type = ARM_CP_NOP, .access = PL1_W, .accessfn = access_tsw },
     { .name = "DC_CIGSW", .state = ARM_CP_STATE_AA64,
       .opc0 = 1, .opc1 = 0, .crn = 7, .crm = 14, .opc2 = 4,
       .fgt = FGT_DCCISW,
-      .type = ARM_CP_NOP | ARM_CP_CACHEOP_NOT_VA,
-      .access = PL1_W, .accessfn = access_tsw },
+      .type = ARM_CP_NOP, .access = PL1_W, .accessfn = access_tsw },
     { .name = "DC_CIGDSW", .state = ARM_CP_STATE_AA64,
       .opc0 = 1, .opc1 = 0, .crn = 7, .crm = 14, .opc2 = 6,
       .fgt = FGT_DCCISW,
-      .type = ARM_CP_NOP | ARM_CP_CACHEOP_NOT_VA,
-      .access = PL1_W, .accessfn = access_tsw },
+      .type = ARM_CP_NOP, .access = PL1_W, .accessfn = access_tsw },
 };
 
 static const ARMCPRegInfo mte_tco_ro_reginfo[] = {
@@ -7597,42 +7345,42 @@ static const ARMCPRegInfo mte_tco_ro_reginfo[] = {
 static const ARMCPRegInfo mte_el0_cacheop_reginfo[] = {
     { .name = "DC_CGVAC", .state = ARM_CP_STATE_AA64,
       .opc0 = 1, .opc1 = 3, .crn = 7, .crm = 10, .opc2 = 3,
-      .type = ARM_CP_NOP | ARM_CP_CACHEOP_VA_D, .access = PL0_W,
+      .type = ARM_CP_NOP, .access = PL0_W,
       .fgt = FGT_DCCVAC,
       .accessfn = aa64_cacheop_poc_access },
     { .name = "DC_CGDVAC", .state = ARM_CP_STATE_AA64,
       .opc0 = 1, .opc1 = 3, .crn = 7, .crm = 10, .opc2 = 5,
-      .type = ARM_CP_NOP | ARM_CP_CACHEOP_VA_D, .access = PL0_W,
+      .type = ARM_CP_NOP, .access = PL0_W,
       .fgt = FGT_DCCVAC,
       .accessfn = aa64_cacheop_poc_access },
     { .name = "DC_CGVAP", .state = ARM_CP_STATE_AA64,
       .opc0 = 1, .opc1 = 3, .crn = 7, .crm = 12, .opc2 = 3,
-      .type = ARM_CP_NOP | ARM_CP_CACHEOP_VA_D, .access = PL0_W,
+      .type = ARM_CP_NOP, .access = PL0_W,
       .fgt = FGT_DCCVAP,
       .accessfn = aa64_cacheop_poc_access },
     { .name = "DC_CGDVAP", .state = ARM_CP_STATE_AA64,
       .opc0 = 1, .opc1 = 3, .crn = 7, .crm = 12, .opc2 = 5,
-      .type = ARM_CP_NOP | ARM_CP_CACHEOP_VA_D, .access = PL0_W,
+      .type = ARM_CP_NOP, .access = PL0_W,
       .fgt = FGT_DCCVAP,
       .accessfn = aa64_cacheop_poc_access },
     { .name = "DC_CGVADP", .state = ARM_CP_STATE_AA64,
       .opc0 = 1, .opc1 = 3, .crn = 7, .crm = 13, .opc2 = 3,
-      .type = ARM_CP_NOP | ARM_CP_CACHEOP_VA_D, .access = PL0_W,
+      .type = ARM_CP_NOP, .access = PL0_W,
       .fgt = FGT_DCCVADP,
       .accessfn = aa64_cacheop_poc_access },
     { .name = "DC_CGDVADP", .state = ARM_CP_STATE_AA64,
       .opc0 = 1, .opc1 = 3, .crn = 7, .crm = 13, .opc2 = 5,
-      .type = ARM_CP_NOP | ARM_CP_CACHEOP_VA_D, .access = PL0_W,
+      .type = ARM_CP_NOP, .access = PL0_W,
       .fgt = FGT_DCCVADP,
       .accessfn = aa64_cacheop_poc_access },
     { .name = "DC_CIGVAC", .state = ARM_CP_STATE_AA64,
       .opc0 = 1, .opc1 = 3, .crn = 7, .crm = 14, .opc2 = 3,
-      .type = ARM_CP_NOP | ARM_CP_CACHEOP_VA_D, .access = PL0_W,
+      .type = ARM_CP_NOP, .access = PL0_W,
       .fgt = FGT_DCCIVAC,
       .accessfn = aa64_cacheop_poc_access },
     { .name = "DC_CIGDVAC", .state = ARM_CP_STATE_AA64,
       .opc0 = 1, .opc1 = 3, .crn = 7, .crm = 14, .opc2 = 5,
-      .type = ARM_CP_NOP | ARM_CP_CACHEOP_VA_D, .access = PL0_W,
+      .type = ARM_CP_NOP, .access = PL0_W,
       .fgt = FGT_DCCIVAC,
       .accessfn = aa64_cacheop_poc_access },
     { .name = "DC_GVA", .state = ARM_CP_STATE_AA64,
@@ -7801,18 +7549,15 @@ static const ARMCPRegInfo predinv_reginfo[] = {
     { .name = "CFP_RCTX", .state = ARM_CP_STATE_AA64,
       .opc0 = 1, .opc1 = 3, .crn = 7, .crm = 3, .opc2 = 4,
       .fgt = FGT_CFPRCTX,
-      .type = ARM_CP_NOP | ARM_CP_CACHEOP_NOT_VA,
-      .access = PL0_W, .accessfn = access_predinv },
+      .type = ARM_CP_NOP, .access = PL0_W, .accessfn = access_predinv },
     { .name = "DVP_RCTX", .state = ARM_CP_STATE_AA64,
       .opc0 = 1, .opc1 = 3, .crn = 7, .crm = 3, .opc2 = 5,
       .fgt = FGT_DVPRCTX,
-      .type = ARM_CP_NOP | ARM_CP_CACHEOP_NOT_VA,
-      .access = PL0_W, .accessfn = access_predinv },
+      .type = ARM_CP_NOP, .access = PL0_W, .accessfn = access_predinv },
     { .name = "CPP_RCTX", .state = ARM_CP_STATE_AA64,
       .opc0 = 1, .opc1 = 3, .crn = 7, .crm = 3, .opc2 = 7,
       .fgt = FGT_CPPRCTX,
-      .type = ARM_CP_NOP | ARM_CP_CACHEOP_NOT_VA,
-      .access = PL0_W, .accessfn = access_predinv },
+      .type = ARM_CP_NOP, .access = PL0_W, .accessfn = access_predinv },
     /*
      * Note the AArch32 opcodes have a different OPC1.
      */
@@ -11206,59 +10951,6 @@ void arm_cpu_do_interrupt(CPUState *cs)
     if (cs->exception_index == EXCP_SEMIHOST) {
         tcg_handle_semihosting(cs);
         return;
-    }
-#endif
-
-#ifdef CONFIG_PLUGIN
-    /*
-     * System-mode tracing: flag asynchronous-interrupt entries so the tracer
-     * can exclude the handler (OS noise at emulator cadence) while keeping
-     * synchronous syscalls/faults.  Record the interrupted PC (where the
-     * exception return will resume) as the point at which the tracer resumes
-     * emission.  Placed after the PSCI/semihosting fast-returns (no real
-     * vector entry); skipped during wrong-path so a speculative path never
-     * sets it.
-     */
-    {
-        int idx = cs->exception_index;
-        bool is_async = (idx == EXCP_IRQ || idx == EXCP_FIQ ||
-                         idx == EXCP_VIRQ || idx == EXCP_VFIQ ||
-                         idx == EXCP_VSERR || idx == EXCP_NMI ||
-                         idx == EXCP_VINMI || idx == EXCP_VFNMI);
-        /* Instrument every delivery, including the ones the gates below
-         * discard, so "no window opened" and "no interrupt arrived" are
-         * distinguishable. */
-        cpu_plugin_async_probe(cs, is_async ? "IRQ" : "EXC", idx, is_async);
-        if (cs->plugin_spec_mode) {
-            /* wrong path: no window edges, no fault events */
-        } else if (is_async) {
-            /* Enter the async excursion; record the departure context
-             * (interrupted PC + thread pointer) so the exception return
-             * that lands back there, in the departed thread, ends it.
-             * Outermost edge only: the !plugin_in_async_int guard keeps a
-             * nested async interrupt from re-entering this block, so the
-             * departure context is stamped once per window and the
-             * ASYNC_ENTER event fires once per window. */
-            if (!cs->plugin_in_async_int) {
-                cpu_plugin_async_enter(cs, cs->cc->get_pc(cs));
-            }
-        } else if (idx != EXCP_SWI && idx != EXCP_HVC && idx != EXCP_SMC) {
-            /* Synchronous FAULT (data/prefetch abort, undef, alignment, …):
-             * the handler's exception return re-executes the faulting
-             * instruction, so the resume PC is the current (trapping) PC.
-             * Deliberate calls (SVC/HVC/SMC) advance past the instruction and
-             * are left to the normal branch-into-kernel representation.
-             * Report the entry; the tracer owns the resume-PC stack.
-             *
-             * Unconditionally (no plugin_in_async_int gate): a fault
-             * delivered inside an open async window is still a real fault
-             * whose exception return re-executes its instruction, so the
-             * push keeps the resume-PC stack exactly LIFO and the event
-             * stream complete.  The consumer decides per-mode what an
-             * in-window FAULT_ENTER means (see the x86 twin in
-             * seg_helper.c). */
-            cpu_plugin_fault_push(cs, cs->cc->get_pc(cs));
-        }
     }
 #endif
 

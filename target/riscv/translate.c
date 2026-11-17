@@ -23,10 +23,8 @@
 #include "exec/exec-all.h"
 #include "exec/helper-proto.h"
 #include "exec/helper-gen.h"
-#include "exec/plugin-gen.h"
 
 #include "exec/translator.h"
-#include "exec/insn-dataflow.h"
 #include "exec/cpu_ldst.h"
 #include "exec/translation-block.h"
 #include "exec/log.h"
@@ -42,23 +40,6 @@
 
 /* global register indices */
 static TCGv cpu_gpr[32], cpu_gprh[32], cpu_pc, cpu_vl, cpu_vstart;
-
-/*
- * The names the VECTOR file is declared under.
- *
- * File scope rather than local to riscv_translate_init() because a decode
- * site that states an access to a vector register has to spell the register
- * the same way the declaration did: an atom resolves by name, and a spelling
- * that disagrees resolves to nothing and drops the operand silently.  One
- * array, one spelling, both users.
- */
-static const char *const riscv_vec_regnames[] = {
-    "v0",  "v1",  "v2",  "v3",  "v4",  "v5",  "v6",  "v7",
-    "v8",  "v9",  "v10", "v11", "v12", "v13", "v14", "v15",
-    "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23",
-    "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31",
-};
-static void riscv_df_declare_vecfile(uint32_t vlenb);
 static TCGv_i64 cpu_fpr[32]; /* assume F and D extensions */
 static TCGv load_res;
 static TCGv load_val;
@@ -252,26 +233,6 @@ static void gen_pc_plus_diff(TCGv target, DisasContext *ctx,
         if (get_xl(ctx) == MXL_RV32) {
             dest = (int32_t)dest;
         }
-        /*
-         * THE PROGRAM COUNTER, FOLDED AWAY.
-         *
-         * Without CF_PCREL the translator knows this block's address, so a
-         * pc-relative value is materialised as a constant and the op that
-         * would have named cpu_pc is never emitted.  AUIPC, JAL's link, JALR's
-         * link and a branch's target all compute a value FROM the program
-         * counter, and on the !CF_PCREL side of this `if` nothing in the op
-         * stream says so.  The register is still in the emitter's hand here,
-         * so it is stated.
-         *
-         * Not when @target IS cpu_pc: that is gen_update_pc(), QEMU keeping
-         * its own program counter correct across a block edge, not an
-         * instruction computing a value from it.  The CF_PCREL side above
-         * needs no statement -- there tcg_gen_addi_tl names cpu_pc and the
-         * reader sees the read for itself.
-         */
-        if (target != cpu_pc) {
-            insn_dataflow_state_read(insn_df_reg("pc"));
-        }
         tcg_gen_movi_tl(target, dest);
     }
 }
@@ -358,37 +319,6 @@ static void gen_goto_tb(DisasContext *ctx, int n, target_long diff)
 }
 
 /*
- * The architectural zero register, which lowers to no op at all.
- *
- * x0 is not storage, so QEMU allocates it no TCG global: a read of it becomes
- * the constant zero and a write of it becomes a temp nothing consumes.  Either
- * way there is nothing left in the op stream that names the register, and the
- * decode site is the only place that still holds the number.
- *
- * Stated at the accessors, because on RISC-V the accessor IS the role.
- * aarch64's cpu_reg() is handed a number and no role -- the same call answers
- * a source and a destination, and register 31 is sometimes SP -- so its
- * statement has to be made further out.  Here get_gpr() is a read, gen_set_gpr()
- * is a write, and register 0 is x0 in every form.
- *
- * THE ZERO TEMP IS DELIBERATELY NOT BOUND to the atom.  ctx->zero is
- * tcg_constant_tl(0) and TCG interns constants, so it is the same temp as every
- * other constant zero the block builds; binding it would put the architectural
- * zero register into the provenance of values that never read it -- the shared
- * -temp fabrication the x86 RIP fold had to be anchored against.  The ACCESS is
- * what the decoder holds and what this states.  The provenance of a folded
- * constant is not, and inventing one is worse than leaving it empty.
- */
-static void note_zero_reg(unsigned dir)
-{
-    if (dir == INSN_DF_RD) {
-        insn_dataflow_state_read(insn_df_zero());
-    } else {
-        insn_dataflow_state_write(insn_df_zero());
-    }
-}
-
-/*
  * Wrappers for getting reg values.
  *
  * The $zero register does not have cpu_gpr[0] allocated -- we supply the
@@ -401,7 +331,6 @@ static TCGv get_gpr(DisasContext *ctx, int reg_num, DisasExtend ext)
     TCGv t;
 
     if (reg_num == 0) {
-        note_zero_reg(INSN_DF_RD);
         return ctx->zero;
     }
 
@@ -435,7 +364,6 @@ static TCGv get_gprh(DisasContext *ctx, int reg_num)
 {
     assert(get_xl(ctx) == MXL_RV128);
     if (reg_num == 0) {
-        note_zero_reg(INSN_DF_RD);
         return ctx->zero;
     }
     return cpu_gprh[reg_num];
@@ -459,9 +387,7 @@ static TCGv dest_gprh(DisasContext *ctx, int reg_num)
 
 static void gen_set_gpr(DisasContext *ctx, int reg_num, TCGv t)
 {
-    if (reg_num == 0) {
-        note_zero_reg(INSN_DF_WR);
-    } else {
+    if (reg_num != 0) {
         switch (get_ol(ctx)) {
         case MXL_RV32:
             tcg_gen_ext32s_tl(cpu_gpr[reg_num], t);
@@ -482,9 +408,7 @@ static void gen_set_gpr(DisasContext *ctx, int reg_num, TCGv t)
 
 static void gen_set_gpri(DisasContext *ctx, int reg_num, target_long imm)
 {
-    if (reg_num == 0) {
-        note_zero_reg(INSN_DF_WR);
-    } else {
+    if (reg_num != 0) {
         switch (get_ol(ctx)) {
         case MXL_RV32:
             tcg_gen_movi_tl(cpu_gpr[reg_num], (int32_t)imm);
@@ -506,9 +430,7 @@ static void gen_set_gpri(DisasContext *ctx, int reg_num, target_long imm)
 static void gen_set_gpr128(DisasContext *ctx, int reg_num, TCGv rl, TCGv rh)
 {
     assert(get_ol(ctx) == MXL_RV128);
-    if (reg_num == 0) {
-        note_zero_reg(INSN_DF_WR);
-    } else {
+    if (reg_num != 0) {
         tcg_gen_mov_tl(cpu_gpr[reg_num], rl);
         tcg_gen_mov_tl(cpu_gprh[reg_num], rh);
     }
@@ -684,23 +606,6 @@ static void gen_jal(DisasContext *ctx, int rd, target_ulong imm)
 {
     TCGv succ_pc = dest_gpr(ctx, rd);
 
-    /*
-     * The jump's own argument, so an OPERAND -- the reading aarch64's branch
-     * offsets and x86's rel32 already get.  No address is formed from a
-     * register here; the offset applies to the program counter, which the
-     * transfer itself names.
-     */
-    insn_dataflow_note_immediate(imm, INSN_DF_IMM_OPERAND);
-
-    /*
-     * Direct unconditional jump (JAL); surface the static target to
-     * plugins for wrong-path tracing.  JALR (indirect) does not go
-     * through this path and leaves branch_target_pc at 0 so the
-     * plugin's observed-target history handles it.
-     */
-    plugin_gen_record_branch_target(
-        (uint64_t)(ctx->base.pc_next + imm));
-
     /* check misaligned: */
     if (!riscv_cpu_allow_16bit_insn(ctx->cfg_ptr,
                                     ctx->priv_ver,
@@ -820,90 +725,14 @@ static void mark_vs_dirty(DisasContext *ctx)
 static inline void mark_vs_dirty(DisasContext *ctx) { }
 #endif
 
-/*
- * The half of finalize_rvv_inst() that is emulation state, shared with the
- * vset family -- which finishes a vector instruction without consuming the
- * configuration it is in the middle of replacing.
- */
-static void finalize_vset_inst(DisasContext *ctx)
+static void finalize_rvv_inst(DisasContext *ctx)
 {
     mark_vs_dirty(ctx);
     ctx->vstart_eq_zero = true;
-
-    /*
-     * EVERY VECTOR INSTRUCTION WRITES vstart, AND THE OP STREAM DOES NOT SHOW
-     * IT.  The architecture resets vstart to zero when a vector instruction
-     * completes, so it is a destination of every one of them -- vset included,
-     * which resets it along with the configuration it sets.
-     *
-     * QEMU does the reset from inside vector_helper.c, as a plain `env->vstart
-     * = 0` in whichever helper ran, and the translator only records that it
-     * happened (ctx->vstart_eq_zero above) so a later instruction can skip a
-     * redundant clear.  cpu_vstart is a TCG global, but no op in this
-     * instruction's stream touches it, so the write is stated here, at the
-     * one function every vector form finishes through.
-     */
-    insn_dataflow_state_write(insn_df_reg("vstart"));
-}
-
-static void finalize_rvv_inst(DisasContext *ctx)
-{
-    finalize_vset_inst(ctx);
-
-    /*
-     * EVERY vector instruction reads the vector configuration.  vl says how
-     * many elements execute; vtype says how wide each one is and what the
-     * tail and mask policies leave behind.  Change either and the same
-     * encoding computes something else, so both are architectural inputs.
-     *
-     * The ops do not show it.  vl reaches the helper inside `desc`, built
-     * from translate-time fields, and vtype is baked into which helper the
-     * decoder picked -- so the op walk sees a constant where an input was,
-     * and the read is stated here instead.  vl is the name the wire's
-     * vocabulary maps to REG_VCTRL, the one word it has for the
-     * configuration; vtype has no TCG global and rides the same word.
-     *
-     * NOT stated for the vset family: vsetvl/vsetvli/vsetivli WRITE the
-     * configuration from their operands, and the one case that also reads
-     * the old vl (rd == 0 && rs1 == 0) reads cpu_vl as a TCG global, which
-     * the op walk records without help.
-     */
-    insn_dataflow_state_read(insn_df_reg("vl"));
-}
-
-/*
- * THIS INSTRUCTION READS fcsr AND MAY WRITE IT, AND THE OP STREAM DOES NOT
- * SHOW EITHER.
- *
- * Two architectural facts about one register.  An instruction encoded
- * rm == DYN takes its rounding mode from fcsr.frm, and an instruction that
- * can raise a floating-point exception accrues into fcsr.fflags -- a read
- * and a write of the same word.  Under the composed-register contract a
- * folded field is published by its container's name, and fcsr is the
- * container the wire's vocabulary has a word for.
- *
- * QEMU reaches both fields from inside the helper: frm is CPURISCVState::frm,
- * the accrued flags live in CPURISCVState::fp_status, and every computational
- * FP helper takes only `tcg_env`, an argument the reader skips because a bare
- * env pointer names no storage.  So the access is stated at the decode sites
- * that know which instructions have it: here, which every rounding form
- * calls, and at the compare / min / max forms, which raise without rounding
- * and so do not.
- *
- * NOT stated for fsgnj, fmv, fclass, fli or the FP loads and stores: they
- * neither consult the rounding mode nor raise, and the reference agrees --
- * spike logs no fcsr access on any of them.
- */
-static void gen_fcsr_access(void)
-{
-    insn_dataflow_state_read(insn_df_reg("fcsr"));
-    insn_dataflow_state_write(insn_df_reg("fcsr"));
 }
 
 static void gen_set_rm(DisasContext *ctx, int rm)
 {
-    gen_fcsr_access();
-
     if (ctx->frm == rm) {
         return;
     }
@@ -921,8 +750,6 @@ static void gen_set_rm(DisasContext *ctx, int rm)
 
 static void gen_set_rm_chkfrm(DisasContext *ctx, int rm)
 {
-    gen_fcsr_access();
-
     if (ctx->frm == rm && ctx->frm_valid) {
         return;
     }
@@ -948,7 +775,6 @@ EX_SH(1)
 EX_SH(2)
 EX_SH(3)
 EX_SH(4)
-EX_SH(5)
 EX_SH(12)
 
 #define REQUIRE_EXT(ctx, ext) do { \
@@ -1023,30 +849,12 @@ static int ex_rvc_shiftri(DisasContext *ctx, int imm)
 /* Include the auto-generated decoder for 32 bit insn */
 #include "decode-insn32.c.inc"
 
-/*
- * THE ENCODED VALUE (fact 19).
- *
- * An I-type immediate is folded into the op that consumes it -- addi_tl, ori_tl,
- * shli_tl all take it as a host constant -- so the op stream carries the value
- * but nothing says it was a field of the encoding rather than something the
- * emitter computed.  A shift amount does not even survive as an argument once
- * the shift is lowered.  The decoder holds it, so the decoder states it.
- *
- * Stated in the shared helpers rather than at each trans_ function, because
- * that is where RISC-V's immediate-form rules already meet: every I-type
- * arithmetic, logical and shift rule in the base ISA and in Zb* reaches one of
- * these five, and a per-rule statement would be nine hundred copies of one
- * line.  A ZERO VALUE IS STATED like any other: unlike x86's AddressParts, the
- * decodetree pattern that reached here always has an immediate field, so "no
- * field" and "a field holding zero" cannot be confused.
- */
 static bool gen_logic_imm_fn(DisasContext *ctx, arg_i *a,
                              void (*func)(TCGv, TCGv, target_long))
 {
     TCGv dest = dest_gpr(ctx, a->rd);
     TCGv src1 = get_gpr(ctx, a->rs1, EXT_NONE);
 
-    insn_dataflow_note_immediate(a->imm, INSN_DF_IMM_OPERAND);
     func(dest, src1, a->imm);
 
     if (get_xl(ctx) == MXL_RV128) {
@@ -1092,7 +900,6 @@ static bool gen_arith_imm_fn(DisasContext *ctx, arg_i *a, DisasExtend ext,
     TCGv dest = dest_gpr(ctx, a->rd);
     TCGv src1 = get_gpr(ctx, a->rs1, ext);
 
-    insn_dataflow_note_immediate(a->imm, INSN_DF_IMM_OPERAND);
     if (get_ol(ctx) < MXL_RV128) {
         func(dest, src1, a->imm);
         gen_set_gpr(ctx, a->rd, dest);
@@ -1116,10 +923,7 @@ static bool gen_arith_imm_tl(DisasContext *ctx, arg_i *a, DisasExtend ext,
 {
     TCGv dest = dest_gpr(ctx, a->rd);
     TCGv src1 = get_gpr(ctx, a->rs1, ext);
-    TCGv src2;
-
-    insn_dataflow_note_immediate(a->imm, INSN_DF_IMM_OPERAND);
-    src2 = tcg_constant_tl(a->imm);
+    TCGv src2 = tcg_constant_tl(a->imm);
 
     if (get_ol(ctx) < MXL_RV128) {
         func(dest, src1, src2);
@@ -1195,7 +999,6 @@ static bool gen_shift_imm_fn(DisasContext *ctx, arg_shift *a, DisasExtend ext,
 
     dest = dest_gpr(ctx, a->rd);
     src1 = get_gpr(ctx, a->rs1, ext);
-    insn_dataflow_note_immediate(a->shamt, INSN_DF_IMM_OPERAND);
 
     if (max_len < 128) {
         func(dest, src1, a->shamt);
@@ -1243,7 +1046,6 @@ static bool gen_shift_imm_tl(DisasContext *ctx, arg_shift *a, DisasExtend ext,
 
     dest = dest_gpr(ctx, a->rd);
     src1 = get_gpr(ctx, a->rs1, ext);
-    insn_dataflow_note_immediate(a->shamt, INSN_DF_IMM_OPERAND);
     src2 = tcg_constant_tl(a->shamt);
 
     func(dest, src1, src2);
@@ -1325,67 +1127,6 @@ static bool gen_unary_per_ol(DisasContext *ctx, arg_r2 *a, DisasExtend ext,
     return gen_unary(ctx, a, ext, f_tl);
 }
 
-/*
- * ATOMICITY (fact 13), stated at the five emitters that hold it.
- *
- * The ops of an atomic read-modify-write and the ops of the same arithmetic
- * done in three steps are the same ops; what separates them is the encoding --
- * an AMO major opcode, an LR/SC pair, a Zacas compare-and-swap -- and nothing
- * downstream of the decoder can recover it.  tcg_gen_atomic_* is not the
- * discriminator either: it is what a target reaches for when it wants the host
- * to do the access indivisibly, and the reader sees an ordinary memop.
- *
- * The LR half is flagged beside the SC half because LR is the half that takes
- * the reservation, and an instruction that takes one is not an ordinary load
- * however its ops read.
- */
-
-/*
- * THE ACCESS, UNDER CF_PARALLEL (fact 13's wire side).
- *
- * tcg_gen_atomic_* lowers to an atomic helper call on the CF_PARALLEL route
- * (tcg/tcg-op-ldst.c): the op stream then carries no qemu_ld/qemu_st, while the
- * helper delivers a load and a store to plugins.  Without a statement the
- * template would say the instruction cannot touch memory -- which breaks
- * format.rst 4.5's rule that a record's memop count never exceeds its
- * template's -- and, because the first translation of a block mints the
- * template whichever regime it ran in, one encoding would publish different
- * shapes in the two regimes.  So the access is stated here, in the order and at
- * the address the nonatomic expansion performs it: a load then a store of @size
- * bytes at [rs1], the stored value computed from @srcs (and, when
- * @stores_loaded, from the loaded value), exactly as do_nonatomic_op /
- * tcg_gen_nonatomic_cmpxchg build it.  Without CF_PARALLEL that expansion IS
- * the op stream, a real qemu_ld/qemu_st pair the reader records, and stating it
- * too would declare every access twice -- the same split MIPS gen_st_cond()
- * takes on the same flag.  rs1 is the architectural address; sc/amocas fold it
- * to the reservation global the matching LR set (gen_sc binds load_res to it),
- * so one encoding publishes one address account in both regimes.
- */
-static void riscv_note_atomic_rmw(DisasContext *ctx, int rs1, uint32_t size,
-                                  const int *srcs, unsigned nsrcs,
-                                  bool stores_loaded)
-{
-    InsnDataflowEaPart part;
-    InsnDataflowAtom atoms[4];
-    unsigned n;
-
-    if (!(tb_cflags(ctx->base.tb) & CF_PARALLEL)) {
-        return;
-    }
-    part = insn_df_ea(rs1 == 0 ? insn_df_zero()
-                               : insn_df_reg(riscv_int_regnames[rs1]),
-                      0, INSN_DF_EA_EXT_NONE);
-    if (nsrcs > ARRAY_SIZE(atoms)) {
-        nsrcs = ARRAY_SIZE(atoms);
-    }
-    for (n = 0; n < nsrcs; n++) {
-        atoms[n] = srcs[n] == 0 ? insn_df_zero()
-                                : insn_df_reg(riscv_int_regnames[srcs[n]]);
-    }
-    insn_dataflow_note_helper_rmw(size, &part, 1, 0, atoms, nsrcs,
-                                  stores_loaded);
-}
-
 static bool gen_amo(DisasContext *ctx, arg_atomic *a,
                     void(*func)(TCGv, TCGv, TCGv, TCGArg, MemOp),
                     MemOp mop)
@@ -1400,22 +1141,7 @@ static bool gen_amo(DisasContext *ctx, arg_atomic *a,
         mop |= MO_ALIGN;
     }
 
-    insn_dataflow_note_property(INSN_DF_P_ATOMIC);
     decode_save_opc(ctx, RISCV_UW2_ALWAYS_STORE_AMO);
-    {
-        /*
-         * amoswap stores rs2 unchanged; every other AMO stores a function of
-         * the loaded value and rs2, so the loaded value is a source of the
-         * store (do_nonatomic_op's `new_val' path).  rd receives the old
-         * loaded value either way, which note_helper_rmw carries to the call
-         * result.
-         */
-        int srcs[1] = { a->rs2 };
-        bool stores_loaded = func != &tcg_gen_atomic_xchg_tl;
-
-        riscv_note_atomic_rmw(ctx, a->rs1, memop_size(mop), srcs, 1,
-                              stores_loaded);
-    }
     src1 = get_address(ctx, a->rs1, 0);
     func(dest, src1, src2, ctx->mem_idx, mop);
 
@@ -1429,19 +1155,7 @@ static bool gen_cmpxchg(DisasContext *ctx, arg_atomic *a, MemOp mop)
     TCGv src1 = get_address(ctx, a->rs1, 0);
     TCGv src2 = get_gpr(ctx, a->rs2, EXT_NONE);
 
-    insn_dataflow_note_property(INSN_DF_P_ATOMIC);
     decode_save_opc(ctx, RISCV_UW2_ALWAYS_STORE_AMO);
-    {
-        /*
-         * amocas stores rs2 when memory equals the comparand rd, else leaves
-         * memory holding the loaded value: the stored datum is a function of
-         * the loaded value, rs2 and rd (the cmpxchg's movcond), and rd also
-         * receives the old loaded value.
-         */
-        int srcs[2] = { a->rs2, a->rd };
-
-        riscv_note_atomic_rmw(ctx, a->rs1, memop_size(mop), srcs, 2, true);
-    }
     tcg_gen_atomic_cmpxchg_tl(dest, src1, dest, src2, ctx->mem_idx, mop);
 
     gen_set_gpr(ctx, a->rd, dest);
@@ -1561,7 +1275,6 @@ static void riscv_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cs)
     ctx->misa_ext = env->misa_ext;
     ctx->frm = -1;  /* unknown rounding mode */
     ctx->cfg_ptr = &(cpu->cfg);
-    riscv_df_declare_vecfile(cpu->cfg.vlenb);
     ctx->vill = FIELD_EX32(tb_flags, TB_FLAGS, VILL);
     ctx->sew = FIELD_EX32(tb_flags, TB_FLAGS, SEW);
     ctx->lmul = sextract32(FIELD_EX32(tb_flags, TB_FLAGS, LMUL), 0, 3);
@@ -1663,20 +1376,7 @@ static void riscv_tr_tb_stop(DisasContextBase *dcbase, CPUState *cpu)
 
     switch (ctx->base.is_jmp) {
     case DISAS_TOO_MANY:
-        /*
-         * The block ran out -- of its instruction budget, or at a page
-         * boundary -- and this is the exit QEMU emits for that.  Every op of
-         * it is the block's: gen_goto_tb() writes the program counter to the
-         * address of the NEXT instruction and jumps there, and the next
-         * instruction is not in this translation.  Without the window the
-         * reader attributes all of it to whichever instruction happens to sit
-         * last, which gives that encoding a program-counter write it does not
-         * perform -- measurably, since the same encoding elsewhere in the
-         * block publishes no such write.
-         */
-        insn_dataflow_window_begin(INSN_DF_W_EPILOGUE);
         gen_goto_tb(ctx, 0, 0);
-        insn_dataflow_window_end();
         break;
     case DISAS_NORETURN:
         break;
@@ -1733,124 +1433,4 @@ void riscv_translate_init(void)
                              "load_res");
     load_val = tcg_global_mem_new(tcg_env, offsetof(CPURISCVState, load_val),
                              "load_val");
-
-    /*
-     * fcsr, the floating-point control and status register, which lives in
-     * CPURISCVState and no TCG global names.
-     *
-     * The architecture spells it as one register with two fields: frm, the
-     * rounding mode, and fflags, the accrued exception flags.  QEMU keeps frm
-     * in a word of its own and the accrued flags inside fp_status, the
-     * softfloat state every FP helper computes through, and the two are
-     * adjacent -- so ONE declared range spans everything fcsr is made of, and
-     * an access to either field resolves to the container the wire's
-     * vocabulary has a word for.  That is the composed-register contract.
-     *
-     * The range and its extent come from the compiler over this target's own
-     * structure, so they cannot drift from the layout they describe; the
-     * build-time check refuses the order the fields would have to be in for
-     * the span to mean anything else.
-     */
-    {
-        static const char *const fcsr_p[] = { "fcsr" };
-        CPURISCVState *e = NULL;
-        uint32_t base = offsetof(CPURISCVState, frm);
-        uint32_t span = offsetof(CPURISCVState, fp_status)
-                        + sizeof(e->fp_status) - base;
-
-        QEMU_BUILD_BUG_ON(offsetof(CPURISCVState, fp_status) <
-                          offsetof(CPURISCVState, frm));
-        insn_dataflow_declare_regfile(fcsr_p, 1, base, span, span);
-    }
-
-    /*
-     * The three vector control words with no TCG global.
-     *
-     * vl and vstart have globals above; vtype, vxrm and vxsat do not, and a
-     * Zicsr instruction naming one of them reaches the wire through the CSR
-     * statement in trans_rvi.c.inc, which needs a name to state.  All six
-     * fold onto one generic id, so the names exist to be resolvable, not to
-     * be distinguished on the wire.
-     *
-     * Declared one at a time rather than as one span: vl and vstart sit
-     * between them in CPURISCVState, and a declared range that swallowed a
-     * TCG global's storage would give one byte two names.
-     */
-    {
-        static const char *const vtype_p[] = { "vtype" };
-        static const char *const vxrm_p[]  = { "vxrm" };
-        static const char *const vxsat_p[] = { "vxsat" };
-        CPURISCVState *e = NULL;
-
-        insn_dataflow_declare_regfile(vtype_p, 1,
-                                      offsetof(CPURISCVState, vtype),
-                                      sizeof(e->vtype), sizeof(e->vtype));
-        insn_dataflow_declare_regfile(vxrm_p, 1,
-                                      offsetof(CPURISCVState, vxrm),
-                                      sizeof(e->vxrm), sizeof(e->vxrm));
-        insn_dataflow_declare_regfile(vxsat_p, 1,
-                                      offsetof(CPURISCVState, vxsat),
-                                      sizeof(e->vxsat), sizeof(e->vxsat));
-    }
-
-    /*
-     * The vector file is NOT declared here.  Its stride is the configured
-     * vlenb, which this function -- called once, before any CPU is on the
-     * CPU list -- cannot see.  riscv_df_declare_vecfile() does it from the
-     * first translation instead, where cpu->cfg is in hand.
-     */
-}
-
-/*
- * Declare the vector file to the dataflow layer.
- *
- * vreg is one flat array of 64-bit words rather than an array of registers,
- * and the stride a decode site actually indexes it by is vreg_ofs()'s:
- * @vlenb, the CONFIGURED vector register width in bytes.  It is NOT
- * sizeof(vreg)/32, which is RV_VLEN_MAX/8 -- the width the array reserves
- * for the largest vlen the build can be configured for.  On a CPU whose
- * vlenb is smaller than that maximum the two disagree, the declared extent
- * swallows its neighbours, and insn_dataflow_field_reg()'s rel/stride lands
- * every one of them on a lower-numbered register: at the default vlenb of
- * 16 against a reserved 128, v0..v7 all answer "v0".
- *
- * The extent is vlenb for the same reason.  A vector register's live storage
- * is vlenb bytes; the rest of its reserved slot is not part of it, and
- * declaring it as such is what made the containment test accept an access to
- * the NEXT register as an access inside this one.
- *
- * Called from riscv_tr_init_disas_context(), the first place cpu->cfg is
- * reachable.  One declaration for the machine: every vCPU in it shares the
- * vector configuration, and the compare-and-swap makes concurrent
- * translation threads agree on who does it.
- */
-static void riscv_df_declare_vecfile(uint32_t vlenb)
-{
-    static uint32_t declared_vlenb;
-    uint32_t prev;
-
-    if (vlenb == 0) {
-        return;
-    }
-    prev = qatomic_cmpxchg(&declared_vlenb, 0, vlenb);
-    if (prev != 0) {
-        /*
-         * Already declared.  A second machine with a different vlenb in the
-         * same process would need a second declaration this table has no way
-         * to carry, so say so rather than let the first one answer for both.
-         */
-        if (prev != vlenb) {
-            warn_report_once("champsim dataflow: vector file declared at "
-                             "vlenb=%u, this CPU has vlenb=%u; vector "
-                             "register names are the first machine's",
-                             prev, vlenb);
-        }
-        return;
-    }
-
-    QEMU_BUILD_BUG_ON(sizeof(((CPURISCVState *)0)->vreg) % 32 != 0);
-    insn_dataflow_declare_regfile(riscv_vec_regnames,
-                                  ARRAY_SIZE(riscv_vec_regnames),
-                                  offsetof(CPURISCVState, vreg),
-                                  vlenb, vlenb);
 }

@@ -87,8 +87,6 @@ option('plugins', type: 'boolean', value: false,
        description: 'TCG plugins via shared library loading')
 option('debug_tcg', type: 'boolean', value: false,
        description: 'TCG debugging')
-option('oracle', type: 'boolean', value: false,
-       description: 'behavioural oracle: derive instruction write sets from emulation')
 option('debug_remap', type: 'boolean', value: false,
        description: 'syscall buffer debugging support')
 option('tcg_interpreter', type: 'boolean', value: false,
@@ -386,6 +384,3 @@ option('rust', type: 'feature', value: 'disabled',
        description: 'Rust support')
 option('strict_rust_lints', type: 'boolean', value: false,
        description: 'Enable stricter set of Rust warnings')
-
-option('cst_capture', type: 'boolean', value: false,
-       description: 'Build the ChampSim Tracer comparison capture into the plugin (apparatus; never set for a release build)')

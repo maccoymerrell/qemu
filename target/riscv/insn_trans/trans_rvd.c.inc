@@ -267,19 +267,6 @@ static bool trans_fsgnj_d(DisasContext *ctx, arg_fsgnj_d *a)
 
     TCGv_i64 dest = dest_fpr(ctx, a->rd);
     if (a->rs1 == a->rs2) { /* FMOV */
-        /*
-         * `fmv.d fN, fN` ERASES ITSELF.  The FMOV path hands the SOURCE
-         * register's global straight to gen_set_fpr_d(), so with rd == rs1
-         * that becomes a tcg_gen_mov_i64() onto itself and no op is emitted
-         * -- not the read the encoding names and not the write.  Both are
-         * real accesses; what is missing is QEMU's lowering of them.  The
-         * rd != rs1 case emits the mov and the op walk reports both, so the
-         * statement is guarded rather than unconditional.
-         */
-        if (a->rd == a->rs1) {
-            insn_dataflow_state_read(insn_df_reg(riscv_fpr_regnames[a->rs1]));
-            insn_dataflow_state_write(insn_df_reg(riscv_fpr_regnames[a->rd]));
-        }
         dest = get_fpr_d(ctx, a->rs1);
     } else {
         TCGv_i64 src1 = get_fpr_d(ctx, a->rs1);
@@ -345,7 +332,6 @@ static bool trans_fmin_d(DisasContext *ctx, arg_fmin_d *a)
     TCGv_i64 src1 = get_fpr_d(ctx, a->rs1);
     TCGv_i64 src2 = get_fpr_d(ctx, a->rs2);
 
-    gen_fcsr_access();
     gen_helper_fmin_d(dest, tcg_env, src1, src2);
     gen_set_fpr_d(ctx, a->rd, dest);
     mark_fs_dirty(ctx);
@@ -362,7 +348,6 @@ static bool trans_fmax_d(DisasContext *ctx, arg_fmax_d *a)
     TCGv_i64 src1 = get_fpr_d(ctx, a->rs1);
     TCGv_i64 src2 = get_fpr_d(ctx, a->rs2);
 
-    gen_fcsr_access();
     gen_helper_fmax_d(dest, tcg_env, src1, src2);
     gen_set_fpr_d(ctx, a->rd, dest);
     mark_fs_dirty(ctx);
@@ -411,7 +396,6 @@ static bool trans_feq_d(DisasContext *ctx, arg_feq_d *a)
     TCGv_i64 src1 = get_fpr_d(ctx, a->rs1);
     TCGv_i64 src2 = get_fpr_d(ctx, a->rs2);
 
-    gen_fcsr_access();
     gen_helper_feq_d(dest, tcg_env, src1, src2);
     gen_set_gpr(ctx, a->rd, dest);
     return true;
@@ -427,7 +411,6 @@ static bool trans_flt_d(DisasContext *ctx, arg_flt_d *a)
     TCGv_i64 src1 = get_fpr_d(ctx, a->rs1);
     TCGv_i64 src2 = get_fpr_d(ctx, a->rs2);
 
-    gen_fcsr_access();
     gen_helper_flt_d(dest, tcg_env, src1, src2);
     gen_set_gpr(ctx, a->rd, dest);
     return true;
@@ -443,7 +426,6 @@ static bool trans_fle_d(DisasContext *ctx, arg_fle_d *a)
     TCGv_i64 src1 = get_fpr_d(ctx, a->rs1);
     TCGv_i64 src2 = get_fpr_d(ctx, a->rs2);
 
-    gen_fcsr_access();
     gen_helper_fle_d(dest, tcg_env, src1, src2);
     gen_set_gpr(ctx, a->rd, dest);
     return true;

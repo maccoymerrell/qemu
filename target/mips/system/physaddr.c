@@ -234,24 +234,10 @@ hwaddr mips_cpu_get_phys_page_debug(CPUState *cs, vaddr addr)
     CPUMIPSState *env = cpu_env(cs);
     hwaddr phys_addr;
     int prot;
-    int ret;
 
-    ret = get_physical_address(env, &phys_addr, &prot, addr, MMU_DATA_LOAD,
-                               mips_env_mmu_index(env));
-    if (ret == TLBRET_MATCH) {
-        return phys_addr;
+    if (get_physical_address(env, &phys_addr, &prot, addr, MMU_DATA_LOAD,
+                             mips_env_mmu_index(env)) != 0) {
+        return -1;
     }
-#if defined(CONFIG_TCG) && !defined(TARGET_MIPS64)
-    /*
-     * A TLB miss on a core whose hardware page-table walker would refill
-     * it: answer what the walker would translate, side-effect-free.  Same
-     * condition mips_cpu_tlb_fill walks under; every other failure
-     * (invalid, RI, address error) is one the walker does not repair.
-     */
-    if (ret == TLBRET_NOMATCH && env->tlb->nb_tlb > 1 &&
-        mips_htw_translate_debug(env, addr, &phys_addr)) {
-        return phys_addr;
-    }
-#endif
-    return -1;
+    return phys_addr;
 }

@@ -170,15 +170,6 @@ typedef struct DisasContext {
     int8_t btype;
     /* A copy of cpu->dcz_blocksize. */
     uint8_t dcz_blocksize;
-    /*
-     * CTR_EL0's two minimum-line-size fields, as the register holds them:
-     * the line is 4 << field bytes.  IMinLine (bits 3:0) is what
-     * ic_ivau_write() reads and DMinLine (bits 19:16) what dccvap_writefn()
-     * reads, so a cache-maintenance operation's granule is taken from the
-     * same place the emulation takes it.
-     */
-    uint8_t iminline;
-    uint8_t dminline;
     /* A copy of cpu->gm_blocksize. */
     uint8_t gm_blocksize;
     /* True if the current insn_start has been updated. */
@@ -340,12 +331,6 @@ static inline int curr_insn_len(DisasContext *s)
 
 #ifdef TARGET_AARCH64
 void a64_translate_init(void);
-/*
- * Install arm's helper-usage table.  The reader consults it when a helper
- * argument is a pointer into env -- every `fpst' is one -- and the join
- * refuses a table that does not account for every such helper.
- */
-void arm_insn_df_declare_helper_usage(void);
 void gen_a64_update_pc(DisasContext *s, target_long diff);
 extern const TranslatorOps aarch64_translator_ops;
 #else

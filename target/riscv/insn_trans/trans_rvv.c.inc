@@ -203,15 +203,8 @@ static bool do_vsetvl(DisasContext *s, int rd, int rs1, TCGv s2)
     }
 
     gen_helper_vsetvl(dst, tcg_env, s1, s2);
-    /*
-     * The helper writes env->vl and env->vtype.  Both are the vector
-     * configuration and the wire spells them REG_VCTRL; vl is the name the
-     * vocabulary carries, so the write is stated on it.  Stated here because
-     * the store happens inside the helper, where the op walk cannot see it.
-     */
-    insn_dataflow_state_write(insn_df_reg("vl"));
     gen_set_gpr(s, rd, dst);
-    finalize_vset_inst(s);
+    finalize_rvv_inst(s);
 
     gen_update_pc(s, s->cur_insn_len);
     lookup_and_goto_ptr(s);
@@ -230,10 +223,8 @@ static bool do_vsetivli(DisasContext *s, int rd, TCGv s1, TCGv s2)
     dst = dest_gpr(s, rd);
 
     gen_helper_vsetvl(dst, tcg_env, s1, s2);
-    /* See do_vsetvl(): the configuration write lives inside the helper. */
-    insn_dataflow_state_write(insn_df_reg("vl"));
     gen_set_gpr(s, rd, dst);
-    finalize_vset_inst(s);
+    finalize_rvv_inst(s);
     gen_update_pc(s, s->cur_insn_len);
     lookup_and_goto_ptr(s);
     s->base.is_jmp = DISAS_NORETURN;
@@ -265,48 +256,6 @@ static uint32_t vreg_ofs(DisasContext *s, int reg)
 {
     return offsetof(CPURISCVState, vreg) + reg * s->cfg_ptr->vlenb;
 }
-
-/*
- * Which source pointers of a vector expansion the helper actually reads.
- *
- * Every masked-capable RVV helper is handed a pointer to v0 whether or not it
- * looks at one, and the expander is handed offsets, not the helper's body, so
- * it cannot tell.  An operand stated as read when the helper never
- * dereferences it puts a dependence edge on the wire the machine does not
- * have; one left out when the helper does read it drops a real edge.  Three
- * answers, in three shapes:
- *
- *  - rvv_srcrd(), for the ordinary masked families, whose helpers guard the
- *    read as `!vm && vext_elem_mask(v0, i)'.  The answer is read back out of
- *    @data -- the same word the helper takes vm from -- so the statement
- *    cannot drift from the test it describes.
- *
- *  - RVV_SRCRD_V0_UNREAD(), for the families whose encoding has no vm field
- *    at all: the mask-register logical instructions and vcompress.  Their
- *    helpers are handed v0 and never dereference it (GEN_VEXT_MASK_VV, and
- *    GEN_VEXT_VCOMPRESS_VM whose mask operand is vs1), and their @data
- *    carries no VM bit to read back.
- *
- *  - RVV_SRCRD_V0_DATA(), for vadc/vsbc, where v0 is the carry-in: a
- *    MANDATORY DATA OPERAND, not a write mask.  Those five encodings pin the
- *    mask bit to 0 and insn32.decode hands the trans function vm = 1 anyway
- *    (@r_vm_1), because the VDATA VM bit tells the helper whether to mask the
- *    WRITE -- which vadc does not -- while its carry read
- *    (`carry = vext_elem_mask(v0, i)', GEN_VEXT_VADC_VVM) is unconditional.
- *    So for these the VM bit answers a different question and is not usable.
- *
- * Bit 0 is the mask pointer, which these expansions pass first; the @nsrc - 1
- * data operands above it are always read.
- */
-static unsigned rvv_srcrd(uint32_t data, unsigned nsrc)
-{
-    unsigned all = (1u << nsrc) - 1;
-
-    return FIELD_EX32(data, VDATA, VM) ? (all & ~1u) : all;
-}
-
-#define RVV_SRCRD_V0_UNREAD(nsrc)   ((((1u << (nsrc)) - 1)) & ~1u)
-#define RVV_SRCRD_V0_DATA(nsrc)     ((1u << (nsrc)) - 1)
 
 /* check functions */
 
@@ -730,93 +679,6 @@ static uint8_t vext_get_emul(DisasContext *s, uint8_t eew)
 }
 
 /*
- * THE VECTOR REGISTER A VECTOR LOAD OR STORE TOUCHES.
- *
- * Every RVV load and store family hands its helper a TCGv_ptr built as
- * tcg_env + vreg_ofs(s, vd).  That pointer's provenance is a temp the op
- * reader will not follow back to a declared register, which is the same
- * shape rvv_state_vreg_ops() exists for on the arithmetic families -- and
- * the load/store families never got the equivalent statement.  The
- * consequence is not a missing label: `vle64.v v1,(t6)` reached the wire
- * naming its ADDRESS register and nothing else, so the destination of
- * every vector load and the datum of every vector store were absent
- * entirely.  Measured against Spike on this tree's own probe: 3 loads with
- * an empty destination set and 3 stores whose stored vector register was
- * named by the reference and not by the trace.
- *
- * A LOAD writes @vd; a STORE reads it.  @vm == 0 means the helper consults
- * v0 as the mask, which is a read either way.  The register named is the
- * BASE of the group, which is the convention rvv_state_vreg_ops() already
- * uses for an LMUL > 1 destination: one architectural name stands for the
- * group it heads.  A segment (nf > 1) load or store heads nf such groups
- * and only the first is named here; that residue is stated rather than
- * papered over, and naming the others needs the EMUL arithmetic this
- * helper deliberately does not guess at.
- */
-static void rvv_state_ldst_vreg(uint32_t vd, uint32_t vm, bool is_store)
-{
-    if (is_store) {
-        insn_dataflow_state_read(insn_df_reg(riscv_vec_regnames[vd]));
-    } else {
-        insn_dataflow_state_write(insn_df_reg(riscv_vec_regnames[vd]));
-    }
-    if (vm == 0) {
-        insn_dataflow_state_read(insn_df_reg(riscv_vec_regnames[0]));
-    }
-}
-
-/*
- * THE ELEMENT ACCESSES OF A UNIT-STRIDE VECTOR LOAD OR STORE.
- *
- * The vle/vse helpers move one element per access -- cpu_ld*_data_ra() /
- * cpu_st*_data_ra() per element whenever plugins are watching memory, which
- * is what the plugin is delivered -- so an execution publishes vl * nf
- * accesses of the encoding's element width, consecutive from the base.  vl is
- * a register value, and a template is shared by every execution of the same
- * bytes whatever vtype it runs under, so the count stated is the most ANY
- * vtype can reach: EMUL * NF <= 8 register groups of VLEN bits, i.e.
- * 8 * VLENB >> eew elements.  An execution publishes its own smaller count.
- *
- * Each access's register is the destination (load) or source (store) group
- * @vd, named by its base the way rvv_state_ldst_vreg() names it; the
- * element's rank among the accesses is its lane, which is what the per-slot
- * lane masks read.  A segment access (nf > 1) spreads its fields over nf
- * groups whose placement depends on EMUL, which the template cannot know, so
- * those rows name no register rather than the wrong one.  The lane width is
- * the encoding's element width over one register, the one fact of the shape
- * that does not depend on vtype.
- */
-static void rvv_note_us_elements(DisasContext *s, uint32_t vd, uint32_t rs1,
-                                 uint8_t eew, uint32_t nf, bool is_store)
-{
-    InsnDataflowHelperAccess rows[UINT8_MAX];
-    uint32_t vlenb = s->cfg_ptr->vlenb;
-    uint32_t n = (8 * vlenb) >> eew;
-    InsnDataflowAtom reg = insn_df_reg(riscv_vec_regnames[vd]);
-    InsnDataflowEaPart base =
-        insn_df_ea(rs1 == 0 ? insn_df_zero()
-                            : insn_df_reg(riscv_int_regnames[rs1]),
-                   0, INSN_DF_EA_EXT_NONE);
-
-    if (n == 0 || n > ARRAY_SIZE(rows)) {
-        /*
-         * A template counts at most UINT8_MAX accesses per direction (a
-         * u8 on the wire): a wider fan is refused, not clamped.
-         */
-        insn_dataflow_refuse();
-        return;
-    }
-    for (uint32_t i = 0; i < n; i++) {
-        rows[i].dir = is_store ? INSN_DF_WR : INSN_DF_RD;
-        rows[i].size = 1u << eew;
-        rows[i].offset = i << eew;
-        rows[i].datum = nf == 1 ? 1 : 0;
-    }
-    insn_dataflow_note_vec_shape(eew, vlenb);
-    insn_dataflow_note_helper_accesses_datum(rows, n, &base, 1, 0, &reg, 1);
-}
-
-/*
  *** unit stride load and store
  */
 typedef void gen_helper_ldst_us(TCGv_ptr, TCGv_ptr, TCGv,
@@ -863,8 +725,6 @@ static bool ldst_us_trans(uint32_t vd, uint32_t rs1, uint32_t data,
         tcg_gen_mb(TCG_MO_ALL | TCG_BAR_STRL);
     }
 
-    rvv_state_ldst_vreg(vd, FIELD_EX32(data, VDATA, VM), is_store);
-
     mark_vs_dirty(s);
 
     fn(dest, mask, base, tcg_env, desc);
@@ -906,7 +766,6 @@ static bool ld_us_op(DisasContext *s, arg_r2nfvm *a, uint8_t eew)
     data = FIELD_DP32(data, VDATA, NF, a->nf);
     data = FIELD_DP32(data, VDATA, VTA, s->vta);
     data = FIELD_DP32(data, VDATA, VMA, s->vma);
-    rvv_note_us_elements(s, a->rd, a->rs1, eew, a->nf, false);
     return ldst_us_trans(a->rd, a->rs1, data, fn, s, false);
 }
 
@@ -944,7 +803,6 @@ static bool st_us_op(DisasContext *s, arg_r2nfvm *a, uint8_t eew)
     data = FIELD_DP32(data, VDATA, VM, a->vm);
     data = FIELD_DP32(data, VDATA, LMUL, emul);
     data = FIELD_DP32(data, VDATA, NF, a->nf);
-    rvv_note_us_elements(s, a->rd, a->rs1, eew, a->nf, true);
     return ldst_us_trans(a->rd, a->rs1, data, fn, s, true);
 }
 
@@ -1013,7 +871,7 @@ typedef void gen_helper_ldst_stride(TCGv_ptr, TCGv_ptr, TCGv,
 
 static bool ldst_stride_trans(uint32_t vd, uint32_t rs1, uint32_t rs2,
                               uint32_t data, gen_helper_ldst_stride *fn,
-                              DisasContext *s, bool is_store)
+                              DisasContext *s)
 {
     TCGv_ptr dest, mask;
     TCGv base, stride;
@@ -1028,8 +886,6 @@ static bool ldst_stride_trans(uint32_t vd, uint32_t rs1, uint32_t rs2,
 
     tcg_gen_addi_ptr(dest, tcg_env, vreg_ofs(s, vd));
     tcg_gen_addi_ptr(mask, tcg_env, vreg_ofs(s, 0));
-
-    rvv_state_ldst_vreg(vd, FIELD_EX32(data, VDATA, VM), is_store);
 
     mark_vs_dirty(s);
 
@@ -1059,7 +915,7 @@ static bool ld_stride_op(DisasContext *s, arg_rnfvm *a, uint8_t eew)
     data = FIELD_DP32(data, VDATA, NF, a->nf);
     data = FIELD_DP32(data, VDATA, VTA, s->vta);
     data = FIELD_DP32(data, VDATA, VMA, s->vma);
-    return ldst_stride_trans(a->rd, a->rs1, a->rs2, data, fn, s, false);
+    return ldst_stride_trans(a->rd, a->rs1, a->rs2, data, fn, s);
 }
 
 static bool ld_stride_check(DisasContext *s, arg_rnfvm* a, uint8_t eew)
@@ -1093,7 +949,7 @@ static bool st_stride_op(DisasContext *s, arg_rnfvm *a, uint8_t eew)
         return false;
     }
 
-    return ldst_stride_trans(a->rd, a->rs1, a->rs2, data, fn, s, true);
+    return ldst_stride_trans(a->rd, a->rs1, a->rs2, data, fn, s);
 }
 
 static bool st_stride_check(DisasContext *s, arg_rnfvm* a, uint8_t eew)
@@ -1116,7 +972,7 @@ typedef void gen_helper_ldst_index(TCGv_ptr, TCGv_ptr, TCGv,
 
 static bool ldst_index_trans(uint32_t vd, uint32_t rs1, uint32_t vs2,
                              uint32_t data, gen_helper_ldst_index *fn,
-                             DisasContext *s, bool is_store)
+                             DisasContext *s)
 {
     TCGv_ptr dest, mask, index;
     TCGv base;
@@ -1132,10 +988,6 @@ static bool ldst_index_trans(uint32_t vd, uint32_t rs1, uint32_t vs2,
     tcg_gen_addi_ptr(dest, tcg_env, vreg_ofs(s, vd));
     tcg_gen_addi_ptr(index, tcg_env, vreg_ofs(s, vs2));
     tcg_gen_addi_ptr(mask, tcg_env, vreg_ofs(s, 0));
-
-    rvv_state_ldst_vreg(vd, FIELD_EX32(data, VDATA, VM), is_store);
-    /* The offsets are a vector operand in their own right, always read. */
-    insn_dataflow_state_read(insn_df_reg(riscv_vec_regnames[vs2]));
 
     mark_vs_dirty(s);
 
@@ -1184,7 +1036,7 @@ static bool ld_index_op(DisasContext *s, arg_rnfvm *a, uint8_t eew)
     data = FIELD_DP32(data, VDATA, NF, a->nf);
     data = FIELD_DP32(data, VDATA, VTA, s->vta);
     data = FIELD_DP32(data, VDATA, VMA, s->vma);
-    return ldst_index_trans(a->rd, a->rs1, a->rs2, data, fn, s, false);
+    return ldst_index_trans(a->rd, a->rs1, a->rs2, data, fn, s);
 }
 
 static bool ld_index_check(DisasContext *s, arg_rnfvm* a, uint8_t eew)
@@ -1237,7 +1089,7 @@ static bool st_index_op(DisasContext *s, arg_rnfvm *a, uint8_t eew)
     data = FIELD_DP32(data, VDATA, VM, a->vm);
     data = FIELD_DP32(data, VDATA, LMUL, emul);
     data = FIELD_DP32(data, VDATA, NF, a->nf);
-    return ldst_index_trans(a->rd, a->rs1, a->rs2, data, fn, s, true);
+    return ldst_index_trans(a->rd, a->rs1, a->rs2, data, fn, s);
 }
 
 static bool st_index_check(DisasContext *s, arg_rnfvm* a, uint8_t eew)
@@ -1313,7 +1165,7 @@ typedef void gen_helper_ldst_whole(TCGv_ptr, TCGv, TCGv_env, TCGv_i32);
 
 static bool ldst_whole_trans(uint32_t vd, uint32_t rs1, uint32_t nf,
                              gen_helper_ldst_whole *fn,
-                             DisasContext *s, bool is_store)
+                             DisasContext *s)
 {
     TCGv_ptr dest;
     TCGv base;
@@ -1328,17 +1180,6 @@ static bool ldst_whole_trans(uint32_t vd, uint32_t rs1, uint32_t nf,
     base = get_gpr(s, rs1, EXT_NONE);
     tcg_gen_addi_ptr(dest, tcg_env, vreg_ofs(s, vd));
 
-    /*
-     * The whole-register form touches nf CONSECUTIVE registers and nf is a
-     * translate-time constant of the encoding, so every one of them is named
-     * -- there is no group arithmetic to guess at here.  vm is 1 by encoding
-     * (this family is never masked), so rvv_state_ldst_vreg() is called with
-     * it and states no mask read.
-     */
-    for (uint32_t k = 0; k < nf; k++) {
-        rvv_state_ldst_vreg((vd + k) % 32, 1, is_store);
-    }
-
     mark_vs_dirty(s);
 
     fn(dest, base, tcg_env, desc);
@@ -1351,42 +1192,42 @@ static bool ldst_whole_trans(uint32_t vd, uint32_t rs1, uint32_t nf,
  * load and store whole register instructions ignore vtype and vl setting.
  * Thus, we don't need to check vill bit. (Section 7.9)
  */
-#define GEN_LDST_WHOLE_TRANS(NAME, ARG_NF, IS_STORE)                      \
+#define GEN_LDST_WHOLE_TRANS(NAME, ARG_NF)                                \
 static bool trans_##NAME(DisasContext *s, arg_##NAME * a)                 \
 {                                                                         \
     if (require_rvv(s) &&                                                 \
         QEMU_IS_ALIGNED(a->rd, ARG_NF)) {                                 \
         return ldst_whole_trans(a->rd, a->rs1, ARG_NF,                    \
-                                gen_helper_##NAME, s, IS_STORE);          \
+                                gen_helper_##NAME, s);                    \
     }                                                                     \
     return false;                                                         \
 }
 
-GEN_LDST_WHOLE_TRANS(vl1re8_v,  1, false)
-GEN_LDST_WHOLE_TRANS(vl1re16_v, 1, false)
-GEN_LDST_WHOLE_TRANS(vl1re32_v, 1, false)
-GEN_LDST_WHOLE_TRANS(vl1re64_v, 1, false)
-GEN_LDST_WHOLE_TRANS(vl2re8_v,  2, false)
-GEN_LDST_WHOLE_TRANS(vl2re16_v, 2, false)
-GEN_LDST_WHOLE_TRANS(vl2re32_v, 2, false)
-GEN_LDST_WHOLE_TRANS(vl2re64_v, 2, false)
-GEN_LDST_WHOLE_TRANS(vl4re8_v,  4, false)
-GEN_LDST_WHOLE_TRANS(vl4re16_v, 4, false)
-GEN_LDST_WHOLE_TRANS(vl4re32_v, 4, false)
-GEN_LDST_WHOLE_TRANS(vl4re64_v, 4, false)
-GEN_LDST_WHOLE_TRANS(vl8re8_v,  8, false)
-GEN_LDST_WHOLE_TRANS(vl8re16_v, 8, false)
-GEN_LDST_WHOLE_TRANS(vl8re32_v, 8, false)
-GEN_LDST_WHOLE_TRANS(vl8re64_v, 8, false)
+GEN_LDST_WHOLE_TRANS(vl1re8_v,  1)
+GEN_LDST_WHOLE_TRANS(vl1re16_v, 1)
+GEN_LDST_WHOLE_TRANS(vl1re32_v, 1)
+GEN_LDST_WHOLE_TRANS(vl1re64_v, 1)
+GEN_LDST_WHOLE_TRANS(vl2re8_v,  2)
+GEN_LDST_WHOLE_TRANS(vl2re16_v, 2)
+GEN_LDST_WHOLE_TRANS(vl2re32_v, 2)
+GEN_LDST_WHOLE_TRANS(vl2re64_v, 2)
+GEN_LDST_WHOLE_TRANS(vl4re8_v,  4)
+GEN_LDST_WHOLE_TRANS(vl4re16_v, 4)
+GEN_LDST_WHOLE_TRANS(vl4re32_v, 4)
+GEN_LDST_WHOLE_TRANS(vl4re64_v, 4)
+GEN_LDST_WHOLE_TRANS(vl8re8_v,  8)
+GEN_LDST_WHOLE_TRANS(vl8re16_v, 8)
+GEN_LDST_WHOLE_TRANS(vl8re32_v, 8)
+GEN_LDST_WHOLE_TRANS(vl8re64_v, 8)
 
 /*
  * The vector whole register store instructions are encoded similar to
  * unmasked unit-stride store of elements with EEW=8.
  */
-GEN_LDST_WHOLE_TRANS(vs1r_v, 1, true)
-GEN_LDST_WHOLE_TRANS(vs2r_v, 2, true)
-GEN_LDST_WHOLE_TRANS(vs4r_v, 4, true)
-GEN_LDST_WHOLE_TRANS(vs8r_v, 8, true)
+GEN_LDST_WHOLE_TRANS(vs1r_v, 1)
+GEN_LDST_WHOLE_TRANS(vs2r_v, 2)
+GEN_LDST_WHOLE_TRANS(vs4r_v, 4)
+GEN_LDST_WHOLE_TRANS(vs8r_v, 8)
 
 /*
  *** Vector Integer Arithmetic Instructions
@@ -1428,11 +1269,10 @@ do_opivv_gvec(DisasContext *s, arg_rmrr *a, GVecGen3Fn *gvec_fn,
         data = FIELD_DP32(data, VDATA, LMUL, s->lmul);
         data = FIELD_DP32(data, VDATA, VTA, s->vta);
         data = FIELD_DP32(data, VDATA, VMA, s->vma);
-        tcg_gen_gvec_4_ptr_srcrd(vreg_ofs(s, a->rd), vreg_ofs(s, 0),
-                                 vreg_ofs(s, a->rs1), vreg_ofs(s, a->rs2),
-                                 tcg_env, s->cfg_ptr->vlenb,
-                                 s->cfg_ptr->vlenb, data,
-                                 rvv_srcrd(data, 3), fn);
+        tcg_gen_gvec_4_ptr(vreg_ofs(s, a->rd), vreg_ofs(s, 0),
+                           vreg_ofs(s, a->rs1), vreg_ofs(s, a->rs2),
+                           tcg_env, s->cfg_ptr->vlenb,
+                           s->cfg_ptr->vlenb, data, fn);
     }
     finalize_rvv_inst(s);
     return true;
@@ -1455,65 +1295,11 @@ static bool trans_##NAME(DisasContext *s, arg_rmrr *a)             \
 GEN_OPIVV_GVEC_TRANS(vadd_vv, add)
 GEN_OPIVV_GVEC_TRANS(vsub_vv, sub)
 
-/*
- * State the vector registers a hand-built helper call operates on.
- *
- * The gvec expanders state the env range of every pointer they build, so a
- * trans function that goes through tcg_gen_gvec_*_ptr() needs nothing here.
- * The families below do not: they allocate a TCGv_ptr, add vreg_ofs() to
- * tcg_env themselves and hand the result to the helper, and the pointer's
- * provenance is then a temp the reader will not follow back to a declared
- * register.  Every one of those instructions came out with an empty or
- * partial register set -- vmerge.vxm named its scalar operand and nothing
- * else, destination included.
- *
- * @vd is written, @vs2 read.  The mask register is v0 by architecture; for an
- * ordinary masked family the helper looks at it only when vm == 0, and an
- * unmasked instruction is handed the same pointer and never dereferences it.
- * @v0_data says the family reads v0 whatever vm says, which is vadc/vsbc:
- * there v0 is the carry-in, a data operand, and insn32.decode hands those
- * five encodings vm = 1 to keep the helper from masking the write.
- */
-static void rvv_state_vreg_ops(uint32_t vd, uint32_t vs2, uint32_t vm,
-                               bool v0_data)
-{
-    insn_dataflow_state_write(insn_df_reg(riscv_vec_regnames[vd]));
-    insn_dataflow_state_read(insn_df_reg(riscv_vec_regnames[vs2]));
-    if (vm == 0 || v0_data) {
-        insn_dataflow_state_read(insn_df_reg(riscv_vec_regnames[0]));
-    }
-}
-
-/*
- * A MASK destination is a read-modify-write of the destination register.
- *
- * QEMU writes every mask result one bit at a time through
- * vext_set_elem_mask() (vector_helper.c), which loads the 64-bit word holding
- * the bit, deposits into it and stores it back.  What survives that is the
- * elements this instruction does not write: the tail above vl, which a mask
- * destination leaves UNDISTURBED unless the CPU sets rvv_ta_all_1s, and the
- * prefix below vstart, which is never written at all.  Those bits reach the
- * result from vd's previous contents, so vd is an input of its own
- * instruction.
- *
- * When the tail IS overwritten with ones and vstart is known zero, this same
- * call writes every bit of the register, and a read of bytes the call itself
- * wrote is not an input -- so nothing is stated.  Both conditions are
- * translate-time facts, which is why the decision can be made here.
- */
-static void rvv_state_mask_dest(DisasContext *s, uint32_t vd)
-{
-    if (s->cfg_vta_all_1s && s->vstart_eq_zero) {
-        return;
-    }
-    insn_dataflow_state_read(insn_df_reg(riscv_vec_regnames[vd]));
-}
-
 typedef void gen_helper_opivx(TCGv_ptr, TCGv_ptr, TCGv, TCGv_ptr,
                               TCGv_env, TCGv_i32);
 
 static bool opivx_trans(uint32_t vd, uint32_t rs1, uint32_t vs2, uint32_t vm,
-                        bool v0_data, gen_helper_opivx *fn, DisasContext *s)
+                        gen_helper_opivx *fn, DisasContext *s)
 {
     TCGv_ptr dest, src2, mask;
     TCGv src1;
@@ -1539,7 +1325,6 @@ static bool opivx_trans(uint32_t vd, uint32_t rs1, uint32_t vs2, uint32_t vm,
 
     fn(dest, mask, src1, src2, tcg_env, desc);
 
-    rvv_state_vreg_ops(vd, vs2, vm, v0_data);
     finalize_rvv_inst(s);
     return true;
 }
@@ -1568,7 +1353,7 @@ do_opivx_gvec(DisasContext *s, arg_rmrr *a, GVecGen2sFn *gvec_fn,
         finalize_rvv_inst(s);
         return true;
     }
-    return opivx_trans(a->rd, a->rs1, a->rs2, a->vm, false, fn, s);
+    return opivx_trans(a->rd, a->rs1, a->rs2, a->vm, fn, s);
 }
 
 /* OPIVX with GVEC IR */
@@ -1671,7 +1456,7 @@ static int64_t extract_imm(DisasContext *s, uint32_t imm, imm_mode_t imm_mode)
 }
 
 static bool opivi_trans(uint32_t vd, uint32_t imm, uint32_t vs2, uint32_t vm,
-                        bool v0_data, gen_helper_opivx *fn, DisasContext *s,
+                        gen_helper_opivx *fn, DisasContext *s,
                         imm_mode_t imm_mode)
 {
     TCGv_ptr dest, src2, mask;
@@ -1698,7 +1483,6 @@ static bool opivi_trans(uint32_t vd, uint32_t imm, uint32_t vs2, uint32_t vm,
 
     fn(dest, mask, src1, src2, tcg_env, desc);
 
-    rvv_state_vreg_ops(vd, vs2, vm, v0_data);
     finalize_rvv_inst(s);
     return true;
 }
@@ -1716,7 +1500,7 @@ do_opivi_gvec(DisasContext *s, arg_rmrr *a, GVecGen2iFn *gvec_fn,
         finalize_rvv_inst(s);
         return true;
     }
-    return opivi_trans(a->rd, a->rs1, a->rs2, a->vm, false, fn, s, imm_mode);
+    return opivi_trans(a->rd, a->rs1, a->rs2, a->vm, fn, s, imm_mode);
 }
 
 /* OPIVI with GVEC IR */
@@ -1776,12 +1560,12 @@ static bool do_opivv_widen(DisasContext *s, arg_rmrr *a,
         data = FIELD_DP32(data, VDATA, LMUL, s->lmul);
         data = FIELD_DP32(data, VDATA, VTA, s->vta);
         data = FIELD_DP32(data, VDATA, VMA, s->vma);
-        tcg_gen_gvec_4_ptr_srcrd(vreg_ofs(s, a->rd), vreg_ofs(s, 0),
-                                 vreg_ofs(s, a->rs1),
-                                 vreg_ofs(s, a->rs2),
-                                 tcg_env, s->cfg_ptr->vlenb,
-                                 s->cfg_ptr->vlenb,
-                                 data, rvv_srcrd(data, 3), fn);
+        tcg_gen_gvec_4_ptr(vreg_ofs(s, a->rd), vreg_ofs(s, 0),
+                           vreg_ofs(s, a->rs1),
+                           vreg_ofs(s, a->rs2),
+                           tcg_env, s->cfg_ptr->vlenb,
+                           s->cfg_ptr->vlenb,
+                           data, fn);
         finalize_rvv_inst(s);
         return true;
     }
@@ -1829,7 +1613,7 @@ static bool trans_##NAME(DisasContext *s, arg_rmrr *a)                    \
             gen_helper_##NAME##_h,                                        \
             gen_helper_##NAME##_w                                         \
         };                                                                \
-        return opivx_trans(a->rd, a->rs1, a->rs2, a->vm, false, fns[s->sew], s); \
+        return opivx_trans(a->rd, a->rs1, a->rs2, a->vm, fns[s->sew], s); \
     }                                                                     \
     return false;                                                         \
 }
@@ -1857,12 +1641,11 @@ static bool do_opiwv_widen(DisasContext *s, arg_rmrr *a,
         data = FIELD_DP32(data, VDATA, LMUL, s->lmul);
         data = FIELD_DP32(data, VDATA, VTA, s->vta);
         data = FIELD_DP32(data, VDATA, VMA, s->vma);
-        tcg_gen_gvec_4_ptr_srcrd(vreg_ofs(s, a->rd), vreg_ofs(s, 0),
-                                 vreg_ofs(s, a->rs1),
-                                 vreg_ofs(s, a->rs2),
-                                 tcg_env, s->cfg_ptr->vlenb,
-                                 s->cfg_ptr->vlenb, data,
-                                 rvv_srcrd(data, 3), fn);
+        tcg_gen_gvec_4_ptr(vreg_ofs(s, a->rd), vreg_ofs(s, 0),
+                           vreg_ofs(s, a->rs1),
+                           vreg_ofs(s, a->rs2),
+                           tcg_env, s->cfg_ptr->vlenb,
+                           s->cfg_ptr->vlenb, data, fn);
         finalize_rvv_inst(s);
         return true;
     }
@@ -1897,7 +1680,7 @@ static bool do_opiwx_widen(DisasContext *s, arg_rmrr *a,
                            gen_helper_opivx *fn)
 {
     if (opiwx_widen_check(s, a)) {
-        return opivx_trans(a->rd, a->rs1, a->rs2, a->vm, false, fn, s);
+        return opivx_trans(a->rd, a->rs1, a->rs2, a->vm, fn, s);
     }
     return false;
 }
@@ -1919,8 +1702,7 @@ GEN_OPIWX_WIDEN_TRANS(vwsubu_wx)
 GEN_OPIWX_WIDEN_TRANS(vwsub_wx)
 
 static bool opivv_trans(uint32_t vd, uint32_t vs1, uint32_t vs2, uint32_t vm,
-                        bool v0_data, gen_helper_gvec_4_ptr *fn,
-                        DisasContext *s)
+                        gen_helper_gvec_4_ptr *fn, DisasContext *s)
 {
     uint32_t data = 0;
 
@@ -1929,17 +1711,16 @@ static bool opivv_trans(uint32_t vd, uint32_t vs1, uint32_t vs2, uint32_t vm,
     data = FIELD_DP32(data, VDATA, VTA, s->vta);
     data = FIELD_DP32(data, VDATA, VTA_ALL_1S, s->cfg_vta_all_1s);
     data = FIELD_DP32(data, VDATA, VMA, s->vma);
-    tcg_gen_gvec_4_ptr_srcrd(vreg_ofs(s, vd), vreg_ofs(s, 0), vreg_ofs(s, vs1),
-                             vreg_ofs(s, vs2), tcg_env, s->cfg_ptr->vlenb,
-                             s->cfg_ptr->vlenb, data, v0_data ? RVV_SRCRD_V0_DATA(3)
-                                         : rvv_srcrd(data, 3), fn);
+    tcg_gen_gvec_4_ptr(vreg_ofs(s, vd), vreg_ofs(s, 0), vreg_ofs(s, vs1),
+                       vreg_ofs(s, vs2), tcg_env, s->cfg_ptr->vlenb,
+                       s->cfg_ptr->vlenb, data, fn);
     finalize_rvv_inst(s);
     return true;
 }
 
 /* Vector Integer Add-with-Carry / Subtract-with-Borrow Instructions */
 /* OPIVV without GVEC IR */
-#define GEN_OPIVV_TRANS_(NAME, CHECK, MASKDST, V0DATA)                           \
+#define GEN_OPIVV_TRANS(NAME, CHECK)                                     \
 static bool trans_##NAME(DisasContext *s, arg_rmrr *a)                   \
 {                                                                        \
     if (CHECK(s, a)) {                                                   \
@@ -1947,20 +1728,10 @@ static bool trans_##NAME(DisasContext *s, arg_rmrr *a)                   \
             gen_helper_##NAME##_b, gen_helper_##NAME##_h,                \
             gen_helper_##NAME##_w, gen_helper_##NAME##_d,                \
         };                                                               \
-        if (MASKDST) {                                                   \
-            rvv_state_mask_dest(s, a->rd);                               \
-        }                                                                \
-        return opivv_trans(a->rd, a->rs1, a->rs2, a->vm, V0DATA, fns[s->sew], s);\
+        return opivv_trans(a->rd, a->rs1, a->rs2, a->vm, fns[s->sew], s);\
     }                                                                    \
     return false;                                                        \
 }
-
-#define GEN_OPIVV_TRANS(NAME, CHECK) \
-    GEN_OPIVV_TRANS_(NAME, CHECK, false, false)
-#define GEN_OPIVV_MASKDST_TRANS(NAME, CHECK) \
-    GEN_OPIVV_TRANS_(NAME, CHECK, true, false)
-#define GEN_OPIVV_V0DATA_TRANS(NAME, CHECK) \
-    GEN_OPIVV_TRANS_(NAME, CHECK, false, true)
 
 /*
  * For vadc and vsbc, an illegal instruction exception is raised if the
@@ -1974,8 +1745,8 @@ static bool opivv_vadc_check(DisasContext *s, arg_rmrr *a)
            vext_check_sss(s, a->rd, a->rs1, a->rs2, a->vm);
 }
 
-GEN_OPIVV_V0DATA_TRANS(vadc_vvm, opivv_vadc_check)
-GEN_OPIVV_V0DATA_TRANS(vsbc_vvm, opivv_vadc_check)
+GEN_OPIVV_TRANS(vadc_vvm, opivv_vadc_check)
+GEN_OPIVV_TRANS(vsbc_vvm, opivv_vadc_check)
 
 /*
  * For vmadc and vmsbc, an illegal instruction exception is raised if the
@@ -1988,8 +1759,8 @@ static bool opivv_vmadc_check(DisasContext *s, arg_rmrr *a)
            vext_check_mss(s, a->rd, a->rs1, a->rs2);
 }
 
-GEN_OPIVV_MASKDST_TRANS(vmadc_vvm, opivv_vmadc_check)
-GEN_OPIVV_MASKDST_TRANS(vmsbc_vvm, opivv_vmadc_check)
+GEN_OPIVV_TRANS(vmadc_vvm, opivv_vmadc_check)
+GEN_OPIVV_TRANS(vmsbc_vvm, opivv_vmadc_check)
 
 static bool opivx_vadc_check(DisasContext *s, arg_rmrr *a)
 {
@@ -2000,7 +1771,7 @@ static bool opivx_vadc_check(DisasContext *s, arg_rmrr *a)
 }
 
 /* OPIVX without GVEC IR */
-#define GEN_OPIVX_TRANS_(NAME, CHECK, MASKDST, V0DATA)                           \
+#define GEN_OPIVX_TRANS(NAME, CHECK)                                     \
 static bool trans_##NAME(DisasContext *s, arg_rmrr *a)                   \
 {                                                                        \
     if (CHECK(s, a)) {                                                   \
@@ -2009,23 +1780,13 @@ static bool trans_##NAME(DisasContext *s, arg_rmrr *a)                   \
             gen_helper_##NAME##_w, gen_helper_##NAME##_d,                \
         };                                                               \
                                                                          \
-        if (MASKDST) {                                                   \
-            rvv_state_mask_dest(s, a->rd);                               \
-        }                                                                \
-        return opivx_trans(a->rd, a->rs1, a->rs2, a->vm, V0DATA, fns[s->sew], s);\
+        return opivx_trans(a->rd, a->rs1, a->rs2, a->vm, fns[s->sew], s);\
     }                                                                    \
     return false;                                                        \
 }
 
-#define GEN_OPIVX_TRANS(NAME, CHECK) \
-    GEN_OPIVX_TRANS_(NAME, CHECK, false, false)
-#define GEN_OPIVX_MASKDST_TRANS(NAME, CHECK) \
-    GEN_OPIVX_TRANS_(NAME, CHECK, true, false)
-#define GEN_OPIVX_V0DATA_TRANS(NAME, CHECK) \
-    GEN_OPIVX_TRANS_(NAME, CHECK, false, true)
-
-GEN_OPIVX_V0DATA_TRANS(vadc_vxm, opivx_vadc_check)
-GEN_OPIVX_V0DATA_TRANS(vsbc_vxm, opivx_vadc_check)
+GEN_OPIVX_TRANS(vadc_vxm, opivx_vadc_check)
+GEN_OPIVX_TRANS(vsbc_vxm, opivx_vadc_check)
 
 static bool opivx_vmadc_check(DisasContext *s, arg_rmrr *a)
 {
@@ -2034,11 +1795,11 @@ static bool opivx_vmadc_check(DisasContext *s, arg_rmrr *a)
            vext_check_ms(s, a->rd, a->rs2);
 }
 
-GEN_OPIVX_MASKDST_TRANS(vmadc_vxm, opivx_vmadc_check)
-GEN_OPIVX_MASKDST_TRANS(vmsbc_vxm, opivx_vmadc_check)
+GEN_OPIVX_TRANS(vmadc_vxm, opivx_vmadc_check)
+GEN_OPIVX_TRANS(vmsbc_vxm, opivx_vmadc_check)
 
 /* OPIVI without GVEC IR */
-#define GEN_OPIVI_TRANS_(NAME, IMM_MODE, OPIVX, CHECK, MASKDST, V0DATA)          \
+#define GEN_OPIVI_TRANS(NAME, IMM_MODE, OPIVX, CHECK)                    \
 static bool trans_##NAME(DisasContext *s, arg_rmrr *a)                   \
 {                                                                        \
     if (CHECK(s, a)) {                                                   \
@@ -2046,24 +1807,14 @@ static bool trans_##NAME(DisasContext *s, arg_rmrr *a)                   \
             gen_helper_##OPIVX##_b, gen_helper_##OPIVX##_h,              \
             gen_helper_##OPIVX##_w, gen_helper_##OPIVX##_d,              \
         };                                                               \
-        if (MASKDST) {                                                   \
-            rvv_state_mask_dest(s, a->rd);                               \
-        }                                                                \
-        return opivi_trans(a->rd, a->rs1, a->rs2, a->vm, V0DATA,         \
+        return opivi_trans(a->rd, a->rs1, a->rs2, a->vm,                 \
                            fns[s->sew], s, IMM_MODE);                    \
     }                                                                    \
     return false;                                                        \
 }
 
-#define GEN_OPIVI_TRANS(NAME, IMM_MODE, OPIVX, CHECK) \
-    GEN_OPIVI_TRANS_(NAME, IMM_MODE, OPIVX, CHECK, false, false)
-#define GEN_OPIVI_MASKDST_TRANS(NAME, IMM_MODE, OPIVX, CHECK) \
-    GEN_OPIVI_TRANS_(NAME, IMM_MODE, OPIVX, CHECK, true, false)
-#define GEN_OPIVI_V0DATA_TRANS(NAME, IMM_MODE, OPIVX, CHECK) \
-    GEN_OPIVI_TRANS_(NAME, IMM_MODE, OPIVX, CHECK, false, true)
-
-GEN_OPIVI_V0DATA_TRANS(vadc_vim, IMM_SX, vadc_vxm, opivx_vadc_check)
-GEN_OPIVI_MASKDST_TRANS(vmadc_vim, IMM_SX, vmadc_vxm, opivx_vmadc_check)
+GEN_OPIVI_TRANS(vadc_vim, IMM_SX, vadc_vxm, opivx_vadc_check)
+GEN_OPIVI_TRANS(vmadc_vim, IMM_SX, vmadc_vxm, opivx_vmadc_check)
 
 /* Vector Bitwise Logical Instructions */
 GEN_OPIVV_GVEC_TRANS(vand_vv, and)
@@ -2099,7 +1850,7 @@ do_opivx_gvec_shift(DisasContext *s, arg_rmrr *a, GVecGen2sFn32 *gvec_fn,
         finalize_rvv_inst(s);
         return true;
     }
-    return opivx_trans(a->rd, a->rs1, a->rs2, a->vm, false, fn, s);
+    return opivx_trans(a->rd, a->rs1, a->rs2, a->vm, fn, s);
 }
 
 #define GEN_OPIVX_GVEC_SHIFT_TRANS(NAME, SUF) \
@@ -2147,14 +1898,12 @@ static bool trans_##NAME(DisasContext *s, arg_rmrr *a)             \
         data = FIELD_DP32(data, VDATA, LMUL, s->lmul);             \
         data = FIELD_DP32(data, VDATA, VTA, s->vta);               \
         data = FIELD_DP32(data, VDATA, VMA, s->vma);               \
-        tcg_gen_gvec_4_ptr_srcrd(vreg_ofs(s, a->rd),               \
-                                 vreg_ofs(s, 0),                   \
-                                 vreg_ofs(s, a->rs1),              \
-                                 vreg_ofs(s, a->rs2), tcg_env,     \
-                                 s->cfg_ptr->vlenb,                \
-                                 s->cfg_ptr->vlenb, data,          \
-                                 rvv_srcrd(data, 3),               \
-                                 fns[s->sew]);                     \
+        tcg_gen_gvec_4_ptr(vreg_ofs(s, a->rd), vreg_ofs(s, 0),     \
+                           vreg_ofs(s, a->rs1),                    \
+                           vreg_ofs(s, a->rs2), tcg_env,           \
+                           s->cfg_ptr->vlenb,                      \
+                           s->cfg_ptr->vlenb, data,                \
+                           fns[s->sew]);                           \
         finalize_rvv_inst(s);                                      \
         return true;                                               \
     }                                                              \
@@ -2180,7 +1929,7 @@ static bool trans_##NAME(DisasContext *s, arg_rmrr *a)                   \
             gen_helper_##NAME##_h,                                       \
             gen_helper_##NAME##_w,                                       \
         };                                                               \
-        return opivx_trans(a->rd, a->rs1, a->rs2, a->vm, false, fns[s->sew], s);\
+        return opivx_trans(a->rd, a->rs1, a->rs2, a->vm, fns[s->sew], s);\
     }                                                                    \
     return false;                                                        \
 }
@@ -2198,7 +1947,7 @@ static bool trans_##NAME(DisasContext *s, arg_rmrr *a)                   \
             gen_helper_##OPIVX##_h,                                      \
             gen_helper_##OPIVX##_w,                                      \
         };                                                               \
-        return opivi_trans(a->rd, a->rs1, a->rs2, a->vm, false,         \
+        return opivi_trans(a->rd, a->rs1, a->rs2, a->vm,                 \
                            fns[s->sew], s, IMM_MODE);                    \
     }                                                                    \
     return false;                                                        \
@@ -2220,12 +1969,12 @@ static bool opivv_cmp_check(DisasContext *s, arg_rmrr *a)
            vext_check_mss(s, a->rd, a->rs1, a->rs2);
 }
 
-GEN_OPIVV_MASKDST_TRANS(vmseq_vv, opivv_cmp_check)
-GEN_OPIVV_MASKDST_TRANS(vmsne_vv, opivv_cmp_check)
-GEN_OPIVV_MASKDST_TRANS(vmsltu_vv, opivv_cmp_check)
-GEN_OPIVV_MASKDST_TRANS(vmslt_vv, opivv_cmp_check)
-GEN_OPIVV_MASKDST_TRANS(vmsleu_vv, opivv_cmp_check)
-GEN_OPIVV_MASKDST_TRANS(vmsle_vv, opivv_cmp_check)
+GEN_OPIVV_TRANS(vmseq_vv, opivv_cmp_check)
+GEN_OPIVV_TRANS(vmsne_vv, opivv_cmp_check)
+GEN_OPIVV_TRANS(vmsltu_vv, opivv_cmp_check)
+GEN_OPIVV_TRANS(vmslt_vv, opivv_cmp_check)
+GEN_OPIVV_TRANS(vmsleu_vv, opivv_cmp_check)
+GEN_OPIVV_TRANS(vmsle_vv, opivv_cmp_check)
 
 static bool opivx_cmp_check(DisasContext *s, arg_rmrr *a)
 {
@@ -2234,21 +1983,21 @@ static bool opivx_cmp_check(DisasContext *s, arg_rmrr *a)
            vext_check_ms(s, a->rd, a->rs2);
 }
 
-GEN_OPIVX_MASKDST_TRANS(vmseq_vx, opivx_cmp_check)
-GEN_OPIVX_MASKDST_TRANS(vmsne_vx, opivx_cmp_check)
-GEN_OPIVX_MASKDST_TRANS(vmsltu_vx, opivx_cmp_check)
-GEN_OPIVX_MASKDST_TRANS(vmslt_vx, opivx_cmp_check)
-GEN_OPIVX_MASKDST_TRANS(vmsleu_vx, opivx_cmp_check)
-GEN_OPIVX_MASKDST_TRANS(vmsle_vx, opivx_cmp_check)
-GEN_OPIVX_MASKDST_TRANS(vmsgtu_vx, opivx_cmp_check)
-GEN_OPIVX_MASKDST_TRANS(vmsgt_vx, opivx_cmp_check)
+GEN_OPIVX_TRANS(vmseq_vx, opivx_cmp_check)
+GEN_OPIVX_TRANS(vmsne_vx, opivx_cmp_check)
+GEN_OPIVX_TRANS(vmsltu_vx, opivx_cmp_check)
+GEN_OPIVX_TRANS(vmslt_vx, opivx_cmp_check)
+GEN_OPIVX_TRANS(vmsleu_vx, opivx_cmp_check)
+GEN_OPIVX_TRANS(vmsle_vx, opivx_cmp_check)
+GEN_OPIVX_TRANS(vmsgtu_vx, opivx_cmp_check)
+GEN_OPIVX_TRANS(vmsgt_vx, opivx_cmp_check)
 
-GEN_OPIVI_MASKDST_TRANS(vmseq_vi, IMM_SX, vmseq_vx, opivx_cmp_check)
-GEN_OPIVI_MASKDST_TRANS(vmsne_vi, IMM_SX, vmsne_vx, opivx_cmp_check)
-GEN_OPIVI_MASKDST_TRANS(vmsleu_vi, IMM_SX, vmsleu_vx, opivx_cmp_check)
-GEN_OPIVI_MASKDST_TRANS(vmsle_vi, IMM_SX, vmsle_vx, opivx_cmp_check)
-GEN_OPIVI_MASKDST_TRANS(vmsgtu_vi, IMM_SX, vmsgtu_vx, opivx_cmp_check)
-GEN_OPIVI_MASKDST_TRANS(vmsgt_vi, IMM_SX, vmsgt_vx, opivx_cmp_check)
+GEN_OPIVI_TRANS(vmseq_vi, IMM_SX, vmseq_vx, opivx_cmp_check)
+GEN_OPIVI_TRANS(vmsne_vi, IMM_SX, vmsne_vx, opivx_cmp_check)
+GEN_OPIVI_TRANS(vmsleu_vi, IMM_SX, vmsleu_vx, opivx_cmp_check)
+GEN_OPIVI_TRANS(vmsle_vi, IMM_SX, vmsle_vx, opivx_cmp_check)
+GEN_OPIVI_TRANS(vmsgtu_vi, IMM_SX, vmsgtu_vx, opivx_cmp_check)
+GEN_OPIVI_TRANS(vmsgt_vi, IMM_SX, vmsgt_vx, opivx_cmp_check)
 
 /* Vector Integer Min/Max Instructions */
 GEN_OPIVV_GVEC_TRANS(vminu_vv, umin)
@@ -2342,20 +2091,6 @@ static bool trans_vmv_v_v(DisasContext *s, arg_vmv_v_v *a)
         /* vmv.v.v has rs2 = 0 and vm = 1 */
         vext_check_sss(s, a->rd, a->rs1, 0, 1)) {
         if (s->vl_eq_vlmax && !(s->vta && s->lmul < 0)) {
-            /*
-             * `vmv.v.v vN, vN` ERASES ITSELF on this arm.  oprsz == maxsz
-             * here, so tcg_gen_gvec_mov() with dofs == aofs emits nothing at
-             * all -- not even the tail clear the narrower shapes leave.  The
-             * other arm calls a helper that reaches both ranges, so the walk
-             * sees them there and needs no statement; this one is stated.
-             *
-             * The vector file has no TCG global: it is the CPUArchState range
-             * declared as "vN" in riscv_translate_init().
-             */
-            if (a->rd == a->rs1) {
-                insn_dataflow_state_read(insn_df_reg(riscv_vec_regnames[a->rs1]));
-                insn_dataflow_state_write(insn_df_reg(riscv_vec_regnames[a->rd]));
-            }
             tcg_gen_gvec_mov(s->sew, vreg_ofs(s, a->rd),
                              vreg_ofs(s, a->rs1),
                              MAXSZ(s), MAXSZ(s));
@@ -2575,7 +2310,7 @@ static bool opfvv_check(DisasContext *s, arg_rmrr *a)
 }
 
 /* OPFVV without GVEC IR */
-#define GEN_OPFVV_TRANS_(NAME, CHECK, MASKDST)                     \
+#define GEN_OPFVV_TRANS(NAME, CHECK)                               \
 static bool trans_##NAME(DisasContext *s, arg_rmrr *a)             \
 {                                                                  \
     if (CHECK(s, a)) {                                             \
@@ -2593,26 +2328,17 @@ static bool trans_##NAME(DisasContext *s, arg_rmrr *a)             \
         data =                                                     \
             FIELD_DP32(data, VDATA, VTA_ALL_1S, s->cfg_vta_all_1s);\
         data = FIELD_DP32(data, VDATA, VMA, s->vma);               \
-        if (MASKDST) {                                             \
-            rvv_state_mask_dest(s, a->rd);                         \
-        }                                                          \
-        tcg_gen_gvec_4_ptr_srcrd(vreg_ofs(s, a->rd),               \
-                                 vreg_ofs(s, 0),                   \
-                                 vreg_ofs(s, a->rs1),              \
-                                 vreg_ofs(s, a->rs2), tcg_env,     \
-                                 s->cfg_ptr->vlenb,                \
-                                 s->cfg_ptr->vlenb, data,          \
-                                 rvv_srcrd(data, 3),               \
-                                 fns[s->sew - 1]);                 \
+        tcg_gen_gvec_4_ptr(vreg_ofs(s, a->rd), vreg_ofs(s, 0),     \
+                           vreg_ofs(s, a->rs1),                    \
+                           vreg_ofs(s, a->rs2), tcg_env,           \
+                           s->cfg_ptr->vlenb,                      \
+                           s->cfg_ptr->vlenb, data,                \
+                           fns[s->sew - 1]);                       \
         finalize_rvv_inst(s);                                      \
         return true;                                               \
     }                                                              \
     return false;                                                  \
 }
-#define GEN_OPFVV_TRANS(NAME, CHECK)      GEN_OPFVV_TRANS_(NAME, CHECK, false)
-#define GEN_OPFVV_MASKDST_TRANS(NAME, CHECK) \
-    GEN_OPFVV_TRANS_(NAME, CHECK, true)
-
 GEN_OPFVV_TRANS(vfadd_vv, opfvv_check)
 GEN_OPFVV_TRANS(vfsub_vv, opfvv_check)
 
@@ -2642,11 +2368,6 @@ static bool opfvf_trans(uint32_t vd, uint32_t rs1, uint32_t vs2,
 
     fn(dest, mask, t1, src2, tcg_env, desc);
 
-    /*
-     * FIELD_EX32(data, VDATA, VM) rather than a vm argument: this family's
-     * callers have already folded the mask bit into @data.
-     */
-    rvv_state_vreg_ops(vd, vs2, FIELD_EX32(data, VDATA, VM), false);
     finalize_rvv_inst(s);
     return true;
 }
@@ -2664,7 +2385,7 @@ static bool opfvf_check(DisasContext *s, arg_rmrr *a)
 }
 
 /* OPFVF without GVEC IR */
-#define GEN_OPFVF_TRANS_(NAME, CHECK, MASKDST)                    \
+#define GEN_OPFVF_TRANS(NAME, CHECK)                              \
 static bool trans_##NAME(DisasContext *s, arg_rmrr *a)            \
 {                                                                 \
     if (CHECK(s, a)) {                                            \
@@ -2681,18 +2402,11 @@ static bool trans_##NAME(DisasContext *s, arg_rmrr *a)            \
         data = FIELD_DP32(data, VDATA, VTA_ALL_1S,                \
                           s->cfg_vta_all_1s);                     \
         data = FIELD_DP32(data, VDATA, VMA, s->vma);              \
-        if (MASKDST) {                                            \
-            rvv_state_mask_dest(s, a->rd);                        \
-        }                                                         \
         return opfvf_trans(a->rd, a->rs1, a->rs2, data,           \
                            fns[s->sew - 1], s);                   \
     }                                                             \
     return false;                                                 \
 }
-
-#define GEN_OPFVF_TRANS(NAME, CHECK)      GEN_OPFVF_TRANS_(NAME, CHECK, false)
-#define GEN_OPFVF_MASKDST_TRANS(NAME, CHECK) \
-    GEN_OPFVF_TRANS_(NAME, CHECK, true)
 
 GEN_OPFVF_TRANS(vfadd_vf,  opfvf_check)
 GEN_OPFVF_TRANS(vfsub_vf,  opfvf_check)
@@ -2734,14 +2448,12 @@ static bool trans_##NAME(DisasContext *s, arg_rmrr *a)           \
         data = FIELD_DP32(data, VDATA, LMUL, s->lmul);           \
         data = FIELD_DP32(data, VDATA, VTA, s->vta);             \
         data = FIELD_DP32(data, VDATA, VMA, s->vma);             \
-        tcg_gen_gvec_4_ptr_srcrd(vreg_ofs(s, a->rd),             \
-                                 vreg_ofs(s, 0),                 \
-                                 vreg_ofs(s, a->rs1),            \
-                                 vreg_ofs(s, a->rs2), tcg_env,   \
-                                 s->cfg_ptr->vlenb,              \
-                                 s->cfg_ptr->vlenb, data,        \
-                                 rvv_srcrd(data, 3),             \
-                                 fns[s->sew - 1]);               \
+        tcg_gen_gvec_4_ptr(vreg_ofs(s, a->rd), vreg_ofs(s, 0),   \
+                           vreg_ofs(s, a->rs1),                  \
+                           vreg_ofs(s, a->rs2), tcg_env,         \
+                           s->cfg_ptr->vlenb,                    \
+                           s->cfg_ptr->vlenb, data,              \
+                           fns[s->sew - 1]);                     \
         finalize_rvv_inst(s);                                    \
         return true;                                             \
     }                                                            \
@@ -2817,14 +2529,12 @@ static bool trans_##NAME(DisasContext *s, arg_rmrr *a)             \
         data = FIELD_DP32(data, VDATA, LMUL, s->lmul);             \
         data = FIELD_DP32(data, VDATA, VTA, s->vta);               \
         data = FIELD_DP32(data, VDATA, VMA, s->vma);               \
-        tcg_gen_gvec_4_ptr_srcrd(vreg_ofs(s, a->rd),               \
-                                 vreg_ofs(s, 0),                   \
-                                 vreg_ofs(s, a->rs1),              \
-                                 vreg_ofs(s, a->rs2), tcg_env,     \
-                                 s->cfg_ptr->vlenb,                \
-                                 s->cfg_ptr->vlenb, data,          \
-                                 rvv_srcrd(data, 3),               \
-                                 fns[s->sew - 1]);                 \
+        tcg_gen_gvec_4_ptr(vreg_ofs(s, a->rd), vreg_ofs(s, 0),     \
+                           vreg_ofs(s, a->rs1),                    \
+                           vreg_ofs(s, a->rs2), tcg_env,           \
+                           s->cfg_ptr->vlenb,                      \
+                           s->cfg_ptr->vlenb, data,                \
+                           fns[s->sew - 1]);                       \
         finalize_rvv_inst(s);                                      \
         return true;                                               \
     }                                                              \
@@ -2933,11 +2643,10 @@ static bool do_opfv(DisasContext *s, arg_rmr *a,
         data = FIELD_DP32(data, VDATA, LMUL, s->lmul);
         data = FIELD_DP32(data, VDATA, VTA, s->vta);
         data = FIELD_DP32(data, VDATA, VMA, s->vma);
-        tcg_gen_gvec_3_ptr_srcrd(vreg_ofs(s, a->rd), vreg_ofs(s, 0),
-                                 vreg_ofs(s, a->rs2), tcg_env,
-                                 s->cfg_ptr->vlenb,
-                                 s->cfg_ptr->vlenb, data,
-                                 rvv_srcrd(data, 2), fn);
+        tcg_gen_gvec_3_ptr(vreg_ofs(s, a->rd), vreg_ofs(s, 0),
+                           vreg_ofs(s, a->rs2), tcg_env,
+                           s->cfg_ptr->vlenb,
+                           s->cfg_ptr->vlenb, data, fn);
         finalize_rvv_inst(s);
         return true;
     }
@@ -2982,10 +2691,10 @@ static bool opfvv_cmp_check(DisasContext *s, arg_rmrr *a)
            vext_check_mss(s, a->rd, a->rs1, a->rs2);
 }
 
-GEN_OPFVV_MASKDST_TRANS(vmfeq_vv, opfvv_cmp_check)
-GEN_OPFVV_MASKDST_TRANS(vmfne_vv, opfvv_cmp_check)
-GEN_OPFVV_MASKDST_TRANS(vmflt_vv, opfvv_cmp_check)
-GEN_OPFVV_MASKDST_TRANS(vmfle_vv, opfvv_cmp_check)
+GEN_OPFVV_TRANS(vmfeq_vv, opfvv_cmp_check)
+GEN_OPFVV_TRANS(vmfne_vv, opfvv_cmp_check)
+GEN_OPFVV_TRANS(vmflt_vv, opfvv_cmp_check)
+GEN_OPFVV_TRANS(vmfle_vv, opfvv_cmp_check)
 
 static bool opfvf_cmp_check(DisasContext *s, arg_rmrr *a)
 {
@@ -2995,12 +2704,12 @@ static bool opfvf_cmp_check(DisasContext *s, arg_rmrr *a)
            vext_check_ms(s, a->rd, a->rs2);
 }
 
-GEN_OPFVF_MASKDST_TRANS(vmfeq_vf, opfvf_cmp_check)
-GEN_OPFVF_MASKDST_TRANS(vmfne_vf, opfvf_cmp_check)
-GEN_OPFVF_MASKDST_TRANS(vmflt_vf, opfvf_cmp_check)
-GEN_OPFVF_MASKDST_TRANS(vmfle_vf, opfvf_cmp_check)
-GEN_OPFVF_MASKDST_TRANS(vmfgt_vf, opfvf_cmp_check)
-GEN_OPFVF_MASKDST_TRANS(vmfge_vf, opfvf_cmp_check)
+GEN_OPFVF_TRANS(vmfeq_vf, opfvf_cmp_check)
+GEN_OPFVF_TRANS(vmfne_vf, opfvf_cmp_check)
+GEN_OPFVF_TRANS(vmflt_vf, opfvf_cmp_check)
+GEN_OPFVF_TRANS(vmfle_vf, opfvf_cmp_check)
+GEN_OPFVF_TRANS(vmfgt_vf, opfvf_cmp_check)
+GEN_OPFVF_TRANS(vmfge_vf, opfvf_cmp_check)
 
 /* Vector Floating-Point Classify Instruction */
 GEN_OPFV_TRANS(vfclass_v, opfv_check, RISCV_FRM_DYN)
@@ -3115,13 +2824,11 @@ static bool trans_##NAME(DisasContext *s, arg_rmr *a)              \
         data = FIELD_DP32(data, VDATA, LMUL, s->lmul);             \
         data = FIELD_DP32(data, VDATA, VTA, s->vta);               \
         data = FIELD_DP32(data, VDATA, VMA, s->vma);               \
-        tcg_gen_gvec_3_ptr_srcrd(vreg_ofs(s, a->rd),               \
-                                 vreg_ofs(s, 0),                   \
-                                 vreg_ofs(s, a->rs2), tcg_env,     \
-                                 s->cfg_ptr->vlenb,                \
-                                 s->cfg_ptr->vlenb, data,          \
-                                 rvv_srcrd(data, 2),               \
-                                 fns[s->sew - 1]);                 \
+        tcg_gen_gvec_3_ptr(vreg_ofs(s, a->rd), vreg_ofs(s, 0),     \
+                           vreg_ofs(s, a->rs2), tcg_env,           \
+                           s->cfg_ptr->vlenb,                      \
+                           s->cfg_ptr->vlenb, data,                \
+                           fns[s->sew - 1]);                       \
         finalize_rvv_inst(s);                                      \
         return true;                                               \
     }                                                              \
@@ -3165,13 +2872,11 @@ static bool trans_##NAME(DisasContext *s, arg_rmr *a)              \
         data = FIELD_DP32(data, VDATA, LMUL, s->lmul);             \
         data = FIELD_DP32(data, VDATA, VTA, s->vta);               \
         data = FIELD_DP32(data, VDATA, VMA, s->vma);               \
-        tcg_gen_gvec_3_ptr_srcrd(vreg_ofs(s, a->rd),               \
-                                 vreg_ofs(s, 0),                   \
-                                 vreg_ofs(s, a->rs2), tcg_env,     \
-                                 s->cfg_ptr->vlenb,                \
-                                 s->cfg_ptr->vlenb, data,          \
-                                 rvv_srcrd(data, 2),               \
-                                 fns[s->sew]);                     \
+        tcg_gen_gvec_3_ptr(vreg_ofs(s, a->rd), vreg_ofs(s, 0),     \
+                           vreg_ofs(s, a->rs2), tcg_env,           \
+                           s->cfg_ptr->vlenb,                      \
+                           s->cfg_ptr->vlenb, data,                \
+                           fns[s->sew]);                           \
         finalize_rvv_inst(s);                                      \
         return true;                                               \
     }                                                              \
@@ -3231,13 +2936,11 @@ static bool trans_##NAME(DisasContext *s, arg_rmr *a)              \
         data = FIELD_DP32(data, VDATA, LMUL, s->lmul);             \
         data = FIELD_DP32(data, VDATA, VTA, s->vta);               \
         data = FIELD_DP32(data, VDATA, VMA, s->vma);               \
-        tcg_gen_gvec_3_ptr_srcrd(vreg_ofs(s, a->rd),               \
-                                 vreg_ofs(s, 0),                   \
-                                 vreg_ofs(s, a->rs2), tcg_env,     \
-                                 s->cfg_ptr->vlenb,                \
-                                 s->cfg_ptr->vlenb, data,          \
-                                 rvv_srcrd(data, 2),               \
-                                 fns[s->sew - 1]);                 \
+        tcg_gen_gvec_3_ptr(vreg_ofs(s, a->rd), vreg_ofs(s, 0),     \
+                           vreg_ofs(s, a->rs2), tcg_env,           \
+                           s->cfg_ptr->vlenb,                      \
+                           s->cfg_ptr->vlenb, data,                \
+                           fns[s->sew - 1]);                       \
         finalize_rvv_inst(s);                                      \
         return true;                                               \
     }                                                              \
@@ -3279,13 +2982,11 @@ static bool trans_##NAME(DisasContext *s, arg_rmr *a)              \
         data = FIELD_DP32(data, VDATA, LMUL, s->lmul);             \
         data = FIELD_DP32(data, VDATA, VTA, s->vta);               \
         data = FIELD_DP32(data, VDATA, VMA, s->vma);               \
-        tcg_gen_gvec_3_ptr_srcrd(vreg_ofs(s, a->rd),               \
-                                 vreg_ofs(s, 0),                   \
-                                 vreg_ofs(s, a->rs2), tcg_env,     \
-                                 s->cfg_ptr->vlenb,                \
-                                 s->cfg_ptr->vlenb, data,          \
-                                 rvv_srcrd(data, 2),               \
-                                 fns[s->sew]);                     \
+        tcg_gen_gvec_3_ptr(vreg_ofs(s, a->rd), vreg_ofs(s, 0),     \
+                           vreg_ofs(s, a->rs2), tcg_env,           \
+                           s->cfg_ptr->vlenb,                      \
+                           s->cfg_ptr->vlenb, data,                \
+                           fns[s->sew]);                           \
         finalize_rvv_inst(s);                                      \
         return true;                                               \
     }                                                              \
@@ -3367,14 +3068,11 @@ static bool trans_##NAME(DisasContext *s, arg_r *a)                \
         data = FIELD_DP32(data, VDATA, LMUL, s->lmul);             \
         data =                                                     \
             FIELD_DP32(data, VDATA, VTA_ALL_1S, s->cfg_vta_all_1s);\
-        rvv_state_mask_dest(s, a->rd);                             \
-        tcg_gen_gvec_4_ptr_srcrd(vreg_ofs(s, a->rd),               \
-                                 vreg_ofs(s, 0),                   \
-                                 vreg_ofs(s, a->rs1),              \
-                                 vreg_ofs(s, a->rs2), tcg_env,     \
-                                 s->cfg_ptr->vlenb,                \
-                                 s->cfg_ptr->vlenb, data,          \
-                                 RVV_SRCRD_V0_UNREAD(3), fn);       \
+        tcg_gen_gvec_4_ptr(vreg_ofs(s, a->rd), vreg_ofs(s, 0),     \
+                           vreg_ofs(s, a->rs1),                    \
+                           vreg_ofs(s, a->rs2), tcg_env,           \
+                           s->cfg_ptr->vlenb,                      \
+                           s->cfg_ptr->vlenb, data, fn);           \
         finalize_rvv_inst(s);                                      \
         return true;                                               \
     }                                                              \
@@ -3464,18 +3162,16 @@ static bool trans_##NAME(DisasContext *s, arg_rmr *a)              \
         uint32_t data = 0;                                         \
         gen_helper_gvec_3_ptr *fn = gen_helper_##NAME;             \
                                                                    \
-        rvv_state_mask_dest(s, a->rd);                             \
         data = FIELD_DP32(data, VDATA, VM, a->vm);                 \
         data = FIELD_DP32(data, VDATA, LMUL, s->lmul);             \
         data =                                                     \
             FIELD_DP32(data, VDATA, VTA_ALL_1S, s->cfg_vta_all_1s);\
         data = FIELD_DP32(data, VDATA, VMA, s->vma);               \
-        tcg_gen_gvec_3_ptr_srcrd(vreg_ofs(s, a->rd),               \
-                                 vreg_ofs(s, 0),                   \
-                                 vreg_ofs(s, a->rs2), tcg_env,     \
-                                 s->cfg_ptr->vlenb,                \
-                                 s->cfg_ptr->vlenb, data,          \
-                                 rvv_srcrd(data, 2), fn);          \
+        tcg_gen_gvec_3_ptr(vreg_ofs(s, a->rd),                     \
+                           vreg_ofs(s, 0), vreg_ofs(s, a->rs2),    \
+                           tcg_env, s->cfg_ptr->vlenb,             \
+                           s->cfg_ptr->vlenb,                      \
+                           data, fn);                              \
         finalize_rvv_inst(s);                                      \
         return true;                                               \
     }                                                              \
@@ -3511,11 +3207,10 @@ static bool trans_viota_m(DisasContext *s, arg_viota_m *a)
             gen_helper_viota_m_b, gen_helper_viota_m_h,
             gen_helper_viota_m_w, gen_helper_viota_m_d,
         };
-        tcg_gen_gvec_3_ptr_srcrd(vreg_ofs(s, a->rd), vreg_ofs(s, 0),
-                                 vreg_ofs(s, a->rs2), tcg_env,
-                                 s->cfg_ptr->vlenb,
-                                 s->cfg_ptr->vlenb, data,
-                                 rvv_srcrd(data, 2), fns[s->sew]);
+        tcg_gen_gvec_3_ptr(vreg_ofs(s, a->rd), vreg_ofs(s, 0),
+                           vreg_ofs(s, a->rs2), tcg_env,
+                           s->cfg_ptr->vlenb,
+                           s->cfg_ptr->vlenb, data, fns[s->sew]);
         finalize_rvv_inst(s);
         return true;
     }
@@ -3694,8 +3389,6 @@ static bool trans_vmv_x_s(DisasContext *s, arg_vmv_x_s *a)
          * load vreg and sign-extend to 64 bits,
          * then truncate to XLEN bits before storing to gpr.
          */
-        /* vd[0] and nothing else; the element index is in the mnemonic. */
-        insn_dataflow_note_vec_lane(INSN_DF_VEC_KIND_EXTRACT, 0);
         vec_element_loadi(s, t1, a->rs2, 0, true);
         tcg_gen_trunc_i64_tl(dest, t1);
         gen_set_gpr(s, a->rd, dest);
@@ -3715,9 +3408,6 @@ static bool trans_vmv_s_x(DisasContext *s, arg_vmv_s_x *a)
         TCGv_i64 t1;
         TCGv s1;
         TCGLabel *over = gen_new_label();
-
-        /* Element 0 of the destination; the rest keep what they held. */
-        insn_dataflow_note_vec_lane(INSN_DF_VEC_KIND_INSERT, 0);
 
         tcg_gen_brcond_tl(TCG_COND_GEU, cpu_vstart, cpu_vl, over);
 
@@ -3750,7 +3440,6 @@ static bool trans_vfmv_f_s(DisasContext *s, arg_vfmv_f_s *a)
         unsigned int len = 64 - ofs;
         TCGv_i64 t_nan;
 
-        insn_dataflow_note_vec_lane(INSN_DF_VEC_KIND_EXTRACT, 0);
         vec_element_loadi(s, cpu_fpr[a->rd], a->rs2, 0, false);
         /* NaN-box f[rd] as necessary for SEW */
         if (len) {
@@ -3779,8 +3468,6 @@ static bool trans_vfmv_s_f(DisasContext *s, arg_vfmv_s_f *a)
         TCGv_i64 t1;
         TCGLabel *over = gen_new_label();
 
-        insn_dataflow_note_vec_lane(INSN_DF_VEC_KIND_INSERT, 0);
-
         /* if vstart >= vl, skip vector register write back */
         tcg_gen_brcond_tl(TCG_COND_GEU, cpu_vstart, cpu_vl, over);
 
@@ -3801,20 +3488,9 @@ static bool trans_vfmv_s_f(DisasContext *s, arg_vfmv_s_f *a)
 /* Vector Slide Instructions */
 static bool slideup_check(DisasContext *s, arg_rmrr *a)
 {
-    bool ok = require_rvv(s) &&
-              vext_check_isa_ill(s) &&
-              vext_check_slide(s, a->rd, a->rs2, a->vm, true);
-
-    if (ok) {
-        /*
-         * REFUSED, and counted.  A slide's offset IS a field of the encoding
-         * in the .vi form, but it is not a lane selector: every lane of the
-         * destination takes a different element of the source, so naming one
-         * would say the others were untouched.
-         */
-        insn_dataflow_refuse_vec_lane(INSN_DF_VEC_REFUSE_COMPOSITE);
-    }
-    return ok;
+    return require_rvv(s) &&
+           vext_check_isa_ill(s) &&
+           vext_check_slide(s, a->rd, a->rs2, a->vm, true);
 }
 
 GEN_OPIVX_TRANS(vslideup_vx, slideup_check)
@@ -3822,14 +3498,9 @@ GEN_OPIVI_TRANS(vslideup_vi, IMM_ZX, vslideup_vx, slideup_check)
 
 static bool slidedown_check(DisasContext *s, arg_rmrr *a)
 {
-    bool ok = require_rvv(s) &&
-              vext_check_isa_ill(s) &&
-              vext_check_slide(s, a->rd, a->rs2, a->vm, false);
-
-    if (ok) {
-        insn_dataflow_refuse_vec_lane(INSN_DF_VEC_REFUSE_COMPOSITE);
-    }
-    return ok;
+    return require_rvv(s) &&
+           vext_check_isa_ill(s) &&
+           vext_check_slide(s, a->rd, a->rs2, a->vm, false);
 }
 
 GEN_OPIVX_TRANS(vslidedown_vx, slidedown_check)
@@ -3900,7 +3571,7 @@ GEN_OPFVF_TRANS(vfslide1up_vf, fslideup_check)
 GEN_OPFVF_TRANS(vfslide1down_vf, fslidedown_check)
 
 /* Vector Register Gather Instruction */
-static bool vrgather_vv_check_raw(DisasContext *s, arg_rmrr *a)
+static bool vrgather_vv_check(DisasContext *s, arg_rmrr *a)
 {
     return require_rvv(s) &&
            vext_check_isa_ill(s) &&
@@ -3910,21 +3581,6 @@ static bool vrgather_vv_check_raw(DisasContext *s, arg_rmrr *a)
            require_align(a->rs2, s->lmul) &&
            (a->rd != a->rs2 && a->rd != a->rs1) &&
            require_vm(a->vm, a->rd);
-}
-
-static bool vrgather_vv_check_df(DisasContext *s, arg_rmrr *a)
-{
-    bool ok = vrgather_vv_check_raw(s, a);
-
-    if (ok) {
-        /*
-         * REFUSED, and counted.  Each destination lane takes the source
-         * element its OWN lane of vs1 names, so there is no selector in the
-         * encoding at all -- the indices are a vector register's contents.
-         */
-        insn_dataflow_refuse_vec_lane(INSN_DF_VEC_REFUSE_DYNAMIC);
-    }
-    return ok;
 }
 
 static bool vrgatherei16_vv_check(DisasContext *s, arg_rmrr *a)
@@ -3945,18 +3601,8 @@ static bool vrgatherei16_vv_check(DisasContext *s, arg_rmrr *a)
            require_vm(a->vm, a->rd);
 }
 
-static bool vrgatherei16_vv_check_df(DisasContext *s, arg_rmrr *a)
-{
-    bool ok = vrgatherei16_vv_check(s, a);
-
-    if (ok) {
-        insn_dataflow_refuse_vec_lane(INSN_DF_VEC_REFUSE_DYNAMIC);
-    }
-    return ok;
-}
-
-GEN_OPIVV_TRANS(vrgather_vv, vrgather_vv_check_df)
-GEN_OPIVV_TRANS(vrgatherei16_vv, vrgatherei16_vv_check_df)
+GEN_OPIVV_TRANS(vrgather_vv, vrgather_vv_check)
+GEN_OPIVV_TRANS(vrgatherei16_vv, vrgatherei16_vv_check)
 
 static bool vrgather_vx_check(DisasContext *s, arg_rmrr *a)
 {
@@ -3974,18 +3620,6 @@ static bool trans_vrgather_vx(DisasContext *s, arg_rmrr *a)
 {
     if (!vrgather_vx_check(s, a)) {
         return false;
-    }
-
-    /*
-     * Every lane takes ONE source element, and which one is x[rs1] -- a
-     * register value, read at execution.  The exception is rs1 == 0, which
-     * is the architectural zero register: that index is 0 and the encoding
-     * says so, so it is stated rather than refused.
-     */
-    if (a->rs1 == 0) {
-        insn_dataflow_note_vec_lane(INSN_DF_VEC_KIND_BROADCAST, 0);
-    } else {
-        insn_dataflow_refuse_vec_lane(INSN_DF_VEC_REFUSE_DYNAMIC);
     }
 
     if (a->vm && s->vl_eq_vlmax && !(s->vta && s->lmul < 0)) {
@@ -4006,7 +3640,7 @@ static bool trans_vrgather_vx(DisasContext *s, arg_rmrr *a)
             gen_helper_vrgather_vx_b, gen_helper_vrgather_vx_h,
             gen_helper_vrgather_vx_w, gen_helper_vrgather_vx_d
         };
-        return opivx_trans(a->rd, a->rs1, a->rs2, a->vm, false, fns[s->sew], s);
+        return opivx_trans(a->rd, a->rs1, a->rs2, a->vm, fns[s->sew], s);
     }
     return true;
 }
@@ -4017,16 +3651,6 @@ static bool trans_vrgather_vi(DisasContext *s, arg_rmrr *a)
     if (!vrgather_vx_check(s, a)) {
         return false;
     }
-
-    /*
-     * Every lane takes source element @rs1, which here is the uimm5 field of
-     * the encoding and not a register.  An index past the end of the vector
-     * reads as zero, which is a value from no lane.
-     */
-    insn_dataflow_note_vec_lane(
-        INSN_DF_VEC_KIND_BROADCAST,
-        a->rs1 >= vext_get_vlmax(s->cfg_ptr->vlenb, s->sew, s->lmul)
-        ? INSN_DF_VEC_LANE_NONE : a->rs1);
 
     if (a->vm && s->vl_eq_vlmax && !(s->vta && s->lmul < 0)) {
         int vlmax = vext_get_vlmax(s->cfg_ptr->vlenb, s->sew, s->lmul);
@@ -4044,7 +3668,7 @@ static bool trans_vrgather_vi(DisasContext *s, arg_rmrr *a)
             gen_helper_vrgather_vx_b, gen_helper_vrgather_vx_h,
             gen_helper_vrgather_vx_w, gen_helper_vrgather_vx_d
         };
-        return opivi_trans(a->rd, a->rs1, a->rs2, a->vm, false, fns[s->sew],
+        return opivi_trans(a->rd, a->rs1, a->rs2, a->vm, fns[s->sew],
                            s, IMM_ZX);
     }
     return true;
@@ -4078,11 +3702,11 @@ static bool trans_vcompress_vm(DisasContext *s, arg_r *a)
 
         data = FIELD_DP32(data, VDATA, LMUL, s->lmul);
         data = FIELD_DP32(data, VDATA, VTA, s->vta);
-        tcg_gen_gvec_4_ptr_srcrd(vreg_ofs(s, a->rd), vreg_ofs(s, 0),
-                                 vreg_ofs(s, a->rs1), vreg_ofs(s, a->rs2),
-                                 tcg_env, s->cfg_ptr->vlenb,
-                                 s->cfg_ptr->vlenb, data,
-                                 RVV_SRCRD_V0_UNREAD(3),fns[s->sew]);
+        tcg_gen_gvec_4_ptr(vreg_ofs(s, a->rd), vreg_ofs(s, 0),
+                           vreg_ofs(s, a->rs1), vreg_ofs(s, a->rs2),
+                           tcg_env, s->cfg_ptr->vlenb,
+                           s->cfg_ptr->vlenb, data,
+                           fns[s->sew]);
         finalize_rvv_inst(s);
         return true;
     }
@@ -4176,10 +3800,10 @@ static bool int_ext_op(DisasContext *s, arg_rmr *a, uint8_t seq)
     data = FIELD_DP32(data, VDATA, VTA, s->vta);
     data = FIELD_DP32(data, VDATA, VMA, s->vma);
 
-    tcg_gen_gvec_3_ptr_srcrd(vreg_ofs(s, a->rd), vreg_ofs(s, 0),
-                             vreg_ofs(s, a->rs2), tcg_env,
-                             s->cfg_ptr->vlenb,
-                             s->cfg_ptr->vlenb, data, rvv_srcrd(data, 2), fn);
+    tcg_gen_gvec_3_ptr(vreg_ofs(s, a->rd), vreg_ofs(s, 0),
+                       vreg_ofs(s, a->rs2), tcg_env,
+                       s->cfg_ptr->vlenb,
+                       s->cfg_ptr->vlenb, data, fn);
 
     finalize_rvv_inst(s);
     return true;

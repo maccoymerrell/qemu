@@ -11,37 +11,8 @@
  * SPDX-License-Identifier: LGPL-2.1-or-later
  */
 #include "qemu/osdep.h"
-#include "exec/plugin-gen.h"
 #include "translate.h"
 #include "fpu_helper.h"
-#include "exec/insn-dataflow.h"
-
-/*
- * THE LANE SHAPE (fact 17).
- *
- * Every MSA operation is a helper call taking register NUMBERS, so the op
- * stream carries no element width at all -- the datum a consumer needs to
- * know whether one vector instruction is sixteen byte operations or two
- * doubleword ones is in the `df` field of the encoding and nowhere else.
- * target/mips reaches none of TCG's gvec expanders, so the generic statement
- * in tcg/tcg-op-gvec.c has no MIPS subject and this is where the shape is
- * held.
- *
- * @df is a log2 element size (DF_BYTE 0 .. DF_DOUBLE 3), which is exactly the
- * convention insn_dataflow_note_vec_shape() and TCG's vece use.  The operand
- * size is MSA_WRLEN / 8: MSA's vector registers are 128 bits wide, and
- * msa_translate.c's own helpers say so where they index msa_wr_d[] as a pair
- * of 64-bit halves.
- *
- * Stated after check_msa_enabled() has passed, because an encoding that traps
- * for a disabled MSA performs no vector operation and has no shape to report.
- */
-static void note_msa_shape(int df)
-{
-    if (df >= 0) {
-        insn_dataflow_note_vec_shape((unsigned)df, MSA_WRLEN / 8);
-    }
-}
 
 static int elm_n(DisasContext *ctx, int x);
 static int elm_df(DisasContext *ctx, int x);
@@ -61,14 +32,7 @@ static inline int plus_2(DisasContext *s, int x)
 /* Include the auto-generated decoder.  */
 #include "decode-msa.c.inc"
 
-/*
- * Room for the terminating NUL: the longest entry, "w31.d1", is six
- * characters.  These strings become TCGTemp::name, which its consumers
- * (tcg_dump_ops and the TCG IR log) read as C strings, so a table exactly as
- * wide as its longest entry leaves every two-digit register name
- * unterminated and sends those readers off the end of the array.
- */
-static const char msaregnames[][7] = {
+static const char msaregnames[][6] = {
     "w0.d0",  "w0.d1",  "w1.d0",  "w1.d1",
     "w2.d0",  "w2.d1",  "w3.d0",  "w3.d1",
     "w4.d0",  "w4.d1",  "w5.d0",  "w5.d1",
@@ -270,7 +234,6 @@ static bool gen_msa_BxZ_V(DisasContext *ctx, int wt, int sa, TCGCond cond)
     tcg_gen_trunc_i64_tl(bcond, t0);
 
     ctx->btarget = ctx->base.pc_next + (sa << 2) + 4;
-    plugin_gen_record_branch_target((uint64_t)ctx->btarget);
 
     ctx->hflags |= MIPS_HFLAG_BC;
     ctx->hflags |= MIPS_HFLAG_BDS32;
@@ -293,7 +256,6 @@ static bool gen_msa_BxZ(DisasContext *ctx, int df, int wt, int sa, bool if_not)
     if (!check_msa_enabled(ctx)) {
         return true;
     }
-    note_msa_shape(df);
 
     if (ctx->hflags & MIPS_HFLAG_BMASK) {
         gen_reserved_instruction(ctx);
@@ -303,7 +265,6 @@ static bool gen_msa_BxZ(DisasContext *ctx, int df, int wt, int sa, bool if_not)
     gen_check_zero_element(bcond, df, wt, if_not ? TCG_COND_EQ : TCG_COND_NE);
 
     ctx->btarget = ctx->base.pc_next + (sa << 2) + 4;
-    plugin_gen_record_branch_target((uint64_t)ctx->btarget);
     ctx->hflags |= MIPS_HFLAG_BC;
     ctx->hflags |= MIPS_HFLAG_BDS32;
 
@@ -326,7 +287,6 @@ static bool trans_msa_i8(DisasContext *ctx, arg_msa_i *a,
     if (!check_msa_enabled(ctx)) {
         return true;
     }
-    note_msa_shape(a->df);
 
     gen_msa_i8(tcg_env,
                tcg_constant_i32(a->wd),
@@ -353,7 +313,6 @@ static bool trans_SHF(DisasContext *ctx, arg_msa_i *a)
     if (!check_msa_enabled(ctx)) {
         return true;
     }
-    note_msa_shape(a->df);
 
     gen_helper_msa_shf_df(tcg_env,
                           tcg_constant_i32(a->df),
@@ -370,7 +329,6 @@ static bool trans_msa_i5(DisasContext *ctx, arg_msa_i *a,
     if (!check_msa_enabled(ctx)) {
         return true;
     }
-    note_msa_shape(a->df);
 
     gen_msa_i5(tcg_env,
                tcg_constant_i32(a->df),
@@ -398,7 +356,6 @@ static bool trans_LDI(DisasContext *ctx, arg_msa_ldi *a)
     if (!check_msa_enabled(ctx)) {
         return true;
     }
-    note_msa_shape(a->df);
 
     gen_helper_msa_ldi_df(tcg_env,
                           tcg_constant_i32(a->df),
@@ -418,7 +375,6 @@ static bool trans_msa_bit(DisasContext *ctx, arg_msa_bit *a,
     if (!check_msa_enabled(ctx)) {
         return true;
     }
-    note_msa_shape(a->df);
 
     gen_msa_bit(tcg_env,
                 tcg_constant_i32(a->df),
@@ -448,7 +404,6 @@ static bool trans_msa_3rf(DisasContext *ctx, arg_msa_r *a,
     if (!check_msa_enabled(ctx)) {
         return true;
     }
-    note_msa_shape(a->df);
 
     gen_msa_3rf(tcg_env,
                 tcg_constant_i32(a->df),
@@ -469,7 +424,6 @@ static bool trans_msa_3r(DisasContext *ctx, arg_msa_r *a,
     if (!check_msa_enabled(ctx)) {
         return true;
     }
-    note_msa_shape(a->df);
 
     gen_msa_3r(tcg_env,
                tcg_constant_i32(a->wd),
@@ -543,19 +497,7 @@ TRANS_DF_iii_b(DPSUB_S, trans_msa_3r,   gen_helper_msa_dpsub_s);
 TRANS_DF_iii_b(DPSUB_U, trans_msa_3r,   gen_helper_msa_dpsub_u);
 
 TRANS(SLD,              trans_msa_3rf,  gen_helper_msa_sld_df);
-/*
- * SPLAT takes the element index from a GENERAL REGISTER, not the encoding,
- * so the lane is a value read at execution and the site refuses rather than
- * guessing one.  Its immediate sibling SPLATI is stated above.
- */
-static bool trans_SPLAT(DisasContext *ctx, arg_msa_r *a)
-{
-    if (!check_msa_enabled(ctx)) {
-        return true;
-    }
-    insn_dataflow_refuse_vec_lane(INSN_DF_VEC_REFUSE_DYNAMIC);
-    return trans_msa_3rf(ctx, a, gen_helper_msa_splat_df);
-}
+TRANS(SPLAT,            trans_msa_3rf,  gen_helper_msa_splat_df);
 TRANS_DF_iii(PCKEV,     trans_msa_3r,   gen_helper_msa_pckev);
 TRANS_DF_iii(PCKOD,     trans_msa_3r,   gen_helper_msa_pckod);
 TRANS_DF_iii(ILVL,      trans_msa_3r,   gen_helper_msa_ilvl);
@@ -616,31 +558,8 @@ static bool trans_CFCMSA(DisasContext *ctx, arg_msa_elm *a)
     return true;
 }
 
-/*
- * THE LANE KIND AND THE LANE, for the element-addressed forms.
- *
- * @n is the element index, and it is a field of the encoding whose width the
- * df field decides -- which is what makes it statable at all.  Everything
- * below is a helper call taking register NUMBERS and that index as a
- * constant, so a reader of the ops sees three integers and cannot tell an
- * insert from a splat from a slide.  The kind is the decode rule's own
- * static payload, so the rule says which it is.
- *
- * @kind is INSN_DF_VEC_KIND_NONE where the form names no single lane; the
- * caller then passes a refusal reason in @refuse instead.
- */
-static void note_msa_lane(unsigned kind, int n, unsigned refuse)
-{
-    if (kind == INSN_DF_VEC_KIND_NONE) {
-        insn_dataflow_refuse_vec_lane(refuse);
-    } else {
-        insn_dataflow_note_vec_lane(kind, n);
-    }
-}
-
 static bool trans_msa_elm(DisasContext *ctx, arg_msa_elm_df *a,
-                          gen_helper_piiii *gen_msa_elm_df,
-                          unsigned lane_kind, unsigned lane_refuse)
+                          gen_helper_piiii *gen_msa_elm_df)
 {
     if (a->df < 0) {
         return false;
@@ -649,8 +568,6 @@ static bool trans_msa_elm(DisasContext *ctx, arg_msa_elm_df *a,
     if (!check_msa_enabled(ctx)) {
         return true;
     }
-    note_msa_shape(a->df);
-    note_msa_lane(lane_kind, a->n, lane_refuse);
 
     gen_msa_elm_df(tcg_env,
                    tcg_constant_i32(a->df),
@@ -661,21 +578,12 @@ static bool trans_msa_elm(DisasContext *ctx, arg_msa_elm_df *a,
     return true;
 }
 
-/*
- * SLDI slides the whole vector by @n bytes, so every lane is written from a
- * different source element and naming one would say the rest were untouched.
- * SPLATI puts element @n in every lane.  INSVE writes element @n alone.
- */
-TRANS(SLDI,   trans_msa_elm, gen_helper_msa_sldi_df,
-      INSN_DF_VEC_KIND_NONE, INSN_DF_VEC_REFUSE_COMPOSITE);
-TRANS(SPLATI, trans_msa_elm, gen_helper_msa_splati_df,
-      INSN_DF_VEC_KIND_BROADCAST, 0);
-TRANS(INSVE,  trans_msa_elm, gen_helper_msa_insve_df,
-      INSN_DF_VEC_KIND_INSERT, 0);
+TRANS(SLDI,   trans_msa_elm, gen_helper_msa_sldi_df);
+TRANS(SPLATI, trans_msa_elm, gen_helper_msa_splati_df);
+TRANS(INSVE,  trans_msa_elm, gen_helper_msa_insve_df);
 
 static bool trans_msa_elm_fn(DisasContext *ctx, arg_msa_elm_df *a,
-                             gen_helper_piii * const gen_msa_elm[4],
-                             unsigned lane_kind)
+                             gen_helper_piii * const gen_msa_elm[4])
 {
     if (a->df < 0 || !gen_msa_elm[a->df]) {
         return false;
@@ -684,8 +592,6 @@ static bool trans_msa_elm_fn(DisasContext *ctx, arg_msa_elm_df *a,
     if (!check_msa_enabled(ctx)) {
         return true;
     }
-    note_msa_shape(a->df);
-    note_msa_lane(lane_kind, a->n, 0);
 
     gen_msa_elm[a->df](tcg_env,
                        tcg_constant_i32(a->wd),
@@ -713,9 +619,7 @@ static bool trans_COPY_U(DisasContext *ctx, arg_msa_elm_df *a)
         NULL_IF_MIPS32(gen_helper_msa_copy_u_w), NULL
     };
 
-    /* COPY reads element @n of ws and nothing else. */
-    return trans_msa_elm_fn(ctx, a, gen_msa_copy_u,
-                            INSN_DF_VEC_KIND_EXTRACT);
+    return trans_msa_elm_fn(ctx, a, gen_msa_copy_u);
 }
 
 static bool trans_COPY_S(DisasContext *ctx, arg_msa_elm_df *a)
@@ -730,8 +634,7 @@ static bool trans_COPY_S(DisasContext *ctx, arg_msa_elm_df *a)
         gen_helper_msa_copy_s_w, NULL_IF_MIPS32(gen_helper_msa_copy_s_d)
     };
 
-    return trans_msa_elm_fn(ctx, a, gen_msa_copy_s,
-                            INSN_DF_VEC_KIND_EXTRACT);
+    return trans_msa_elm_fn(ctx, a, gen_msa_copy_s);
 }
 
 static bool trans_INSERT(DisasContext *ctx, arg_msa_elm_df *a)
@@ -741,9 +644,7 @@ static bool trans_INSERT(DisasContext *ctx, arg_msa_elm_df *a)
         gen_helper_msa_insert_w, NULL_IF_MIPS32(gen_helper_msa_insert_d)
     };
 
-    /* INSERT writes element @n of wd and leaves the other lanes alone. */
-    return trans_msa_elm_fn(ctx, a, gen_msa_insert,
-                            INSN_DF_VEC_KIND_INSERT);
+    return trans_msa_elm_fn(ctx, a, gen_msa_insert);
 }
 
 TRANS(FCAF,     trans_msa_3rf, gen_helper_msa_fcaf_df);
@@ -796,7 +697,6 @@ static bool trans_msa_2r(DisasContext *ctx, arg_msa_r *a,
     if (!check_msa_enabled(ctx)) {
         return true;
     }
-    note_msa_shape(a->df);
 
     gen_msa_2r(tcg_env, tcg_constant_i32(a->wd), tcg_constant_i32(a->ws));
 
@@ -817,7 +717,6 @@ static bool trans_FILL(DisasContext *ctx, arg_msa_r *a)
     if (!check_msa_enabled(ctx)) {
         return true;
     }
-    note_msa_shape(a->df);
 
     gen_helper_msa_fill_df(tcg_env,
                            tcg_constant_i32(a->df),
@@ -833,7 +732,6 @@ static bool trans_msa_2rf(DisasContext *ctx, arg_msa_r *a,
     if (!check_msa_enabled(ctx)) {
         return true;
     }
-    note_msa_shape(a->df);
 
     gen_msa_2rf(tcg_env,
                 tcg_constant_i32(a->df),
@@ -868,7 +766,6 @@ static bool trans_msa_ldst(DisasContext *ctx, arg_msa_i *a,
     if (!check_msa_enabled(ctx)) {
         return true;
     }
-    note_msa_shape(a->df);
 
     taddr = tcg_temp_new();
 

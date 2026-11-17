@@ -21,13 +21,10 @@
 #include "qemu/host-utils.h"
 #include "cpu.h"
 #include "exec/exec-all.h"
-#include "exec/plugin-gen.h"
 #include "exec/translation-block.h"
 #include "tcg/tcg-op.h"
 #include "tcg/tcg-op-gvec.h"
 #include "exec/translator.h"
-#include "exec/insn-dataflow.h"
-#include "qemu/atomic128.h"
 #include "fpu/softfloat.h"
 
 #include "exec/helper-proto.h"
@@ -52,58 +49,6 @@
 #define PREFIX_ADR    0x10
 #define PREFIX_VEX    0x20
 #define PREFIX_REX    0x40
-
-/*
- * The name the program counter's TCG global is registered under.
- *
- * It is spelled once because two places need the same string: the
- * registration itself, and the decode sites that name the register in a
- * dataflow statement where no op does.  insn_df_reg() resolves an atom by
- * looking the name up among the globals, so the two spellings agreeing is
- * not a nicety -- a mismatch resolves to nothing and drops the source.
- */
-#ifdef TARGET_X86_64
-# define X86_DF_PC_NAME "rip"
-#else
-# define X86_DF_PC_NAME "eip"
-#endif
-
-/*
- * The names the general-purpose TCG globals are registered under.
- *
- * At file scope because the decode sites need them too: a statement that
- * names a register the emitter folded away resolves by NAME, and the name
- * has to be the one the global carries.
- */
-static const char x86_reg_names[CPU_NB_REGS][4] = {
-#ifdef TARGET_X86_64
-    [R_EAX] = "rax",
-    [R_EBX] = "rbx",
-    [R_ECX] = "rcx",
-    [R_EDX] = "rdx",
-    [R_ESI] = "rsi",
-    [R_EDI] = "rdi",
-    [R_EBP] = "rbp",
-    [R_ESP] = "rsp",
-    [8]  = "r8",
-    [9]  = "r9",
-    [10] = "r10",
-    [11] = "r11",
-    [12] = "r12",
-    [13] = "r13",
-    [14] = "r14",
-    [15] = "r15",
-#else
-    [R_EAX] = "eax",
-    [R_EBX] = "ebx",
-    [R_ECX] = "ecx",
-    [R_EDX] = "edx",
-    [R_ESI] = "esi",
-    [R_EDI] = "edi",
-    [R_EBP] = "ebp",
-    [R_ESP] = "esp",
-#endif
-};
 
 #ifdef TARGET_X86_64
 # define ctztl  ctz64
@@ -133,33 +78,6 @@ static TCGv cpu_eip;
 static TCGv_i32 cpu_cc_op;
 static TCGv cpu_regs[CPU_NB_REGS];
 static TCGv cpu_seg_base[6];
-/*
- * The names cpu_seg_base[] is registered under, at file scope because two
- * places need them: tcg_x86_init, which registers the globals, and
- * gen_movl_seg(), which states the write a helper hides.  One table so the
- * statement cannot drift from the registration.
- */
-static const char seg_base_names[6][8] = {
-    [R_CS] = "cs_base",
-    [R_DS] = "ds_base",
-    [R_ES] = "es_base",
-    [R_FS] = "fs_base",
-    [R_GS] = "gs_base",
-    [R_SS] = "ss_base",
-};
-/*
- * The names the vector register file is declared under, at file scope for the
- * same reason: tcg_x86_init declares the file, and the emitter of a
- * partial-width move states the read of the half it leaves alone.
- */
-static const char *const x86_xmm_names[] = {
-    "xmm0",  "xmm1",  "xmm2",  "xmm3",  "xmm4",  "xmm5",
-    "xmm6",  "xmm7",  "xmm8",  "xmm9",  "xmm10", "xmm11",
-    "xmm12", "xmm13", "xmm14", "xmm15", "xmm16", "xmm17",
-    "xmm18", "xmm19", "xmm20", "xmm21", "xmm22", "xmm23",
-    "xmm24", "xmm25", "xmm26", "xmm27", "xmm28", "xmm29",
-    "xmm30", "xmm31",
-};
 static TCGv_i64 cpu_bndl[4];
 static TCGv_i64 cpu_bndu[4];
 
@@ -208,12 +126,6 @@ typedef struct DisasContext {
     int cpuid_7_0_ecx_features;
     int cpuid_7_1_eax_features;
     int cpuid_xsave_features;
-    /*
-     * The components XCR0 may enable on this CPU model (CPUID leaf 0xD
-     * sub-leaf 0, the mask helper_xsetbv refuses to exceed): what bounds the
-     * accesses an XSAVE or XRSTOR can perform, for the template's count.
-     */
-    uint64_t xcr0_supported;
 
     /* TCG local temps */
     TCGv cc_srcT;
@@ -685,65 +597,16 @@ static TCGv_i32 eip_next_i32(DisasContext *s)
 
 static TCGv eip_next_tl(DisasContext *s)
 {
-    TCGv ret;
-
     assert(s->pc_save != -1);
     if (tb_cflags(s->base.tb) & CF_PCREL) {
-        ret = tcg_temp_new();
+        TCGv ret = tcg_temp_new();
         tcg_gen_addi_tl(ret, cpu_eip, s->pc - s->pc_save);
+        return ret;
     } else if (CODE64(s)) {
-        ret = tcg_constant_tl(s->pc);
+        return tcg_constant_tl(s->pc);
     } else {
-        ret = tcg_constant_tl((uint32_t)(s->pc - s->cs_base));
+        return tcg_constant_tl((uint32_t)(s->pc - s->cs_base));
     }
-    /*
-     * THE VALUE IS THE INSTRUCTION POINTER PLUS THIS INSTRUCTION'S LENGTH,
-     * whichever of the three ways above produced it.
-     *
-     * gen_CALL and gen_CALL_m push it, so it reaches the wire as a store's
-     * data operand -- and without CF_PCREL the two constant arms have folded
-     * the whole computation at translation time, leaving a value that came
-     * from nothing in the op stream.  A store datum with an empty and
-     * complete provenance is what the format spells "the instruction's
-     * immediate", so a direct `callq` published the IMMEDIATE bit and every
-     * indirect form published the EMPTY mask.  Both say the pushed value came
-     * from the encoding.  It did not: the ISA defines it as RIP plus the
-     * instruction's length.
-     *
-     * Stated in the CF_PCREL arm too, where the add above already carries the
-     * read.  That costs one deduplicated entry and makes the two translation
-     * regimes publish the same set BY CONSTRUCTION rather than by
-     * coincidence.
-     *
-     * BOUND TO THE TEMP, not to the instruction, so that nothing else can
-     * inherit it.  Without CF_PCREL the temp is the interned
-     * tcg_constant_tl(s->pc), so a second route to the same statement would
-     * be a store whose data operand is that same interned constant: x86 has
-     * none, because an immediate operand is materialised with
-     * tcg_gen_movi_tl() into a temp of its own (emit.c.inc, X86_OP_IMM) and
-     * is never handed to a store emitter as a shared constant.
-     *
-     * Capture only; no op is emitted, altered or suppressed.
-     *
-     * THE BIND ALONE IS INERT AND THAT IS WHY THE READ IS STATED TOO.  A
-     * binding puts the atom in the TEMP's provenance, which is what a store's
-     * data-dependency mask is resolved from -- but the mask's bits INDEX the
-     * instruction's read list, so a register that is in no read set has no
-     * bit to point at and the mask comes out empty anyway.  Measured, not
-     * assumed: with only the bind, `call_return_store` still read 4 of 4 with
-     * `store_data_dep_mask` 0x0 and `src_regs` [REG_SP].  Both halves, or
-     * neither.
-     *
-     * The read is stated only where the fold consumed it.  Under CF_PCREL the
-     * add above genuinely reads cpu_eip and the walk names it, so a statement
-     * there would be a duplicate; the bind is taken in that arm regardless so
-     * that the two regimes publish the same set by construction.
-     */
-    insn_dataflow_bind(tcgv_tl_temp(ret), insn_df_reg(X86_DF_PC_NAME));
-    if (!(tb_cflags(s->base.tb) & CF_PCREL)) {
-        insn_dataflow_state_read(insn_df_reg(X86_DF_PC_NAME));
-    }
-    return ret;
 }
 
 static TCGv eip_cur_tl(DisasContext *s)
@@ -968,26 +831,8 @@ static bool gen_check_io(DisasContext *s, MemOp ot, TCGv_i32 port,
 #endif
 }
 
-/*
- * The fan-out unit of a REP-prefixed string operation.
- *
- * Stated inside the emitter rather than at the decode rule so the number sits
- * beside the accesses it counts and cannot drift from them, and only when a
- * REP prefix is present: an unprefixed MOVSB runs once and is not a fan-out
- * instruction at all.  @memops is what THIS emitter performs per iteration,
- * which for INS is not what the architecture performs -- see
- * INSN_DF_SELF_LOOP_MAX.
- */
-static void gen_string_self_loop(DisasContext *s, unsigned memops)
-{
-    if (s->prefix & (PREFIX_REPZ | PREFIX_REPNZ)) {
-        insn_dataflow_note_self_loop(memops, true);
-    }
-}
-
 static void gen_movs(DisasContext *s, MemOp ot, TCGv dshift)
 {
-    gen_string_self_loop(s, 2);         /* one load, one store */
     gen_string_movl_A0_ESI(s);
     gen_op_ld_v(s, ot, s->T0, s->A0);
     gen_string_movl_A0_EDI(s);
@@ -1075,50 +920,6 @@ static CCPrepare gen_prepare_val_nz(TCGv src, MemOp size, bool eqz)
     }
 }
 
-/*
- * A FLAG THE LAZY-FLAGS STATE MAKES CONSTANT IS STILL A FLAG THE
- * INSTRUCTION READS.
- *
- * After a logic operation CF and OF are architecturally zero, and after
- * POPCNT every flag but ZF is.  The lazy-flags scheme knows that statically,
- * so the arms below hand back TCG_COND_NEVER and the whole read folds to a
- * constant: no op names cc_src, cc_dst or anything else, and an op-stream
- * reader is left with an `adc` that reads two GPRs and nothing more.
- *
- * That is a REAL EDGE LOST.  `xor %si,%di ; adc %di,%r10w` has the adc
- * consuming the flags word the xor produced -- a renamer builds that
- * dependency, and the consumer this trace feeds has to model it -- and the
- * fact that the value is derivable at translate time says nothing about
- * whether the architecture reads it.  The same argument the folded
- * addressing register got at gen_lea_modrm: QEMU's optimisation is QEMU's,
- * and the wire owes the architecture's answer.
- *
- * MEASURED, and that is how it was found: gem5's X86 model names its Cfof
- * register as a source of `adc %dil,%r8b` / `adc %di,%r10w` /
- * `adc %di,0x10a(%r15)` on the wrong-path probe, and this tree's trace named
- * only the two GPRs.  Every one of those three sits behind a logic
- * instruction; the 64-bit `adc %rbx,%rdi` two probes over, which follows an
- * `add`, agreed on both sides all along -- because there the carrier is live
- * and the ops name it.
- *
- * THE NAME IS `eflags` AND NOT A cc CARRIER, deliberately.  cc_src/cc_dst
- * hold whatever the PREVIOUS instruction left for a later computation, and
- * on this path they hold nothing this instruction consulted; naming one
- * would point at storage the fold did not read.  `eflags` is the
- * architectural flags word -- declared as its own one-entry file, mapped by
- * the tracer's register map with the reason "arch-name: the flags word" --
- * and it is the register the SDM says the instruction reads.
- *
- * ONLY THE FOLDING ARMS STATE IT.  Where the flag is computed from a live
- * carrier the ops already name it, and a statement there would be a second
- * spelling of a fact the reader has.
- */
-static CCPrepare gen_flag_folded_const(void)
-{
-    insn_dataflow_state_read(insn_df_reg("eflags"));
-    return (CCPrepare) { .cond = TCG_COND_NEVER };
-}
-
 /* compute eflags.C, trying to store it in reg if not NULL */
 static CCPrepare gen_prepare_eflags_c(DisasContext *s, TCGv reg)
 {
@@ -1143,7 +944,7 @@ static CCPrepare gen_prepare_eflags_c(DisasContext *s, TCGv reg)
 
     case CC_OP_LOGICB ... CC_OP_LOGICQ:
     case CC_OP_POPCNT:
-        return gen_flag_folded_const();
+        return (CCPrepare) { .cond = TCG_COND_NEVER };
 
     case CC_OP_INCB ... CC_OP_INCQ:
     case CC_OP_DECB ... CC_OP_DECQ:
@@ -1214,7 +1015,7 @@ static CCPrepare gen_prepare_eflags_s(DisasContext *s, TCGv reg)
         return (CCPrepare) { .cond = TCG_COND_TSTNE, .reg = cpu_cc_src,
                              .imm = CC_S };
     case CC_OP_POPCNT:
-        return gen_flag_folded_const();
+        return (CCPrepare) { .cond = TCG_COND_NEVER };
     default:
         return gen_prepare_sign_nz(cpu_cc_dst, cc_op_size(s->cc_op));
     }
@@ -1230,7 +1031,7 @@ static CCPrepare gen_prepare_eflags_o(DisasContext *s, TCGv reg)
                              .no_setcond = true };
     case CC_OP_LOGICB ... CC_OP_LOGICQ:
     case CC_OP_POPCNT:
-        return gen_flag_folded_const();
+        return (CCPrepare) { .cond = TCG_COND_NEVER };
     case CC_OP_MULB ... CC_OP_MULQ:
         return (CCPrepare) { .cond = TCG_COND_NE, .reg = cpu_cc_src };
     default:
@@ -1443,7 +1244,6 @@ static inline void gen_jcc(DisasContext *s, int b, TCGLabel *l1)
 
 static void gen_stos(DisasContext *s, MemOp ot, TCGv dshift)
 {
-    gen_string_self_loop(s, 1);         /* one store */
     gen_string_movl_A0_EDI(s);
     gen_op_st_v(s, ot, s->T0, s->A0);
     gen_op_add_reg(s, s->aflag, R_EDI, dshift);
@@ -1451,7 +1251,6 @@ static void gen_stos(DisasContext *s, MemOp ot, TCGv dshift)
 
 static void gen_lods(DisasContext *s, MemOp ot, TCGv dshift)
 {
-    gen_string_self_loop(s, 1);         /* one load */
     gen_string_movl_A0_ESI(s);
     gen_op_ld_v(s, ot, s->T0, s->A0);
     gen_op_mov_reg_v(s, ot, R_EAX, s->T0);
@@ -1460,7 +1259,6 @@ static void gen_lods(DisasContext *s, MemOp ot, TCGv dshift)
 
 static void gen_scas(DisasContext *s, MemOp ot, TCGv dshift)
 {
-    gen_string_self_loop(s, 1);         /* one load */
     gen_string_movl_A0_EDI(s);
     gen_op_ld_v(s, ot, s->T1, s->A0);
     tcg_gen_mov_tl(cpu_cc_src, s->T1);
@@ -1473,7 +1271,6 @@ static void gen_scas(DisasContext *s, MemOp ot, TCGv dshift)
 
 static void gen_cmps(DisasContext *s, MemOp ot, TCGv dshift)
 {
-    gen_string_self_loop(s, 2);         /* two loads */
     gen_string_movl_A0_EDI(s);
     gen_op_ld_v(s, ot, s->T1, s->A0);
     gen_string_movl_A0_ESI(s);
@@ -1503,13 +1300,6 @@ static void gen_bpt_io(DisasContext *s, TCGv_i32 t_port, int ot)
 
 static void gen_ins(DisasContext *s, MemOp ot, TCGv dshift)
 {
-    /*
-     * TWO stores, not one.  The dummy write below is a real guest access that
-     * a plugin is told about, and it is what makes the instruction restartable
-     * after a page fault; an architectural count of 1 would cut every
-     * iteration's access pair in half for anything partitioning the stream.
-     */
-    gen_string_self_loop(s, 2);
     gen_string_movl_A0_EDI(s);
     /* Note: we must do this dummy write first to be restartable in
        case of page fault. */
@@ -1525,7 +1315,6 @@ static void gen_ins(DisasContext *s, MemOp ot, TCGv dshift)
 
 static void gen_outs(DisasContext *s, MemOp ot, TCGv dshift)
 {
-    gen_string_self_loop(s, 1);         /* one load; the port is not memory */
     gen_string_movl_A0_ESI(s);
     gen_op_ld_v(s, ot, s->T0, s->A0);
 
@@ -1539,121 +1328,6 @@ static void gen_outs(DisasContext *s, MemOp ot, TCGv dshift)
 
 #define REP_MAX 65535
 
-#ifdef CONFIG_PLUGIN
-/*
- * Offsets of the CPUState self-loop accounting fields relative to tcg_env,
- * which points at CPUArchState.  Same relocation the icount and can_do_io
- * accessors in accel/tcg/translator.c use.
- */
-#define REP_PLUGIN_OFF(field)                                           \
-    (offsetof(ArchCPU, parent_obj.field) - offsetof(ArchCPU, env))
-
-/*
- * Publish the architectural iteration count of the REP instance in flight.
- * Called after each iteration's CX/ECX/RCX writeback, so a fault inside a
- * later iteration leaves the field holding exactly the iterations that
- * retired.  @iters is a TB-scoped temp holding the running count.
- */
-static void gen_rep_plugin_count_iter(DisasContext *s, TCGv iters)
-{
-    if (!s->base.plugin_enabled) {
-        return;
-    }
-    tcg_gen_addi_tl(iters, iters, 1);
-    tcg_gen_st_tl(iters, tcg_env, REP_PLUGIN_OFF(plugin_rep_iters));
-}
-
-/*
- * Publish whether the REP instance retired in this execution.  Constant
- * @complete forms cover the paths where retirement is known at translation
- * time (instruction entry: not yet; the done label: the counter hit zero or
- * a REPZ/REPNZ condition broke it).
- */
-static void gen_rep_plugin_complete(DisasContext *s, bool complete)
-{
-    if (!s->base.plugin_enabled) {
-        return;
-    }
-    tcg_gen_st8_tl(tcg_constant_tl(complete), tcg_env,
-                   REP_PLUGIN_OFF(plugin_rep_complete));
-}
-
-/*
- * Publish which exit this execution took: the re-enter-the-same-instruction
- * path, or past the instruction.  Both call sites are unconditional within
- * their path, so the value is a translation-time constant.
- */
-static void gen_rep_plugin_reenter(DisasContext *s, bool reenter)
-{
-    if (!s->base.plugin_enabled) {
-        return;
-    }
-    tcg_gen_st8_tl(tcg_constant_tl(reenter), tcg_env,
-                   REP_PLUGIN_OFF(plugin_rep_reenter));
-}
-
-/*
- * Publish whether a re-enter exit sits on a canonical chunk boundary — the
- * exit a looping translation itself takes (counter writeback 65536*m + 1,
- * m >= 1; see the REP_MAX loop bound in do_gen_rep).  On the looping
- * translation's re-enter path that is structurally always true.  A
- * single-iteration translation (can_loop == false) re-enters after every
- * iteration, so there the boundary must be computed from the written-back
- * counter @cx_wb: the canonical translation would have left the block here
- * iff (cx_wb - 1) is a non-zero multiple of REP_MAX + 1 under the
- * instruction's address-size mask.
- */
-static void gen_rep_plugin_chunk_const(DisasContext *s, bool chunk)
-{
-    if (!s->base.plugin_enabled) {
-        return;
-    }
-    tcg_gen_st8_tl(tcg_constant_tl(chunk), tcg_env,
-                   REP_PLUGIN_OFF(plugin_rep_chunk));
-}
-
-static void gen_rep_plugin_chunk_dynamic(DisasContext *s, TCGv cx_wb,
-                                         target_ulong cx_mask)
-{
-    if (!s->base.plugin_enabled) {
-        return;
-    }
-    TCGv t = tcg_temp_new();
-    TCGv low = tcg_temp_new();
-    TCGv nz = tcg_temp_new();
-    tcg_gen_subi_tl(t, cx_wb, 1);
-    /* (t & REP_MAX) == 0: t is a multiple of REP_MAX + 1. */
-    tcg_gen_andi_tl(low, t, REP_MAX);
-    tcg_gen_setcondi_tl(TCG_COND_EQ, low, low, 0);
-    /* (t & cx_mask) != 0: a NON-ZERO multiple within the address size. */
-    tcg_gen_andi_tl(nz, t, cx_mask);
-    tcg_gen_setcondi_tl(TCG_COND_NE, nz, nz, 0);
-    tcg_gen_and_tl(low, low, nz);
-    tcg_gen_st8_tl(low, tcg_env, REP_PLUGIN_OFF(plugin_rep_chunk));
-}
-
-/*
- * Publish retirement on the re-enter-the-same-instruction path, where it is
- * only knowable at run time: a REP translated as a single iteration
- * (can_loop == false) takes this path after its *final* iteration too, and
- * the instruction has retired exactly when the loop counter reached zero.
- * When the REP did loop internally this path is only taken at a REP_MAX
- * chunk boundary, where the counter is provably non-zero, so the test
- * simply always yields false there.
- */
-static void gen_rep_plugin_complete_dynamic(DisasContext *s,
-                                            target_ulong cx_mask)
-{
-    if (!s->base.plugin_enabled) {
-        return;
-    }
-    TCGv done_now = tcg_temp_new();
-    tcg_gen_andi_tl(done_now, cpu_regs[R_ECX], cx_mask);
-    tcg_gen_setcondi_tl(TCG_COND_EQ, done_now, done_now, 0);
-    tcg_gen_st8_tl(done_now, tcg_env, REP_PLUGIN_OFF(plugin_rep_complete));
-}
-#endif /* CONFIG_PLUGIN */
-
 static void do_gen_rep(DisasContext *s, MemOp ot, TCGv dshift,
                        void (*fn)(DisasContext *s, MemOp ot, TCGv dshift),
                        bool is_repz_nz)
@@ -1664,13 +1338,6 @@ static void do_gen_rep(DisasContext *s, MemOp ot, TCGv dshift,
 
     target_ulong cx_mask = MAKE_64BIT_MASK(0, 8 << s->aflag);
     TCGv cx_next = tcg_temp_new();
-#ifdef CONFIG_PLUGIN
-    /*
-     * Running architectural iteration count for this execution of the REP.
-     * TB-scoped so it survives the loop back-edge and the branch to @last.
-     */
-    TCGv rep_iters = tcg_temp_new();
-#endif
 
     /*
      * Check if we must translate a single iteration only.  Normally, HF_RF_MASK
@@ -1702,45 +1369,6 @@ static void do_gen_rep(DisasContext *s, MemOp ot, TCGv dshift,
     gen_update_cc_op(s);
     tcg_set_insn_start_param(s->base.insn_start, 1, CC_OP_DYNAMIC);
 
-#ifdef CONFIG_PLUGIN
-    /*
-     * Open this execution's self-loop accounting: no iterations retired
-     * yet, instruction not retired yet.  Ahead of the zero-count test, so
-     * a REP entered with CX/ECX/RCX already zero still publishes a count
-     * of 0 rather than leaving the previous REP's value behind.
-     */
-    if (s->base.plugin_enabled) {
-        tcg_gen_movi_tl(rep_iters, 0);
-        /*
-         * Zero the whole 64-bit counter here (the per-iteration updates below
-         * are target_ulong-wide, which would leave a 32-bit target's upper
-         * half stale) and name the instruction the accounting describes.
-         * s->base.pc_next is the current instruction's start address during
-         * translation, the same value plugin_gen_insn_start() publishes as
-         * the instruction's vaddr.
-         */
-        tcg_gen_st_i64(tcg_constant_i64(0), tcg_env,
-                       REP_PLUGIN_OFF(plugin_rep_iters));
-        tcg_gen_st_i64(tcg_constant_i64(s->base.pc_next), tcg_env,
-                       REP_PLUGIN_OFF(plugin_rep_pc));
-    }
-    gen_rep_plugin_complete(s, false);
-    gen_rep_plugin_reenter(s, false);
-    gen_rep_plugin_chunk_const(s, false);
-    /*
-     * And the instruction pointer of that state: between two iterations
-     * an interrupt sees EIP on the REP itself.  The looping translation
-     * otherwise leaves env->eip wherever the block last synced it (its
-     * entry), so a register read between iterations would name an
-     * instruction that is not executing.  Every path out of the REP
-     * writes EIP itself, so syncing it here changes nothing the guest
-     * can observe.
-     */
-    if (s->base.plugin_enabled && can_loop) {
-        gen_update_eip_cur(s);
-    }
-#endif
-
     /* Any iteration at all?  */
     tcg_gen_brcondi_tl(TCG_COND_TSTEQ, cpu_regs[R_ECX], cx_mask, done);
 
@@ -1757,30 +1385,6 @@ static void do_gen_rep(DisasContext *s, MemOp ot, TCGv dshift,
     }
 #endif
 
-#ifdef CONFIG_PLUGIN
-    /*
-     * THE STATE BETWEEN TWO ITERATIONS IS THE STATE AN INTERRUPT SEES.
-     *
-     * A REP is interruptible after any iteration but the last, and an
-     * interrupt taken there observes EFLAGS.RF set (the paths below that
-     * leave the loop to re-enter it set RF for exactly that reason).  The
-     * looping translation keeps RF out of env->eflags while it iterates,
-     * so a plugin reading the registers between two iterations of one
-     * execution -- the per-iteration register capture -- would see a state
-     * no interruption can produce, and a different one from the
-     * single-iteration translation, which re-enters with RF set after
-     * every iteration.  Under a plugin the repetition therefore carries RF
-     * from its first iteration, and @done clears it on completion: the
-     * architectural sequence of states, with no guest-visible difference
-     * (nothing reads EFLAGS mid-instruction except a delivery that sets RF
-     * itself).
-     */
-    bool plugin_rf = s->base.plugin_enabled && can_loop && !had_rf;
-    if (plugin_rf) {
-        gen_set_eflags(s, RF_MASK);
-    }
-#endif
-
     /*
      * The last iteration is handled outside the loop, so that cx_next
      * can never underflow.
@@ -1792,10 +1396,6 @@ static void do_gen_rep(DisasContext *s, MemOp ot, TCGv dshift,
     gen_set_label(loop);
     fn(s, ot, dshift);
     tcg_gen_mov_tl(cpu_regs[R_ECX], cx_next);
-#ifdef CONFIG_PLUGIN
-    /* This iteration has retired (its writeback is committed above). */
-    gen_rep_plugin_count_iter(s, rep_iters);
-#endif
     gen_update_cc_op(s);
 
     /* Leave if REP condition fails.  */
@@ -1810,23 +1410,6 @@ static void do_gen_rep(DisasContext *s, MemOp ot, TCGv dshift,
         tcg_gen_subi_tl(cx_next, cx_next, 1);
         tcg_gen_brcondi_tl(TCG_COND_TSTNE, cx_next, REP_MAX, loop);
         tcg_gen_brcondi_tl(TCG_COND_TSTEQ, cx_next, cx_mask, last);
-    } else {
-        /*
-         * A single-iteration translation whose iteration just exhausted
-         * the counter has COMPLETED the instruction: leave past it, as the
-         * looping translation's @last does, instead of re-entering it for
-         * a pass that only finds the counter zero and leaves.
-         *
-         * That trailing pass was not architecture.  It surfaced a state no
-         * real machine exposes after the final iteration -- EIP still on
-         * the REP, EFLAGS.RF set -- to everything that observes between
-         * instructions: a single-step (EFLAGS.TF, gdb) trap taken there,
-         * one more instruction under -icount, and a tracer reading the
-         * registers the completed instruction left.  @done clears RF and
-         * advances EIP exactly as the trailing pass would have, one
-         * execution earlier.
-         */
-        tcg_gen_brcondi_tl(TCG_COND_TSTEQ, cx_next, cx_mask, done);
     }
 
     /*
@@ -1837,28 +1420,6 @@ static void do_gen_rep(DisasContext *s, MemOp ot, TCGv dshift,
     if (!had_rf) {
         gen_set_eflags(s, RF_MASK);
     }
-
-#ifdef CONFIG_PLUGIN
-    /*
-     * This path re-enters the same instruction, so retirement is decided by
-     * the counter rather than by which label we left through.
-     *
-     * Chunk boundary: a looping translation only reaches this path when the
-     * loop bound expired — cx_next (already holding the NEXT iteration's
-     * writeback, one below the committed counter) passed both brcond tests
-     * above, i.e. it is a non-zero multiple of REP_MAX + 1 — so the flag is
-     * constant true.  A single-iteration translation reaches it after every
-     * iteration with cx_next still holding the committed writeback, so the
-     * boundary is computed from it.
-     */
-    gen_rep_plugin_complete_dynamic(s, cx_mask);
-    gen_rep_plugin_reenter(s, true);
-    if (can_loop) {
-        gen_rep_plugin_chunk_const(s, true);
-    } else {
-        gen_rep_plugin_chunk_dynamic(s, cx_next, cx_mask);
-    }
-#endif
 
     /* Go to the main loop but reenter the same instruction.  */
     gen_jmp_rel_csize(s, -cur_insn_len(s), 0);
@@ -1872,25 +1433,12 @@ static void do_gen_rep(DisasContext *s, MemOp ot, TCGv dshift,
         set_cc_op(s, CC_OP_DYNAMIC);
         fn(s, ot, dshift);
         tcg_gen_mov_tl(cpu_regs[R_ECX], cx_next);
-#ifdef CONFIG_PLUGIN
-        gen_rep_plugin_count_iter(s, rep_iters);
-#endif
         gen_update_cc_op(s);
     }
 
     /* CX/ECX/RCX is zero, or REPZ/REPNZ broke the repetition.  */
     gen_set_label(done);
     set_cc_op(s, CC_OP_DYNAMIC);
-#ifdef CONFIG_PLUGIN
-    /* Every path into @done retires the instruction and advances past it. */
-    gen_rep_plugin_complete(s, true);
-    gen_rep_plugin_reenter(s, false);
-    if (plugin_rf) {
-        /* @done is also reached by the zero-count test, ahead of the set
-         * above: clearing a clear RF is harmless. */
-        gen_reset_eflags(s, RF_MASK);
-    }
-#endif
     if (had_rf) {
         gen_reset_eflags(s, RF_MASK);
     }
@@ -2088,22 +1636,7 @@ static uint64_t advance_pc(CPUX86State *env, DisasContext *s, int num_bytes)
     /* This is a subsequent insn that crosses a page boundary.  */
     if (s->base.num_insns > 1 &&
         !translator_is_same_page(&s->base, s->pc + num_bytes - 1)) {
-        /*
-         * v4 repair (maintainer-vetoable): while a never-split extension
-         * is active, permit instructions whose bytes lie entirely within
-         * the TB's TWO-page window — page slot 1 is already claimed by
-         * the first crossing fetch, so page-protection tracking is
-         * intact by construction.  Never beyond page 2.  The flag is
-         * only ever set once a registered sequence's prefix has been
-         * matched at a clean stop, so ordinary translation is
-         * byte-identical.
-         */
-        uint64_t last = s->pc + num_bytes - 1;
-        if (!s->base.nosplit_extend ||
-            (last & TARGET_PAGE_MASK) -
-            (s->base.pc_first & TARGET_PAGE_MASK) > TARGET_PAGE_SIZE) {
-            siglongjmp(s->jmpbuf, 2);
-        }
+        siglongjmp(s->jmpbuf, 2);
     }
 
     s->pc += num_bytes;
@@ -2295,29 +1828,6 @@ static TCGv gen_lea_modrm_1(DisasContext *s, AddressParts a, bool is_vsib)
             tcg_gen_addi_tl(s->A0, cpu_eip, a.disp - s->pc_save);
         } else {
             tcg_gen_movi_tl(s->A0, a.disp);
-            /*
-             * The address came from somewhere, and which somewhere depends on
-             * a translation-time choice the encoding knows nothing about.
-             *
-             * a.base == -2 is RIP-relative: the architectural address is the
-             * next instruction's address plus the displacement, so the
-             * program counter is an input.  Without CF_PCREL the translator
-             * knows that address and folds it into a constant here, and the
-             * fold consumes the only op that would have named cpu_eip -- an
-             * op-stream reader is left with an address that depends on
-             * nothing.  The register is still in hand at the fold, so it is
-             * stated, and the statement is bound to the TEMP rather than to
-             * the instruction so that a later reuse of A0 cannot inherit it.
-             *
-             * Every other route here is a genuine absolute address, whose one
-             * input is the encoding's own displacement field.
-             */
-            insn_dataflow_bind(tcgv_tl_temp(s->A0),
-                               a.base == -2 ? insn_df_reg(X86_DF_PC_NAME)
-                                            : insn_df_imm());
-            if (a.base == -2) {
-                insn_dataflow_state_read(insn_df_reg(X86_DF_PC_NAME));
-            }
         }
         ea = s->A0;
     } else if (a.disp != 0) {
@@ -2451,56 +1961,12 @@ static target_long insn_get_signed(CPUX86State *env, DisasContext *s, MemOp ot)
 static void gen_conditional_jump_labels(DisasContext *s, target_long diff,
                                         TCGLabel *not_taken, TCGLabel *taken)
 {
-    /*
-     * Static taken-edge target for direct conditional jumps (Jcc /
-     * JCXZ / LOOPcc).  Surfaced to plugins for wrong-path tracing —
-     * see plugin_gen_record_branch_target() docs.  Indirect branches
-     * (JMP_m / CALL_m) take a different path and never reach here.
-     */
-/*
- * THE PROGRAM COUNTER, READ BY A PC-RELATIVE TRANSFER.
- *
- * A direct branch's target is this instruction's own address plus the
- * displacement its encoding carries.  The translator knows the address, so it
- * computes the target at translation time and the op stream carries a
- * constant; nothing in the ops says the program counter was read, and without
- * a statement the wire publishes a transfer whose only input is the condition.
- *
- * It IS an input.  The reference simulators say so -- PIN reports rip among a
- * relative branch's sources on every one of them -- and so do two of this
- * tree's own four targets: mipsel states it for every branch (note_folded_pc),
- * and riscv64 states it wherever gen_pc_plus_diff materialises a value that is
- * not cpu_pc itself.  Leaving x86_64 and aarch64 silent made one architectural
- * fact publish three different ways across four machines.
- *
- * The objection this replaces was that naming the read ties a direct branch to
- * whatever last wrote the program counter, which is every preceding transfer.
- * That is true and it is the machine: the next pc is computed from this pc,
- * which the last transfer produced.  R10 already settled what a consumer does
- * with it -- "consumers understand pc writes as control flow and drop pc as a
- * destination register when consuming" -- and a consumer that drops the write
- * has nothing left to chain the read to.  Nor does the read carry the
- * direct/indirect distinction it was said to: branch_type carries that, and
- * carried it before this statement existed.
- *
- * Stated at the branch decode sites and not inside the transfer helper,
- * because that helper also ends a block that merely ran out of room, and a
- * read stated there would land on whichever instruction happened to sit last.
- */
-    insn_dataflow_state_read(insn_df_reg(X86_DF_PC_NAME));
-
-    plugin_gen_record_branch_target((uint64_t)(s->pc + diff));
     if (not_taken) {
         gen_set_label(not_taken);
     }
-    /* Fall-through arm: QEMU resolved this branch not-taken.  Stamped for
-     * plugins before the goto_tb so a `jcc` to the next instruction (taken
-     * target == fall-through) still publishes its real direction. */
-    translator_plugin_cond_branch(&s->base, (uint64_t)s->base.pc_next, false);
     gen_jmp_rel_csize(s, 0, 1);
 
     gen_set_label(taken);
-    translator_plugin_cond_branch(&s->base, (uint64_t)s->base.pc_next, true);
     gen_jmp_rel(s, s->dflag, diff, 0);
 }
 
@@ -2528,25 +1994,6 @@ static void gen_op_movl_seg_real(DisasContext *s, X86Seg seg_reg, TCGv seg)
    call this function with seg_reg == R_CS */
 static void gen_movl_seg(DisasContext *s, X86Seg seg_reg, TCGv src, bool inhibit_irq)
 {
-    /*
-     * THE SEGMENT REGISTER IS A DESTINATION, AND ON THE PROTECTED-MODE PATH
-     * NO OP SAYS SO.
-     *
-     * helper_load_seg() reads the descriptor and installs the base, limit and
-     * flags inside CPUArchState, so the call is the whole of the write and
-     * tcg_env is its only pointer argument: the op stream shows a call and
-     * names nothing.  Measured on an x86_64 system trace, `8e e0`
-     * (mov %eax,%fs) and `8e ef` (mov %edi,%gs) published NO destination
-     * register at all -- an instruction that writes FS or GS and names
-     * nothing is a write missing from the wire.
-     *
-     * Stated on both paths.  The real-mode lowering does write the base
-     * global with an op, and saying so again is the same fact twice rather
-     * than a second one; keeping the statement unconditional is what makes
-     * the destination independent of the mode the guest happens to be in.
-     */
-    insn_dataflow_state_write(insn_df_reg(seg_base_names[seg_reg]));
-
     if (PE(s) && !VM86(s)) {
         TCGv_i32 sel = tcg_temp_new_i32();
 
@@ -2969,800 +2416,6 @@ static void gen_sty_env_A0(DisasContext *s, int offset, bool align)
 
 #include "emit.c.inc"
 
-/*
- * The x87 state, named.
- *
- * WHAT ST(i) IS, AND WHY THE NAME IS THE STACK-RELATIVE ONE.  QEMU models the
- * x87 data registers exactly as the hardware does: fpregs[8] is a physical
- * file and fpstt is the top-of-stack pointer, so `ST(n)` is the macro
- * `fpregs[(fpstt + n) & 7]` (fpu_helper.c) -- an element chosen by a register
- * VALUE at execution, not by the encoding.  The encoding carries n.
- *
- * So a decode site has two candidate names and can only supply one of them.
- * The physical slot is the one a consumer would rather join on, and it is not
- * available here: it is a function of fpstt, which no translation knows, and
- * the wire's templates are per-encoding and invariant across executions, so a
- * field that varies per execution cannot live in one.  The stack-relative
- * name IS available, is what the encoding says, is what the SDM's own
- * Operation sections say -- FLD's destination is ST(0) AFTER the push, which
- * is why the FLD arm below names 0 and not the (opreg + 1) QEMU passes the
- * helper -- and is what every reference decoder publishes, so the external
- * comparison is against the same name rather than against a spelling nothing
- * else uses.
- *
- * THE COST IS REAL AND IT IS NOT HIDDEN.  A consumer that joins ST names
- * without tracking the top of stack joins the wrong producer across a push or
- * a pop: two `fld`s both write "st0" and are not a WAW, and a value parked in
- * ST(0) before a push is read as ST(1) after it.  What makes that recoverable
- * rather than lost is that the selector is on the wire too: every arm below
- * that indexes the stack names fpstt as a source, and every arm that moves
- * the top names it as a destination, so the top-of-stack chain a consumer
- * needs in order to resolve the names the way hardware's rename stage does is
- * published beside them.  Naming the whole file instead would be sound and
- * would serialise every x87 instruction against every other one; that is a
- * coarser answer, not a truer one.
- *
- * THE MMX ALIAS IS EXACT, NOT A CONFLATION.  MM(i) is the same storage --
- * emit.c.inc reaches it at offsetof(CPUX86State, fpregs[reg].mmx) -- and MM(i)
- * is the PHYSICAL slot i, which would be a second meaning for the same name
- * if the two could ever disagree.  They cannot: every MMX-unit instruction is
- * preceded by helper_enter_mmx(), which sets fpstt = 0, and at fpstt == 0
- * ST(i) and MM(i) are the same register by construction.
- */
-static const char *const x86_x87_st_names[] = {
-    "st0", "st1", "st2", "st3", "st4", "st5", "st6", "st7",
-};
-static const char *const x86_x87_fpstt_names[] = { "fpstt" };
-static const char *const x86_x87_fpus_names[]  = { "fpus" };
-static const char *const x86_x87_fpuc_names[]  = { "fpuc" };
-static const char *const x86_x87_fptag_names[] = { "fptag" };
-static const char *const x86_x87_fpip_names[]  = { "fpip" };
-static const char *const x86_x87_fpcs_names[]  = { "fpcs" };
-static const char *const x86_x87_fpdp_names[]  = { "fpdp" };
-static const char *const x86_x87_fpds_names[]  = { "fpds" };
-
-static void x87_rd(const char *name)
-{
-    insn_dataflow_state_read(insn_df_reg(name));
-}
-
-static void x87_wr(const char *name)
-{
-    insn_dataflow_state_write(insn_df_reg(name));
-}
-
-/* ST(i), in the frame the SDM's Operation section for the instruction uses. */
-static void x87_rd_st(int i)
-{
-    x87_rd(x86_x87_st_names[i & 7]);
-}
-
-static void x87_wr_st(int i)
-{
-    x87_wr(x86_x87_st_names[i & 7]);
-}
-
-/*
- * The top-of-stack pointer every stack reference is indexed through.
- *
- * Stated as a READ on every arm that names an ST operand, because ST(n) is
- * fpregs[(fpstt + n) & 7] and the instruction genuinely consumes fpstt to
- * reach its operand.  Without it a consumer has the names and no way to
- * resolve them.
- */
-static void x87_top(void)
-{
-    x87_rd("fpstt");
-}
-
-/*
- * An operation whose helper ends in merge_exception_flags().
- *
- * That path is fpu_set_exception(), which ORs the new flags into fpus and
- * consults fpuc's exception masks to decide whether to raise SE/B -- so the
- * status word is read-modify-written and the control word is read.  Both are
- * behind a helper call whose only argument is tcg_env, so neither is visible
- * in the op stream and both are stated here.
- */
-static void x87_exc(void)
-{
-    x87_rd("fpuc");
-    x87_rd("fpus");
-    x87_wr("fpus");
-}
-
-/* fpush(): fpstt -= 1, and the entry it lands on is tagged valid. */
-static void x87_push(void)
-{
-    x87_rd("fpstt");
-    x87_wr("fpstt");
-    x87_rd("fptag");
-    x87_wr("fptag");
-}
-
-/* fpop(): the current entry is tagged empty, then fpstt += 1. */
-static void x87_pop(void)
-{
-    x87_push();
-}
-
-/*
- * WHERE A MEMORY FORM'S VALUE CAME FROM, AND WHY IT HAS TO BE SAID.
- *
- * The statements above name the accesses and say nothing about the values.
- * That is all the reader needs on a register form, where the fallback it
- * applies -- the instruction's own register read set -- is empty and an empty
- * account is what the arm would have said anyway.  On a MEMORY form the same
- * fallback is actively wrong: the only register such an instruction reads is
- * the one that computed the ADDRESS, so the wire named the pointer as the
- * producer of ST(0) and of the status word.  It is not.  FLD's ST(0) and the
- * exception bits it accumulates are functions of the DATUM the access moved
- * and of the control word; FADD's are functions of the datum, of ST(0) and of
- * the rounding mode; a store's are functions of ST(0).  The pointer chose
- * which memory and supplied no part of the value.
- *
- * gem5 was the witness: over the six x87 memory forms of the depmap probe it
- * routes the loaded value into the FP result and into the status word, and
- * names the base register in neither.  The address half of the same
- * instructions already agreed 56 of 56, which is what made the disagreement
- * readable as a value-half defect rather than an addressing one.
- *
- * Only the memory arms say this.  The register arms' value half is a separate
- * question with a separate answer -- they have no datum, and what they under-
- * report is the stack operands themselves -- and it is not settled here.
- */
-static void x87_wr_from(const char *name, const InsnDataflowAtom *src,
-                        unsigned n)
-{
-    insn_dataflow_state_write_from(insn_df_reg(name), src, n);
-}
-
-/*
- * The status word an exception check accumulates into, with its value stated.
- *
- * @v is what the operation consumed besides the control and status words
- * themselves: the loaded datum, ST(0), or both, depending on the form.
- */
-static void x87_exc_from(const InsnDataflowAtom *v, unsigned n)
-{
-    InsnDataflowAtom src[4];
-    unsigned k = 0;
-
-    x87_rd("fpuc");
-    x87_rd("fpus");
-    for (unsigned i = 0; i < n && k < ARRAY_SIZE(src) - 2; i++) {
-        src[k++] = v[i];
-    }
-    src[k++] = insn_df_reg("fpuc");
-    src[k++] = insn_df_reg("fpus");
-    x87_wr_from("fpus", src, k);
-}
-
-/*
- * C1 <- 0, with nothing else in the status word moving.
- *
- * FCHS and FABS do not raise and do not accumulate, so they never reach
- * merge_exception_flags() and x87_exc() would be the wrong statement: it
- * names the control word, which these do not read.  What they do is the
- * clear the SDM's "FPU flags affected" section gives them -- "C1 Set to 0"
- * -- so the status word is read-modify-written and the new word is a
- * function of the old one alone.
- *
- * helper_fchs_ST0()/helper_fabs_ST0() perform that clear; before this arm
- * existed they did not, and the two moved together.
- */
-static void x87_c1_clear(void)
-{
-    InsnDataflowAtom src[1] = { insn_df_reg("fpus") };
-
-    x87_rd("fpus");
-    x87_wr_from("fpus", src, 1);
-}
-
-/*
- * ST(0) <- f(ST(0)), for the two arms whose result is the operand's own bits
- * with the sign changed.
- *
- * x87_wr_st() names the destination and stops there, so the destination's
- * provenance is empty and a consumer reads "nothing computes this".  That is
- * false for fchs and fabs: neither rounds, neither raises, neither consults
- * the control word, and the new ST(0) is the old ST(0) with bit 79 cleared or
- * toggled.  The edge is ST(0) -> ST(0) and nothing else.
- *
- * FOUND BY A REFERENCE.  gem5's intra-instruction dependency map gives the
- * ST(0) destination of `fabs` and `fchs` an incoming set, and this tree gave
- * it none -- depmap/x86_64, mechanism REF-FP-CONTROL-UNMODELLED, two rows.
- * The reference names the status word there because its x87 model reaches
- * ST(0) through the TOP field; that half is addressing and stays refused.
- * What the wire was missing is the datum edge, and this states it.
- *
- * CONFINED ON PURPOSE.  The register arms' value half is open in general --
- * see x87_wr_from() -- and this closes only the two arms whose result is a
- * function of one named operand and of nothing else.  An arm that rounds, or
- * that reads a second stack slot, is a different question with a different
- * answer and is not decided here.
- */
-static void x87_wr_st0_from_st0(void)
-{
-    InsnDataflowAtom src[1] = { insn_df_reg(x86_x87_st_names[0]) };
-
-    x87_wr_from(x86_x87_st_names[0], src, 1);
-}
-
-/*
- * fpush()/fpop() on a memory form: the top moves on its own value, and the
- * tag word the moved-to entry lands in is a function of the tag word and of
- * the top that selected the entry.
- */
-static void x87_topmove_sourced(void)
-{
-    InsnDataflowAtom top = insn_df_reg("fpstt");
-    InsnDataflowAtom tag[2] = { insn_df_reg("fptag"), insn_df_reg("fpstt") };
-
-    x87_rd("fpstt");
-    x87_rd("fptag");
-    x87_wr_from("fpstt", &top, 1);
-    x87_wr_from("fptag", tag, 2);
-}
-
-/*
- * The x87 facts the ops cannot carry, stated once per instruction.
- *
- * Every effect of an x87 instruction except its memory access is behind a
- * helper call taking tcg_env and nothing else, so the op stream shows a call
- * and no operands at all: undeclared and unstated, `faddp %st,%st(1)` reaches
- * a consumer reading nothing and writing nothing.  These are the facts, taken
- * from what the helpers in fpu_helper.c actually do.
- *
- * THIS MIRRORS gen_x87's OWN SWITCH and must move with it.  It is one table
- * rather than forty statements scattered through the emitter because what a
- * reviewer has to check is that each encoding's row is right, and that check
- * is only possible when the rows sit together.  It is called once, at the end
- * of gen_x87 and only on the paths that did not goto illegal_op, so an
- * encoding the decoder declined states nothing.
- */
-static void x86_df_x87(bool mem, int op, int rm)
-{
-    /* Which of the eight arithmetic forms an fxxx encoding selects. */
-    static const char *const arith_word[8] = {
-        [0] = INSN_DF_WORD_FP_ADD,      /* fadd  */
-        [1] = INSN_DF_WORD_FP_MUL,      /* fmul  */
-        [2] = INSN_DF_WORD_FP_CMP,      /* fcom  */
-        [3] = INSN_DF_WORD_FP_CMP,      /* fcomp */
-        [4] = INSN_DF_WORD_FP_SUB,      /* fsub  */
-        [5] = INSN_DF_WORD_FP_SUB,      /* fsubr */
-        [6] = INSN_DF_WORD_FP_DIV,      /* fdiv  */
-        [7] = INSN_DF_WORD_FP_DIV,      /* fdivr */
-    };
-
-    if (mem) {
-        int op1 = op & 7;
-
-        switch (op) {
-        case 0x00 ... 0x07:     /* fxxxs   m32fp   */
-        case 0x10 ... 0x17:     /* fixxxl  m32int  */
-        case 0x20 ... 0x27:     /* fxxxl   m64fp   */
-        case 0x30 ... 0x37:     /* fixxx   m16int  */
-            /*
-             * The memory operand is converted into QEMU's ft0 scratch and
-             * combined with ST(0).  ft0 is not a register: it is the
-             * emulation's carrier for an operand the architecture never
-             * names, so it is not stated.  Its VALUE is stated, as the datum
-             * of the access that produced it.
-             */
-            {
-                InsnDataflowAtom v[2] = { insn_df_loaded(),
-                                          insn_df_reg(x86_x87_st_names[0]) };
-                InsnDataflowAtom r[3] = { insn_df_loaded(),
-                                          insn_df_reg(x86_x87_st_names[0]),
-                                          insn_df_reg("fpuc") };
-
-                insn_dataflow_note_word(arith_word[op1]);
-                x87_top();
-                x87_rd_st(0);
-                x87_exc_from(v, 2);
-                if (op1 != 2 && op1 != 3) {
-                    /*
-                     * The result is the datum, ST(0) and the rounding and
-                     * precision control the control word carries.
-                     */
-                    x87_wr_from(x86_x87_st_names[0], r, 3);
-                }
-                if (op1 == 3) { /* fcomp pops */
-                    x87_topmove_sourced();
-                }
-            }
-            break;
-
-        case 0x08:              /* flds    m32fp   */
-        case 0x18:              /* fildl   m32int  */
-        case 0x28:              /* fldl    m64fp   */
-        case 0x38:              /* filds   m16int  */
-        case 0x1d:              /* fldt    m80fp   */
-        case 0x3c:              /* fbld    m80bcd  */
-        case 0x3d:              /* fildll  m64int  */
-            /*
-             * A load with the format widening every x87 memory form performs.
-             * The widening is implicit in the access and does not distinguish
-             * these encodings from each other, so the access is the word.
-             *
-             * fldt and fbld pass tcg_env and an address to a helper that
-             * performs the access itself, so there is no load op and no datum
-             * atom to resolve; the reader withdraws the statement for them and
-             * the pessimistic fallback stands.  That is the undeclared-access
-             * class, not a second answer to this question.
-             */
-            {
-                InsnDataflowAtom v[1] = { insn_df_loaded() };
-
-                insn_dataflow_note_word(INSN_DF_WORD_LOAD);
-                x87_topmove_sourced();
-                x87_wr_from(x86_x87_st_names[0], v, 1);
-                x87_exc_from(v, 1);
-            }
-            break;
-
-        case 0x19: case 0x1a: case 0x1b:   /* fisttpl, fistl,  fistpl  */
-        case 0x29: case 0x2a: case 0x2b:   /* fisttpll, fstl,  fstpl   */
-        case 0x39: case 0x3a: case 0x3b:   /* fisttps, fists,  fistps  */
-        case 0x0a: case 0x0b:              /* fsts,             fstps  */
-        case 0x1f:                         /* fstpt   m80fp            */
-        case 0x3e:                         /* fbstp   m80bcd           */
-        case 0x3f:                         /* fistpll m64int           */
-            {
-                InsnDataflowAtom v[1] = { insn_df_reg(x86_x87_st_names[0]) };
-
-                insn_dataflow_note_word(INSN_DF_WORD_STORE);
-                x87_top();
-                x87_rd_st(0);
-                /*
-                 * The conversion that produces the stored datum is what can
-                 * raise, so the status word accumulates from ST(0) and from
-                 * the control word -- and, again, not from the pointer.
-                 */
-                x87_exc_from(v, 1);
-                /*
-                 * The popping forms: every `p` suffix, plus fisttp, which pops
-                 * unconditionally.  0x1f/0x3e/0x3f are fstpt/fbstp/fistpll.
-                 */
-                if (op1 == 1 || op1 == 3 || op == 0x1f || op == 0x3e ||
-                    op == 0x3f) {
-                    x87_topmove_sourced();
-                }
-            }
-            break;
-
-        case 0x0c:              /* fldenv  m14/28byte */
-            insn_dataflow_note_word(INSN_DF_WORD_LOAD);
-            x87_wr("fpuc");
-            x87_wr("fpus");
-            x87_wr("fpstt");
-            x87_wr("fptag");
-            break;
-
-        case 0x0d:              /* fldcw   m16 */
-            {
-                InsnDataflowAtom v[1] = { insn_df_loaded() };
-
-                insn_dataflow_note_word(INSN_DF_WORD_LOAD);
-                x87_wr_from("fpuc", v, 1);
-            }
-            break;
-
-        case 0x0e:              /* fnstenv m14/28byte */
-            insn_dataflow_note_word(INSN_DF_WORD_STORE);
-            x87_rd("fpuc");
-            x87_rd("fpus");
-            x87_rd("fpstt");
-            x87_rd("fptag");
-            break;
-
-        case 0x0f:              /* fnstcw  m16 */
-            insn_dataflow_note_word(INSN_DF_WORD_STORE);
-            x87_rd("fpuc");
-            break;
-
-        case 0x2c:              /* frstor  m94/108byte */
-            /*
-             * The whole file is restored, and stating that costs more
-             * destination slots than the reader has.  It is stated anyway:
-             * the reader's answer to more writes than it can hold is a
-             * refusal a consumer can see, which is the honest result for a
-             * state-restore instruction, and a short list that looked
-             * complete would be the one outcome this layer must not produce.
-             */
-            insn_dataflow_note_word(INSN_DF_WORD_LOAD);
-            for (int i = 0; i < 8; i++) {
-                x87_wr_st(i);
-            }
-            x87_wr("fpuc");
-            x87_wr("fpus");
-            x87_wr("fpstt");
-            x87_wr("fptag");
-            break;
-
-        case 0x2e:              /* fnsave  m94/108byte */
-            insn_dataflow_note_word(INSN_DF_WORD_STORE);
-            for (int i = 0; i < 8; i++) {
-                x87_rd_st(i);
-            }
-            x87_rd("fpuc");
-            x87_rd("fpus");
-            x87_rd("fpstt");
-            x87_rd("fptag");
-            /* fsave reinitialises the FPU after writing it out. */
-            x87_wr("fpuc");
-            x87_wr("fpus");
-            x87_wr("fpstt");
-            x87_wr("fptag");
-            break;
-
-        case 0x2f:              /* fnstsw  m16 */
-            insn_dataflow_note_word(INSN_DF_WORD_STORE);
-            x87_rd("fpus");
-            x87_rd("fpstt");
-            break;
-
-        default:
-            break;
-        }
-        return;
-    }
-
-    switch (op) {
-    case 0x08:                  /* fld  st(i) */
-        insn_dataflow_note_word(INSN_DF_WORD_FP_MOV);
-        x87_rd_st(rm);          /* the SDM's frame: ST(i) before the push */
-        x87_push();
-        x87_wr_st(0);
-        break;
-
-    case 0x09: case 0x29: case 0x39:    /* fxch st(i), and its two aliases */
-        insn_dataflow_note_word(INSN_DF_WORD_XCHG);
-        x87_top();
-        x87_rd_st(0);
-        x87_rd_st(rm);
-        x87_wr_st(0);
-        x87_wr_st(rm);
-        break;
-
-    case 0x0a:                  /* fnop */
-        insn_dataflow_note_word(INSN_DF_WORD_NOP);
-        x87_rd("fpuc");
-        x87_rd("fpus");
-        break;
-
-    case 0x0c:                  /* d9/4 */
-        switch (rm) {
-        case 0:                 /* fchs */
-            insn_dataflow_note_word(INSN_DF_WORD_FP_NEG);
-            x87_top();
-            x87_rd_st(0);
-            x87_wr_st0_from_st0();
-            x87_c1_clear();
-            break;
-        case 1:                 /* fabs */
-            insn_dataflow_note_word(INSN_DF_WORD_FP_ABS);
-            x87_top();
-            x87_rd_st(0);
-            x87_wr_st0_from_st0();
-            x87_c1_clear();
-            break;
-        case 4:                 /* ftst */
-            insn_dataflow_note_word(INSN_DF_WORD_FP_CMP);
-            x87_top();
-            x87_rd_st(0);
-            x87_exc();
-            break;
-        default:                /* fxam */
-            insn_dataflow_note_word(INSN_DF_WORD_FP_CMP);
-            x87_top();
-            x87_rd_st(0);
-            x87_rd("fptag");
-            x87_rd("fpus");
-            x87_wr("fpus");
-            break;
-        }
-        break;
-
-    case 0x0d:                  /* d9/5: the seven constant loads */
-        insn_dataflow_note_word(INSN_DF_WORD_FP_MOV);
-        x87_push();
-        x87_wr_st(0);
-        x87_exc();
-        break;
-
-    case 0x0e:                  /* d9/6 */
-        switch (rm) {
-        case 0:                 /* f2xm1 */
-            insn_dataflow_note_word(INSN_DF_WORD_FP_TRANSCENDENTAL);
-            x87_top();
-            x87_rd_st(0);
-            x87_wr_st(0);
-            x87_exc();
-            break;
-        case 1:                 /* fyl2x: ST(1) *= log2(ST(0)), then pop */
-            insn_dataflow_note_word(INSN_DF_WORD_FP_TRANSCENDENTAL);
-            x87_top();
-            x87_rd_st(0);
-            x87_rd_st(1);
-            x87_wr_st(1);
-            x87_exc();
-            x87_pop();
-            break;
-        case 2:                 /* fptan: ST(0) = tan(ST(0)), then push 1.0 */
-            insn_dataflow_note_word(INSN_DF_WORD_FP_TRANSCENDENTAL);
-            x87_top();
-            x87_rd_st(0);
-            x87_wr_st(0);
-            x87_exc();
-            x87_push();
-            break;
-        case 3:                 /* fpatan: ST(1) = atan(ST(1)/ST(0)), pop */
-            insn_dataflow_note_word(INSN_DF_WORD_FP_TRANSCENDENTAL);
-            x87_top();
-            x87_rd_st(0);
-            x87_rd_st(1);
-            x87_wr_st(1);
-            x87_exc();
-            x87_pop();
-            break;
-        case 4:                 /* fxtract: exponent into ST(0), push sig. */
-            insn_dataflow_note_word(INSN_DF_WORD_FP_CVT);
-            x87_top();
-            x87_rd_st(0);
-            x87_wr_st(0);
-            x87_exc();
-            x87_push();
-            x87_wr_st(0);
-            break;
-        case 5:                 /* fprem1 */
-            insn_dataflow_note_word(INSN_DF_WORD_FP_DIV);
-            x87_top();
-            x87_rd_st(0);
-            x87_rd_st(1);
-            x87_wr_st(0);
-            x87_exc();
-            break;
-        case 6:                 /* fdecstp */
-            insn_dataflow_note_word(INSN_DF_WORD_INT_DEC);
-            x87_rd("fpstt");
-            x87_wr("fpstt");
-            x87_rd("fpus");
-            x87_wr("fpus");
-            break;
-        default:                /* fincstp */
-            insn_dataflow_note_word(INSN_DF_WORD_INT_INC);
-            x87_rd("fpstt");
-            x87_wr("fpstt");
-            x87_rd("fpus");
-            x87_wr("fpus");
-            break;
-        }
-        break;
-
-    case 0x0f:                  /* d9/7 */
-        switch (rm) {
-        case 0:                 /* fprem */
-            insn_dataflow_note_word(INSN_DF_WORD_FP_DIV);
-            x87_top();
-            x87_rd_st(0);
-            x87_rd_st(1);
-            x87_wr_st(0);
-            x87_exc();
-            break;
-        case 1:                 /* fyl2xp1 */
-            insn_dataflow_note_word(INSN_DF_WORD_FP_TRANSCENDENTAL);
-            x87_top();
-            x87_rd_st(0);
-            x87_rd_st(1);
-            x87_wr_st(1);
-            x87_exc();
-            x87_pop();
-            break;
-        case 2:                 /* fsqrt */
-            insn_dataflow_note_word(INSN_DF_WORD_FP_SQRT);
-            x87_top();
-            x87_rd_st(0);
-            x87_wr_st(0);
-            x87_exc();
-            break;
-        case 3:                 /* fsincos: sin into ST(0), push cos */
-            insn_dataflow_note_word(INSN_DF_WORD_FP_TRANSCENDENTAL);
-            x87_top();
-            x87_rd_st(0);
-            x87_wr_st(0);
-            x87_exc();
-            x87_push();
-            x87_wr_st(0);
-            break;
-        case 4:                 /* frndint */
-            insn_dataflow_note_word(INSN_DF_WORD_FP_CVT);
-            x87_top();
-            x87_rd_st(0);
-            x87_wr_st(0);
-            x87_exc();
-            break;
-        case 5:                 /* fscale: ST(0) *= 2^trunc(ST(1)) */
-            insn_dataflow_note_word(INSN_DF_WORD_FP_MUL);
-            x87_top();
-            x87_rd_st(0);
-            x87_rd_st(1);
-            x87_wr_st(0);
-            x87_exc();
-            break;
-        default:                /* fsin, fcos */
-            insn_dataflow_note_word(INSN_DF_WORD_FP_TRANSCENDENTAL);
-            x87_top();
-            x87_rd_st(0);
-            x87_wr_st(0);
-            x87_exc();
-            break;
-        }
-        break;
-
-    case 0x00: case 0x01: case 0x04 ... 0x07:   /* fxxx   st(0), st(i) */
-    case 0x20: case 0x21: case 0x24 ... 0x27:   /* fxxx   st(i), st(0) */
-    case 0x30: case 0x31: case 0x34 ... 0x37:   /* fxxxp  st(i), st(0) */
-        insn_dataflow_note_word(arith_word[op & 7]);
-        x87_top();
-        x87_rd_st(0);
-        x87_rd_st(rm);
-        x87_wr_st(op >= 0x20 ? rm : 0);
-        x87_exc();
-        if (op >= 0x30) {
-            x87_pop();
-        }
-        break;
-
-    case 0x02: case 0x22:       /* fcom  st(i), and its alias */
-    case 0x2c:                  /* fucom st(i) */
-        insn_dataflow_note_word(INSN_DF_WORD_FP_CMP);
-        x87_top();
-        x87_rd_st(0);
-        x87_rd_st(rm);
-        x87_exc();
-        break;
-
-    case 0x03: case 0x23: case 0x32:    /* fcomp  st(i), and its aliases */
-    case 0x2d:                          /* fucomp st(i) */
-        insn_dataflow_note_word(INSN_DF_WORD_FP_CMP);
-        x87_top();
-        x87_rd_st(0);
-        x87_rd_st(rm);
-        x87_exc();
-        x87_pop();
-        break;
-
-    case 0x15:                  /* da/5: fucompp */
-    case 0x33:                  /* de/3: fcompp  */
-        insn_dataflow_note_word(INSN_DF_WORD_FP_CMP);
-        x87_top();
-        x87_rd_st(0);
-        x87_rd_st(1);
-        x87_exc();
-        x87_pop();
-        x87_pop();
-        break;
-
-    case 0x1c:                  /* db/4 */
-        switch (rm) {
-        case 2:                 /* fnclex: the exception bits are cleared */
-            insn_dataflow_note_word(INSN_DF_WORD_AND);
-            x87_rd("fpus");
-            x87_wr("fpus");
-            break;
-        case 3:                 /* fninit */
-            insn_dataflow_note_word(INSN_DF_WORD_MOV);
-            x87_wr("fpuc");
-            x87_wr("fpus");
-            x87_wr("fpstt");
-            x87_wr("fptag");
-            break;
-        default:                /* feni, fdisi, fsetpm: 287 only, no-ops */
-            insn_dataflow_note_word(INSN_DF_WORD_NOP);
-            break;
-        }
-        break;
-
-    case 0x1d:                  /* fucomi  st(0), st(i) */
-    case 0x1e:                  /* fcomi   st(0), st(i) */
-        insn_dataflow_note_word(INSN_DF_WORD_FP_CMP);
-        x87_top();
-        x87_rd_st(0);
-        x87_rd_st(rm);
-        x87_exc();
-        x87_wr("eflags");
-        break;
-
-    case 0x3d:                  /* fucomip st(0), st(i) */
-    case 0x3e:                  /* fcomip  st(0), st(i) */
-        insn_dataflow_note_word(INSN_DF_WORD_FP_CMP);
-        x87_top();
-        x87_rd_st(0);
-        x87_rd_st(rm);
-        x87_exc();
-        x87_wr("eflags");
-        x87_pop();
-        break;
-
-    case 0x28:                  /* ffree st(i) */
-        insn_dataflow_note_word(INSN_DF_WORD_MOV);
-        x87_top();
-        x87_rd("fptag");
-        x87_wr("fptag");
-        break;
-
-    case 0x38:                  /* ffreep st(i) */
-        insn_dataflow_note_word(INSN_DF_WORD_MOV);
-        x87_top();
-        x87_rd("fptag");
-        x87_wr("fptag");
-        x87_pop();
-        break;
-
-    case 0x2a:                  /* fst  st(i) */
-        insn_dataflow_note_word(INSN_DF_WORD_FP_MOV);
-        x87_top();
-        x87_rd_st(0);
-        x87_wr_st(rm);
-        break;
-
-    case 0x0b: case 0x2b: case 0x3a: case 0x3b: /* fstp st(i), and 3 aliases */
-        insn_dataflow_note_word(INSN_DF_WORD_FP_MOV);
-        x87_top();
-        x87_rd_st(0);
-        x87_wr_st(rm);
-        x87_pop();
-        break;
-
-    case 0x3c:                  /* fnstsw ax */
-        insn_dataflow_note_word(INSN_DF_WORD_MOV);
-        x87_rd("fpus");
-        x87_rd("fpstt");
-        break;
-
-    case 0x10 ... 0x13:         /* fcmovcc st(0), st(i) */
-    case 0x18 ... 0x1b:
-        /*
-         * The destination is preserved when the condition is false, so it is
-         * read as well as written -- the case the header names as one a
-         * decoder misses and the ops do not.
-         */
-        insn_dataflow_note_word(INSN_DF_WORD_CMOV);
-        x87_top();
-        x87_rd("eflags");
-        x87_rd_st(0);
-        x87_rd_st(rm);
-        x87_wr_st(0);
-        break;
-
-    default:
-        break;
-    }
-}
-
-/*
- * THE DATUM AN x87 STORE MOVES IS ST(0), AND NO OP SAYS SO.
- *
- * The helper that converts ST(0) into the format the store writes takes
- * tcg_env and returns the value in a temp, so the temp's account is empty and
- * the store published a datum that depended on nothing.  Binding the temp
- * where the helper produced it is what the emitter knows and the op stream
- * does not.  The two spellings differ only in the width the helper returned.
- */
-static void x87_bind_st0_i32(DisasContext *s)
-{
-    insn_dataflow_bind(tcgv_i32_temp(s->tmp2_i32),
-                       insn_df_reg(x86_x87_st_names[0]));
-}
-
-static void x87_bind_st0_i64(DisasContext *s)
-{
-    insn_dataflow_bind(tcgv_i64_temp(s->tmp1_i64),
-                       insn_df_reg(x86_x87_st_names[0]));
-}
-
 static void gen_x87(DisasContext *s, X86DecodedInsn *decode)
 {
     bool update_fip = true;
@@ -3865,20 +2518,17 @@ static void gen_x87(DisasContext *s, X86DecodedInsn *decode)
                 switch (op >> 4) {
                 case 1:
                     gen_helper_fisttl_ST0(s->tmp2_i32, tcg_env);
-                    x87_bind_st0_i32(s);
                     tcg_gen_qemu_st_i32(s->tmp2_i32, s->A0,
                                         s->mem_index, MO_LEUL);
                     break;
                 case 2:
                     gen_helper_fisttll_ST0(s->tmp1_i64, tcg_env);
-                    x87_bind_st0_i64(s);
                     tcg_gen_qemu_st_i64(s->tmp1_i64, s->A0,
                                         s->mem_index, MO_LEUQ);
                     break;
                 case 3:
                 default:
                     gen_helper_fistt_ST0(s->tmp2_i32, tcg_env);
-                    x87_bind_st0_i32(s);
                     tcg_gen_qemu_st_i32(s->tmp2_i32, s->A0,
                                         s->mem_index, MO_LEUW);
                     break;
@@ -3889,26 +2539,22 @@ static void gen_x87(DisasContext *s, X86DecodedInsn *decode)
                 switch (op >> 4) {
                 case 0:
                     gen_helper_fsts_ST0(s->tmp2_i32, tcg_env);
-                    x87_bind_st0_i32(s);
                     tcg_gen_qemu_st_i32(s->tmp2_i32, s->A0,
                                         s->mem_index, MO_LEUL);
                     break;
                 case 1:
                     gen_helper_fistl_ST0(s->tmp2_i32, tcg_env);
-                    x87_bind_st0_i32(s);
                     tcg_gen_qemu_st_i32(s->tmp2_i32, s->A0,
                                         s->mem_index, MO_LEUL);
                     break;
                 case 2:
                     gen_helper_fstl_ST0(s->tmp1_i64, tcg_env);
-                    x87_bind_st0_i64(s);
                     tcg_gen_qemu_st_i64(s->tmp1_i64, s->A0,
                                         s->mem_index, MO_LEUQ);
                     break;
                 case 3:
                 default:
                     gen_helper_fist_ST0(s->tmp2_i32, tcg_env);
-                    x87_bind_st0_i32(s);
                     tcg_gen_qemu_st_i32(s->tmp2_i32, s->A0,
                                         s->mem_index, MO_LEUW);
                     break;
@@ -3937,8 +2583,6 @@ static void gen_x87(DisasContext *s, X86DecodedInsn *decode)
             break;
         case 0x0f: /* fnstcw mem */
             gen_helper_fnstcw(s->tmp2_i32, tcg_env);
-            insn_dataflow_bind(tcgv_i32_temp(s->tmp2_i32),
-                               insn_df_reg("fpuc"));
             tcg_gen_qemu_st_i32(s->tmp2_i32, s->A0,
                                 s->mem_index, MO_LEUW);
             update_fip = update_fdp = false;
@@ -3962,8 +2606,6 @@ static void gen_x87(DisasContext *s, X86DecodedInsn *decode)
             break;
         case 0x2f: /* fnstsw mem */
             gen_helper_fnstsw(s->tmp2_i32, tcg_env);
-            insn_dataflow_bind(tcgv_i32_temp(s->tmp2_i32),
-                               insn_df_reg("fpus"));
             tcg_gen_qemu_st_i32(s->tmp2_i32, s->A0,
                                 s->mem_index, MO_LEUW);
             update_fip = update_fdp = false;
@@ -3982,7 +2624,6 @@ static void gen_x87(DisasContext *s, X86DecodedInsn *decode)
             break;
         case 0x3f: /* fistpll */
             gen_helper_fistll_ST0(s->tmp1_i64, tcg_env);
-            x87_bind_st0_i64(s);
             tcg_gen_qemu_st_i64(s->tmp1_i64, s->A0,
                                 s->mem_index, MO_LEUQ);
             gen_helper_fpop(tcg_env);
@@ -4323,13 +2964,6 @@ static void gen_x87(DisasContext *s, X86DecodedInsn *decode)
         }
     }
 
-    /*
-     * Reached only by an encoding the switches above accepted: every other
-     * route went to illegal_op, and an encoding the decoder declined states
-     * nothing.
-     */
-    x86_df_x87(mod != 3, op, rm);
-
     if (update_fip) {
         tcg_gen_ld_i32(s->tmp2_i32, tcg_env,
                        offsetof(CPUX86State, segs[R_CS].selector));
@@ -4543,48 +3177,8 @@ static void gen_multi0F(DisasContext *s, X86DecodedInsn *decode)
                 || (s->prefix & (PREFIX_DATA | PREFIX_REPZ | PREFIX_REPNZ))) {
                 goto illegal_op;
             }
-            /*
-             * THE DATUM XGETBV RETURNS IS XCR0, AND NO OP SAYS SO.
-             *
-             * The ops name ECX going in and EAX:EDX coming out; the value
-             * itself is read inside helper_xgetbv(), which answers
-             * `env->xcr0` for leaf 0 and `env->xcr0 & get_xinuse(env)` for
-             * leaf 1 (target/i386/tcg/fpu_helper.c).  So the wire published
-             * EAX and EDX as produced from ECX alone, with the register the
-             * result actually came out of missing from the read set.
-             *
-             * MEASURED: the PIN register leg's `0f01d0` row read
-             * ref_only={sys} -- the reference naming XCR0, the tracer naming
-             * nothing.  exec246 adjudicated that as "machine state this
-             * emulator does not model at all"; that is FALSE and is
-             * corrected here.  CPUX86State carries `uint64_t xcr0` and this
-             * helper returns it.
-             *
-             * THE CR4 TEST IS NOT STATED, and deliberately.  The helper also
-             * reads env->cr[4] to decide whether to raise #UD.  That is a
-             * fault predicate, not a producer of the result, and this target
-             * already declines to name such reads -- gen_RDxxBASE() calls
-             * gen_helper_cr4_testbit() and states nothing.  A row naming it
-             * would read TRACER-SUPERSET rather than a loss either way.
-             *
-             * TWO STATEMENTS, BECAUSE THE READ SET AND THE DEPENDENCY EDGE
-             * ARE SEPARATE FACTS AND ONLY THE FIRST WAS STATED BEFORE.
-             * insn_dataflow_state_read() puts xcr0 in the instruction's read
-             * set.  It does NOT tell the reader that EAX and EDX came out of
-             * it: their provenance is whatever the op walk carried through
-             * s->tmp1_i64, and the helper's result temp arrives with ECX
-             * alone.  So the binding says where the temp's value came from,
-             * exactly as the x87 store-datum sites above do -- and without it
-             * the wire named xcr0 as a source while publishing `%gp0=[%gp1]
-             * %gp2=[%gp1]', a RAW edge on the returned datum that is missing.
-             *
-             * Capture only; no op is emitted, altered or suppressed.
-             */
-            insn_dataflow_state_read(insn_df_reg("xcr0"));
             tcg_gen_trunc_tl_i32(s->tmp2_i32, cpu_regs[R_ECX]);
             gen_helper_xgetbv(s->tmp1_i64, tcg_env, s->tmp2_i32);
-            insn_dataflow_bind(tcgv_i64_temp(s->tmp1_i64),
-                               insn_df_reg("xcr0"));
             tcg_gen_extr_i64_tl(cpu_regs[R_EAX], cpu_regs[R_EDX], s->tmp1_i64);
             break;
 
@@ -4596,35 +3190,6 @@ static void gen_multi0F(DisasContext *s, X86DecodedInsn *decode)
             gen_svm_check_intercept(s, SVM_EXIT_XSETBV);
             if (!check_cpl0(s)) {
                 break;
-            }
-            /*
-             * THE MATCHING WRITE, AND IT HAS NO WITNESS IN THIS CORPUS.
-             *
-             * helper_xsetbv() ends in cpu_x86_update_xcr0(env, mask), which
-             * assigns env->xcr0 (target/i386/tcg/fpu_helper.c) -- the write
-             * side of the pair whose read side is stated at 0xd0 above, and
-             * equally invisible to the op stream because it happens inside
-             * the helper.  EDX:EAX is where the value comes from and ECX
-             * selects which register, so the statement names both.
-             *
-             * SAID PLAINLY: unlike the xgetbv read, this write has NO row in
-             * the PIN leg and no measurement behind it.  It is CPL0 and
-             * qemu-user never executes it, so nothing in this project's
-             * corpus has ever exercised it.  It is stated from the helper's
-             * own source because leaving the read side named and the write
-             * side silent would be a gap with no reason behind it, and the
-             * fact is checkable by reading the function.
-             *
-             * Capture only; no op is emitted, altered or suppressed.
-             */
-            {
-                InsnDataflowAtom src[3] = {
-                    insn_df_reg(x86_reg_names[R_EAX]),
-                    insn_df_reg(x86_reg_names[R_EDX]),
-                    insn_df_reg(x86_reg_names[R_ECX]),
-                };
-
-                insn_dataflow_state_write_from(insn_df_reg("xcr0"), src, 3);
             }
             tcg_gen_concat_tl_i64(s->tmp1_i64, cpu_regs[R_EAX],
                                   cpu_regs[R_EDX]);
@@ -5057,160 +3622,50 @@ static void gen_multi0F(DisasContext *s, X86DecodedInsn *decode)
 
 void tcg_x86_init(void)
 {
-    /*
-     * The helper-usage table, installed once beside the TCG globals: the
-     * reader consults it when a helper argument is a pointer into env, and
-     * the join refuses a table that does not account for every such helper.
-     */
-    x86_insn_df_declare_helper_usage();
-
-    /*
-     * The register files that live in CPUArchState and no TCG global names.
-     *
-     * x86's vector and x87 state is reached by load and store at an offset
-     * into env, so the op stream shows a byte range and not a register.  A
-     * consumer handed that range can say an instruction touched SOMETHING at
-     * offset 1056 and nothing more; with these declared it is handed "xmm0",
-     * which is what the range means.  The offsets and extents come from the
-     * compiler over this target's own structure, so they cannot drift from it.
-     *
-     * The declaration names the CONTAINER: a 4-byte read out of a 64-byte ZMM
-     * is still that register, which is how a consumer sees one register and
-     * not sixteen unrelated ranges.
-     */
-    {
-        static const char *const k_p[] = {
-            "k0", "k1", "k2", "k3", "k4", "k5", "k6", "k7",
-        };
-        CPUX86State *e = NULL;
-
-        QEMU_BUILD_BUG_ON(ARRAY_SIZE(x86_xmm_names) < ARRAY_SIZE(e->xmm_regs));
-        QEMU_BUILD_BUG_ON(ARRAY_SIZE(x86_x87_st_names) !=
-                          ARRAY_SIZE(e->fpregs));
-        QEMU_BUILD_BUG_ON(ARRAY_SIZE(k_p) != ARRAY_SIZE(e->opmask_regs));
-
-        insn_dataflow_declare_regfile(x86_xmm_names, ARRAY_SIZE(e->xmm_regs),
-                                      offsetof(CPUX86State, xmm_regs),
-                                      sizeof(e->xmm_regs[0]),
-                                      sizeof(e->xmm_regs[0]));
-        insn_dataflow_declare_regfile(x86_x87_st_names,
-                                      ARRAY_SIZE(e->fpregs),
-                                      offsetof(CPUX86State, fpregs),
-                                      sizeof(e->fpregs[0]),
-                                      sizeof(e->fpregs[0]));
-        insn_dataflow_declare_regfile(k_p, ARRAY_SIZE(e->opmask_regs),
-                                      offsetof(CPUX86State, opmask_regs),
-                                      sizeof(e->opmask_regs[0]),
-                                      sizeof(e->opmask_regs[0]));
-    }
-
-    /*
-     * The rest of the x87 state, which no TCG global names either.
-     *
-     * The data file above is only half of what an x87 instruction touches.
-     * The other half is the control word it reads its exception masks and
-     * rounding mode from, the status word it accumulates exception flags and
-     * condition codes into, the tag word a push validates and a pop
-     * invalidates, the top-of-stack pointer every stack reference is indexed
-     * through, and the four exception pointers QEMU's own emitted epilogue
-     * stores at the end of nearly every x87 instruction.  Undeclared, each of
-     * those reaches a consumer as an anonymous byte range, and an instruction
-     * that plainly writes the status word publishes "two bytes at offset
-     * 6320" instead.
-     *
-     * fptags is eight bytes in QEMU and ONE register in the architecture --
-     * FTW, two bits per stack slot -- so it is declared as the one register
-     * it is rather than as a file of eight.  Declaring eight would invite a
-     * decode site to name one of them, and which slot an x87 instruction
-     * tags is a function of fpstt at execution, which no decode site holds.
-     *
-     * fpstt is likewise architecturally a FIELD of the status word (FSW bits
-     * 13:11, which is exactly how helper_fnstsw() reassembles it) that QEMU
-     * keeps in its own word.  It gets its own NAME because QEMU moves the two
-     * independently and a statement about one should not read as a statement
-     * about the other; what a consumer sees is a separate question, and the
-     * generic map folds both onto the FP control-and-status register the way
-     * it folds every other single-ISA register onto an existing one.
-     */
-    {
-        CPUX86State *e = NULL;
-
-        insn_dataflow_declare_regfile(x86_x87_fpstt_names, 1,
-                                      offsetof(CPUX86State, fpstt),
-                                      sizeof(e->fpstt), sizeof(e->fpstt));
-        insn_dataflow_declare_regfile(x86_x87_fpus_names, 1,
-                                      offsetof(CPUX86State, fpus),
-                                      sizeof(e->fpus), sizeof(e->fpus));
-        insn_dataflow_declare_regfile(x86_x87_fpuc_names, 1,
-                                      offsetof(CPUX86State, fpuc),
-                                      sizeof(e->fpuc), sizeof(e->fpuc));
-        insn_dataflow_declare_regfile(x86_x87_fptag_names, 1,
-                                      offsetof(CPUX86State, fptags),
-                                      sizeof(e->fptags), sizeof(e->fptags));
-        insn_dataflow_declare_regfile(x86_x87_fpip_names, 1,
-                                      offsetof(CPUX86State, fpip),
-                                      sizeof(e->fpip), sizeof(e->fpip));
-        insn_dataflow_declare_regfile(x86_x87_fpcs_names, 1,
-                                      offsetof(CPUX86State, fpcs),
-                                      sizeof(e->fpcs), sizeof(e->fpcs));
-        insn_dataflow_declare_regfile(x86_x87_fpdp_names, 1,
-                                      offsetof(CPUX86State, fpdp),
-                                      sizeof(e->fpdp), sizeof(e->fpdp));
-        insn_dataflow_declare_regfile(x86_x87_fpds_names, 1,
-                                      offsetof(CPUX86State, fpds),
-                                      sizeof(e->fpds), sizeof(e->fpds));
-    }
-
-    /*
-     * Two architectural registers that are neither a TCG global nor part of a
-     * file: the flags word the lazy-flags scheme does not represent, and the
-     * direction flag the string operations read.
-     *
-     * Both are reached by an ordinary load or store at a fixed offset into
-     * env -- gen_read_eflags()/gen_write_eflags() for the first,
-     * gen_compute_dshift() and the CLD/STD emitters for the second -- so the
-     * op-stream reader records a byte range and a consumer is handed "four
-     * bytes at offset 1234" for the D flag.  They are registers, and a
-     * consumer should be told so.
-     *
-     * A single register is a file of ONE, which is the shape declared here
-     * rather than a second primitive: the containment rule the resolver
-     * already uses (an access wholly inside one entry names that entry) is
-     * exactly right for a scalar, and count == 1 with stride == size makes
-     * the arithmetic degenerate to that case.  The earlier reading -- that
-     * declare_regfile could not express a scalar -- was checked here and is
-     * wrong; what it could not express is an entry whose stride differs from
-     * its size, which neither of these has.
-     *
-     * eflags is a target_ulong and df an int32_t, and the extents come from
-     * the compiler for the same reason the files above do.
-     */
-    {
-        static const char *const eflags_p[] = { "eflags" };
-        static const char *const df_p[] = { "df" };
-        static const char *const xcr0_p[] = { "xcr0" };
-        CPUX86State *e = NULL;
-
-        insn_dataflow_declare_regfile(eflags_p, 1,
-                                      offsetof(CPUX86State, eflags),
-                                      sizeof(e->eflags), sizeof(e->eflags));
-        insn_dataflow_declare_regfile(df_p, 1, offsetof(CPUX86State, df),
-                                      sizeof(e->df), sizeof(e->df));
-        /*
-         * XCR0 IS MODELLED STATE AND IT NEEDED A NAME.
-         *
-         * `xgetbv` returns it -- helper_xgetbv() answers `env->xcr0` for
-         * leaf 0 (target/i386/tcg/fpu_helper.c) -- and `xsetbv` writes it.
-         * Both reach it inside the helper, so the op stream names neither,
-         * and until this row existed the byte range had no name for the
-         * emitter's statement to resolve against.  It is a real extended
-         * control register this target keeps in CPUArchState, not machine
-         * state the emulator declines to model.
-         */
-        insn_dataflow_declare_regfile(xcr0_p, 1, offsetof(CPUX86State, xcr0),
-                                      sizeof(e->xcr0), sizeof(e->xcr0));
-    }
-
+    static const char reg_names[CPU_NB_REGS][4] = {
+#ifdef TARGET_X86_64
+        [R_EAX] = "rax",
+        [R_EBX] = "rbx",
+        [R_ECX] = "rcx",
+        [R_EDX] = "rdx",
+        [R_ESI] = "rsi",
+        [R_EDI] = "rdi",
+        [R_EBP] = "rbp",
+        [R_ESP] = "rsp",
+        [8]  = "r8",
+        [9]  = "r9",
+        [10] = "r10",
+        [11] = "r11",
+        [12] = "r12",
+        [13] = "r13",
+        [14] = "r14",
+        [15] = "r15",
+#else
+        [R_EAX] = "eax",
+        [R_EBX] = "ebx",
+        [R_ECX] = "ecx",
+        [R_EDX] = "edx",
+        [R_ESI] = "esi",
+        [R_EDI] = "edi",
+        [R_EBP] = "ebp",
+        [R_ESP] = "esp",
+#endif
+    };
+    static const char eip_name[] = {
+#ifdef TARGET_X86_64
+        "rip"
+#else
+        "eip"
+#endif
+    };
+    static const char seg_base_names[6][8] = {
+        [R_CS] = "cs_base",
+        [R_DS] = "ds_base",
+        [R_ES] = "es_base",
+        [R_FS] = "fs_base",
+        [R_GS] = "gs_base",
+        [R_SS] = "ss_base",
+    };
     static const char bnd_regl_names[4][8] = {
         "bnd0_lb", "bnd1_lb", "bnd2_lb", "bnd3_lb"
     };
@@ -5227,13 +3682,12 @@ void tcg_x86_init(void)
                                     "cc_src");
     cpu_cc_src2 = tcg_global_mem_new(tcg_env, offsetof(CPUX86State, cc_src2),
                                      "cc_src2");
-    cpu_eip = tcg_global_mem_new(tcg_env, offsetof(CPUX86State, eip),
-                                 X86_DF_PC_NAME);
+    cpu_eip = tcg_global_mem_new(tcg_env, offsetof(CPUX86State, eip), eip_name);
 
     for (i = 0; i < CPU_NB_REGS; ++i) {
         cpu_regs[i] = tcg_global_mem_new(tcg_env,
                                          offsetof(CPUX86State, regs[i]),
-                                         x86_reg_names[i]);
+                                         reg_names[i]);
     }
 
     for (i = 0; i < 6; ++i) {
@@ -5297,8 +3751,6 @@ static void i386_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cpu)
     dc->cpuid_7_0_ecx_features = env->features[FEAT_7_0_ECX];
     dc->cpuid_7_1_eax_features = env->features[FEAT_7_1_EAX];
     dc->cpuid_xsave_features = env->features[FEAT_XSAVE];
-    dc->xcr0_supported = env->features[FEAT_XSAVE_XCR0_LO] |
-                         ((uint64_t)env->features[FEAT_XSAVE_XCR0_HI] << 32);
     dc->jmp_opt = !((cflags & CF_NO_GOTO_TB) ||
                     (flags & (HF_RF_MASK | HF_TF_MASK | HF_INHIBIT_IRQ_MASK)));
 
@@ -5322,13 +3774,6 @@ static void i386_tr_insn_start(DisasContextBase *dcbase, CPUState *cpu)
 {
     DisasContext *dc = container_of(dcbase, DisasContext, base);
     target_ulong pc_arg = dc->base.pc_next;
-
-    /* Plugin R_REGS callbacks fire next; flush deferred cc_op so
-     * env->cc_op reflects the prior insn's ALU op (cpu_compute_eflags
-     * dispatches on it). */
-    if (dcbase->plugin_enabled) {
-        gen_update_cc_op(dc);
-    }
 
     dc->prev_insn_start = dc->base.insn_start;
     dc->prev_insn_end = tcg_last_op();
@@ -5418,37 +3863,13 @@ static void i386_tr_tb_stop(DisasContextBase *dcbase, CPUState *cpu)
          */
         break;
     case DISAS_TOO_MANY:
-        /*
-         * The block ran out and this is the jump-to-the-next-instruction
-         * QEMU emits for that.  Every op of it belongs to the BLOCK: the EIP
-         * it writes is the address after the last instruction translated,
-         * which no instruction here produces as a result.  Attributed where
-         * it is emitted it lands on whichever encoding happens to sit last,
-         * and the same encoding one slot earlier in the block publishes no
-         * such write -- which is the defect this window exists to close.
-         *
-         * gen_update_cc_op() is OUTSIDE it on purpose.  That is the DEFERRED
-         * SPILL of a flags-state change some instruction in this block really
-         * made; lazy flags is why it is late, not why it is fictional, and
-         * swallowing the store would delete a real write.
-         */
         gen_update_cc_op(dc);
-        insn_dataflow_window_begin(INSN_DF_W_EPILOGUE);
         gen_jmp_rel_csize(dc, 0, 0);
-        insn_dataflow_window_end();
         break;
     case DISAS_EOB_NEXT:
     case DISAS_EOB_INHIBIT_IRQ:
         assert(dc->base.pc_next == dc->pc);
-        /*
-         * Only the EIP write is the block's.  gen_eob() below is not: it
-         * resets RF, maintains the interrupt shadow and raises the
-         * single-step trap, and those are effects of the instruction that
-         * asked for the block to end.
-         */
-        insn_dataflow_window_begin(INSN_DF_W_EPILOGUE);
         gen_update_eip_cur(dc);
-        insn_dataflow_window_end();
         /* fall through */
     case DISAS_EOB_ONLY:
     case DISAS_EOB_RECHECK_TF:
@@ -5460,36 +3881,12 @@ static void i386_tr_tb_stop(DisasContextBase *dcbase, CPUState *cpu)
     }
 }
 
-/*
- * v4 repair (maintainer-vetoable): never-split RETREAT re-sync.  The
- * generic loop is ending the TB at @retreat_pc, dropping the sequence-
- * prefix insns translated beyond it (immediate moves: they never sync
- * EIP, so pc_save is stable, and they never touch the flags, so cc_op
- * is unchanged).  Re-sync the private decode pc, and conservatively
- * re-arm the cc_op spill: the first dropped insn's insn_start may have
- * flushed cc_op and its (now dropped) spill op with it.  A redundant
- * re-spill of an already-clean cc_op stores the same value again —
- * harmless.  CC_OP_DYNAMIC must never be marked dirty.
- */
-static bool i386_tr_nosplit_retreat(DisasContextBase *dcbase, CPUState *cpu,
-                                    vaddr retreat_pc, uint64_t checkpoint)
-{
-    DisasContext *dc = container_of(dcbase, DisasContext, base);
-
-    dc->pc = retreat_pc;
-    if (dc->cc_op != CC_OP_DYNAMIC) {
-        dc->cc_op_dirty = true;
-    }
-    return true;
-}
-
 static const TranslatorOps i386_tr_ops = {
     .init_disas_context = i386_tr_init_disas_context,
     .tb_start           = i386_tr_tb_start,
     .insn_start         = i386_tr_insn_start,
     .translate_insn     = i386_tr_translate_insn,
     .tb_stop            = i386_tr_tb_stop,
-    .nosplit_retreat    = i386_tr_nosplit_retreat,
 };
 
 void x86_translate_code(CPUState *cpu, TranslationBlock *tb,

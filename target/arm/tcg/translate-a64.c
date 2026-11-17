@@ -19,8 +19,6 @@
 #include "qemu/osdep.h"
 
 #include "exec/exec-all.h"
-#include "exec/plugin-gen.h"
-#include "exec/insn-dataflow.h"
 #include "translate.h"
 #include "translate-a64.h"
 #include "qemu/log.h"
@@ -40,62 +38,6 @@ static const char *regnames[] = {
     "x16", "x17", "x18", "x19", "x20", "x21", "x22", "x23",
     "x24", "x25", "x26", "x27", "x28", "x29", "lr", "sp"
 };
-
-/*
- * The names the vector file is DECLARED under, spelled to match
- * arm_translate_init()'s insn_dataflow_declare_regfile() exactly.
- *
- * An atom resolves by looking its name up among the TCG globals and then
- * among the declared ranges, so a spelling that disagrees with the
- * declaration resolves to nothing and silently drops the operand.  The two
- * arrays are the same strings for the same reason A64_DF_PC_NAME is one
- * macro: there is no build-time link between them, only this note.
- */
-static const char *zregnames[] = {
-    "z0",  "z1",  "z2",  "z3",  "z4",  "z5",  "z6",  "z7",
-    "z8",  "z9",  "z10", "z11", "z12", "z13", "z14", "z15",
-    "z16", "z17", "z18", "z19", "z20", "z21", "z22", "z23",
-    "z24", "z25", "z26", "z27", "z28", "z29", "z30", "z31",
-};
-
-/*
- * The name the program counter's TCG global is registered under.
- *
- * Spelled once because two places need the same string: the registration in
- * a64_translate_init(), and the decode sites that name the register in a
- * dataflow statement where no op does.  An atom resolves by looking the name
- * up among the globals, so the two spellings agreeing is not a nicety -- a
- * mismatch resolves to nothing and drops the source.
- */
-#define A64_DF_PC_NAME  "pc"
-
-/*
- * Register 31, where the emitter folded the zero register away.
- *
- * XZR/WZR has no storage and no TCG global: cpu_reg() answers reg 31 with a
- * fresh temp holding zero, so a read of it leaves `movi 0` in the op stream
- * and a write of it leaves ops whose result nothing architectural receives.
- * An op-stream reader sees a value that came from nothing in the first case
- * and a temp in the second, and in neither can it name the register the
- * encoding plainly used.  The decode site still has the field, so it says so.
- *
- * Which DIRECTION cannot be answered by the accessor -- cpu_reg() serves a
- * source and a destination alike and is handed only a number -- so the
- * statement is made where the argument's role is settled, which is the decode
- * rule or the shared emitter it reached.  @sp_form is the encodings where
- * register 31 means the stack pointer instead, and there the fold never
- * happened: cpu_reg_sp() hands back the real global and the reader names it.
- */
-static void note_zero_reg(bool sp_form, int reg, unsigned dir)
-{
-    if (reg == 31 && !sp_form) {
-        if (dir == INSN_DF_RD) {
-            insn_dataflow_state_read(insn_df_zero());
-        } else {
-            insn_dataflow_state_write(insn_df_zero());
-        }
-    }
-}
 
 enum a64_shift_type {
     A64_SHIFT_TYPE_LSL = 0,
@@ -138,16 +80,9 @@ void a64_translate_init(void)
 {
     int i;
 
-    /*
-     * The helper-usage table, installed once beside the TCG globals: the
-     * reader consults it when a helper argument is a pointer into env, and
-     * the join refuses a table that does not account for every such helper.
-     */
-    arm_insn_df_declare_helper_usage();
-
     cpu_pc = tcg_global_mem_new_i64(tcg_env,
                                     offsetof(CPUARMState, pc),
-                                    A64_DF_PC_NAME);
+                                    "pc");
     for (i = 0; i < 32; i++) {
         cpu_X[i] = tcg_global_mem_new_i64(tcg_env,
                                           offsetof(CPUARMState, xregs[i]),
@@ -156,92 +91,6 @@ void a64_translate_init(void)
 
     cpu_exclusive_high = tcg_global_mem_new_i64(tcg_env,
         offsetof(CPUARMState, exclusive_high), "exclusive_high");
-
-    /*
-     * THE SOFTWARE THREAD POINTERS, WHICH NO TCG GLOBAL NAMES.
-     *
-     * `mrs x3, tpidr_el0` and `msr tpidr_el0, x3` reach cp15.tpidr_el[0]
-     * through a plain env load and store -- the register descriptor carries a
-     * fieldoffset and handle_sys() emits the access inline -- so what the op
-     * stream carries is a byte range and nothing more.  Undeclared, that
-     * range resolves to no register, and both halves of the pair published an
-     * empty set where the architecture plainly names one: the read named no
-     * source and the write named no destination.
-     *
-     * TPIDRRO_EL0 is declared beside them because it is the same thread
-     * pointer seen read-only from EL0, and it lives in its own field rather
-     * than in the array.
-     *
-     * The strides and extents come from the compiler over this target's own
-     * structure, and the names are the architecture's own spellings, so the
-     * adjudication table that maps them to wire registers keys on what the
-     * ARM manual calls them.
-     */
-    {
-        static const char *const tpidr_p[] = {
-            "tpidr_el0", "tpidr_el1", "tpidr_el2", "tpidr_el3",
-        };
-        static const char *const tpidrro_p[] = { "tpidrro_el0" };
-        CPUARMState *e = NULL;
-
-        QEMU_BUILD_BUG_ON(ARRAY_SIZE(tpidr_p) != ARRAY_SIZE(e->cp15.tpidr_el));
-        insn_dataflow_declare_regfile(tpidr_p, ARRAY_SIZE(e->cp15.tpidr_el),
-                                      offsetof(CPUARMState, cp15.tpidr_el),
-                                      sizeof(e->cp15.tpidr_el[0]),
-                                      sizeof(e->cp15.tpidr_el[0]));
-
-        QEMU_BUILD_BUG_ON(ARRAY_SIZE(tpidrro_p) !=
-                          ARRAY_SIZE(e->cp15.tpidrro_el));
-        insn_dataflow_declare_regfile(tpidrro_p,
-                                      ARRAY_SIZE(e->cp15.tpidrro_el),
-                                      offsetof(CPUARMState, cp15.tpidrro_el),
-                                      sizeof(e->cp15.tpidrro_el[0]),
-                                      sizeof(e->cp15.tpidrro_el[0]));
-    }
-
-    /*
-     * THE FP STATUS WORD, WHICH NO TCG GLOBAL NAMES.
-     *
-     * Every FP and SIMD helper reaches it as a pointer fpstatus_ptr() built
-     * by adding offsetof(CPUARMState, vfp.fp_status[flavour]) to tcg_env, so
-     * the op stream carries a call and a byte range.  With the range's extent
-     * now supplied by the helper-usage table, declaring it here is what turns
-     * that range into a register a consumer can name -- and until both were
-     * in place `fadd d6, d4, d5' published no FP status read and no FP status
-     * write, while the architecture says it reads FPCR's rounding mode and
-     * accumulates into FPSR's exception bits.
-     *
-     * ONE RANGE OVER THE WHOLE ARRAY, and that is the composed-register
-     * contract rather than a convenience.  QEMU keeps ONE architectural pair
-     * -- FPCR's controls and FPSR's accrued exceptions -- split across eight
-     * float_status flavours because A32, A64, half-precision, the FEAT_AFP
-     * alternate-handling forms and the Standard FPSCR Value need different
-     * softfloat configurations of the same architectural state;
-     * vfp_get_fpsr() reads the accrued bits back out of them together.  They
-     * are pieces of one register, so they intern as one, and an access to any
-     * flavour resolves to the container the wire's vocabulary has a word for.
-     *
-     * vfp.fpsr and vfp.fpcr -- the bits QEMU does NOT keep inside
-     * float_status -- are deliberately NOT in this span.  They are not
-     * adjacent to the array (xregs[] and the aa32 expansion scratch lie
-     * between), so a range that reached them would swallow storage belonging
-     * to other registers, and a declared range that gives one byte two names
-     * is the defect this declaration exists to avoid.  Nothing reaches those
-     * two words through a typed pointer anyway: their accesses go through
-     * env and are the helper-opacity class, not this one.
-     *
-     * The base and extent come from the compiler over this target's own
-     * structure, so they cannot drift from the layout they describe.
-     */
-    {
-        static const char *const fpst_p[] = { "fp_status" };
-        CPUARMState *e = NULL;
-
-        insn_dataflow_declare_regfile(fpst_p, 1,
-                                      offsetof(CPUARMState, vfp.fp_status),
-                                      sizeof(e->vfp.fp_status),
-                                      sizeof(e->vfp.fp_status));
-    }
 }
 
 /*
@@ -314,26 +163,6 @@ static void gen_pc_plus_diff(DisasContext *s, TCGv_i64 dest, target_long diff)
         tcg_gen_addi_i64(dest, cpu_pc, (s->pc_curr - s->pc_save) + diff);
     } else {
         tcg_gen_movi_i64(dest, s->pc_curr + diff);
-        /*
-         * Without CF_PCREL the translator knows this address and folds the
-         * program counter into a constant, and the fold consumes the only op
-         * that would have named cpu_pc -- an op-stream reader is left with an
-         * address that depends on nothing.  The register is still in hand
-         * here, so it is stated, and bound to the TEMP rather than to the
-         * instruction so that a later reuse of @dest cannot inherit it.
-         *
-         * Only when @dest is not cpu_pc itself.  gen_a64_update_pc() passes
-         * the global, and that is QEMU maintaining its own program counter
-         * around a block edge or an exception rather than an instruction
-         * computing a value from it; the write is already in the op stream,
-         * and a read stated there would land on whichever instruction the
-         * epilogue happened to follow.
-         */
-        if (dest != cpu_pc) {
-            insn_dataflow_bind(tcgv_i64_temp(dest),
-                               insn_df_reg(A64_DF_PC_NAME));
-            insn_dataflow_state_read(insn_df_reg(A64_DF_PC_NAME));
-        }
     }
 }
 
@@ -700,18 +529,6 @@ TCGv_i64 cpu_reg(DisasContext *s, int reg)
     if (reg == 31) {
         TCGv_i64 t = tcg_temp_new_i64();
         tcg_gen_movi_i64(t, 0);
-        /*
-         * The temp carries the zero register's value, so anything computed
-         * from it has the zero register in its provenance rather than nothing
-         * at all -- which is the difference between "this address came from
-         * XZR" and "this address came from somewhere the reader lost".
-         *
-         * The binding is direction-free and states no access: it says what
-         * the temp HOLDS, and a later op that writes the temp (register 31 as
-         * a destination) overwrites it as it would any other value.  The
-         * access itself is stated by note_zero_reg() where the role is known.
-         */
-        insn_dataflow_bind(tcgv_i64_temp(t), insn_df_zero());
         return t;
     } else {
         return cpu_X[reg];
@@ -739,13 +556,6 @@ TCGv_i64 read_cpu_reg(DisasContext *s, int reg, int sf)
         }
     } else {
         tcg_gen_movi_i64(v, 0);
-        /*
-         * This accessor is a read by construction -- it copies the register
-         * out into a temp the caller consumes and never writes back -- so
-         * unlike cpu_reg() it can state the access as well as bind the value.
-         */
-        insn_dataflow_bind(tcgv_i64_temp(v), insn_df_zero());
-        insn_dataflow_state_read(insn_df_zero());
     }
     return v;
 }
@@ -1834,39 +1644,8 @@ static inline void gen_check_sp_alignment(DisasContext *s)
  * match up with those in the manual.
  */
 
-/*
- * THE PROGRAM COUNTER, READ BY A PC-RELATIVE BRANCH.
- *
- * The target is this instruction's own address plus the encoded displacement,
- * folded to a constant at translation time, so no op names cpu_pc and the
- * transfer would otherwise publish no source at all.  gen_pc_plus_diff()
- * already states this read wherever it materialises a value into something
- * other than cpu_pc -- an ADR, a link register -- and deliberately does not
- * when the destination IS cpu_pc, because that call is also QEMU maintaining
- * its own program counter across a block edge.  A branch target goes to
- * cpu_pc, so it fell into that exclusion and the read went unstated.
- *
- * It is stated here, at the branch's own decode rule, where there is no
- * ambiguity about whose read it is.  mipsel has stated it for every branch all
- * along and riscv64 states it for every branch that also computes a link; this
- * brings aarch64 to the same reading, and PIN's reference agrees with all
- * three.
- */
-static void note_branch_reads_pc(void)
-{
-    insn_dataflow_state_read(insn_df_reg(A64_DF_PC_NAME));
-}
-
 static bool trans_B(DisasContext *s, arg_i *a)
 {
-    /*
-     * A branch's offset is an operand of the encoding, the way x86 states a
-     * jump's rel32; the address it makes is the transfer's, not a memory
-     * access's, so it is not a displacement.
-     */
-    insn_dataflow_note_immediate(a->imm, INSN_DF_IMM_OPERAND);
-    note_branch_reads_pc();
-    plugin_gen_record_branch_target((uint64_t)(s->pc_curr + a->imm));
     reset_btype(s);
     gen_goto_tb(s, 0, a->imm);
     return true;
@@ -1874,9 +1653,6 @@ static bool trans_B(DisasContext *s, arg_i *a)
 
 static bool trans_BL(DisasContext *s, arg_i *a)
 {
-    insn_dataflow_note_immediate(a->imm, INSN_DF_IMM_OPERAND);
-    note_branch_reads_pc();
-    plugin_gen_record_branch_target((uint64_t)(s->pc_curr + a->imm));
     gen_pc_plus_diff(s, cpu_reg(s, 30), curr_insn_len(s));
     reset_btype(s);
     gen_goto_tb(s, 0, a->imm);
@@ -1889,19 +1665,14 @@ static bool trans_CBZ(DisasContext *s, arg_cbz *a)
     DisasLabel match;
     TCGv_i64 tcg_cmp;
 
-    insn_dataflow_note_immediate(a->imm, INSN_DF_IMM_OPERAND);
-    note_branch_reads_pc();
-    plugin_gen_record_branch_target((uint64_t)(s->pc_curr + a->imm));
     tcg_cmp = read_cpu_reg(s, a->rt, a->sf);
     reset_btype(s);
 
     match = gen_disas_label(s);
     tcg_gen_brcondi_i64(a->nz ? TCG_COND_NE : TCG_COND_EQ,
                         tcg_cmp, 0, match.label);
-    translator_plugin_cond_branch(&s->base, (uint64_t)s->pc_curr, false);
     gen_goto_tb(s, 0, 4);
     set_disas_label(s, match);
-    translator_plugin_cond_branch(&s->base, (uint64_t)s->pc_curr, true);
     gen_goto_tb(s, 1, a->imm);
     return true;
 }
@@ -1911,10 +1682,6 @@ static bool trans_TBZ(DisasContext *s, arg_tbz *a)
     DisasLabel match;
     TCGv_i64 tcg_cmp;
 
-    insn_dataflow_note_immediate(a->imm, INSN_DF_IMM_OPERAND);
-    note_branch_reads_pc();
-    plugin_gen_record_branch_target((uint64_t)(s->pc_curr + a->imm));
-    note_zero_reg(false, a->rt, INSN_DF_RD);
     tcg_cmp = tcg_temp_new_i64();
     tcg_gen_andi_i64(tcg_cmp, cpu_reg(s, a->rt), 1ULL << a->bitpos);
 
@@ -1923,10 +1690,8 @@ static bool trans_TBZ(DisasContext *s, arg_tbz *a)
     match = gen_disas_label(s);
     tcg_gen_brcondi_i64(a->nz ? TCG_COND_NE : TCG_COND_EQ,
                         tcg_cmp, 0, match.label);
-    translator_plugin_cond_branch(&s->base, (uint64_t)s->pc_curr, false);
     gen_goto_tb(s, 0, 4);
     set_disas_label(s, match);
-    translator_plugin_cond_branch(&s->base, (uint64_t)s->pc_curr, true);
     gen_goto_tb(s, 1, a->imm);
     return true;
 }
@@ -1937,18 +1702,13 @@ static bool trans_B_cond(DisasContext *s, arg_B_cond *a)
     if (a->c && !dc_isar_feature(aa64_hbc, s)) {
         return false;
     }
-    insn_dataflow_note_immediate(a->imm, INSN_DF_IMM_OPERAND);
-    note_branch_reads_pc();
-    plugin_gen_record_branch_target((uint64_t)(s->pc_curr + a->imm));
     reset_btype(s);
     if (a->cond < 0x0e) {
         /* genuinely conditional branches */
         DisasLabel match = gen_disas_label(s);
         arm_gen_test_cc(a->cond, match.label);
-        translator_plugin_cond_branch(&s->base, (uint64_t)s->pc_curr, false);
         gen_goto_tb(s, 0, 4);
         set_disas_label(s, match);
-        translator_plugin_cond_branch(&s->base, (uint64_t)s->pc_curr, true);
         gen_goto_tb(s, 1, a->imm);
     } else {
         /* 0xe and 0xf are both "always" conditions */
@@ -2713,10 +2473,6 @@ static void gen_sysreg_undef(DisasContext *s, bool isread,
  * These are all essentially the same insn in 'read' and 'write'
  * versions, with varying op0 fields.
  */
-static void a64_note_zva_stores(DisasContext *s,
-                                const InsnDataflowEaPart *parts,
-                                unsigned nparts, int64_t disp);
-
 static void handle_sys(DisasContext *s, bool isread,
                        unsigned int op0, unsigned int op1, unsigned int op2,
                        unsigned int crn, unsigned int crm, unsigned int rt)
@@ -2906,125 +2662,11 @@ static void handle_sys(DisasContext *s, bool isread,
         return;
     }
 
-    /*
-     * THE ADDRESS A CACHE-MAINTENANCE OPERATION ACTS ON.
-     *
-     * `dc cvau, x21' transfers no architectural data -- it cleans a line to
-     * the Point of Unification, it does not move a byte, and nothing the
-     * program can read changes -- and it is NOT the DC ZVA shape below, which
-     * genuinely writes a block of zeroes and publishes a store.  The format's
-     * own contract puts it in the OTHER shape rather than outside the wire:
-     * format.rst 5.2 names "cache-line clean / flush / invalidate" as one of
-     * the three classes whose effective address is SYNTHESISED, puts it in
-     * the same LOAD_ADDR slot a real load uses, counts it in N_LOADS, and
-     * tells the consumer to read the semantic distinction off the opcode
-     * (GEN_OP_CACHE_FLUSH) instead of treating the address as a data load.
-     * insn_dataflow_note_synthetic_ea() says the same from the other side and
-     * names DC CVAU in the shape that "performs no access".
-     *
-     * WHICH ENCODINGS THOSE ARE IS QEMU'S OWN STATEMENT, one flag per cpreg
-     * row.  Nothing else in the declaration separates them: DC IVAC is by VA
-     * and PL1_W while CFP RCTX is PL0_W with a prediction context in Xt, and
-     * .accessfn does not split them either -- access_tocu covers IC IALLU, an
-     * "all" form, together with IC IVAU and DC CVAU, both by VA.  The flag is
-     * read here and nowhere else.
-     *
-     * THE GRANULE IS THE EMULATION'S OWN.  A data-cache form acts on
-     * CTR_EL0.DMinLine bytes, which is the field dccvap_writefn() reads to
-     * decide what DC CVAP touches; an instruction-cache form acts on
-     * CTR_EL0.IMinLine, the field ic_ivau_write() reads to decide the range
-     * it invalidates.  Neither is a constant written here.
-     *
-     * STATED FOR EVERY ARM, not inside the ARM_CP_NOP case below, because the
-     * same encoding is a NOP in one build and a real writefn in another: IC
-     * IVAU carries ic_ivau_write under CONFIG_USER_ONLY and is ARM_CP_NOP in
-     * system mode, and DC CVAP/DC CVADP are never NOPs at all.  All of them
-     * owe the address, so the statement sits where every one of them passes.
-     *
-     * THE WORD TRAVELS WITH THE ADDRESS, and the address is not on the wire
-     * without it.  format.rst 5.2's rule is a pair: the synthesised EA sits
-     * in the LOAD_ADDR slot and the OPCODE carries the semantic distinction,
-     * so a consumer reading a load address off a cache-maintenance operation
-     * is told, by GEN_OP_CACHE_FLUSH, that no datum came back.  MEASURED
-     * rather than assumed: with the address stated and the word left alone,
-     * `dc cvau, x21' reached the wire with an unknown opcode and no access at
-     * all -- the reader's synthetic-EA consult is keyed on exactly that word
-     * (PREFETCH / CACHE_FLUSH / TLB_FLUSH), which is the same gate x86's
-     * prefetch and clflush statements pass through.  Stated for the by-VA
-     * forms alone: this commit's subject is the access they owe, and what
-     * word the set/way and "all" forms should carry is a separate question
-     * with no address riding on it.
-     *
-     * WRITE DIRECTION ONLY.  These encodings are write-only system registers;
-     * the isread direction does not reach a cache operation at all.
-     */
-    if (!isread) {
-        int cacheop = ri->type & ARM_CP_CACHEOP_CLASSIFIED;
-
-        if (cacheop & (ARM_CP_CACHEOP_VA_D | ARM_CP_CACHEOP_VA_I)) {
-            InsnDataflowEaPart base =
-                insn_df_ea(rt == 31 ? insn_df_zero()
-                                    : insn_df_reg(regnames[rt]),
-                           0, INSN_DF_EA_EXT_NONE);
-            uint32_t line = (cacheop & ARM_CP_CACHEOP_VA_I
-                             ? 4u << s->iminline
-                             : 4u << s->dminline);
-
-            insn_dataflow_note_word(INSN_DF_WORD_CACHEFLUSH);
-            insn_dataflow_note_synthetic_ea(INSN_DF_RD, line, &base, 1, 0);
-        } else if (cacheop == 0 && crn == 7 &&
-                   (ri->type & ARM_CP_SPECIAL_MASK) == ARM_CP_NOP) {
-            /*
-             * A crn==7 NOP nobody classified.  Its Rt may or may not be an
-             * address; what is certain is that no one said, so the absence of
-             * a published access here is an unexamined encoding rather than a
-             * stated fact.  Count its executions out loud -- see
-             * helper_cacheop_unclassified().  In a tree where every such row
-             * carries a flag this call is never generated.
-             */
-            gen_helper_cacheop_unclassified(tcg_constant_i32(key));
-        }
-    }
-
     /* Handle special cases first */
     switch (ri->type & ARM_CP_SPECIAL_MASK) {
     case 0:
         break;
     case ARM_CP_NOP:
-        /*
-         * A NOP'd SYSTEM WRITE STILL READS Xt, AND THE OPS CANNOT SHOW IT.
-         *
-         * `dc civac, x21' is ARM_CP_NOP here because QEMU does not emulate
-         * caches (helper.c, "Cache ops: all NOPs since we don't emulate
-         * caches"), so this arm returns before anything reads the register
-         * and the instruction reached the wire with src=[] -- while the
-         * architecture says Xt holds the address the operation acts on.
-         *
-         * THE CONTROL IS THE INSTRUCTION NEXT TO IT.  `ic ivau, x21' is NOT
-         * a NOP in a user-mode build -- it carries ic_ivau_write, so the
-         * generic path below reads Xt -- and it published src=[REG_GPR21] on
-         * the same trace where `dc cvau, x21' at 0x4000dc and `dc civac, x21'
-         * at 0x4000e4 published nothing.  Three neighbouring cache
-         * operations, one difference between them, and it is this return.
-         *
-         * THE ADDRESS IS STATED ABOVE, NOT HERE.  The synthesised effective
-         * address these operations owe is published before this switch, off
-         * each cpreg's own ARM_CP_CACHEOP_* flag, because the same encoding
-         * reaches different arms in different builds -- IC IVAU is this arm
-         * in system mode and the generic path in user mode -- and the
-         * statement has to sit where all of them pass.  The read below is
-         * kept: it is this arm's own answer to its own return, it says the
-         * same thing the address statement says about Xt, and an encoding
-         * that is classified as holding no address still reads the register.
-         *
-         * READ SIDE ONLY.  On the isread direction the architecture writes
-         * Xt and QEMU leaves it alone; publishing a write here would name a
-         * destination the emulation never produced.
-         */
-        if (!isread) {
-            insn_dataflow_state_read(rt == 31 ? insn_df_zero()
-                                              : insn_df_reg(regnames[rt]));
-        }
         return;
     case ARM_CP_NZCV:
         tcg_rt = cpu_reg(s, rt);
@@ -3047,37 +2689,6 @@ static void handle_sys(DisasContext *s, bool isread,
         return;
     }
     case ARM_CP_DC_ZVA:
-        /*
-         * THE SYNTHETIC ADDRESS (fact 18).  The block this clears is named by
-         * Xt and written by a helper, so the op stream carries a call and no
-         * memop at all: a consumer is handed an instruction whose encoding
-         * plainly names an address and whose record touches no memory.  The
-         * decode site still holds the register, so it says so.
-         *
-         * The SIZE is the block size, which is a runtime property of the CPU
-         * (DCZID_EL0) rather than of the encoding, so it is taken from the
-         * same field the emulation uses.  There is no displacement and no
-         * index: DC ZVA's operand is a bare pointer, which is why one shape of
-         * note serves this and x86's modrm alike.
-         *
-         * Stated for this arm alone, where QEMU's own cpreg TYPE says the
-         * instruction accesses memory.  DC ZVA IS NOT THE CACHE-MAINTENANCE
-         * SHAPE and the two must not be conflated: this one transfers data,
-         * so it publishes a WRITE of the block it zeroes, while DC CVAU and
-         * its neighbours transfer none and are owed an address with no datum.
-         * Theirs is published before the switch above, as a READ of a line
-         * whose size comes from CTR_EL0 rather than DCZID_EL0; this one's
-         * direction, size and datum are all different and it keeps its own
-         * statement.
-         */
-        {
-            InsnDataflowEaPart base =
-                insn_df_ea(rt == 31 ? insn_df_zero()
-                                    : insn_df_reg(regnames[rt]),
-                           0, INSN_DF_EA_EXT_NONE);
-
-            a64_note_zva_stores(s, &base, 1, 0);
-        }
         /* Writes clear the aligned block of memory which rt points into. */
         if (s->mte_active[0]) {
             int desc = 0;
@@ -3119,12 +2730,6 @@ static void handle_sys(DisasContext *s, bool isread,
             TCGv_i64 clean_addr, tag;
 
             /* For DC_GZVA, we can rely on DC_ZVA for the proper fault. */
-            InsnDataflowEaPart gbase =
-                insn_df_ea(rt == 31 ? insn_df_zero()
-                                    : insn_df_reg(regnames[rt]),
-                           0, INSN_DF_EA_EXT_NONE);
-
-            a64_note_zva_stores(s, &gbase, 1, 0);
             tcg_rt = cpu_reg(s, rt);
             clean_addr = clean_data_tbi(s, tcg_rt);
             gen_helper_dc_zva(tcg_env, clean_addr);
@@ -3290,23 +2895,6 @@ static void gen_load_exclusive(DisasContext *s, int rt, int rt2, int rn,
     TCGv_i64 dirty_addr, clean_addr;
     MemOp memop = check_atomic_align(s, rn, size + is_pair);
 
-    /*
-     * ATOMICITY (fact 13), stated at the five emitters that hold it.
-     *
-     * The ops of an atomic read-modify-write and the ops of the same
-     * arithmetic in three steps are the same ops; what separates them is the
-     * encoding -- an LL/SC pair, an LSE form, a CAS -- and only the decoder
-     * saw it.  On aarch64 there is no prefix to read off the byte stream
-     * either, so nothing downstream can recover it.
-     *
-     * The load half of an exclusive pair is flagged alongside the store half:
-     * it is the half that takes the reservation, and an instruction that
-     * takes one is not an ordinary load however its ops read.  Flagging the
-     * instruction leaves every register it touches where it was; the flag
-     * says how the access happened, not which registers it used.
-     */
-    insn_dataflow_note_property(INSN_DF_P_ATOMIC);
-
     s->is_ldex = true;
     dirty_addr = cpu_reg_sp(s, rn);
     clean_addr = gen_mte_check1(s, dirty_addr, false, rn != 31, memop);
@@ -3365,9 +2953,6 @@ static void gen_store_exclusive(DisasContext *s, int rd, int rt, int rt2,
     TCGv_i64 tmp, clean_addr;
     MemOp memop;
 
-    /* Atomicity: the store half of the exclusive pair.  See fact 13 above. */
-    insn_dataflow_note_property(INSN_DF_P_ATOMIC);
-
     /*
      * FIXME: We are out of spec here.  We have recorded only the address
      * from load_exclusive, not the entire range, and we assume that the
@@ -3379,26 +2964,6 @@ static void gen_store_exclusive(DisasContext *s, int rd, int rt, int rt2,
     /* See AArch64.ExclusiveMonitorsPass() and AArch64.IsExclusiveVA(). */
     clean_addr = clean_data_tbi(s, cpu_reg_sp(s, rn));
     tcg_gen_brcond_i64(TCG_COND_NE, clean_addr, cpu_exclusive_addr, fail_label);
-
-    /*
-     * THE STORE'S ADDRESS IS Xn, WHICH THE MONITOR CHECK FOLDS AWAY.
-     *
-     * The access below addresses cpu_exclusive_addr -- the address the
-     * matching load-exclusive reserved -- because the branch above has just
-     * proved the two are equal.  That is right for emulation and wrong for
-     * the account: exclusive_addr is a reservation global no architecture
-     * names, so the store's address provenance resolved to a register the
-     * wire cannot spell and was published EMPTY.  gem5 names Xn on all four
-     * of STXR, STLXR, STXRB and STXRH, and it is right: the instruction's
-     * address operand is Xn and the equality is what lets QEMU substitute.
-     *
-     * So the fold is stated where it happens.  The binding attaches to the
-     * VALUE exclusive_addr holds from here on and dies with the next write to
-     * it -- which is the matching load-exclusive's own store -- so a later
-     * exclusive in the same block cannot inherit this one's base register.
-     */
-    insn_dataflow_bind(tcgv_i64_temp(cpu_exclusive_addr),
-                       insn_df_reg(regnames[rn]));
 
     /*
      * The write, and any associated faults, only happen if the virtual
@@ -3493,12 +3058,6 @@ static void gen_compare_and_swap(DisasContext *s, int rs, int rt,
     TCGv_i64 clean_addr;
     MemOp memop;
 
-    /* Atomicity: CAS is one atomic access.  See fact 13 above. */
-    insn_dataflow_note_property(INSN_DF_P_ATOMIC);
-    note_zero_reg(false, rs, INSN_DF_RD);
-    note_zero_reg(false, rs, INSN_DF_WR);
-    note_zero_reg(false, rt, INSN_DF_RD);
-
     if (rn == 31) {
         gen_check_sp_alignment(s);
     }
@@ -3518,9 +3077,6 @@ static void gen_compare_and_swap_pair(DisasContext *s, int rs, int rt,
     TCGv_i64 clean_addr;
     int memidx = get_mem_index(s);
     MemOp memop;
-
-    /* Atomicity: a single atomic access, despite the "pair". */
-    insn_dataflow_note_property(INSN_DF_P_ATOMIC);
 
     if (rn == 31) {
         gen_check_sp_alignment(s);
@@ -3712,107 +3268,12 @@ static bool trans_CAS(DisasContext *s, arg_CAS *a)
     return true;
 }
 
-/*
- * PRFM: the synthetic address (fact 18).
- *
- * A prefetch names an address and QEMU lowers it to nothing -- there is no
- * memop, so there is nothing for the op-stream reader to walk, and a consumer
- * is handed an instruction whose encoding plainly carries an address and
- * whose record touches no memory.  The decode site holds the operands, so it
- * states them; these functions emit no ops, exactly as the NOP rule they
- * replaced did, so the emulation is unchanged.
- *
- * SIZE is the prefetch's own operand size, which is 8 on every aarch64 form
- * (the rules are all in the size==11 space).  THE SHIFT AND THE EXTEND ARE
- * CARRIED: the register-offset form scales its index by the access size when
- * S is set, so `prfm [x0, x1, lsl #3]` and `prfm [x0, x1]` name addresses
- * seven times the index apart while naming the same two registers, and a row
- * that dropped the shift would answer the first question and not the second.
- * Both are fields of the encoding, which is why the decode pattern now
- * extracts them.
- */
-static void note_prfm_ea(const InsnDataflowEaPart *parts, unsigned nparts,
-                         int64_t disp)
-{
-    insn_dataflow_note_synthetic_ea(INSN_DF_RD, 8, parts, nparts, disp);
-}
-
-/*
- * The index component of a register-offset access.
- *
- * @w selects a 64-bit index (LSL / SXTX) over a 32-bit one (UXTW / SXTW) and
- * @sgn its signedness; a 64-bit index needs no extend because SXTX of a
- * 64-bit register is the register.  @s is the scale bit, and the scale it
- * selects is the access size's log2, 3 for every PRFM form.
- */
-static InsnDataflowEaPart note_prfm_index(const char *name, int sgn, int w,
-                                          int s)
-{
-    unsigned ext = INSN_DF_EA_EXT_NONE;
-
-    if (!w) {
-        ext = sgn ? INSN_DF_EA_EXT_SXTW : INSN_DF_EA_EXT_UXTW;
-    }
-    return insn_df_ea(insn_df_reg(name), s ? 3 : 0, ext);
-}
-
-static bool trans_PRFM_lit(DisasContext *s, arg_prfm_lit *a)
-{
-    InsnDataflowEaPart base = insn_df_ea(insn_df_reg(A64_DF_PC_NAME), 0,
-                                         INSN_DF_EA_EXT_NONE);
-
-    insn_dataflow_note_immediate(a->imm, INSN_DF_IMM_DISP);
-    insn_dataflow_state_read(insn_df_reg(A64_DF_PC_NAME));
-    note_prfm_ea(&base, 1, a->imm);
-    return true;
-}
-
-static bool trans_PRFM_i(DisasContext *s, arg_prfm *a)
-{
-    InsnDataflowEaPart base = insn_df_ea(insn_df_reg(regnames[a->rn]), 0,
-                                         INSN_DF_EA_EXT_NONE);
-
-    insn_dataflow_note_immediate(a->imm, INSN_DF_IMM_DISP);
-    note_prfm_ea(&base, 1, a->imm);
-    return true;
-}
-
-static bool trans_PRFM_ui(DisasContext *s, arg_prfm *a)
-{
-    InsnDataflowEaPart base = insn_df_ea(insn_df_reg(regnames[a->rn]), 0,
-                                         INSN_DF_EA_EXT_NONE);
-    int64_t disp = (int64_t)a->imm << 3;
-
-    insn_dataflow_note_immediate(disp, INSN_DF_IMM_DISP);
-    note_prfm_ea(&base, 1, disp);
-    return true;
-}
-
-static bool trans_PRFM_rr(DisasContext *s, arg_prfm_rr *a)
-{
-    InsnDataflowEaPart parts[2];
-    unsigned n = 0;
-
-    parts[n++] = insn_df_ea(insn_df_reg(regnames[a->rn]), 0,
-                            INSN_DF_EA_EXT_NONE);
-    if (a->rm != 31) {
-        parts[n++] = note_prfm_index(regnames[a->rm], a->sgn, a->w, a->s);
-    } else {
-        insn_dataflow_state_read(insn_df_zero());
-    }
-    note_prfm_ea(parts, n, 0);
-    return true;
-}
-
 static bool trans_LD_lit(DisasContext *s, arg_ldlit *a)
 {
     bool iss_sf = ldst_iss_sf(a->sz, a->sign, false);
     TCGv_i64 tcg_rt = cpu_reg(s, a->rt);
     TCGv_i64 clean_addr = tcg_temp_new_i64();
     MemOp memop = finalize_memop(s, a->sz + a->sign * MO_SIGN);
-
-    insn_dataflow_note_immediate(a->imm, INSN_DF_IMM_DISP);
-    note_zero_reg(false, a->rt, INSN_DF_WR);
 
     gen_pc_plus_diff(s, clean_addr, a->imm);
     do_gpr_ld(s, tcg_rt, clean_addr, memop,
@@ -3831,7 +3292,6 @@ static bool trans_LD_lit_v(DisasContext *s, arg_ldlit *a)
     }
     memop = finalize_memop_asimd(s, a->sz);
     clean_addr = tcg_temp_new_i64();
-    insn_dataflow_note_immediate(a->imm, INSN_DF_IMM_DISP);
     gen_pc_plus_diff(s, clean_addr, a->imm);
     do_fp_ld(s, a->rt, clean_addr, memop);
     return true;
@@ -3844,8 +3304,6 @@ static void op_addr_ldstpair_pre(DisasContext *s, arg_ldstpair *a,
     if (a->rn == 31) {
         gen_check_sp_alignment(s);
     }
-
-    insn_dataflow_note_immediate(offset, INSN_DF_IMM_DISP);
 
     *dirty_addr = read_cpu_reg_sp(s, a->rn, 1);
     if (!a->p) {
@@ -4074,15 +3532,6 @@ static void op_addr_ldst_imm_pre(DisasContext *s, arg_ldst_imm *a,
         gen_check_sp_alignment(s);
     }
 
-    /*
-     * The displacement, in the role it plays.  A zero offset IS stated here
-     * and not suppressed: unlike x86's AddressParts, the aarch64 argument set
-     * records whether the encoding has an offset field at all -- every rule
-     * that reaches this helper has one -- so "no field" and "a field holding
-     * zero" are not confusable and the honest answer is the value.
-     */
-    insn_dataflow_note_immediate(offset, INSN_DF_IMM_DISP);
-
     *dirty_addr = read_cpu_reg_sp(s, a->rn, 1);
     if (!a->p) {
         tcg_gen_addi_i64(*dirty_addr, *dirty_addr, offset);
@@ -4268,10 +3717,6 @@ static bool do_atomic_ld(DisasContext *s, arg_atomic *a, AtomicThreeOpFn *fn,
     MemOp mop = a->sz | sign;
     TCGv_i64 clean_addr, tcg_rs, tcg_rt;
 
-    /* Atomicity: the LSE read-modify-writes and SWP.  See fact 13 above. */
-    insn_dataflow_note_property(INSN_DF_P_ATOMIC);
-    note_zero_reg(false, a->rt, INSN_DF_WR);
-
     if (a->rn == 31) {
         gen_check_sp_alignment(s);
     }
@@ -4448,108 +3893,6 @@ static bool trans_STLR_i(DisasContext *s, arg_ldapr_stlr_i *a)
     return true;
 }
 
-/*
- * THE STORES A BLOCK ZERO PERFORMS (DC ZVA, DC GZVA, STZGM's data half).
- *
- * HELPER(dc_zva) zeroes the DCZID_EL0 block that contains the address and
- * reports what it does to plugins as it does it, so the template's count is
- * the most that helper can deliver for this CPU's block size -- never one
- * access for a region the helper delivers as many:
- *
- *   RAM, and the wrong path in every mode: the block as naturally aligned
- *     pieces of at most 16 bytes (arm_plugin_bulk_mem_cb /
- *     arm_plugin_emit_pieces), blocklen / 16 stores.
- *   Device memory, system mode only: one cpu_stb_mmuidx_ra() per byte, by
- *     the standing ruling that MMIO reports the accesses the device sees --
- *     blocklen stores.
- *
- * So user mode states the pieces and system mode the byte fan, the larger of
- * its two paths; a RAM execution publishes its pieces, a count smaller than
- * the template's and never larger.  The helper aligns the address down to
- * the block, so the rows' offsets are from the block and the address account
- * is the operand register's, as it was for the single synthetic row.
- */
-static void a64_note_zva_stores(DisasContext *s,
-                                const InsnDataflowEaPart *parts,
-                                unsigned nparts, int64_t disp)
-{
-    InsnDataflowHelperAccess rows[UINT8_MAX];
-    unsigned blocklen = 4u << s->dcz_blocksize;
-#ifdef CONFIG_USER_ONLY
-    unsigned piece = MIN(blocklen, 16u);
-#else
-    unsigned piece = 1;
-#endif
-    unsigned n = blocklen / piece;
-
-    if (n == 0 || n > ARRAY_SIZE(rows)) {
-        /*
-         * A template counts at most UINT8_MAX stores (a u8 on the wire): a
-         * wider fan (a 256-byte block on the device path) is refused, not
-         * clamped.
-         */
-        insn_dataflow_refuse();
-        return;
-    }
-    for (unsigned i = 0; i < n; i++) {
-        rows[i].dir = INSN_DF_WR;
-        rows[i].size = piece;
-        rows[i].offset = i * piece;
-        rows[i].datum = 0;
-    }
-    insn_dataflow_note_helper_accesses(rows, n, parts, nparts, disp);
-}
-
-/*
- * THE ELEMENT ORDER OF A MULTIPLE-STRUCTURE LOAD OR STORE, STATED.
- *
- * LD2/LD3/LD4 and ST2/ST3/ST4 walk memory one element at a time: element e of
- * register rt + xs sits at byte (e * selem + xs) << size of the region, so the
- * accesses fan out across the selem registers in turn -- `ld3 {v2.4h-v4.4h}'
- * reads twelve halfwords, v2's lane 0, v3's lane 0, v4's lane 0, v2's lane 1
- * and so on.  insn_dataflow_note_split_access() folds them into one row so the
- * reader can record the instruction at all; this says what the fold stands
- * for, in the loop's own order, with the register each element fills or
- * drains.  The lane of each element is its rank among its register's
- * accesses, which is how the tracer's per-slot lane masks read it.
- *
- * The element size is the encoding's, and so is the operand size: an
- * instruction that moves elements of 1 << size bytes into Q or D registers
- * has lanes of that width, stated here before any expansion inside the
- * instruction (clear_vec_high's) can state a shape of its own.
- */
-static void a64_note_ldst_mult_elements(int rt, int selem, int rpt,
-                                        int elements, int size, bool is_q,
-                                        unsigned dir)
-{
-    InsnDataflowHelperAccess rows[64];
-    InsnDataflowAtom regs[4];
-    unsigned n = 0, off = 0;
-
-    if (rpt * selem > (int)ARRAY_SIZE(regs) ||
-        rpt * elements * selem > (int)ARRAY_SIZE(rows)) {
-        insn_dataflow_refuse();
-        return;
-    }
-    for (int i = 0; i < rpt * selem; i++) {
-        regs[i] = insn_df_reg(zregnames[(rt + i) % 32]);
-    }
-    for (int r = 0; r < rpt; r++) {
-        for (int e = 0; e < elements; e++) {
-            for (int xs = 0; xs < selem; xs++) {
-                rows[n].dir = dir;
-                rows[n].size = 1u << size;
-                rows[n].offset = off;
-                rows[n].datum = 1 + r * selem + xs;
-                off += 1u << size;
-                n++;
-            }
-        }
-    }
-    insn_dataflow_note_vec_shape(size, is_q ? 16 : 8);
-    insn_dataflow_note_element_accesses(rows, n, regs, rpt * selem);
-}
-
 static bool trans_LD_mult(DisasContext *s, arg_ldst_mult *a)
 {
     TCGv_i64 clean_addr, tcg_rn, tcg_ebytes;
@@ -4607,28 +3950,6 @@ static bool trans_LD_mult(DisasContext *s, arg_ldst_mult *a)
 
     elements = (a->q ? 16 : 8) >> size;
     tcg_ebytes = tcg_constant_i64(1 << size);
-    if (a->selem != 1) {
-        /*
-         * DE-INTERLEAVING: ONE ACCESS OF @total BYTES, EMITTED ELEMENT BY
-         * ELEMENT.  The promotion above is what keeps `ld1' honest -- its
-         * bytes reach one register in order, so consecutive elements become
-         * one wider access and the rows the reader sees are the accesses the
-         * architecture names.  LD2/LD3/LD4 cannot take it: element e of each
-         * of the selem registers is interleaved in memory, so the loop below
-         * emits one access per element and the reader, which may record
-         * INSN_DF_MAX_MEMOPS of them, saw sixty-four for `ld4 {v0.16b-v3.16b}'
-         * and refused the whole instruction -- destinations included.
-         *
-         * The extent stated here is the one gen_mte_checkN was just given:
-         * @total bytes from the same base, which is the region this
-         * instruction reads whichever way the elements are distributed.
-         * The elements themselves -- one delivered access each -- are stated
-         * beside it, so the fold is not mistaken for the access count.
-         */
-        insn_dataflow_note_split_access();
-        a64_note_ldst_mult_elements(a->rt, a->selem, a->rpt, elements, size,
-                                    a->q, INSN_DF_RD);
-    }
     for (r = 0; r < a->rpt; r++) {
         int e;
         for (e = 0; e < elements; e++) {
@@ -4720,12 +4041,6 @@ static bool trans_ST_mult(DisasContext *s, arg_ldst_mult *a)
 
     elements = (a->q ? 16 : 8) >> size;
     tcg_ebytes = tcg_constant_i64(1 << size);
-    if (a->selem != 1) {
-        /* The store side of the same fact; see trans_LD_mult. */
-        insn_dataflow_note_split_access();
-        a64_note_ldst_mult_elements(a->rt, a->selem, a->rpt, elements, size,
-                                    a->q, INSN_DF_WR);
-    }
     for (r = 0; r < a->rpt; r++) {
         int e;
         for (e = 0; e < elements; e++) {
@@ -4900,12 +4215,6 @@ static bool trans_STZGM(DisasContext *s, arg_ldst_tag *a)
      * The non-tags portion of STZGM is mostly like DC_ZVA,
      * except the alignment happens before the access.
      */
-    {
-        InsnDataflowEaPart zbase =
-            insn_df_ea(insn_df_reg(regnames[a->rn]), 0, INSN_DF_EA_EXT_NONE);
-
-        a64_note_zva_stores(s, &zbase, 1, a->imm);
-    }
     clean_addr = clean_data_tbi(s, addr);
     tcg_gen_andi_i64(clean_addr, clean_addr, -size);
     gen_helper_dc_zva(tcg_env, clean_addr);
@@ -5095,128 +4404,6 @@ TRANS_FEAT(STZ2G, aa64_mte_insn_reg, do_STG, a, true, true)
 
 typedef void SetFn(TCGv_env, TCGv_i32, TCGv_i32);
 
-#ifdef CONFIG_PLUGIN
-/*
- * Offset of a CPUState plugin field relative to tcg_env (which points at
- * CPUArchState) -- same relocation target/i386's REP_PLUGIN_OFF and the
- * icount/can_do_io accessors in accel/tcg/translator.c use.
- */
-#define MOPS_PLUGIN_OFF(field)                                          \
-    (offsetof(ArchCPU, parent_obj.field) - offsetof(ArchCPU, env))
-#endif
-
-/*
- * Publish which instruction the FEAT_MOPS per-execution facts describe
- * (see mops_plugin_entry() in helper-a64.c).  Stored at translation time
- * from the instruction's own address, before the helper call, so a
- * consumer reading the facts later can refuse ones that belong to a
- * different instruction.  Nothing is generated without a plugin, exactly
- * like x86's do_gen_rep publications.
- */
-static void gen_mops_plugin_pc(DisasContext *s)
-{
-#ifdef CONFIG_PLUGIN
-    if (!s->base.plugin_enabled) {
-        return;
-    }
-    tcg_gen_st_i64(tcg_constant_i64(s->pc_curr), tcg_env,
-                   MOPS_PLUGIN_OFF(plugin_rep_pc));
-    /*
-     * And the static half of the same fact: this instruction self-loops, and
-     * its fan-out unit is ONE memory access.
-     *
-     * Not an iteration.  A MOPS instruction has none -- the size register
-     * names bytes, and copy_step/set_step move up to a page of them per call,
-     * which is QEMU's choice and not anything the encoding says.  So there is
-     * no per-iteration access count to state and the unit is the access
-     * itself, which is also the only unit robust to the ARRIVAL ORDER: a copy
-     * delivers a run of loads followed by a run of stores, one bulk callback
-     * per step per direction, never the interleaved pairs a REP string
-     * operation produces.
-     */
-    insn_dataflow_note_self_loop(1, false);
-#endif
-}
-
-/*
- * Under a plugin, end the TB after a FEAT_MOPS bulk instruction — the
- * shape x86 already gives a REP.  It is what keeps the published facts
- * unambiguous (one bulk op per TB, so the per-vCPU fields always
- * describe the block being attributed), lets a consumer's fault
- * machinery find a faulting bulk op in the block it interrupted (the
- * op is its TB's terminator, not buried mid-block — a SETP/SETM/SETE
- * trio no longer shares one TB), and makes a split execution's
- * instruction accounting exact (the re-entered TB contains only the
- * bulk op itself, never a tail of never-executed successors).  The
- * guest-visible semantics are unchanged; without a plugin nothing
- * changes at all.
- */
-/*
- * THE ACCESSES ONE ITERATION OF A FEAT_MOPS INSTRUCTION PERFORMS.
- *
- * The step helpers move memory with a host memset()/memmove() and report it
- * themselves (arm_plugin_bulk_mem_cb, the byte-run accumulator behind the
- * fallbacks, per-byte device reports), so the op stream holds no qemu_ld /
- * qemu_st for the reader to find, and without this statement the template
- * says the instruction performs no access at all while every execution
- * delivers some -- a record's count larger than its template's, which the
- * wire contract (format.rst section 4.5) forbids.
- *
- * The statement is per ITERATION, the same unit gen_mops_plugin_pc() states
- * for the fan-out and the same shape an x86 REP string operation's template
- * has: the rows describe one unit of the self-loop, and each executed unit is
- * published as its own iteration.  A MOPS unit is ONE reported access -- a
- * naturally aligned piece of at most 16 bytes on RAM (arm_plugin_emit_pieces),
- * one byte on device memory -- so an iteration performs at most one store,
- * and for a copy at most one load.  A copy states both rows; any one of its
- * iterations publishes one of them, a count smaller than the template's and
- * never larger.  A page-sized step cannot be the unit: one page is 256
- * pieces per direction, past the 255 a template can count, and its piece
- * count moves with the alignment of each side.
- *
- * The address account is the register the helper computes the address from:
- * the prologue uses Xd (and Xs) as they stand, the main and epilogue
- * instructions add the negative size Xn to them (do_setm, do_cpym, ...).
- * A SET's stored value is Xs's low byte (XZR stores zero and names no
- * register); a copy's is the loaded byte, which this per-access row cannot
- * name, so it states no datum.
- */
-static void a64_note_mops_accesses(int rd, int rs, int rn, bool is_set,
-                                   bool prologue)
-{
-    InsnDataflowHelperAccess row = { .size = 16, .offset = 0, .datum = 0 };
-    InsnDataflowEaPart parts[2];
-    unsigned nparts = prologue ? 1 : 2;
-
-    parts[1] = insn_df_ea(insn_df_reg(regnames[rn]), 0, INSN_DF_EA_EXT_NONE);
-    if (!is_set) {
-        parts[0] = insn_df_ea(insn_df_reg(regnames[rs]), 0,
-                              INSN_DF_EA_EXT_NONE);
-        row.dir = INSN_DF_RD;
-        insn_dataflow_note_helper_accesses(&row, 1, parts, nparts, 0);
-    }
-    parts[0] = insn_df_ea(insn_df_reg(regnames[rd]), 0, INSN_DF_EA_EXT_NONE);
-    row.dir = INSN_DF_WR;
-    if (is_set && rs != 31) {
-        InsnDataflowAtom datum = insn_df_reg(regnames[rs]);
-
-        row.datum = 1;
-        insn_dataflow_note_helper_accesses_datum(&row, 1, parts, nparts, 0,
-                                                 &datum, 1);
-    } else {
-        insn_dataflow_note_helper_accesses(&row, 1, parts, nparts, 0);
-    }
-}
-
-static void gen_mops_plugin_tb_end(DisasContext *s)
-{
-#ifdef CONFIG_PLUGIN
-    if (s->base.plugin_enabled) {
-        s->base.is_jmp = DISAS_TOO_MANY;
-    }
-#endif
-}
-
 static bool do_SET(DisasContext *s, arg_set *a, bool is_epilogue,
                    bool is_setg, SetFn fn)
 {
@@ -5257,32 +4444,11 @@ static bool do_SET(DisasContext *s, arg_set *a, bool is_epilogue,
     desc = FIELD_DP32(desc, MTEDESC, MIDX, memidx);
 
     /*
-     * THE REGISTERS THE SYNDROME CARRIES.
-     *
-     * The three register numbers reach the helper packed inside a constant,
-     * so the op stream shows a call whose arguments name env and two integers
-     * and nothing else -- an instruction that updates a destination pointer
-     * and a counter reads as touching no register at all.  The decode site
-     * has the numbers before they are packed, so it says so.
-     *
-     * SET* updates the destination pointer and the size, and reads the value:
-     * rd and rn are read-modify-write, rs is read.  Register 31 is refused
-     * above on rd and rn, but rs == 31 is a valid encoding and means XZR
-     * (a zero fill value, the memset-to-zero case) -- regnames[31] is "sp",
-     * which SET* can never read.
+     * The helper needs the register numbers, but since they're in
+     * the syndrome anyway, we let it extract them from there rather
+     * than passing in an extra three integer arguments.
      */
-    insn_dataflow_state_read(insn_df_reg(regnames[a->rd]));
-    insn_dataflow_state_write(insn_df_reg(regnames[a->rd]));
-    insn_dataflow_state_read(insn_df_reg(regnames[a->rn]));
-    insn_dataflow_state_write(insn_df_reg(regnames[a->rn]));
-    insn_dataflow_state_read(a->rs == 31 ? insn_df_zero()
-                                         : insn_df_reg(regnames[a->rs]));
-    a64_note_mops_accesses(a->rd, a->rs, a->rn, true,
-                           fn == gen_helper_setp || fn == gen_helper_setgp);
-
-    gen_mops_plugin_pc(s);
     fn(tcg_env, tcg_constant_i32(syndrome), tcg_constant_i32(desc));
-    gen_mops_plugin_tb_end(s);
     return true;
 }
 
@@ -5337,23 +4503,12 @@ static bool do_CPY(DisasContext *s, arg_cpy *a, bool is_epilogue, CpyFn fn)
     wdesc = FIELD_DP32(wdesc, MTEDESC, MIDX, wmemidx);
 
     /*
-     * The three register numbers, as do_SET() above.  CPY* advances the
-     * destination pointer, the source pointer and the size, so all three are
-     * read-modify-write; register 31 is refused above on all three.
+     * The helper needs the register numbers, but since they're in
+     * the syndrome anyway, we let it extract them from there rather
+     * than passing in an extra three integer arguments.
      */
-    insn_dataflow_state_read(insn_df_reg(regnames[a->rd]));
-    insn_dataflow_state_write(insn_df_reg(regnames[a->rd]));
-    insn_dataflow_state_read(insn_df_reg(regnames[a->rs]));
-    insn_dataflow_state_write(insn_df_reg(regnames[a->rs]));
-    insn_dataflow_state_read(insn_df_reg(regnames[a->rn]));
-    insn_dataflow_state_write(insn_df_reg(regnames[a->rn]));
-    a64_note_mops_accesses(a->rd, a->rs, a->rn, false,
-                           fn == gen_helper_cpyp || fn == gen_helper_cpyfp);
-
-    gen_mops_plugin_pc(s);
     fn(tcg_env, tcg_constant_i32(syndrome), tcg_constant_i32(wdesc),
        tcg_constant_i32(rdesc));
-    gen_mops_plugin_tb_end(s);
     return true;
 }
 
@@ -5366,42 +4521,12 @@ TRANS_FEAT(CPYFE, aa64_mops, do_CPY, a, true, gen_helper_cpyfe)
 
 typedef void ArithTwoOp(TCGv_i64, TCGv_i64, TCGv_i64);
 
-/*
- * A flag-setting form whose destination is the zero register.
- *
- * ARM spells CMP, CMN and TST as SUBS, ADDS and ANDS into XZR: the arithmetic
- * result is discarded and the only effect is on the condition flags.  The rule
- * cannot tell them apart -- one pattern covers both -- but the decoder holds
- * rd, so the statement is made here and the rule's own word (stated by
- * decodetree after the translate function returns) carries the forms that do
- * produce a result.  note_word() is first-wins.
- */
-static void note_flag_only_form(bool setflags, int rd, const char *word)
-{
-    if (setflags && rd == 31) {
-        insn_dataflow_note_word(word);
-    }
-}
-
 static bool gen_rri(DisasContext *s, arg_rri_sf *a,
                     bool rd_sp, bool rn_sp, ArithTwoOp *fn)
 {
     TCGv_i64 tcg_rn = rn_sp ? cpu_reg_sp(s, a->rn) : cpu_reg(s, a->rn);
     TCGv_i64 tcg_rd = rd_sp ? cpu_reg_sp(s, a->rd) : cpu_reg(s, a->rd);
     TCGv_i64 tcg_imm = tcg_constant_i64(a->imm);
-
-    /* rd_sp is clear exactly on the flag-setting forms: ADDS_i / SUBS_i. */
-    note_flag_only_form(!rd_sp, a->rd, INSN_DF_WORD_CMP);
-
-    /*
-     * THE ENCODED VALUE (fact 19).  The immediate is in the decoder's hand
-     * before any op consumes it, and a consumer that wants to know what an
-     * instruction added cannot get it back out of a tcg_constant whose
-     * argument the op stream carries only as a number among numbers.
-     */
-    insn_dataflow_note_immediate(a->imm, INSN_DF_IMM_OPERAND);
-    note_zero_reg(rn_sp, a->rn, INSN_DF_RD);
-    note_zero_reg(rd_sp, a->rd, INSN_DF_WR);
 
     fn(tcg_rd, tcg_rn, tcg_imm);
     if (!a->sf) {
@@ -5416,13 +4541,6 @@ static bool gen_rri(DisasContext *s, arg_rri_sf *a,
 
 static bool trans_ADR(DisasContext *s, arg_ri *a)
 {
-    /*
-     * A displacement and not an operand: the encoding's field is added to the
-     * program counter to make an address, which is the role x86's mem.disp
-     * plays and the same reading the two targets should give a reader.
-     */
-    insn_dataflow_note_immediate(a->imm, INSN_DF_IMM_DISP);
-    note_zero_reg(false, a->rd, INSN_DF_WR);
     gen_pc_plus_diff(s, cpu_reg(s, a->rd), a->imm);
     return true;
 }
@@ -5430,9 +4548,6 @@ static bool trans_ADR(DisasContext *s, arg_ri *a)
 static bool trans_ADRP(DisasContext *s, arg_ri *a)
 {
     int64_t offset = (int64_t)a->imm << 12;
-
-    insn_dataflow_note_immediate((uint64_t)a->imm << 12, INSN_DF_IMM_DISP);
-    note_zero_reg(false, a->rd, INSN_DF_WR);
 
     /* The page offset is ok for CF_PCREL. */
     offset -= s->pc_curr & 0xfff;
@@ -5584,17 +4699,6 @@ static bool gen_rri_log(DisasContext *s, arg_rri_log *a, bool set_cc,
     tcg_rd = set_cc ? cpu_reg(s, a->rd) : cpu_reg_sp(s, a->rd);
     tcg_rn = cpu_reg(s, a->rn);
 
-    note_flag_only_form(set_cc, a->rd, INSN_DF_WORD_TEST);
-
-    /*
-     * The DECODED mask, not the dbm field: the bitmask encoding is a
-     * compressed spelling of the value the instruction actually ands, and the
-     * value is what a consumer of an immediate wants.
-     */
-    insn_dataflow_note_immediate(imm, INSN_DF_IMM_OPERAND);
-    note_zero_reg(false, a->rn, INSN_DF_RD);
-    note_zero_reg(!set_cc, a->rd, INSN_DF_WR);
-
     fn(tcg_rd, tcg_rn, imm);
     if (set_cc) {
         gen_logic_CC(a->sf, tcg_rd);
@@ -5617,9 +4721,6 @@ TRANS(ANDS_i, gen_rri_log, a, true, tcg_gen_andi_i64)
 static bool trans_MOVZ(DisasContext *s, arg_movw *a)
 {
     int pos = a->hw << 4;
-
-    insn_dataflow_note_immediate((uint64_t)a->imm << pos, INSN_DF_IMM_OPERAND);
-    note_zero_reg(false, a->rd, INSN_DF_WR);
     tcg_gen_movi_i64(cpu_reg(s, a->rd), (uint64_t)a->imm << pos);
     return true;
 }
@@ -5633,8 +4734,6 @@ static bool trans_MOVN(DisasContext *s, arg_movw *a)
     if (!a->sf) {
         imm = (uint32_t)imm;
     }
-    insn_dataflow_note_immediate(imm, INSN_DF_IMM_OPERAND);
-    note_zero_reg(false, a->rd, INSN_DF_WR);
     tcg_gen_movi_i64(cpu_reg(s, a->rd), imm);
     return true;
 }
@@ -5644,9 +4743,6 @@ static bool trans_MOVK(DisasContext *s, arg_movw *a)
     int pos = a->hw << 4;
     TCGv_i64 tcg_rd, tcg_im;
 
-    insn_dataflow_note_immediate(a->imm, INSN_DF_IMM_OPERAND);
-    note_zero_reg(false, a->rd, INSN_DF_RD);
-    note_zero_reg(false, a->rd, INSN_DF_WR);
     tcg_rd = cpu_reg(s, a->rd);
     tcg_im = tcg_constant_i64(a->imm);
     tcg_gen_deposit_i64(tcg_rd, tcg_rd, tcg_im, pos, 16);
@@ -5660,62 +4756,6 @@ static bool trans_MOVK(DisasContext *s, arg_movw *a)
  * Bitfield
  */
 
-/*
- * What a bitfield move actually is, from immr and imms.
- *
- * ARM spells the shifts and the extensions as UBFM and SBFM, and the alias is
- * decided entirely by the two immediates: LSR and ASR when imms is the top bit
- * position, LSL when imms + 1 == immr, and the byte/halfword/word extensions
- * when immr is 0 and imms is 7, 15 or 31.  A rule-level word cannot see that,
- * and calling a shift a bitfield operation loses the one thing a consumer
- * schedules on.  The remaining genuine extracts and inserts keep the rule's
- * own word, stated by decodetree after this returns; note_word() is
- * first-wins, so the specific statement here is the one that survives.
- */
-static void note_bfm_alias(bool sf, unsigned int ri, unsigned int si,
-                           bool sign)
-{
-    unsigned int bitsize = sf ? 64 : 32;
-
-    /*
-     * THE IMMEDIATE THE INSTRUCTION CARRIES, IN THE FORM THE WORD JUST GAVE.
-     *
-     * A bitfield move's operands are immr and imms, and nothing downstream can
-     * turn those into the shift amount without knowing which alias they spell
-     * -- which is the decision this function has already made.  So the
-     * statement is made here, beside the word, rather than at each caller:
-     * where the word says SHL or SHR the immediate is the shift the assembler
-     * wrote, and where it says nothing the two encoded fields are the operands
-     * and both are stated.
-     *
-     * `lsl x0,x0,#3` is UBFM with immr=61, imms=60.  Publishing 61 for it
-     * would be the encoding's field and not the instruction's operand, and a
-     * consumer comparing it against any other machine's shift would be
-     * comparing two different numbers.  The extensions -- SXTB, UXTH and kin
-     * -- take no immediate operand at all, so none is stated for them and the
-     * flag correctly stays clear.
-     */
-    if (si == bitsize - 1) {
-        /* LSR, or ASR for the signed form; the shift amount is immr. */
-        insn_dataflow_note_word(INSN_DF_WORD_SHR);
-        insn_dataflow_note_immediate(ri, INSN_DF_IMM_OPERAND);
-    } else if (!sign && si + 1 == ri) {
-        insn_dataflow_note_word(INSN_DF_WORD_SHL);
-        insn_dataflow_note_immediate(bitsize - 1 - si, INSN_DF_IMM_OPERAND);
-    } else if (ri == 0 && (si == 7 || si == 15 || (sign && sf && si == 31))) {
-        /* SXTB/SXTH/SXTW, UXTB/UXTH.  There is no UXTW: MOV does that. */
-        if (sign) {
-            insn_dataflow_note_word(INSN_DF_WORD_MOVSX);
-        } else if (!sf) {
-            insn_dataflow_note_word(INSN_DF_WORD_MOVZX);
-        }
-    } else {
-        /* A genuine extract or insert: both encoded fields are operands. */
-        insn_dataflow_note_immediate(ri, INSN_DF_IMM_OPERAND);
-        insn_dataflow_note_immediate(si, INSN_DF_IMM_OPERAND);
-    }
-}
-
 static bool trans_SBFM(DisasContext *s, arg_SBFM *a)
 {
     TCGv_i64 tcg_rd = cpu_reg(s, a->rd);
@@ -5724,8 +4764,6 @@ static bool trans_SBFM(DisasContext *s, arg_SBFM *a)
     unsigned int ri = a->immr;
     unsigned int si = a->imms;
     unsigned int pos, len;
-
-    note_bfm_alias(a->sf, ri, si, true);
 
     if (si >= ri) {
         /* Wd<s-r:0> = Wn<s:r> */
@@ -5767,8 +4805,6 @@ static bool trans_UBFM(DisasContext *s, arg_UBFM *a)
     unsigned int si = a->imms;
     unsigned int pos, len;
 
-    note_bfm_alias(a->sf, ri, si, false);
-
     tcg_rd = cpu_reg(s, a->rd);
     tcg_tmp = read_cpu_reg(s, a->rn, 1);
 
@@ -5794,14 +4830,6 @@ static bool trans_BFM(DisasContext *s, arg_BFM *a)
     unsigned int si = a->imms;
     unsigned int pos, len;
 
-    /*
-     * BFI and BFXIL are insertions, not shifts, so this encoding is not routed
-     * through note_bfm_alias and states its own operands: immr and imms, which
-     * is what the encoding carries.
-     */
-    insn_dataflow_note_immediate(ri, INSN_DF_IMM_OPERAND);
-    insn_dataflow_note_immediate(si, INSN_DF_IMM_OPERAND);
-
     tcg_rd = cpu_reg(s, a->rd);
     tcg_tmp = read_cpu_reg(s, a->rn, 1);
 
@@ -5826,9 +4854,6 @@ static bool trans_BFM(DisasContext *s, arg_BFM *a)
 static bool trans_EXTR(DisasContext *s, arg_extract *a)
 {
     TCGv_i64 tcg_rd, tcg_rm, tcg_rn;
-
-    /* The bit position the double-width extract starts at. */
-    insn_dataflow_note_immediate(a->imm, INSN_DF_IMM_OPERAND);
 
     tcg_rd = cpu_reg(s, a->rd);
 
@@ -6066,14 +5091,6 @@ static bool trans_DUP_element_s(DisasContext *s, arg_DUP_element_s *a)
          * zero-extends it into the bottom of the destination register.
          */
         TCGv_i64 tmp = tcg_temp_new_i64();
-        /*
-         * One element of the source, named by imm5, which decode_esz_idx()
-         * has just split into the element size and the index.  What the ops
-         * carry afterwards is a constant byte offset that folds the two
-         * together and cannot be taken apart again.
-         */
-        insn_dataflow_note_vec_shape(esz, 16);
-        insn_dataflow_note_vec_lane(INSN_DF_VEC_KIND_EXTRACT, idx);
         read_vec_element(s, tmp, a->rn, idx, esz);
         write_fp_dreg(s, a->rd, tmp);
     }
@@ -6092,9 +5109,6 @@ static bool trans_DUP_element_v(DisasContext *s, arg_DUP_element_v *a)
         return false;
     }
     if (fp_access_check(s)) {
-        /* Every lane takes source element @idx; imm5 names it. */
-        insn_dataflow_note_vec_shape(esz, a->q ? 16 : 8);
-        insn_dataflow_note_vec_lane(INSN_DF_VEC_KIND_BROADCAST, idx);
         tcg_gen_gvec_dup_mem(esz, vec_full_reg_offset(s, a->rd),
                              vec_reg_offset(s, a->rn, idx, esz),
                              a->q ? 16 : 8, vec_full_reg_size(s));
@@ -6114,13 +5128,6 @@ static bool trans_DUP_general(DisasContext *s, arg_DUP_general *a)
         return false;
     }
     if (fp_access_check(s)) {
-        /*
-         * Every lane takes one value, and it comes from a general register,
-         * which has no lanes -- so the kind is stated and the lane is not.
-         */
-        insn_dataflow_note_vec_shape(esz, a->q ? 16 : 8);
-        insn_dataflow_note_vec_lane(INSN_DF_VEC_KIND_BROADCAST,
-                                    INSN_DF_VEC_LANE_NONE);
         tcg_gen_gvec_dup_i64(esz, vec_full_reg_offset(s, a->rd),
                              a->q ? 16 : 8, vec_full_reg_size(s),
                              cpu_reg(s, a->rn));
@@ -6147,9 +5154,6 @@ static bool do_smov_umov(DisasContext *s, arg_SMOV *a, MemOp is_signed)
     }
     if (fp_access_check(s)) {
         TCGv_i64 tcg_rd = cpu_reg(s, a->rd);
-        /* SMOV and UMOV read one element, named by imm5. */
-        insn_dataflow_note_vec_shape(esz, 16);
-        insn_dataflow_note_vec_lane(INSN_DF_VEC_KIND_EXTRACT, idx);
         read_vec_element(s, tcg_rd, a->rn, idx, esz | is_signed);
         if (is_signed && !a->q) {
             tcg_gen_ext32u_i64(tcg_rd, tcg_rd);
@@ -6170,13 +5174,6 @@ static bool trans_INS_general(DisasContext *s, arg_INS_general *a)
         return false;
     }
     if (fp_access_check(s)) {
-        /*
-         * One element of the destination, named by imm5; the other lanes of
-         * the 128-bit register keep what they held.  (clear_vec_high zeroes
-         * the SVE bytes ABOVE the V register, not its remaining lanes.)
-         */
-        insn_dataflow_note_vec_shape(esz, 16);
-        insn_dataflow_note_vec_lane(INSN_DF_VEC_KIND_INSERT, idx);
         write_vec_element(s, cpu_reg(s, a->rn), a->rd, idx, esz);
         clear_vec_high(s, true, a->rd);
     }
@@ -6195,13 +5192,6 @@ static bool trans_INS_element(DisasContext *s, arg_INS_element *a)
     if (fp_access_check(s)) {
         TCGv_i64 tmp = tcg_temp_new_i64();
 
-        /*
-         * The WRITE is the role the kind names, so the destination index is
-         * the lane; the source index stays unnarrowed, which leaves the whole
-         * of rn an input and is the coarse direction, not the missing one.
-         */
-        insn_dataflow_note_vec_shape(esz, 16);
-        insn_dataflow_note_vec_lane(INSN_DF_VEC_KIND_INSERT, didx);
         read_vec_element(s, tmp, a->rn, sidx, esz);
         write_vec_element(s, tmp, a->rd, didx, esz);
 
@@ -7037,35 +6027,7 @@ TRANS(UMINP_v, do_gvec_fn3_no64, a, gen_gvec_uminp)
 
 TRANS(AND_v, do_gvec_fn3, a, tcg_gen_gvec_and)
 TRANS(BIC_v, do_gvec_fn3, a, tcg_gen_gvec_andc)
-/*
- * `mov Vd.T, Vn.T` IS `orr Vd.T, Vn.T, Vn.T`, AND WITH d == n IT ERASES
- * ITSELF.
- *
- * tcg_gen_gvec_or() sees aofs == bofs and swaps the whole operation for
- * tcg_gen_gvec_mov(), which with dofs == aofs emits ops only for the part of
- * the register the operation does not cover -- the upper half on a 64-bit
- * form, nothing at all when oprsz == maxsz.  So the read of Vn is lost on
- * every such encoding, and on the full-width form the write of Vd goes with
- * it.  Both are the emulator's lowering choice and neither is the machine's,
- * so they are stated here, guarded on exactly the elision that loses them.
- *
- * The vector file has no TCG global; it is the declared CPUArchState range
- * named "zN" (target/arm/tcg/translate.c), which is the name an
- * architectural consumer means whether the access was a NEON D or a full SVE
- * one.
- */
-static bool trans_ORR_v(DisasContext *s, arg_qrrr_e *a)
-{
-    if (a->rd == a->rn && a->rn == a->rm && a->rd < 32) {
-        unsigned oprsz = a->q ? 16 : 8;
-
-        insn_dataflow_state_read(insn_df_reg(zregnames[a->rn]));
-        if (oprsz == vec_full_reg_size(s)) {
-            insn_dataflow_state_write(insn_df_reg(zregnames[a->rd]));
-        }
-    }
-    return do_gvec_fn3(s, a, tcg_gen_gvec_or);
-}
+TRANS(ORR_v, do_gvec_fn3, a, tcg_gen_gvec_or)
 TRANS(ORN_v, do_gvec_fn3, a, tcg_gen_gvec_orc)
 TRANS(EOR_v, do_gvec_fn3, a, tcg_gen_gvec_xor)
 
@@ -8466,17 +7428,6 @@ static bool trans_Vimm(DisasContext *s, arg_Vimm *a)
     if ((a->cmode & 1) && a->cmode < 12) {
         /* For op=1, the imm will be inverted, so BIC becomes AND. */
         fn = a->op ? tcg_gen_gvec_andi : tcg_gen_gvec_ori;
-        /*
-         * One rule, three operations, told apart by cmode and op -- the same
-         * shape as riscv64's ADDI.  The pattern line says vec.mov because
-         * MOVI and MVNI are what most of this encoding space is; the forms
-         * that reach here are the vector-immediate ORR and BIC, which read
-         * the destination and combine, and are not moves.  They take the
-         * words their register-form siblings AND_v and ORR_v already carry.
-         * note_word() is first-wins and this runs before decodetree's own
-         * note, so the specific statement wins.
-         */
-        insn_dataflow_note_word(a->op ? INSN_DF_WORD_AND : INSN_DF_WORD_OR);
     } else {
         /* There is one unallocated cmode/op combination in this space */
         if (a->cmode == 15 && a->op == 1 && a->q == 0) {
@@ -9349,15 +8300,11 @@ static bool do_logic_reg(DisasContext *s, arg_logic_shift *a,
 
     tcg_rd = cpu_reg(s, a->rd);
     tcg_rn = cpu_reg(s, a->rn);
-    note_zero_reg(false, a->rn, INSN_DF_RD);
-    note_zero_reg(false, a->rd, INSN_DF_WR);
 
     tcg_rm = read_cpu_reg(s, a->rm, a->sf);
     if (a->sa) {
         shift_reg_imm(tcg_rm, tcg_rm, a->sf, a->st, a->sa);
     }
-
-    note_flag_only_form(setflags, a->rd, INSN_DF_WORD_TEST);
 
     (a->n ? inv_fn : fn)(tcg_rd, tcg_rn, tcg_rm);
     if (!a->sf) {
@@ -9378,31 +8325,6 @@ static bool trans_ORR_r(DisasContext *s, arg_logic_shift *a)
     if (a->sa == 0 && a->st == 0 && a->rn == 31) {
         TCGv_i64 tcg_rd = cpu_reg(s, a->rd);
         TCGv_i64 tcg_rm = cpu_reg(s, a->rm);
-
-        insn_dataflow_note_word(a->n ? INSN_DF_WORD_NOT : INSN_DF_WORD_MOV);
-        /* rn is 31 by the test above, and it is XZR here, never SP. */
-        insn_dataflow_state_read(insn_df_zero());
-        note_zero_reg(false, a->rm, INSN_DF_RD);
-        note_zero_reg(false, a->rd, INSN_DF_WR);
-        /*
-         * `mov xN, xN` ERASES ITSELF.  The 64-bit MOV arm below is a single
-         * tcg_gen_mov_i64(), and that emits NOTHING when its two arguments
-         * are the same TCG global -- which they are exactly when rd == rm.
-         * The instruction still reads xN and still writes it; what is absent
-         * is the emulator's lowering, not the machine's access, so the two
-         * facts are stated here where the encoding's fields are still in
-         * hand.  Every other route through this fast path emits an op that
-         * names the register, so a statement there would duplicate what the
-         * op walk already reports rather than restore something lost.
-         *
-         * Register 31 cannot reach this: cpu_reg(s, 31) mints a FRESH temp
-         * per call, so tcg_rd and tcg_rm differ and the mov is emitted --
-         * and note_zero_reg above has already said what that encoding means.
-         */
-        if (!a->n && a->sf && a->rd == a->rm && a->rd != 31) {
-            insn_dataflow_state_read(insn_df_reg(regnames[a->rm]));
-            insn_dataflow_state_write(insn_df_reg(regnames[a->rd]));
-        }
 
         if (a->n) {
             tcg_gen_not_i64(tcg_rd, tcg_rm);
@@ -9435,15 +8357,12 @@ static bool do_addsub_ext(DisasContext *s, arg_addsub_ext *a,
         return false;
     }
 
-    note_flag_only_form(setflags, a->rd, INSN_DF_WORD_CMP);
-
     /* non-flag setting ops may use SP */
     if (!setflags) {
         tcg_rd = cpu_reg_sp(s, a->rd);
     } else {
         tcg_rd = cpu_reg(s, a->rd);
     }
-    note_zero_reg(!setflags, a->rd, INSN_DF_WR);
     tcg_rn = read_cpu_reg_sp(s, a->rn, a->sf);
 
     tcg_rm = read_cpu_reg(s, a->rm, a->sf);
@@ -9486,10 +8405,7 @@ static bool do_addsub_reg(DisasContext *s, arg_addsub_shift *a,
         return false;
     }
 
-    note_flag_only_form(setflags, a->rd, INSN_DF_WORD_CMP);
-
     tcg_rd = cpu_reg(s, a->rd);
-    note_zero_reg(false, a->rd, INSN_DF_WR);
     tcg_rn = read_cpu_reg(s, a->rn, a->sf);
     tcg_rm = read_cpu_reg(s, a->rm, a->sf);
 
@@ -11261,8 +10177,6 @@ static void aarch64_tr_init_disas_context(DisasContextBase *dcbase,
     dc->features = env->features;
     dc->dcz_blocksize = arm_cpu->dcz_blocksize;
     dc->gm_blocksize = arm_cpu->gm_blocksize;
-    dc->iminline = extract32(arm_cpu->ctr, 0, 4);
-    dc->dminline = extract32(arm_cpu->ctr, 16, 4);
 
 #ifdef CONFIG_USER_ONLY
     /* In sve_probe_page, we assume TBI is enabled. */
@@ -11429,9 +10343,7 @@ static void aarch64_tr_tb_stop(DisasContextBase *dcbase, CPUState *cpu)
          */
         switch (dc->base.is_jmp) {
         default:
-            insn_dataflow_window_begin(INSN_DF_W_EPILOGUE);
             gen_a64_update_pc(dc, 4);
-            insn_dataflow_window_end();
             /* fall through */
         case DISAS_EXIT:
         case DISAS_JUMP:
@@ -11441,50 +10353,21 @@ static void aarch64_tr_tb_stop(DisasContextBase *dcbase, CPUState *cpu)
             break;
         }
     } else {
-        /*
-         * THE BLOCK'S EXIT IS THE BLOCK'S, AND ONLY THE BLOCK'S.
-         *
-         * Every gen_a64_update_pc(dc, 4) below writes the address of the
-         * instruction AFTER the last one translated, which is not in this
-         * block: nothing here is that instruction's architectural write, and
-         * attributing it there is what made a NOP publish `pc` as a
-         * destination when it happened to end a block and publish nothing
-         * when it did not.  Each is therefore bracketed.
-         *
-         * What is NOT bracketed is as deliberate.  The helper calls of the
-         * WFE / YIELD / WFI arms ARE those instructions' behaviour -- an
-         * instruction that reaches them is by construction the last one in
-         * its block, so the reader's default attribution is already right and
-         * a window would delete a real effect.  The bare exit_tb of
-         * DISAS_EXIT and the bare goto_ptr of DISAS_JUMP realise a transfer
-         * the instruction itself performed (it wrote the program counter in
-         * its own translate function and asked to leave), so those stay with
-         * it too, which is why the two update_pc arms no longer fall into
-         * them but emit their own copy of the one op they shared.
-         */
         switch (dc->base.is_jmp) {
         case DISAS_NEXT:
         case DISAS_TOO_MANY:
-            insn_dataflow_window_begin(INSN_DF_W_EPILOGUE);
             gen_goto_tb(dc, 1, 4);
-            insn_dataflow_window_end();
             break;
         default:
         case DISAS_UPDATE_EXIT:
-            insn_dataflow_window_begin(INSN_DF_W_EPILOGUE);
             gen_a64_update_pc(dc, 4);
-            tcg_gen_exit_tb(NULL, 0);
-            insn_dataflow_window_end();
-            break;
+            /* fall through */
         case DISAS_EXIT:
             tcg_gen_exit_tb(NULL, 0);
             break;
         case DISAS_UPDATE_NOCHAIN:
-            insn_dataflow_window_begin(INSN_DF_W_EPILOGUE);
             gen_a64_update_pc(dc, 4);
-            tcg_gen_lookup_and_goto_ptr();
-            insn_dataflow_window_end();
-            break;
+            /* fall through */
         case DISAS_JUMP:
             tcg_gen_lookup_and_goto_ptr();
             break;
@@ -11492,15 +10375,11 @@ static void aarch64_tr_tb_stop(DisasContextBase *dcbase, CPUState *cpu)
         case DISAS_SWI:
             break;
         case DISAS_WFE:
-            insn_dataflow_window_begin(INSN_DF_W_EPILOGUE);
             gen_a64_update_pc(dc, 4);
-            insn_dataflow_window_end();
             gen_helper_wfe(tcg_env);
             break;
         case DISAS_YIELD:
-            insn_dataflow_window_begin(INSN_DF_W_EPILOGUE);
             gen_a64_update_pc(dc, 4);
-            insn_dataflow_window_end();
             gen_helper_yield(tcg_env);
             break;
         case DISAS_WFI:
@@ -11508,9 +10387,7 @@ static void aarch64_tr_tb_stop(DisasContextBase *dcbase, CPUState *cpu)
              * This is a special case because we don't want to just halt
              * the CPU if trying to debug across a WFI.
              */
-            insn_dataflow_window_begin(INSN_DF_W_EPILOGUE);
             gen_a64_update_pc(dc, 4);
-            insn_dataflow_window_end();
             gen_helper_wfi(tcg_env, tcg_constant_i32(4));
             /*
              * The helper doesn't necessarily throw an exception, but we
@@ -11522,32 +10399,10 @@ static void aarch64_tr_tb_stop(DisasContextBase *dcbase, CPUState *cpu)
     }
 }
 
-/*
- * v4 repair (maintainer-vetoable): never-split RETREAT re-sync.  The
- * generic loop is ending the TB at @retreat_pc, dropping the sequence-
- * prefix insns (MOVZ/MOVK immediate loads) translated beyond it.
- * tb_stop's DISAS_TOO_MANY path targets pc_curr + 4, so re-sync the
- * private pc_curr to the last kept insn.  The dropped insns never sync
- * the pc, so pc_save is stable under CF_PCREL.  A BTYPE reset spill the
- * first dropped insn emitted is dropped with it: env keeps the pending
- * BTYPE, the retreat TB exits without touching it, and the next TB —
- * which re-translates that insn — performs its own check and reset.
- */
-static bool aarch64_tr_nosplit_retreat(DisasContextBase *dcbase,
-                                       CPUState *cpu, vaddr retreat_pc,
-                                       uint64_t checkpoint)
-{
-    DisasContext *dc = container_of(dcbase, DisasContext, base);
-
-    dc->pc_curr = retreat_pc - 4;
-    return true;
-}
-
 const TranslatorOps aarch64_translator_ops = {
     .init_disas_context = aarch64_tr_init_disas_context,
     .tb_start           = aarch64_tr_tb_start,
     .insn_start         = aarch64_tr_insn_start,
     .translate_insn     = aarch64_tr_translate_insn,
     .tb_stop            = aarch64_tr_tb_stop,
-    .nosplit_retreat    = aarch64_tr_nosplit_retreat,
 };

@@ -32,7 +32,6 @@ static bool trans_c64_illegal(DisasContext *ctx, arg_empty *a)
 
 static bool trans_lui(DisasContext *ctx, arg_lui *a)
 {
-    insn_dataflow_note_immediate(a->imm, INSN_DF_IMM_OPERAND);
     gen_set_gpri(ctx, a->rd, a->imm);
     return true;
 }
@@ -83,45 +82,13 @@ static bool trans_lpad(DisasContext *ctx, arg_lpad *a)
 static bool trans_auipc(DisasContext *ctx, arg_auipc *a)
 {
     TCGv target_pc = dest_gpr(ctx, a->rd);
-
-    /*
-     * A DISPLACEMENT, not an operand: the field is added to a base -- here the
-     * program counter -- to make an address, which is the reading x86's
-     * mem.disp and aarch64's ADR already get.  JAL's offset below is an
-     * OPERAND on the same rule: it is the jump's own argument and no address
-     * is formed from a register.
-     */
-    insn_dataflow_note_immediate(a->imm, INSN_DF_IMM_DISP);
     gen_pc_plus_diff(target_pc, ctx, a->imm);
     gen_set_gpr(ctx, a->rd, target_pc);
     return true;
 }
 
-/*
- * WHICH TRANSFER A JAL IS, FROM THE ENCODING RATHER THAN FROM A PRINTED ALIAS.
- *
- * One decode rule covers every JAL -- and C.J and C.JAL reach the same one
- * with rd fixed -- so the pattern's own `!word=call` cannot separate a call
- * from a plain jump, and every riscv64 `j` was published as a DIRECT CALL.
- * That is not a spelling difference: it puts a return address on a consumer's
- * return-address stack that no return will ever pop, so every `j` in a loop
- * body pushes and the stack desynchronises.
- *
- * The ISA manual makes the separation in the register operand, and names the
- * hint by name: "Plain unconditional jumps are encoded as JAL with rd=x0",
- * and only x1 and x5 push the return-address stack.  A JAL with some other
- * rd does write a link register, but no hardware predictor treats it as a
- * call, so JUMP is the class a consumer must see.
- *
- * Stated from inside the translate function, which runs BEFORE decodetree
- * notes the pattern's word at its dispatch site -- and the first word to
- * arrive is the one kept, so this one wins and the pattern's is the fallback
- * for a build that does not reach here.
- */
 static bool trans_jal(DisasContext *ctx, arg_jal *a)
 {
-    insn_dataflow_note_word(a->rd == xRA || a->rd == xT0
-                            ? INSN_DF_WORD_CALL : INSN_DF_WORD_JUMP);
     gen_jal(ctx, a->rd, a->imm);
     return true;
 }
@@ -171,38 +138,12 @@ static void gen_ctr_jalr(DisasContext *ctx, arg_jalr *a, TCGv dest)
 }
 #endif
 
-/*
- * AND WHICH TRANSFER A JALR IS, on the same ground and from the same two
- * register fields.  The ISA manual's own return-address-stack hint table
- * reads them together:
- *
- *     rd is a link register (x1 / x5)    -> PUSH        = an indirect CALL
- *     rd is not, rs1 is a link register  -> POP         = a RETURN
- *     neither is                         -> no action   = an indirect JUMP
- *
- * The coroutine swap (rd and rs1 both link registers, and different) pops
- * then pushes; the wire's taxonomy has one class per transfer, and CALL is
- * the half a predictor must not lose, so it lands there -- which is also the
- * order the test below produces.
- *
- * This covers C.JR and C.JALR too: both reach this rule with rd fixed and
- * imm = 0, so `c.jr ra` is a RETURN and `c.jalr rs` an indirect CALL without
- * either being spelled anywhere.
- */
 static bool trans_jalr(DisasContext *ctx, arg_jalr *a)
 {
     TCGLabel *misaligned = NULL;
     TCGv target_pc = tcg_temp_new();
     TCGv succ_pc = dest_gpr(ctx, a->rd);
-    bool rd_link = (a->rd == xRA || a->rd == xT0);
-    bool rs1_link = (a->rs1 == xRA || a->rs1 == xT0);
 
-    insn_dataflow_note_word(rd_link ? INSN_DF_WORD_CALL_REG
-                            : rs1_link ? INSN_DF_WORD_RET
-                            : INSN_DF_WORD_JUMP_REG);
-
-    /* Added to rs1 to make an address: a displacement, as AUIPC's is. */
-    insn_dataflow_note_immediate(a->imm, INSN_DF_IMM_DISP);
     tcg_gen_addi_tl(target_pc, get_gpr(ctx, a->rs1, EXT_NONE), a->imm);
     tcg_gen_andi_tl(target_pc, target_pc, (target_ulong)-2);
 
@@ -332,15 +273,6 @@ static bool gen_branch(DisasContext *ctx, arg_b *a, TCGCond cond)
     TCGv src2 = get_gpr(ctx, a->rs2, EXT_SIGN);
     target_ulong orig_pc_save = ctx->pc_save;
 
-    insn_dataflow_note_immediate(a->imm, INSN_DF_IMM_OPERAND);
-
-    /*
-     * Direct conditional branch (BEQ/BNE/BLT/BGE/...).  Surface the
-     * static taken-edge target to plugins for wrong-path tracing.
-     */
-    plugin_gen_record_branch_target(
-        (uint64_t)(ctx->base.pc_next + a->imm));
-
     if (get_xl(ctx) == MXL_RV128) {
         TCGv src1h = get_gprh(ctx, a->rs1);
         TCGv src2h = get_gprh(ctx, a->rs2);
@@ -365,17 +297,10 @@ static bool gen_branch(DisasContext *ctx, arg_b *a, TCGCond cond)
     }
 #endif
 
-    /* Fall-through arm: QEMU resolved this branch not-taken.  Stamped for
-     * plugins before the goto_tb so a coincident-edge branch (taken target ==
-     * fall-through) still publishes its real direction. */
-    translator_plugin_cond_branch(&ctx->base,
-                                  (uint64_t)ctx->base.pc_next, false);
     gen_goto_tb(ctx, 1, ctx->cur_insn_len);
     ctx->pc_save = orig_pc_save;
 
     gen_set_label(l); /* branch taken */
-    translator_plugin_cond_branch(&ctx->base,
-                                  (uint64_t)ctx->base.pc_next, true);
 
     if (!riscv_cpu_allow_16bit_insn(ctx->cfg_ptr,
                                     ctx->priv_ver,
@@ -438,10 +363,7 @@ static bool trans_bgeu(DisasContext *ctx, arg_bgeu *a)
 static bool gen_load_tl(DisasContext *ctx, arg_lb *a, MemOp memop)
 {
     TCGv dest = dest_gpr(ctx, a->rd);
-    TCGv addr;
-
-    insn_dataflow_note_immediate(a->imm, INSN_DF_IMM_DISP);
-    addr = get_address(ctx, a->rs1, a->imm);
+    TCGv addr = get_address(ctx, a->rs1, a->imm);
 
     tcg_gen_qemu_ld_tl(dest, addr, ctx->mem_idx, memop);
     gen_set_gpr(ctx, a->rd, dest);
@@ -451,10 +373,7 @@ static bool gen_load_tl(DisasContext *ctx, arg_lb *a, MemOp memop)
 /* Compute only 64-bit addresses to use the address translation mechanism */
 static bool gen_load_i128(DisasContext *ctx, arg_lb *a, MemOp memop)
 {
-    TCGv src1l;
-
-    insn_dataflow_note_immediate(a->imm, INSN_DF_IMM_DISP);
-    src1l = get_gpr(ctx, a->rs1, EXT_NONE);
+    TCGv src1l = get_gpr(ctx, a->rs1, EXT_NONE);
     TCGv destl = dest_gpr(ctx, a->rd);
     TCGv desth = dest_gprh(ctx, a->rd);
     TCGv addrl = tcg_temp_new();
@@ -551,12 +470,8 @@ static bool trans_ldu(DisasContext *ctx, arg_ldu *a)
 
 static bool gen_store_tl(DisasContext *ctx, arg_sb *a, MemOp memop)
 {
-    TCGv addr;
-    TCGv data;
-
-    insn_dataflow_note_immediate(a->imm, INSN_DF_IMM_DISP);
-    addr = get_address(ctx, a->rs1, a->imm);
-    data = get_gpr(ctx, a->rs2, EXT_NONE);
+    TCGv addr = get_address(ctx, a->rs1, a->imm);
+    TCGv data = get_gpr(ctx, a->rs2, EXT_NONE);
 
     if (ctx->ztso) {
         tcg_gen_mb(TCG_MO_ALL | TCG_BAR_STRL);
@@ -568,10 +483,7 @@ static bool gen_store_tl(DisasContext *ctx, arg_sb *a, MemOp memop)
 
 static bool gen_store_i128(DisasContext *ctx, arg_sb *a, MemOp memop)
 {
-    TCGv src1l;
-
-    insn_dataflow_note_immediate(a->imm, INSN_DF_IMM_DISP);
-    src1l = get_gpr(ctx, a->rs1, EXT_NONE);
+    TCGv src1l = get_gpr(ctx, a->rs1, EXT_NONE);
     TCGv src2l = get_gpr(ctx, a->rs2, EXT_NONE);
     TCGv src2h = get_gprh(ctx, a->rs2);
     TCGv addrl = tcg_temp_new();
@@ -658,52 +570,8 @@ static void gen_addi2_i128(TCGv retl, TCGv reth,
     tcg_gen_add2_tl(retl, reth, srcl, srch, imml, immh);
 }
 
-/*
- * ADDI's operands decide what it is, and only the decoder can see them.
- *
- * The base ISA spells a register move, a load-immediate and the canonical
- * no-op as add-immediate: MV is ADDI rd, rs1, 0; LI is ADDI rd, x0, imm; NOP
- * is ADDI x0, rs1, imm.  A rule-level word cannot separate them, and calling
- * all of it an addition loses the one thing a consumer would act on -- a move
- * it could rename away, a no-op it need not issue.  The word is stated here,
- * where rd, rs1 and imm are in hand, and the rule's own word (stated by
- * decodetree after this returns) carries the remaining, genuinely arithmetic
- * cases: first statement wins.
- *
- * rd == x0 IS THE NO-OP, whatever rs1 and imm hold.  ADDI has no effect but
- * its destination, and x0 discards what it is given, so the whole encoding
- * space with rd == 0 does nothing -- which is what the ISA means by calling
- * those encodings HINTs, and what the canonical `c.nop` (c.addi x0, imm) is.
- * The narrower test this replaces asked for rs1 == x0 and imm == 0 as well and
- * so called `c.nop` with a non-zero hint immediate a MOVE.
- *
- * ADDI rd, x0, 0 with rd != 0 is LI rd, 0, not a move of x0: the value comes
- * from the encoding, so it is spelled as the load-immediate it is.
- */
 static bool trans_addi(DisasContext *ctx, arg_addi *a)
 {
-    if (a->rd == 0) {
-        insn_dataflow_note_word(INSN_DF_WORD_NOP);
-    } else if (a->rs1 == 0 || a->imm == 0) {
-        insn_dataflow_note_word(INSN_DF_WORD_MOV);
-    }
-    /*
-     * `mv rN, rN` -- `addi rN, rN, 0` -- ERASES ITSELF.
-     *
-     * tcg_gen_addi_tl() with a zero immediate is a tcg_gen_mov_tl(), and that
-     * emits nothing when destination and source are the same TCG global,
-     * which they are when rd == rs1 and neither is x0.  The instruction still
-     * reads the register and still writes it; the op stream is short of both
-     * because of how QEMU lowers it, not because the machine skipped them.
-     *
-     * rd == 0 and rs1 == 0 are excluded because they are a different fact --
-     * the hardwired zero, which has no global and is stated by the zero-reg
-     * route -- and because gen_arith_imm_fn takes a separate path for them.
-     */
-    if (a->imm == 0 && a->rd != 0 && a->rd == a->rs1) {
-        insn_dataflow_state_read(insn_df_reg(riscv_int_regnames[a->rs1]));
-        insn_dataflow_state_write(insn_df_reg(riscv_int_regnames[a->rd]));
-    }
     return gen_arith_imm_fn(ctx, a, EXT_NONE, tcg_gen_addi_tl, gen_addi2_i128);
 }
 
@@ -1108,98 +976,11 @@ static bool do_csr_post(DisasContext *ctx)
     return true;
 }
 
-/*
- * THE CSR A Zicsr INSTRUCTION NAMES, AS A DATAFLOW ATOM -- or NULL.
- *
- * The access itself is invisible to the op stream.  do_csrr() and its
- * siblings hand helper_csrr()/helper_csrw()/helper_csrrw() the CSR NUMBER as
- * a tcg constant, and the helper dispatches through csr_ops[csrno].read and
- * .write, function pointers the reader cannot follow.  So `csrr s2, fflags`
- * reaches the wire as a bare move with no source at all, and every other
- * Zicsr form the same way.
- *
- * The number is a DECODE-TIME CONSTANT at these four call sites, so the
- * access can be stated here instead -- which is what the callers below do.
- * This function answers only the naming question: which piece of
- * CPURISCVState the dataflow layer can name for that CSR.
- *
- * The answer is not the CSR's spelling: it is the STORAGE QEMU keeps the CSR
- * in, because that is what the register map joins.  fflags, frm and fcsr are
- * three views of one word pair and resolve to the declared `fcsr` container;
- * the vector control CSRs resolve to their own words, two of which are TCG
- * globals already.
- *
- * WHAT IS STILL UNNAMED, said plainly rather than left to a silent NULL:
- * every machine-, supervisor- and hypervisor-level CSR, and the read-only
- * counters.  The wire's vocabulary has no generic register for any of them,
- * so there is nothing to state; a name invented here would be a word the
- * consumer could not use.  vlenb is unnamed for a different reason -- it is
- * cpu->cfg.vlenb, a configuration constant, not emulated CPU state.
- */
-static const char *riscv_csr_df_atom(int csrno)
-{
-    switch (csrno) {
-    case CSR_FFLAGS:
-    case CSR_FRM:
-    case CSR_FCSR:
-        return "fcsr";
-    case CSR_VSTART:
-        return "vstart";
-    case CSR_VXSAT:
-        return "vxsat";
-    case CSR_VXRM:
-        return "vxrm";
-    case CSR_VL:
-        return "vl";
-    case CSR_VTYPE:
-        return "vtype";
-    default:
-        return NULL;
-    }
-}
-
-/*
- * State this instruction's access to the CSR it names.
- *
- * @rd and @wr are the architectural directions of the FORM being translated,
- * not of the CSR: csrrs with rs1 == x0 only reads, csrrw with rd == x0 only
- * writes, and the general form does both.
- *
- * vcsr has no storage of its own -- it is vxrm and vxsat composed -- so it is
- * stated as an access to both, which is what the instruction really touches.
- * Both fold to one generic id on the wire, so the pair costs nothing there.
- */
-static void gen_csr_access(int csrno, bool rd, bool wr)
-{
-    const char *atoms[2];
-    unsigned n = 0;
-
-    if (csrno == CSR_VCSR) {
-        atoms[n++] = "vxrm";
-        atoms[n++] = "vxsat";
-    } else {
-        const char *a = riscv_csr_df_atom(csrno);
-        if (a) {
-            atoms[n++] = a;
-        }
-    }
-
-    for (unsigned i = 0; i < n; i++) {
-        if (rd) {
-            insn_dataflow_state_read(insn_df_reg(atoms[i]));
-        }
-        if (wr) {
-            insn_dataflow_state_write(insn_df_reg(atoms[i]));
-        }
-    }
-}
-
 static bool do_csrr(DisasContext *ctx, int rd, int rc)
 {
     TCGv dest = dest_gpr(ctx, rd);
     TCGv_i32 csr = tcg_constant_i32(rc);
 
-    gen_csr_access(rc, true, false);
     translator_io_start(&ctx->base);
     gen_helper_csrr(dest, tcg_env, csr);
     gen_set_gpr(ctx, rd, dest);
@@ -1210,7 +991,6 @@ static bool do_csrw(DisasContext *ctx, int rc, TCGv src)
 {
     TCGv_i32 csr = tcg_constant_i32(rc);
 
-    gen_csr_access(rc, false, true);
     translator_io_start(&ctx->base);
     gen_helper_csrw(tcg_env, csr, src);
     return do_csr_post(ctx);
@@ -1221,7 +1001,6 @@ static bool do_csrrw(DisasContext *ctx, int rd, int rc, TCGv src, TCGv mask)
     TCGv dest = dest_gpr(ctx, rd);
     TCGv_i32 csr = tcg_constant_i32(rc);
 
-    gen_csr_access(rc, true, true);
     translator_io_start(&ctx->base);
     gen_helper_csrrw(dest, tcg_env, csr, src, mask);
     gen_set_gpr(ctx, rd, dest);
@@ -1234,7 +1013,6 @@ static bool do_csrr_i128(DisasContext *ctx, int rd, int rc)
     TCGv desth = dest_gprh(ctx, rd);
     TCGv_i32 csr = tcg_constant_i32(rc);
 
-    gen_csr_access(rc, true, false);
     translator_io_start(&ctx->base);
     gen_helper_csrr_i128(destl, tcg_env, csr);
     tcg_gen_ld_tl(desth, tcg_env, offsetof(CPURISCVState, retxh));
@@ -1246,7 +1024,6 @@ static bool do_csrw_i128(DisasContext *ctx, int rc, TCGv srcl, TCGv srch)
 {
     TCGv_i32 csr = tcg_constant_i32(rc);
 
-    gen_csr_access(rc, false, true);
     translator_io_start(&ctx->base);
     gen_helper_csrw_i128(tcg_env, csr, srcl, srch);
     return do_csr_post(ctx);
@@ -1259,7 +1036,6 @@ static bool do_csrrw_i128(DisasContext *ctx, int rd, int rc,
     TCGv desth = dest_gprh(ctx, rd);
     TCGv_i32 csr = tcg_constant_i32(rc);
 
-    gen_csr_access(rc, true, true);
     translator_io_start(&ctx->base);
     gen_helper_csrrw_i128(destl, tcg_env, csr, srcl, srch, maskl, maskh);
     tcg_gen_ld_tl(desth, tcg_env, offsetof(CPURISCVState, retxh));

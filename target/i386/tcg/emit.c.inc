@@ -814,85 +814,18 @@ static void gen_##uname(DisasContext *s, X86DecodedInsn *decode)                
 UNARY_INT_GVEC(PABSB,          tcg_gen_gvec_abs, MO_8)
 UNARY_INT_GVEC(PABSW,          tcg_gen_gvec_abs, MO_16)
 UNARY_INT_GVEC(PABSD,          tcg_gen_gvec_abs, MO_32)
+UNARY_INT_GVEC(VBROADCASTx128, tcg_gen_gvec_dup_mem, MO_128)
+UNARY_INT_GVEC(VPBROADCASTB,   tcg_gen_gvec_dup_mem, MO_8)
+UNARY_INT_GVEC(VPBROADCASTW,   tcg_gen_gvec_dup_mem, MO_16)
+UNARY_INT_GVEC(VPBROADCASTD,   tcg_gen_gvec_dup_mem, MO_32)
+UNARY_INT_GVEC(VPBROADCASTQ,   tcg_gen_gvec_dup_mem, MO_64)
 
-/*
- * A BROADCAST reads ONE element and writes every lane, and the expander it
- * shares with the elementwise operations above cannot tell the reader which
- * of the two it did: tcg_gen_gvec_dup_mem states the element size and the
- * operand size, and both a packed absolute value and a broadcast state the
- * same pair.
- *
- * The lane it reads is element 0 of the source when the source is a register
- * -- decode->op[2].offset is the register's base, which is that element --
- * and nothing when the source is memory, which has no lanes.  The kind is the
- * fact either way, so it is stated either way and the lane follows the form.
- */
-#define UNARY_BCAST_GVEC(uname, func, vece_)                                        \
-static void gen_##uname(DisasContext *s, X86DecodedInsn *decode)                   \
-{                                                                                  \
-    int vec_len = vector_len(s, decode);                                          \
-                                                                                   \
-    insn_dataflow_note_vec_shape(vece_, vec_len);                                  \
-    insn_dataflow_note_vec_lane(INSN_DF_VEC_KIND_BROADCAST,                        \
-                                decode->op[2].has_ea                               \
-                                ? INSN_DF_VEC_LANE_NONE : 0);                      \
-    func(vece_, decode->op[0].offset,                                              \
-         decode->op[2].offset, vec_len, vec_len);                                  \
-}
-UNARY_BCAST_GVEC(VBROADCASTx128, tcg_gen_gvec_dup_mem, MO_128)
-UNARY_BCAST_GVEC(VPBROADCASTB,   tcg_gen_gvec_dup_mem, MO_8)
-UNARY_BCAST_GVEC(VPBROADCASTW,   tcg_gen_gvec_dup_mem, MO_16)
-UNARY_BCAST_GVEC(VPBROADCASTD,   tcg_gen_gvec_dup_mem, MO_32)
-UNARY_BCAST_GVEC(VPBROADCASTQ,   tcg_gen_gvec_dup_mem, MO_64)
-
-
-/*
- * A VECTOR SOURCE THE SAME-OPERAND FOLD ERASES IS STILL A SOURCE.
- *
- * Four of tcg-op-gvec.c's three-operand constructors answer `aofs == bofs`
- * with a constant fill instead of an operation -- xor and andc produce zero,
- * orc and eqv produce all-ones -- and the operand register then appears in
- * NO op at all.  `pxor %xmm2,%xmm2` lowers to `dup_imm 0` and the wire
- * published src=[] against a reference that names the register twice.
- *
- * The others do not need this and are not harmed by it: `and`/`or` with
- * aofs == bofs fold to a MOVE, which reads the register through an op the
- * walker sees, and every non-folding constructor names both operands
- * outright.  Stating the read on the whole family therefore adds a fact
- * exactly where one is missing and repeats one the reader already has
- * everywhere else -- a set, so the repeat costs nothing.
- *
- * WHETHER A CONSUMER BREAKS THE DEPENDENCY IS THE CONSUMER'S QUESTION.  Real
- * x86 parts do treat `pxor same,same` as a zeroing idiom and cut the input
- * edge; a consumer that models one can recognise the idiom from the opcode
- * and the operand names.  It cannot recover a register the trace never
- * named, so the trace states the architecture's answer and leaves the
- * micro-architectural one where it belongs.
- *
- * Only a register operand is named.  A memory source has no register to
- * state, and the offsets cannot collide with a register's in that case.
- */
-static void gen_gvec_same_operand_read(X86DecodedInsn *decode)
-{
-    if (decode->op[1].offset != decode->op[2].offset) {
-        return;
-    }
-    if (decode->op[2].unit != X86_OP_SSE || decode->op[2].has_ea) {
-        return;
-    }
-    if (decode->op[2].n < 0 ||
-        decode->op[2].n >= (int)ARRAY_SIZE(x86_xmm_names)) {
-        return;
-    }
-    insn_dataflow_state_read(insn_df_reg(x86_xmm_names[decode->op[2].n]));
-}
 
 #define BINARY_INT_GVEC(uname, func, ...)                                          \
 static void gen_##uname(DisasContext *s, X86DecodedInsn *decode)                   \
 {                                                                                  \
     int vec_len = vector_len(s, decode);                                          \
                                                                                    \
-    gen_gvec_same_operand_read(decode);                                            \
     func(__VA_ARGS__,                                                              \
          decode->op[0].offset, decode->op[1].offset,                               \
          decode->op[2].offset, vec_len, vec_len);                                  \
@@ -1957,61 +1890,8 @@ static void gen_CMPXCHG8B(DisasContext *s, X86DecodedInsn *decode)
     tcg_gen_deposit_tl(cpu_cc_src, cpu_cc_src, Z, ctz32(CC_Z), 1);
 }
 
-/*
- * WHAT CPUID READS AND WRITES, WHICH ITS OPS DO NOT SAY.
- *
- * The whole instruction lowers to `gen_helper_cpuid(tcg_env)`.  Every
- * register it touches lives in CPUX86State.regs and is reached through that
- * one env pointer, so the op stream names none of them and the reader has
- * nothing to walk: QEMU's answer for `0f a2` is an EMPTY source list and a
- * destination list holding only the PC.  MEASURED on a freestanding probe at
- * this tip, a `cpuid` with leaf in EAX and subleaf in ECX rendered
- * `0f a2   mov  -> %ip[.../w8]` -- no source, none of the four results.
- *
- * WHAT THE HELPER DOES, from target/i386/tcg/misc_helper.c:
- *
- *     cpu_x86_cpuid(env, (uint32_t)env->regs[R_EAX],
- *                        (uint32_t)env->regs[R_ECX], &eax,&ebx,&ecx,&edx);
- *     env->regs[R_EAX] = eax;  env->regs[R_EBX] = ebx;
- *     env->regs[R_ECX] = ecx;  env->regs[R_EDX] = edx;
- *
- * Two reads, four writes, and BOTH reads feed EVERY write: the leaf selects
- * the answer and the subleaf selects within it, and cpu_x86_cpuid() consults
- * both before filling any of the four outputs.  So each destination's
- * provenance is {EAX, ECX}, which is what state_write_from() says -- naming
- * only EAX there would publish a chain that the subleaf does not reach.
- *
- * WHY THE EMITTER MAY SAY IT.  Which registers this helper reads and writes
- * is a STATIC property of the encoding: the same two in and the same four out
- * for every execution of these bytes.  Nothing is observed and nothing is
- * derived from a run.
- *
- * THE INTERCEPT IS NOT A GUARD.  Under softmmu cpu_svm_check_intercept_param()
- * can longjmp out before the four writes land, exactly as a fault can leave
- * any instruction's writes unperformed.  That is a per-EXECUTION outcome; the
- * write set is the encoding's, and the same reasoning already governs the
- * `syscall` statement above.
- *
- * Capture only; no op is emitted, altered or suppressed.
- */
-static void note_cpuid_regs(void)
-{
-    InsnDataflowAtom leaf = insn_df_reg(x86_reg_names[R_EAX]);
-    InsnDataflowAtom sub = insn_df_reg(x86_reg_names[R_ECX]);
-    InsnDataflowAtom src[2] = { leaf, sub };
-    static const int out[4] = { R_EAX, R_EBX, R_ECX, R_EDX };
-
-    insn_dataflow_state_read(leaf);
-    insn_dataflow_state_read(sub);
-    for (unsigned i = 0; i < ARRAY_SIZE(out); i++) {
-        insn_dataflow_state_write_from(insn_df_reg(x86_reg_names[out[i]]),
-                                       src, 2);
-    }
-}
-
 static void gen_CPUID(DisasContext *s, X86DecodedInsn *decode)
 {
-    note_cpuid_regs();
     gen_update_cc_op(s);
     gen_update_eip_cur(s);
     gen_helper_cpuid(tcg_env);
@@ -2090,41 +1970,9 @@ static void gen_DEC(DisasContext *s, X86DecodedInsn *decode)
     prepare_update_cc_incdec(decode, s, CC_OP_DECB + ot);
 }
 
-/*
- * WHAT A ONE-OPERAND DIVIDE READS AND WRITES, WHICH ITS OPS DO NOT SAY.
- *
- * DIV and IDIV are the only arithmetic this target lowers entirely inside a
- * helper: gen_helper_divq_EAX() takes tcg_env and the divisor, and the
- * dividend and both results live in CPUX86State.regs, where no op names them.
- * So the op stream showed a divisor read and nothing else, and the quotient
- * and the remainder reached the wire as NO DESTINATION AT ALL -- on every DIV
- * and IDIV on the machine.  It was caught by a consumer, not by a census: the
- * validator reconstructs arithmetic results from the trace's own register
- * values, and two later instructions in the same block disagreed with it by
- * exactly the remainder this divide never published.
- *
- * The set is the encoding's, and its width decides it.  The byte form's
- * dividend is AX and both results land in AX, so only the accumulator is
- * named; every wider form reads the DX:AX pair and writes the quotient to AX
- * and the remainder to DX.  The flags are deliberately not named: gen_DIV
- * sets no cc_op, so the previous comparison's flags survive the divide, and
- * saying otherwise would publish a write QEMU does not perform.
- */
-static void note_div_regs(MemOp ot)
-{
-    insn_dataflow_state_read(insn_df_reg(x86_reg_names[R_EAX]));
-    insn_dataflow_state_write(insn_df_reg(x86_reg_names[R_EAX]));
-    if (ot != MO_8) {
-        insn_dataflow_state_read(insn_df_reg(x86_reg_names[R_EDX]));
-        insn_dataflow_state_write(insn_df_reg(x86_reg_names[R_EDX]));
-    }
-}
-
 static void gen_DIV(DisasContext *s, X86DecodedInsn *decode)
 {
     MemOp ot = decode->op[1].ot;
-
-    note_div_regs(ot);
 
     switch(ot) {
     case MO_8:
@@ -2199,8 +2047,6 @@ static void gen_HLT(DisasContext *s, X86DecodedInsn *decode)
 static void gen_IDIV(DisasContext *s, X86DecodedInsn *decode)
 {
     MemOp ot = decode->op[1].ot;
-
-    note_div_regs(ot);
 
     switch(ot) {
     case MO_8:
@@ -2458,14 +2304,6 @@ static void gen_JCXZ(DisasContext *s, X86DecodedInsn *decode)
 
 static void gen_JMP(DisasContext *s, X86DecodedInsn *decode)
 {
-    /* Direct unconditional JMP (and its CALL-decorated form via
-     * gen_CALL) — surface the static target to plugins.  Indirect
-     * forms (JMP_m, CALL_m) take a separate path. */
-    /* The target is this instruction's pc plus its displacement; see
-     * gen_jcc()'s note on why the read is stated at the decode site. */
-    insn_dataflow_state_read(insn_df_reg(X86_DF_PC_NAME));
-    plugin_gen_record_branch_target(
-        (uint64_t)(s->pc + decode->immediate));
     gen_update_cc_op(s);
     gen_jmp_rel(s, s->dflag, decode->immediate, 0);
 }
@@ -2691,14 +2529,6 @@ static void gen_MOVBE(DisasContext *s, X86DecodedInsn *decode)
 static void gen_MOVD_from(DisasContext *s, X86DecodedInsn *decode)
 {
     MemOp ot = decode->op[2].ot;
-
-    /*
-     * The low element of the vector source and nothing else; op[2].offset is
-     * the register's base, which is element 0.  The counterpart MOVD_to makes
-     * no lane statement on purpose -- it zeroes the lanes it does not fill,
-     * so its write covers the whole register and is not an insert.
-     */
-    insn_dataflow_note_vec_lane(INSN_DF_VEC_KIND_EXTRACT, 0);
 
     switch (ot) {
     case MO_32:
@@ -3030,19 +2860,6 @@ static inline void gen_pextr(DisasContext *s, X86DecodedInsn *decode, MemOp ot)
     int mask = (vec_len >> ot) - 1;
     int val = decode->immediate & mask;
 
-    /*
-     * ONE LANE IS READ, AND THE ENCODING SAYS WHICH.
-     *
-     * What comes out below is a load from a constant byte offset into env,
-     * which is the lane and the register multiplied together: a reader of the
-     * ops cannot factor it back into "element @val of this register" and so
-     * cannot tell this from a read of the whole thing.  The decode site holds
-     * both halves -- @ot from the opcode and @val from the imm8, already
-     * reduced modulo the lane count -- so it states them.
-     */
-    insn_dataflow_note_vec_shape(ot, vec_len);
-    insn_dataflow_note_vec_lane(INSN_DF_VEC_KIND_EXTRACT, val);
-
     switch (ot) {
     case MO_8:
         tcg_gen_ld8u_tl(s->T0, tcg_env, vector_elem_offset(&decode->op[1], ot, val));
@@ -3084,18 +2901,6 @@ static inline void gen_pinsr(DisasContext *s, X86DecodedInsn *decode, MemOp ot)
     int vec_len = vector_len(s, decode);
     int mask = (vec_len >> ot) - 1;
     int val = decode->immediate & mask;
-
-    /*
-     * ONE LANE IS WRITTEN, AND THE ENCODING SAYS WHICH.
-     *
-     * Stated before the copy below rather than after it.  The copy is a gvec
-     * move that states a shape of its own -- 64-bit elements over the whole
-     * register, which is how the lanes this instruction does not touch get
-     * across, and not what the instruction's own element size is.  Speaking
-     * first makes the encoding's vece the one that is kept.
-     */
-    insn_dataflow_note_vec_shape(ot, vec_len);
-    insn_dataflow_note_vec_lane(INSN_DF_VEC_KIND_INSERT, val);
 
     if (decode->op[1].offset != decode->op[0].offset) {
         assert(vec_len == 16);
@@ -3763,52 +3568,6 @@ static void gen_RDTSC(DisasContext *s, X86DecodedInsn *decode)
     gen_helper_rdtsc(tcg_env);
 }
 
-/*
- * RDSSPD / RDSSPQ -- F3 0F 1E /1 with a register operand.
- *
- * QEMU DID NOT DECODE THIS AT ALL.  Its encoding lives in the reserved-NOP
- * space at 0F 1E, and with no rule of its own it reached the NOP row and was
- * published as `nop` with no operand: the register the encoding names reached
- * a consumer from nowhere.  Measured on a freestanding probe, `f3 48 0f 1e c8`
- * and `f3 0f 1e c8` both decoded as `op=GEN_OP_NOP src=[] dst=[]`.
- *
- * The lowering is UNCHANGED -- this emits no ops, which is exactly what the
- * NOP row emitted for these bytes, so no architectural behaviour moves.  What
- * is new is the statement: the named GPR is this instruction's architectural
- * DESTINATION, which is what XED (SRC {SSP} DST {RAX}), iced-x86 (DST {RAX})
- * and PIN (dstset ref_only=rax) all report, and what the repo's R16
- * adjudication ruled when the same register was being published on the wrong
- * side of the arrow.
- *
- * TWO READINGS ARE RECORDED RATHER THAN SILENCED.
- *
- * The write is CONDITIONAL on the machine: with shadow stacks disabled the
- * architecture makes RDSSP a no-op that leaves the register unmodified, and
- * this CPU model has no CET state at all, so the destination is one this
- * machine never actually stores to.  It is published anyway because the wire's
- * destination list is the instruction's static write set and not a per-
- * execution record, and because R16 ruled that the modelled machine's CET
- * state does not remove an ISA fact.
- *
- * The SSP source is NOT stated.  The architecture makes SSP the value's
- * origin, and the reference decoders name it, but QEMU models no shadow stack
- * pointer -- there is no register here to read -- and the wire's generic id
- * space forbids minting an id for a register that exists in a single ISA
- * (champsim_tracer_generic_ids.h states the rule).  Stating nothing is the
- * recoverable answer; naming some other register as the origin would not be.
- */
-static void gen_RDSSP(DisasContext *s, X86DecodedInsn *decode)
-{
-    if (decode->op[0].n >= 0 && decode->op[0].n < CPU_NB_REGS) {
-        insn_dataflow_state_write(insn_df_reg(x86_reg_names[decode->op[0].n]));
-    }
-    /*
-     * No value is produced, so nothing may be written back: the generic
-     * writeback would store an uninitialised T0 into the guest register.
-     */
-    decode->op[0].unit = X86_OP_SKIP;
-}
-
 static void gen_RDxxBASE(DisasContext *s, X86DecodedInsn *decode)
 {
     TCGv base = cpu_seg_base[s->modrm & 8 ? R_GS : R_FS];
@@ -4326,49 +4085,6 @@ static void gen_SYSCALL(DisasContext *s, X86DecodedInsn *decode)
 {
     gen_update_cc_op(s);
     gen_update_eip_cur(s);
-#ifdef TARGET_X86_64
-#if !defined(CONFIG_USER_ONLY) || defined(CONFIG_LINUX_USER)
-    /*
-     * SYSCALL'S THREE DESTINATIONS, WHICH ONLY THE CALL SITE CAN NAME.
-     *
-     * Long-mode SYSCALL writes RCX <- the RIP after the instruction,
-     * R11 <- RFLAGS with RF cleared, and RFLAGS <- RFLAGS AND NOT(IA32_FMASK)
-     * (Intel SDM vol.2 "SYSCALL", AMD APM vol.3).  All three happen inside
-     * helper_syscall() -- target/i386/tcg/system/seg_helper.c under softmmu,
-     * target/i386/tcg/user/seg_helper.c for *-linux-user, whose comment
-     * carries the hardware measurement that put the first two there -- and
-     * the translation emits nothing but the call.  So QEMU's ordered write
-     * list for `syscall` names none of them, and a consumer handed that list
-     * is told the instruction destroys nothing.
-     *
-     * WHY THE EMITTER MAY SAY IT.  Which registers the helper writes is a
-     * STATIC property of the encoding: the same three for every execution of
-     * these bytes.  Nothing is observed and nothing is derived.
-     *
-     * RFLAGS IS STATED EVEN WHERE THIS MODE ELIDES IT.  *-linux-user does not
-     * perform the FMASK masking at all -- it has no kernel to own the MSR,
-     * and its single `syscall` models the SYSRET return too, which reloads
-     * the word from R11 -- so its net effect on RFLAGS is a write of the
-     * value the guest already had.  A lowering that elides a register the
-     * ENCODING names is not grounds to drop it from the encoding's write set.
-     *
-     * THE GUARDS ARE THE HELPER'S OWN.  LMA only, and *-linux-user rather
-     * than any user build: bsd-user's amd64 dispatcher reads env->regs[R_ECX]
-     * as a syscall argument, so that build's helper does not write RCX and a
-     * statement here would claim a write its emulator does not perform.  The
-     * wrong-path carve-out both helpers apply is deliberately NOT a guard --
-     * it is a per-EXECUTION decision about a speculative path, and this is
-     * the static fact about the encoding.
-     *
-     * Capture only; no op is emitted, altered or suppressed.
-     */
-    if (LMA(s)) {
-        insn_dataflow_state_write(insn_df_reg("rcx"));
-        insn_dataflow_state_write(insn_df_reg("r11"));
-        insn_dataflow_state_write(insn_df_reg("eflags"));
-    }
-#endif
-#endif
     gen_helper_syscall(tcg_env, cur_insn_len_i32(s));
     if (LMA(s)) {
         assume_cc_op(s, CC_OP_EFLAGS);
@@ -4631,11 +4347,6 @@ static void gen_VEXTRACTx128(DisasContext *s, X86DecodedInsn *decode)
 {
     int mask = decode->immediate & 1;
     int src_ofs = vector_elem_offset(&decode->op[1], MO_128, mask);
-
-    /* One of the source's two 128-bit lanes, named by the imm8's low bit. */
-    insn_dataflow_note_vec_shape(MO_128, 32);
-    insn_dataflow_note_vec_lane(INSN_DF_VEC_KIND_EXTRACT, mask);
-
     if (decode->op[0].has_ea) {
         /* VEX-only instruction, no alignment requirements.  */
         gen_sto_env_A0(s, src_ofs, false);
@@ -4657,19 +4368,6 @@ static void gen_vinsertps(DisasContext *s, X86DecodedInsn *decode)
     int vec_len = 16;
 
     assert(!s->vex_l);
-
-    /*
-     * REFUSED, and counted.
-     *
-     * INSERTPS names up to three lanes in three roles from one imm8: a source
-     * element to read, a destination element to write, and a zero mask that
-     * writes as many more.  A single kind and a single lane cannot say that,
-     * and choosing one of the three would publish a lane the instruction
-     * touches alongside lanes it also touches and did not mention.  The shape
-     * is stated -- the element size and operand size are not in doubt.
-     */
-    insn_dataflow_note_vec_shape(MO_32, vec_len);
-    insn_dataflow_refuse_vec_lane(INSN_DF_VEC_REFUSE_COMPOSITE);
 
     if (new_mask == 15) {
         /* All zeroes except possibly for the inserted element */
@@ -4712,11 +4410,6 @@ static void gen_VINSERTPS_m(DisasContext *s, X86DecodedInsn *decode)
 static void gen_VINSERTx128(DisasContext *s, X86DecodedInsn *decode)
 {
     int mask = decode->immediate & 1;
-
-    /* One of the destination's two 128-bit lanes; the other is copied over. */
-    insn_dataflow_note_vec_shape(MO_128, 32);
-    insn_dataflow_note_vec_lane(INSN_DF_VEC_KIND_INSERT, mask);
-
     tcg_gen_gvec_mov(MO_64,
                      decode->op[0].offset + offsetof(YMMReg, YMM_X(mask)),
                      decode->op[2].offset + offsetof(YMMReg, YMM_X(0)), 16, 16);
@@ -4751,30 +4444,6 @@ static void gen_VMOVHPx_ld(DisasContext *s, X86DecodedInsn *decode)
     if (decode->op[0].offset != decode->op[1].offset) {
         tcg_gen_ld_i64(s->tmp1_i64, tcg_env, decode->op[1].offset + offsetof(XMMReg, XMM_Q(0)));
         tcg_gen_st_i64(s->tmp1_i64, tcg_env, decode->op[0].offset + offsetof(XMMReg, XMM_Q(0)));
-    } else if (decode->op[0].n >= 0 &&
-               decode->op[0].n < (int)ARRAY_SIZE(x86_xmm_names)) {
-        /*
-         * THE LOW HALF SURVIVES, SO THE DESTINATION IS ITS OWN SOURCE.
-         *
-         * `movhps m64,%xmm0` writes the high quadword and leaves DEST[63:0]
-         * exactly as it was, which makes the register's new value a function
-         * of the datum AND of its old value.  The three-operand VEX form
-         * copies that half from op[1] with an op the reader walks; the
-         * two-operand legacy form needs no copy because the bytes are already
-         * in place, so NOTHING in the op stream reads the destination and the
-         * wire published `ld[%gp4] -> %v0` -- the merge input missing from
-         * both the read set and the destination's account.  Measured on a
-         * freestanding probe: `0f 16 46 08` and `0f 16 45 a0` published
-         * src=[REG_GPR4] and src=[REG_FP_REG], the address base alone.
-         *
-         * Stated only on the form that elides the copy: saying it on the VEX
-         * form would name a register the instruction genuinely does not read.
-         */
-        InsnDataflowAtom dst = insn_df_reg(x86_xmm_names[decode->op[0].n]);
-        InsnDataflowAtom src[2] = { insn_df_loaded(), dst };
-
-        insn_dataflow_state_read(dst);
-        insn_dataflow_state_write_from(dst, src, 2);
     }
 }
 

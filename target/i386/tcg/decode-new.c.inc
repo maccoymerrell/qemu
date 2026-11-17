@@ -164,31 +164,6 @@
 
 #define X86_OP_NONE { 0 },
 
-/*
- * The generic word this rule states, from the checked-in adjudication data.
- *
- * A rule whose word is not adjudicated does not compile: the macro pastes
- * X86_DF_WORD_<rule> and the generated header defines exactly the rules the
- * table names.  NULL is a statement too -- the rule has nothing generic to
- * say about itself -- and insn-df-words.tsv carries the reason on the row.
- */
-#include "insn-df-words.h.inc"
-#define X86_DF_WORD(op)  glue(X86_DF_WORD_, op)
-#define X86_DF_IDENT(op) .rule = stringify(op), .word = X86_DF_WORD(op)
-/* The same statement for a handler that patches the entry in place. */
-#define X86_DF_SET(e, op) do {                                        \
-    (e)->rule = stringify(op);                                        \
-    (e)->word = X86_DF_WORD(op);                                      \
-} while (0)
-/* One row of the same, for a handler that selects from a table. */
-typedef struct X86DfIdent { const char *rule, *word; } X86DfIdent;
-#define X86_DF_ROW(op)  { stringify(op), X86_DF_WORD(op) }
-#define X86_DF_NOROW    { NULL, NULL }
-#define X86_DF_PICK(e, tbl, i) do {                                   \
-    (e)->rule = (tbl)[i].rule;                                        \
-    (e)->word = (tbl)[i].word;                                        \
-} while (0)
-
 #define X86_OP_GROUP3(op, op0_, s0_, op1_, s1_, op2_, s2_, ...) { \
     .decode = glue(decode_, op),                                  \
     .op0 = glue(X86_TYPE_, op0_),                                 \
@@ -214,7 +189,6 @@ typedef struct X86DfIdent { const char *rule, *word; } X86DfIdent;
 
 #define X86_OP_ENTRY3(op, op0_, s0_, op1_, s1_, op2_, s2_, ...) { \
     .gen = glue(gen_, op),                                        \
-    X86_DF_IDENT(op),                                             \
     .op0 = glue(X86_TYPE_, op0_),                                 \
     .s0 = glue(X86_SIZE_, s0_),                                   \
     .op1 = glue(X86_TYPE_, op1_),                                 \
@@ -250,31 +224,6 @@ typedef struct X86DfIdent { const char *rule, *word; } X86DfIdent;
     X86_OP_ENTRY3(op, op0, s0, 2op, s0, None, None, ## __VA_ARGS__)
 #define X86_OP_ENTRY0(op, ...)                                    \
     X86_OP_ENTRY3(op, None, None, None, None, None, None, ## __VA_ARGS__)
-
-/*
- * A row whose emitter is a sibling instruction's.
- *
- * x86 spells CMP as a SUB whose writeback is suppressed, TEST as the same AND,
- * and MOVZX/MOVSX as a MOV with an extension applied to the source.  QEMU
- * shares one gen function across each pair and the row names that function, so
- * the row's first argument is the EMITTER and not the rule the bytes reached.
- * These spell both: @rule is what ran, @op is what emits it.  The distinction
- * is the decoder's -- the ops the two forms emit are the same ops -- which is
- * exactly the kind of fact this statement layer exists to carry.
- */
-#define X86_OP_ALIAS3(rule, op, op0_, s0_, op1_, s1_, op2_, s2_, ...) { \
-    .gen = glue(gen_, op),                                        \
-    X86_DF_IDENT(rule),                                           \
-    .op0 = glue(X86_TYPE_, op0_),                                 \
-    .s0 = glue(X86_SIZE_, s0_),                                   \
-    .op1 = glue(X86_TYPE_, op1_),                                 \
-    .s1 = glue(X86_SIZE_, s1_),                                   \
-    .op2 = glue(X86_TYPE_, op2_),                                 \
-    .s2 = glue(X86_SIZE_, s2_),                                   \
-    ## __VA_ARGS__                                                \
-}
-#define X86_OP_ALIASrr(rule, op, op0, s0, op1, s1, ...)           \
-    X86_OP_ALIAS3(rule, op, None, None, op0, s0, op1, s1, ## __VA_ARGS__)
 
 #define cpuid(feat) .cpuid = X86_FEAT_##feat,
 #define nolea .special = X86_SPECIAL_NoLoadEA,
@@ -352,527 +301,14 @@ static inline const X86OpEntry *decode_by_prefix(DisasContext *s, const X86OpEnt
     }
 }
 
-/*
- * VMOVLPx_st is one rule over two different operations, and the operands say
- * which.
- *
- * 0F 13 stores the low half of a packed vector -- MOVLPS, MOVLPD -- and its
- * word is the rule's own, vec.mov.  The F2-prefixed forms reaching this rule
- * are MOVSD and MOVNTSD, which store one scalar double, and fp.mov is what
- * that is.  Decision 3's per-rule static payload assumes one operation per
- * rule, and here as in riscv64's ADDI and aarch64's four shared helpers the
- * assumption does not hold: the separating fact is the operand form, which
- * only the decoder has.  So the table row carries the word for the packed
- * form and the prefix that selects the scalar one restates it here, before
- * the dispatch site reads entry->word.
- */
-static void x86_df_note_movlpx_st_word(DisasContext *s, X86OpEntry *entry)
-{
-    if (entry->gen == gen_VMOVLPx_st && (s->prefix & PREFIX_REPNZ)) {
-        entry->word = INSN_DF_WORD_FP_MOV;
-    }
-}
-
-/*
- * The shape of a locked read-modify-write, by the emitter that performs it.
- *
- * Each LOCK arm in emit.c.inc makes one tcg_gen_atomic_* call, and the call
- * decides what the stored value is computed from.  OP combines the old value
- * with the source operand (ADD, SUB, AND, OR, XOR, INC, DEC, NOT, XADD, and
- * the bit-string BTS/BTR/BTC).  CARRY adds the carry flag too (ADC, SBB).
- * SWAP stores the source alone (XCHG).  CMPXCHG stores the new value or the
- * old one, chosen by comparing with EAX, and CMPXCHG_PAIR does that with
- * EDX:EAX and ECX:EBX.  LOCK NEG is absent on purpose; see the caller.
- */
-typedef enum x86_rmw_kind {
-    X86_RMW_NONE,
-    X86_RMW_OP,
-    X86_RMW_CARRY,
-    X86_RMW_SWAP,
-    X86_RMW_CMPXCHG,
-    X86_RMW_CMPXCHG_PAIR,
-} x86_rmw_kind;
-
-static x86_rmw_kind x86_locked_rmw_kind(const X86DecodedInsn *decode)
-{
-    X86GenFunc gen = decode->e.gen;
-
-    if (gen == gen_ADD || gen == gen_SUB || gen == gen_AND ||
-        gen == gen_OR || gen == gen_XOR || gen == gen_INC ||
-        gen == gen_DEC || gen == gen_NOT || gen == gen_XADD ||
-        gen == gen_BTS || gen == gen_BTR || gen == gen_BTC) {
-        return X86_RMW_OP;
-    }
-    if (gen == gen_ADC || gen == gen_SBB) {
-        return X86_RMW_CARRY;
-    }
-    if (gen == gen_XCHG) {
-        return X86_RMW_SWAP;
-    }
-    if (gen == gen_CMPXCHG) {
-        return X86_RMW_CMPXCHG;
-    }
-    if (gen == gen_CMPXCHG8B || gen == gen_CMPXCHG16B) {
-        return X86_RMW_CMPXCHG_PAIR;
-    }
-    return X86_RMW_NONE;
-}
-
-/*
- * The facts this decoder holds that its ops do not carry.
- *
- * Called once, immediately after the identity is stated and before any
- * emitter runs, so every statement lands on the instruction being decoded and
- * the entry it reads is the final one.
- *
- * ATOMICITY.  The ops of a LOCKed read-modify-write and the ops of the same
- * arithmetic done in three steps are the same ops; what makes one atomic is
- * the prefix, and by this point s->prefix carries it for the implicitly
- * locked forms too (X86_SPECIAL_Locked has already set it for XCHG with a
- * memory operand).  The flag says how the access happened and changes no
- * register.
- *
- * THE ENCODED VALUES.  An immediate operand's value is in the decoder's hand
- * before any op consumes it, and an addressing fold can consume it before any
- * op sees it at all -- gen_lea_modrm_1() turns a RIP-relative displacement
- * into a constant and the field is then unrecoverable from the op stream.
- * Both roles are stated: an operand in its own right, and a displacement
- * folded into an address.  A displacement of zero is not stated, because
- * AddressParts does not record whether a zero displacement byte was present
- * and "no field" and "a field holding zero" would be published alike.
- *
- * THE SYNTHETIC ADDRESS.  A prefetch or a cache-maintenance operation names
- * an address and QEMU lowers it to nothing: there is no memop, so a consumer
- * is handed an instruction whose encoding plainly carries an address and
- * whose record touches no memory.  The word said which encodings those are;
- * this states the address, from the components the modrm byte gave.  Keying
- * on the word and not on the emitter is deliberate -- gen_NOP is also the
- * multi-byte no-op's emitter, and publishing an access for `nopl (%rax)`
- * would invent one.
- */
-/*
- * THE VALUE AN IMMEDIATE OPERAND STATES IS THE ONE THE OPERATION USES.
- *
- * decode_op() reads every X86_TYPE_I field with insn_get_signed(), so
- * op->imm holds the field sign-extended to target_long whatever the
- * instruction does with it.  That is QEMU's convenience -- the emitters mask
- * to the operation size when they use it -- and stated as held it published
- * `mov $0xffffff9c,%edi` (bf 9c ff ff ff) with an operand of
- * 0xffffffffffffff9c, a value the instruction never produces: a 32-bit MOV
- * zero-extends into the 64-bit register.
- *
- * The architectural value is the field sign-extended TO THE OPERATION'S
- * OPERAND SIZE where the instruction sign-extends it, and the field itself
- * everywhere else:
- *   - the integer arithmetic, logic, move and IMUL forms combine the
- *     immediate with an integer operand of their operand size, so the value
- *     is the field sign-extended to that size: `83 /0 ib` with a 32-bit
- *     operand states 0xffffffff for -1 and with REX.W 0xffffffffffffffff,
- *     `48 c7 c2 iz` states the 64-bit sign extension, and a form whose
- *     field is already the operand size (`mov r32,imm32`, `mov al,ib`)
- *     states the field;
- *   - PUSH sign-extends to the stack-push size;
- *   - every other X86_TYPE_I field is a count, an index, a selector or a
- *     control byte (shift and rotate counts, BT's bit, ENTER, RET imm16,
- *     AAM/AAD's base, every SSE/AVX imm8) that the instruction reads as
- *     the unsigned field, so the value is the field at its own width.
- * X86_TYPE_J is a branch displacement and keeps its sign extension, the
- * address arithmetic it takes part in; X86_TYPE_I_unsigned is already the
- * field.
- */
-static uint64_t x86_df_imm_value(DisasContext *s, X86DecodedInsn *decode,
-                                 X86OpType type, MemOp field_ot, uint64_t imm)
-{
-    X86GenFunc gen = decode->e.gen;
-    MemOp width = field_ot;
-
-    if (type != X86_TYPE_I) {
-        return imm;
-    }
-    if (gen == gen_ADD || gen == gen_ADC || gen == gen_SUB ||
-        gen == gen_SBB || gen == gen_AND || gen == gen_OR ||
-        gen == gen_XOR || gen == gen_MOV || gen == gen_IMUL3) {
-        for (int j = 0; j < 3; j++) {
-            if (decode->op[j].unit == X86_OP_INT) {
-                width = decode->op[j].ot;
-                break;
-            }
-        }
-    } else if (gen == gen_PUSH) {
-        width = mo_pushpop(s, s->dflag);
-    }
-    return width >= MO_64 ? imm : imm & MAKE_64BIT_MASK(0, 8 << width);
-}
-
-static void x86_df_note_decoder_facts(DisasContext *s, X86DecodedInsn *decode)
-{
-    const X86OpType types[3] = {
-        decode->e.op0, decode->e.op1, decode->e.op2
-    };
-    bool has_ea = decode->op[0].has_ea || decode->op[1].has_ea ||
-                  decode->op[2].has_ea;
-    const char *word = decode->e.word;
-
-    if (s->prefix & PREFIX_LOCK) {
-        insn_dataflow_note_property(INSN_DF_P_ATOMIC);
-    }
-
-    for (int i = 0; i < 3; i++) {
-        if (decode->op[i].unit == X86_OP_IMM) {
-            insn_dataflow_note_immediate(
-                x86_df_imm_value(s, decode, types[i], decode->op[i].ot,
-                                 decode->op[i].imm),
-                INSN_DF_IMM_OPERAND);
-        }
-    }
-    if (decode->e.op3 == X86_TYPE_I) {
-        /*
-         * The fourth operand's immediate has no X86DecodedOp of its own; the
-         * table requires it to be I,b (decode-new.h).
-         */
-        insn_dataflow_note_immediate(
-            x86_df_imm_value(s, decode, X86_TYPE_I, MO_8, decode->immediate),
-            INSN_DF_IMM_OPERAND);
-    }
-    if (has_ea && decode->mem.disp != 0) {
-        insn_dataflow_note_immediate((uint64_t)decode->mem.disp,
-                                     INSN_DF_IMM_DISP);
-    }
-
-    /*
-     * THE ACCESSES A HELPER PERFORMS AND NO OP NAMES.
-     *
-     * Two arms reach a statement.  The prefetch and cache-maintenance words
-     * touch no guest memory at all and name an address anyway.  The
-     * state-area instructions do touch it: gen_FXSAVE, gen_FXRSTOR,
-     * gen_XSAVE, gen_XSAVEOPT and gen_XRSTOR hand tcg_env and s->A0 to a
-     * helper that moves the area itself, so the op stream shows a call and no
-     * qemu_ld/qemu_st.
-     *
-     * THE ACCESS IS NOT THE AREA.  The helper performs one access_st/access_ld
-     * per field, and each reaches the runtime as its own access, so what the
-     * template has to count is those, not the region they tile.  Stating the
-     * area as one 512-byte row was the defect the over-max oracle caught: the
-     * template said one store while the wire carried 55 on every
-     * `fxsave64 0x40(%rax)` (48 0f ae 40 40), 52 loads on its FXRSTOR, and
-     * XSAVEOPT/XRSTOR -- which stated nothing -- carried 100 and 89 against a
-     * template that said they could not touch memory.  The rows come from
-     * x86_state_area_accesses(), the helpers' own account written beside
-     * them, as the maximum the helper can perform on this CPU model; an
-     * execution that saves fewer components publishes fewer, and the wire
-     * allows that and nothing else.
-     *
-     * An FXSAVE or FXRSTOR under CR0.EM or CR0.TS is translated to #NM and
-     * never calls the helper, so it states nothing.
-     */
-    int area = -1;
-
-    if (!decode->e.is_decode) {
-        bool nm = (s->flags & HF_EM_MASK) || (s->flags & HF_TS_MASK);
-
-        if (decode->e.gen == gen_FXSAVE && !nm) {
-            area = X86_STATE_AREA_FXSAVE;
-        } else if (decode->e.gen == gen_FXRSTOR && !nm) {
-            area = X86_STATE_AREA_FXRSTOR;
-        } else if (decode->e.gen == gen_XSAVE ||
-                   decode->e.gen == gen_XSAVEOPT) {
-            area = X86_STATE_AREA_XSAVE;
-        } else if (decode->e.gen == gen_XRSTOR) {
-            area = X86_STATE_AREA_XRSTOR;
-        }
-    }
-    bool helper_area = area >= 0;
-
-    /*
-     * A LOCKED READ-MODIFY-WRITE under CF_PARALLEL is the same shape.  Each
-     * emitter's LOCK arm calls one tcg_gen_atomic_* operation, whose parallel
-     * route is a helper (tcg/tcg-op-ldst.c).  The op stream shows a call and
-     * no qemu_ld/qemu_st, while the runtime delivers the helper's load and
-     * store (accel/tcg/atomic_common.c.inc).  The template said the
-     * instruction cannot touch memory at all.  The rows are stated only for
-     * that route.  Without CF_PARALLEL the same call expands to a real
-     * qemu_ld/qemu_st pair the reader records itself, and stating them here
-     * too would declare every access twice.
-     *
-     * XCHG with a memory operand is locked by definition: decode sets
-     * PREFIX_LOCK for it before this runs.  LOCK NEG is not here: its
-     * emitter loads with a visible qemu_ld and then loops on a cmpxchg, which
-     * is a different access list.  A 64-bit operation without CONFIG_ATOMIC64
-     * and CMPXCHG16B without HAVE_CMPXCHG128 have no helper: the parallel
-     * translation exits to the exclusive path, whose own translation records
-     * the accesses, so they state nothing.
-     */
-    x86_rmw_kind rmw = X86_RMW_NONE;
-
-    if (!decode->e.is_decode && (s->prefix & PREFIX_LOCK) && has_ea &&
-        (tb_cflags(s->base.tb) & CF_PARALLEL)) {
-        rmw = x86_locked_rmw_kind(decode);
-#ifndef CONFIG_ATOMIC64
-        if (decode->op[0].ot == MO_64) {
-            rmw = X86_RMW_NONE;
-        }
-#endif
-        if (decode->op[0].ot == MO_128 && !HAVE_CMPXCHG128) {
-            rmw = X86_RMW_NONE;
-        }
-    }
-
-    if (has_ea && (helper_area || rmw != X86_RMW_NONE ||
-                   (word != NULL &&
-                    (!strcmp(word, INSN_DF_WORD_PREFETCH) ||
-                     !strcmp(word, INSN_DF_WORD_CACHEFLUSH))))) {
-        InsnDataflowEaPart parts[3];
-        unsigned n = 0;
-        AddressParts *a = &decode->mem;
-
-        if (a->base == -2) {
-            /*
-             * RIP-relative.  No address is computed here at all, so the
-             * register is named from the encoding -- as an input whose
-             * value is ALREADY IN a->disp.  gen_lea_modrm_0 added the next
-             * instruction's address (s->pc + s->rip_offset) to the encoded
-             * displacement when it parsed the modrm, so a->disp is the
-             * absolute address and the program counter contributes nothing
-             * further to the value: it is a source of the instruction and a
-             * member of the address's provenance, never a term to add
-             * (INSN_DF_EA_EXT_FOLDED).  Stated as a plain term it was added
-             * on top of the fold, and what a consumer reads for it at
-             * execution is the CPU's eip, which without CF_PCREL is the
-             * block's start: `prefetcht0 buf(%rip)' at 0x401011 published
-             * 0x803000 = 0x401000 + 0x402000 for an access at 0x402000.
-             *
-             * The fold is the translating mapping's address under CF_PCREL
-             * too, and that regime is withheld whenever a plugin is loaded
-             * (tcg_cflags_set_pcrel), so the one reader of these rows never
-             * sees a CF_PCREL translation.
-             */
-            parts[n++] = insn_df_ea(insn_df_reg(X86_DF_PC_NAME), 0,
-                                    INSN_DF_EA_EXT_FOLDED);
-        } else if (a->base >= 0 && a->base < CPU_NB_REGS) {
-            parts[n++] = insn_df_ea(insn_df_reg(x86_reg_names[a->base]), 0,
-                                    INSN_DF_EA_EXT_NONE);
-        }
-        if (a->index >= 0 && a->index < CPU_NB_REGS) {
-            /*
-             * a->scale is already the SIB scale's log2 -- gen_lea_modrm_1
-             * hands it straight to tcg_gen_shli_tl -- so it is the shift this
-             * component gets, and the address the encoding names is
-             * base + (index << scale) + disp.
-             */
-            parts[n++] = insn_df_ea(insn_df_reg(x86_reg_names[a->index]),
-                                    a->scale, INSN_DF_EA_EXT_NONE);
-        }
-        if (helper_area) {
-            /*
-             * THE DATUM IS NAMED WHERE THE ACCESS MOVES ONE REGISTER.
-             *
-             * x86_state_area_accesses() gives each row the register it
-             * saves or restores (X86_AREA_DATUM_*, in the atom order built
-             * here): the control, status and tag words, the XMM register
-             * whose low or high 128 bits a pair of rows moves, the MPX bound
-             * halves.  A store's datum is also the instruction's READ of
-             * that register, and each of the declared ones (fpuc, fpus,
-             * fptag, xmm0..15) is an env range with a field row of its own:
-             * nineteen of them, past the inline INSN_DF_MAX_FIELDS, which is
-             * what the block's wide-field pool is for.  A load's datum is the
-             * register the plugin seats as the access's destination.  The
-             * rows that move no single register -- ST(i), chosen by TOP at
-             * execution; the zero pointer words; MXCSR, PKRU and BNDCSR,
-             * which no declared register names; the XSAVE header -- name
-             * none, and fpu_helper.c says why for each.
-             *
-             * The lanes: two 8-byte halves per 128 bits, so the shape is
-             * 8-byte elements over the widest register the area moves --
-             * 32 bytes when the CPU model can enable the YMM component, else
-             * 16 -- and each row's lane is its rank among the rows naming the
-             * same register (low half, high half, YMM-high low, YMM-high
-             * high).
-             */
-            InsnDataflowHelperAccess rows[128];
-            InsnDataflowAtom datums[X86_AREA_DATUM_COUNT - 1];
-            unsigned nrows = x86_state_area_accesses((X86StateArea)area,
-                                                     CODE64(s),
-                                                     s->xcr0_supported,
-                                                     rows, ARRAY_SIZE(rows));
-
-            datums[X86_AREA_DATUM_FPUC - 1] = insn_df_reg("fpuc");
-            datums[X86_AREA_DATUM_FPUS - 1] = insn_df_reg("fpus");
-            datums[X86_AREA_DATUM_FPTAG - 1] = insn_df_reg("fptag");
-            for (unsigned i = 0; i < 16; i++) {
-                datums[X86_AREA_DATUM_XMM0 - 1 + i] =
-                    insn_df_reg(x86_xmm_names[i]);
-            }
-            {
-                static const char *const bnd_names[8] = {
-                    "bnd0_lb", "bnd0_ub", "bnd1_lb", "bnd1_ub",
-                    "bnd2_lb", "bnd2_ub", "bnd3_lb", "bnd3_ub",
-                };
-
-                for (unsigned i = 0; i < 8; i++) {
-                    datums[X86_AREA_DATUM_BND0 - 1 + i] =
-                        insn_df_reg(bnd_names[i]);
-                }
-            }
-            if (nrows == 0) {
-                /* An account that does not fit is not recorded short. */
-                insn_dataflow_refuse();
-            } else {
-                insn_dataflow_note_helper_accesses_datum(
-                    rows, nrows, parts, n, a->disp, datums,
-                    ARRAY_SIZE(datums));
-                insn_dataflow_note_vec_shape(
-                    MO_64, (area == X86_STATE_AREA_XSAVE ||
-                            area == X86_STATE_AREA_XRSTOR) &&
-                           (s->xcr0_supported & XSTATE_YMM_MASK) ? 32 : 16);
-                insn_dataflow_note_vec_lane(INSN_DF_VEC_KIND_UNIFORM,
-                                            INSN_DF_VEC_LANE_NONE);
-            }
-        } else if (rmw != X86_RMW_NONE) {
-            /*
-             * The RMW pair at the memory operand's width, with the sources
-             * the stored value is computed from, in the order the nonatomic
-             * expansion performs it (qemu_ld then qemu_st).  Both translation
-             * regimes of one encoding then declare the same template.
-             */
-            InsnDataflowAtom srcs[4];
-            unsigned nsrc = 0;
-            const X86DecodedOp *src = &decode->op[2];
-            bool reg_src = src->unit == X86_OP_INT && !src->has_ea;
-
-            if (decode->e.special == X86_SPECIAL_BitTest && n < 3) {
-                /*
-                 * THE BIT OFFSET MOVES THE ADDRESS.  gen_lea_modrm adds
-                 * (reg >> 3), sign-extended and rounded down to the operand
-                 * size, to the modrm address: `lock bts %rdi,(%rax)` with
-                 * rdi = 70 touches the qword after (%rax).  The register is
-                 * a term of the address, stated with the transform it goes
-                 * through.
-                 */
-                parts[n++] = insn_df_ea(insn_df_reg(x86_reg_names[src->n]),
-                                        decode->op[1].ot,
-                                        INSN_DF_EA_EXT_BITOFF);
-            }
-            switch (rmw) {
-            case X86_RMW_CARRY:
-                /* ADC/SBB add the carry, read from the lazy flag state. */
-                srcs[nsrc++] = insn_df_reg("cc_dst");
-                srcs[nsrc++] = insn_df_reg("cc_src");
-                srcs[nsrc++] = insn_df_reg("cc_src2");
-                /* fall through */
-            case X86_RMW_OP:
-            case X86_RMW_SWAP:
-                if (reg_src) {
-                    srcs[nsrc++] = insn_df_reg(x86_reg_names[src->n]);
-                }
-                break;
-            case X86_RMW_CMPXCHG:
-                /* The comparand is EAX; the new value is the register. */
-                srcs[nsrc++] = insn_df_reg(x86_reg_names[R_EAX]);
-                if (reg_src) {
-                    srcs[nsrc++] = insn_df_reg(x86_reg_names[src->n]);
-                }
-                break;
-            case X86_RMW_CMPXCHG_PAIR:
-                /* EDX:EAX is the comparand, ECX:EBX the new value. */
-                srcs[nsrc++] = insn_df_reg(x86_reg_names[R_EAX]);
-                srcs[nsrc++] = insn_df_reg(x86_reg_names[R_EDX]);
-                srcs[nsrc++] = insn_df_reg(x86_reg_names[R_EBX]);
-                srcs[nsrc++] = insn_df_reg(x86_reg_names[R_ECX]);
-                break;
-            default:
-                break;
-            }
-            /* An exchange stores the register alone; the rest combine. */
-            insn_dataflow_note_helper_rmw(1u << decode->op[0].ot, parts, n,
-                                          a->disp, srcs, nsrc,
-                                          rmw != X86_RMW_SWAP);
-        } else {
-            insn_dataflow_note_synthetic_ea(INSN_DF_RD,
-                                            1u << decode->op[0].ot,
-                                            parts, n, a->disp);
-        }
-    }
-}
-
-/*
- * The two prefetch opcodes, which QEMU decodes as no-ops and shares with the
- * reserved no-ops that have the same first byte.
- *
- * A prefetch names an address in its encoding and performs no access; the
- * translator lowers it to nothing, so neither the rule it reached nor its op
- * stream says it is a prefetch, and the address it named reaches a consumer
- * from nowhere.  Only the modrm extension separates the prefetches from their
- * neighbours, and only the decoder reads it, so both facts are stated here:
- * the word, and -- at the dispatch site, keyed on the word -- the address.
- *
- * 0F 1C is left alone deliberately.  CLDEMOTE lives at /0 there, but QEMU
- * does not separate it from the reserved no-ops around it, and stating a word
- * for an encoding this decoder declined to distinguish would be inventing a
- * fact rather than reporting one.
- */
-static void decode_0F0D(DisasContext *s, CPUX86State *env, X86OpEntry *entry,
-                        uint8_t *b)
-{
-    static const X86OpEntry e_nop = X86_OP_ENTRY1(NOP, M,v);
-    int op = (get_modrm(s, env) >> 3) & 7;
-
-    *entry = e_nop;
-    /* /0 PREFETCH, /1 PREFETCHW, /2 PREFETCHWT1; the rest are reserved. */
-    if (op <= 2) {
-        entry->word = INSN_DF_WORD_PREFETCH;
-    }
-}
-
-static void decode_0F18(DisasContext *s, CPUX86State *env, X86OpEntry *entry,
-                        uint8_t *b)
-{
-    static const X86OpEntry e_nop = X86_OP_ENTRY1(NOP, nop,v);
-    uint8_t modrm = get_modrm(s, env);
-
-    *entry = e_nop;
-    /* /0 PREFETCHNTA, /1 PREFETCHT0, /2 PREFETCHT1, /3 PREFETCHT2. */
-    if ((modrm >> 6) != 3 && ((modrm >> 3) & 7) <= 3) {
-        entry->word = INSN_DF_WORD_PREFETCH;
-    }
-}
-
-/*
- * 0F 1E: the reserved NOPs, and RDSSPD / RDSSPQ hiding among them.
- *
- * With an F3 prefix, a register operand and modrm reg == 1, these bytes are
- * RDSSP and not a no-op.  Nothing else in the row changes: every other
- * combination keeps the NOP entry it has always had, and RDSSP itself emits no
- * ops, so this separates the rule without moving any behaviour.  ENDBR64 and
- * ENDBR32 (modrm fa / fb) are reg == 7 and are untouched.
- */
-static void decode_0F1E(DisasContext *s, CPUX86State *env, X86OpEntry *entry,
-                        uint8_t *b)
-{
-    static const X86OpEntry e_nop = X86_OP_ENTRY1(NOP, nop,v);
-    static const X86OpEntry e_rdssp = X86_OP_ENTRYw(RDSSP, R,y, p_f3);
-    uint8_t modrm = get_modrm(s, env);
-
-    if ((s->prefix & PREFIX_REPZ) && (modrm >> 6) == 3 &&
-        ((modrm >> 3) & 7) == 1) {
-        *entry = e_rdssp;
-    } else {
-        *entry = e_nop;
-    }
-}
-
 static void decode_group8(DisasContext *s, CPUX86State *env, X86OpEntry *entry, uint8_t *b)
 {
     static const X86GenFunc group8_gen[8] = {
         NULL, NULL, NULL, NULL,
         gen_BT, gen_BTS, gen_BTR, gen_BTC,
     };
-    static const X86DfIdent group8_df[8] = {
-        X86_DF_NOROW,   X86_DF_NOROW,    X86_DF_NOROW,    X86_DF_NOROW,
-        X86_DF_ROW(BT), X86_DF_ROW(BTS), X86_DF_ROW(BTR), X86_DF_ROW(BTC),
-    };
     int op = (get_modrm(s, env) >> 3) & 7;
     entry->gen = group8_gen[op];
-    X86_DF_PICK(entry, group8_df, op);
     if (op == 4) {
         /* prevent writeback and LOCK for BT */
         entry->op1 = entry->op0;
@@ -939,26 +375,9 @@ static void decode_group15(DisasContext *s, CPUX86State *env, X86OpEntry *entry,
         *entry = group15_reg[op];
     } else if (s->prefix & PREFIX_DATA) {
         *entry = group15_mem_66[op];
-        /* CLWB and CLFLUSHOPT. */
-        if (op >= 6) {
-            entry->word = INSN_DF_WORD_CACHEFLUSH;
-        }
     } else {
         *entry = group15_mem[op];
-        /* CLFLUSH. */
-        if (op == 7) {
-            entry->word = INSN_DF_WORD_CACHEFLUSH;
-        }
     }
-    /*
-     * The three cache-maintenance rows above share the NOP rule with the
-     * reserved no-ops, because QEMU lowers them all to nothing and the table
-     * row names the emitter.  What separates them is the encoding -- a modrm
-     * extension, under one opcode -- which is the decoder's own fact, so the
-     * word is stated here rather than adjudicated against a rule that answers
-     * for both.  The address they name is picked up at the dispatch site,
-     * from the word.
-     */
 }
 
 static void decode_group17(DisasContext *s, CPUX86State *env, X86OpEntry *entry, uint8_t *b)
@@ -966,13 +385,8 @@ static void decode_group17(DisasContext *s, CPUX86State *env, X86OpEntry *entry,
     static const X86GenFunc group17_gen[8] = {
         NULL, gen_BLSR, gen_BLSMSK, gen_BLSI,
     };
-    static const X86DfIdent group17_df[8] = {
-        X86_DF_NOROW, X86_DF_ROW(BLSR), X86_DF_ROW(BLSMSK), X86_DF_ROW(BLSI),
-        X86_DF_NOROW, X86_DF_NOROW,     X86_DF_NOROW,       X86_DF_NOROW,
-    };
     int op = (get_modrm(s, env) >> 3) & 7;
     entry->gen = group17_gen[op];
-    X86_DF_PICK(entry, group17_df, op);
 }
 
 static void decode_group12(DisasContext *s, CPUX86State *env, X86OpEntry *entry, uint8_t *b)
@@ -1054,14 +468,11 @@ static void decode_0F77(DisasContext *s, CPUX86State *env, X86OpEntry *entry, ui
 {
     if (!(s->prefix & PREFIX_VEX)) {
         entry->gen = gen_EMMS;
-        X86_DF_SET(entry, EMMS);
     } else if (!s->vex_l) {
         entry->gen = gen_VZEROUPPER;
-        X86_DF_SET(entry, VZEROUPPER);
         entry->vex_class = 8;
     } else {
         entry->gen = gen_VZEROALL;
-        X86_DF_SET(entry, VZEROALL);
         entry->vex_class = 8;
     }
 }
@@ -1081,10 +492,8 @@ static void decode_0F79(DisasContext *s, CPUX86State *env, X86OpEntry *entry, ui
 {
     if (s->prefix & PREFIX_REPNZ) {
         entry->gen = gen_INSERTQ_r; /* AMD extension */
-        X86_DF_SET(entry, INSERTQ_r);
     } else if (s->prefix & PREFIX_DATA) {
         entry->gen = gen_EXTRQ_r; /* AMD extension */
-        X86_DF_SET(entry, EXTRQ_r);
     } else {
         entry->gen = NULL;
     };
@@ -1464,33 +873,8 @@ static const X86OpEntry opcodes_0F3A[256] = {
      * For other unary operations such as VSQRTSx this is hidden by the "REPScalar"
      * value of vex_special, because the table lists the operand types of VSQRTPx.
      */
-    /*
-     * SCALAR, SO THE DESTINATION AND FIRST SOURCE ARE `dq' AND NOT `x'.
-     *
-     * Both emitters assert(!s->vex_l) -- correctly, since gen_helper_roundss /
-     * roundsd are the xmm forms and there is no ymm one to call.  With `x' the
-     * assert was REACHABLE: X86_SIZE_x never refuses, it just picks MO_256
-     * when VEX.L is set, so a guest could encode VEX.256 VROUNDSS and abort
-     * the emulator from userspace ("gen_VROUNDSS: Assertion `!s->vex_l'
-     * failed").  Found by a whole-population encoding sweep; it is the only
-     * such entry -- of the six emitters in emit.c.inc that assert !vex_l, the
-     * other four (VAESIMC, VAESKEYGEN, VPHMINPOSUW, VINSERTPS) already spell
-     * their operands `dq'.
-     *
-     * `dq' is the fix because X86_SIZE_dq REFUSES when vex_l is set and no
-     * operand is `qq', which turns the encoding into #UD before the emitter is
-     * reached -- the same route VPHMINPOSUW takes, and the same answer
-     * validate_vex() already gives every OTHER scalar VEX form through
-     * X86_VEX_REPScalar (`if (s->vex_l) goto illegal').  So this makes
-     * VROUNDSS/VROUNDSD agree with the rest of the emulator rather than
-     * inventing a policy.  Whether silicon #UDs or ignores L on a VEX.LIG
-     * scalar is a separate question and this does not settle it: the assert
-     * was a defect under either answer.
-     *
-     * The VEX.L=0 path is untouched -- `x' and `dq' both give MO_128 there.
-     */
-    [0x0a] = X86_OP_ENTRY4(VROUNDSS,   V,dq, H,dq, W,ss, vex3 cpuid(SSE41) p_66),
-    [0x0b] = X86_OP_ENTRY4(VROUNDSD,   V,dq, H,dq, W,sd, vex3 cpuid(SSE41) p_66),
+    [0x0a] = X86_OP_ENTRY4(VROUNDSS,   V,x,  H,x, W,ss, vex3 cpuid(SSE41) p_66),
+    [0x0b] = X86_OP_ENTRY4(VROUNDSD,   V,x,  H,x, W,sd, vex3 cpuid(SSE41) p_66),
     [0x0c] = X86_OP_ENTRY4(VBLENDPS,   V,x,  H,x,  W,x,  vex4 cpuid(SSE41) p_66),
     [0x0d] = X86_OP_ENTRY4(VBLENDPD,   V,x,  H,x,  W,x,  vex4 cpuid(SSE41) p_66),
     [0x0e] = X86_OP_ENTRY4(VPBLENDW,   V,x,  H,x,  W,x,  vex4 cpuid(SSE41) avx2_256 p_66),
@@ -1577,7 +961,6 @@ static void decode_0F11(DisasContext *s, CPUX86State *env, X86OpEntry *entry, ui
         *entry = *decode_by_prefix(s, opcodes_0F11_reg);
     } else {
         *entry = *decode_by_prefix(s, opcodes_0F11_mem);
-        x86_df_note_movlpx_st_word(s, entry);
     }
 }
 
@@ -1659,7 +1042,6 @@ static void decode_0F2B(DisasContext *s, CPUX86State *env, X86OpEntry *entry, ui
     };
 
     *entry = *decode_by_prefix(s, opcodes_0F2B);
-    x86_df_note_movlpx_st_word(s, entry);
 }
 
 static void decode_0F2C(DisasContext *s, CPUX86State *env, X86OpEntry *entry, uint8_t *b)
@@ -1694,13 +1076,7 @@ static void decode_VxCOMISx(DisasContext *s, CPUX86State *env, X86OpEntry *entry
      * which X86_VEX_REPScalar exists, but here it has to be decoded by hand.
      */
     entry->s1 = entry->s2 = (s->prefix & PREFIX_DATA ? X86_SIZE_sd : X86_SIZE_ss);
-    if (*b == 0x2E) {
-        entry->gen = gen_VUCOMI;
-        X86_DF_SET(entry, VUCOMI);
-    } else {
-        entry->gen = gen_VCOMI;
-        X86_DF_SET(entry, VCOMI);
-    }
+    entry->gen = (*b == 0x2E ? gen_VUCOMI : gen_VCOMI);
 }
 
 static void decode_sse_unary(DisasContext *s, CPUX86State *env, X86OpEntry *entry, uint8_t *b)
@@ -1710,9 +1086,9 @@ static void decode_sse_unary(DisasContext *s, CPUX86State *env, X86OpEntry *entr
         entry->s1 = X86_SIZE_None;
     }
     switch (*b) {
-    case 0x51: entry->gen = gen_VSQRT;  X86_DF_SET(entry, VSQRT);  break;
-    case 0x52: entry->gen = gen_VRSQRT; X86_DF_SET(entry, VRSQRT); break;
-    case 0x53: entry->gen = gen_VRCP;   X86_DF_SET(entry, VRCP);   break;
+    case 0x51: entry->gen = gen_VSQRT; break;
+    case 0x52: entry->gen = gen_VRSQRT; break;
+    case 0x53: entry->gen = gen_VRCP; break;
     }
 }
 
@@ -1765,7 +1141,6 @@ static void decode_MOV_CR_DR(DisasContext *s, CPUX86State *env, X86OpEntry *entr
     s->modrm |= 0xC0;
 
     entry->gen = gen_MOV;
-    X86_DF_SET(entry, MOV);
 }
 
 static const X86OpEntry opcodes_0F[256] = {
@@ -1870,8 +1245,8 @@ static const X86OpEntry opcodes_0F[256] = {
     [0xb3] = X86_OP_ENTRY2(BTR,    E,v, G,v,             btEvGv),
     [0xb4] = X86_OP_ENTRY3(LFS,    G,v, EM,p, None, None),
     [0xb5] = X86_OP_ENTRY3(LGS,    G,v, EM,p, None, None),
-    [0xb6] = X86_OP_ALIAS3(MOVZX, MOV, G,v, E,b, None, None, zextT0),
-    [0xb7] = X86_OP_ALIAS3(MOVZX, MOV, G,v, E,w, None, None, zextT0),
+    [0xb6] = X86_OP_ENTRY3(MOV,    G,v, E,b, None, None, zextT0), /* MOVZX */
+    [0xb7] = X86_OP_ENTRY3(MOV,    G,v, E,w, None, None, zextT0), /* MOVZX */
 
     [0xc0] = X86_OP_ENTRY2(XADD,       E,b, G,b,            lock),
     [0xc1] = X86_OP_ENTRY2(XADD,       E,v, G,v,            lock),
@@ -1912,7 +1287,7 @@ static const X86OpEntry opcodes_0F[256] = {
     [0x08] = X86_OP_ENTRY0(NOP,           svm(INVD)),
     [0x09] = X86_OP_ENTRY0(NOP,           svm(WBINVD)),
     [0x0b] = X86_OP_ENTRY0(UD),           /* UD2 */
-    [0x0d] = X86_OP_GROUP1(0F0D, M,v),    /* 3DNow! prefetch */
+    [0x0d] = X86_OP_ENTRY1(NOP,  M,v),    /* 3DNow! prefetch */
     [0x0e] = X86_OP_ENTRY0(EMMS,                              cpuid(3DNOW)), /* femms */
     /*
      * 3DNow!'s opcode byte comes *after* modrm and displacements, making it
@@ -1921,13 +1296,13 @@ static const X86OpEntry opcodes_0F[256] = {
      */
     [0x0f] = X86_OP_ENTRY3(3dnow,       P,q, Q,q, I,b,        cpuid(3DNOW)),
 
-    [0x18] = X86_OP_GROUP1(0F18, nop,v),  /* prefetch/reserved NOP */
+    [0x18] = X86_OP_ENTRY1(NOP,  nop,v),  /* prefetch/reserved NOP */
     [0x19] = X86_OP_ENTRY1(NOP,  nop,v),  /* reserved NOP */
     [0x1a] = X86_OP_ENTRY1(multi0F, nop,v, nolea),  /* unconverted MPX */
     [0x1b] = X86_OP_ENTRY1(multi0F, nop,v, nolea),  /* unconverted MPX */
     [0x1c] = X86_OP_ENTRY1(NOP,  nop,v),  /* reserved NOP */
     [0x1d] = X86_OP_ENTRY1(NOP,  nop,v),  /* reserved NOP */
-    [0x1e] = X86_OP_GROUP1(0F1E, nop,v),  /* reserved NOP / RDSSPD,RDSSPQ */
+    [0x1e] = X86_OP_ENTRY1(NOP,  nop,v),  /* reserved NOP */
     [0x1f] = X86_OP_ENTRY1(NOP,  nop,v),  /* NOP/reserved NOP */
 
     [0x28] = X86_OP_ENTRY3(MOVDQ,      V,x,  None,None, W,x, vex1 p_00_66), /* MOVAPS */
@@ -2014,8 +1389,8 @@ static const X86OpEntry opcodes_0F[256] = {
     [0xbb] = X86_OP_ENTRY2(BTC,    E,v, G,v,             btEvGv),
     [0xbc] = X86_OP_GROUP0(0FBC),
     [0xbd] = X86_OP_GROUP0(0FBD),
-    [0xbe] = X86_OP_ALIAS3(MOVSX, MOV, G,v, E,b, None, None, sextT0),
-    [0xbf] = X86_OP_ALIAS3(MOVSX, MOV, G,v, E,w, None, None, sextT0),
+    [0xbe] = X86_OP_ENTRY3(MOV,    G,v, E,b, None, None, sextT0), /* MOVSX */
+    [0xbf] = X86_OP_ENTRY3(MOV,    G,v, E,w, None, None, sextT0), /* MOVSX */
 
     [0xc8] = X86_OP_ENTRY1(BSWAP,     LoBits,y),
     [0xc9] = X86_OP_ENTRY1(BSWAP,     LoBits,y),
@@ -2070,8 +1445,7 @@ static void decode_63(DisasContext *s, CPUX86State *env, X86OpEntry *entry, uint
 {
     static const X86OpEntry arpl = X86_OP_ENTRY2(ARPL, E,w, G,w, chk(prot));
     static const X86OpEntry mov = X86_OP_ENTRY3(MOV, G,v, E,v, None, None);
-    static const X86OpEntry movsxd =
-        X86_OP_ALIAS3(MOVSX, MOV, G,v, E,d, None, None, sextT0);
+    static const X86OpEntry movsxd = X86_OP_ENTRY3(MOV, G,v, E,d, None, None, sextT0);
     if (!CODE64(s)) {
         *entry = arpl;
     } else if (REX_W(s)) {
@@ -2086,18 +1460,8 @@ static void decode_group1(DisasContext *s, CPUX86State *env, X86OpEntry *entry, 
     static const X86GenFunc group1_gen[8] = {
         gen_ADD, gen_OR, gen_ADC, gen_SBB, gen_AND, gen_SUB, gen_XOR, gen_SUB,
     };
-    /*
-     * Slot 7 is CMP.  It shares gen_SUB because a compare is a subtraction
-     * whose writeback is suppressed below, but the RULE the bytes reached is
-     * CMP and that is what is stated.
-     */
-    static const X86DfIdent group1_df[8] = {
-        X86_DF_ROW(ADD), X86_DF_ROW(OR),  X86_DF_ROW(ADC), X86_DF_ROW(SBB),
-        X86_DF_ROW(AND), X86_DF_ROW(SUB), X86_DF_ROW(XOR), X86_DF_ROW(CMP),
-    };
     int op = (get_modrm(s, env) >> 3) & 7;
     entry->gen = group1_gen[op];
-    X86_DF_PICK(entry, group1_df, op);
 
     if (op == 7) {
         /* prevent writeback for CMP */
@@ -2117,7 +1481,6 @@ static void decode_group1A(DisasContext *s, CPUX86State *env, X86OpEntry *entry,
         *entry = UNKNOWN_OPCODE;
     } else {
         entry->gen = gen_POP;
-        X86_DF_SET(entry, POP);
         /* The address must use the value of ESP after the pop.  */
         s->popl_esp_hack = 1 << mo_pushpop(s, s->dflag);
     }
@@ -2129,13 +1492,8 @@ static void decode_group2(DisasContext *s, CPUX86State *env, X86OpEntry *entry, 
         gen_ROL, gen_ROR, gen_RCL, gen_RCR,
         gen_SHL, gen_SHR, gen_SHL /* SAL, undocumented */, gen_SAR,
     };
-    static const X86DfIdent group2_df[8] = {
-        X86_DF_ROW(ROL), X86_DF_ROW(ROR), X86_DF_ROW(RCL), X86_DF_ROW(RCR),
-        X86_DF_ROW(SHL), X86_DF_ROW(SHR), X86_DF_ROW(SHL), X86_DF_ROW(SAR),
-    };
     int op = (get_modrm(s, env) >> 3) & 7;
     entry->gen = group2_gen[op];
-    X86_DF_PICK(entry, group2_df, op);
     if (op == 7) {
         entry->special = X86_SPECIAL_SExtT0;
     } else {
@@ -2147,7 +1505,7 @@ static void decode_group3(DisasContext *s, CPUX86State *env, X86OpEntry *entry, 
 {
     static const X86OpEntry opcodes_grp3[16] = {
         /* 0xf6 */
-        [0x00] = X86_OP_ALIASrr(TEST, AND, E,b, I,b),
+        [0x00] = X86_OP_ENTRYrr(AND, E,b, I,b),
         [0x02] = X86_OP_ENTRY1(NOT,  E,b,      lock),
         [0x03] = X86_OP_ENTRY1(NEG,  E,b,      lock),
         [0x04] = X86_OP_ENTRYrr(MUL, E,b, 0,b, zextT0),
@@ -2156,7 +1514,7 @@ static void decode_group3(DisasContext *s, CPUX86State *env, X86OpEntry *entry, 
         [0x07] = X86_OP_ENTRYr(IDIV, E,b),
 
         /* 0xf7 */
-        [0x08] = X86_OP_ALIASrr(TEST, AND, E,v, I,z),
+        [0x08] = X86_OP_ENTRYrr(AND, E,v, I,z),
         [0x0a] = X86_OP_ENTRY1(NOT,  E,v,      lock),
         [0x0b] = X86_OP_ENTRY1(NEG,  E,v,      lock),
         [0x0c] = X86_OP_ENTRYrr(MUL, E,v, 0,v, zextT0),
@@ -2202,7 +1560,6 @@ static void decode_group11(DisasContext *s, CPUX86State *env, X86OpEntry *entry,
         *entry = UNKNOWN_OPCODE;
     } else {
         entry->gen = gen_MOV;
-        X86_DF_SET(entry, MOV);
     }
 }
 
@@ -2296,8 +1653,8 @@ static const X86OpEntry opcodes_root[256] = {
     [0x81] = X86_OP_GROUP2(group1, E,v, I,z),
     [0x82] = X86_OP_GROUP2(group1, E,b, I,b, chk(i64)),
     [0x83] = X86_OP_GROUP2(group1, E,v, I,b),
-    [0x84] = X86_OP_ALIASrr(TEST, AND, E,b, G,b),
-    [0x85] = X86_OP_ALIASrr(TEST, AND, E,v, G,v),
+    [0x84] = X86_OP_ENTRYrr(AND, E,b, G,b),
+    [0x85] = X86_OP_ENTRYrr(AND, E,v, G,v),
     [0x86] = X86_OP_ENTRY2(XCHG, E,b, G,b, xchg),
     [0x87] = X86_OP_ENTRY2(XCHG, E,v, G,v, xchg),
 
@@ -2388,12 +1745,12 @@ static const X86OpEntry opcodes_root[256] = {
     [0x2E] = {},
     [0x2F] = X86_OP_ENTRY0(DAS, chk(i64)),
 
-    [0x38] = X86_OP_ALIASrr(CMP, SUB, E,b, G,b),
-    [0x39] = X86_OP_ALIASrr(CMP, SUB, E,v, G,v),
-    [0x3A] = X86_OP_ALIASrr(CMP, SUB, G,b, E,b),
-    [0x3B] = X86_OP_ALIASrr(CMP, SUB, G,v, E,v),
-    [0x3C] = X86_OP_ALIASrr(CMP, SUB, 0,b, I,b),   /* AL, Ib */
-    [0x3D] = X86_OP_ALIASrr(CMP, SUB, 0,v, I,z),   /* rAX, Iz */
+    [0x38] = X86_OP_ENTRYrr(SUB, E,b, G,b),
+    [0x39] = X86_OP_ENTRYrr(SUB, E,v, G,v),
+    [0x3A] = X86_OP_ENTRYrr(SUB, G,b, E,b),
+    [0x3B] = X86_OP_ENTRYrr(SUB, G,v, E,v),
+    [0x3C] = X86_OP_ENTRYrr(SUB, 0,b, I,b),   /* AL, Ib */
+    [0x3D] = X86_OP_ENTRYrr(SUB, 0,v, I,z),   /* rAX, Iz */
     [0x3E] = {},
     [0x3F] = X86_OP_ENTRY0(AAS, chk(i64)),
 
@@ -2452,8 +1809,8 @@ static const X86OpEntry opcodes_root[256] = {
     [0x9E] = X86_OP_ENTRY0(SAHF),
     [0x9F] = X86_OP_ENTRY0(LAHF),
 
-    [0xA8] = X86_OP_ALIASrr(TEST, AND, 0,b, I,b),   /* AL, Ib */
-    [0xA9] = X86_OP_ALIASrr(TEST, AND, 0,v, I,z),   /* rAX, Iz */
+    [0xA8] = X86_OP_ENTRYrr(AND, 0,b, I,b),   /* AL, Ib */
+    [0xA9] = X86_OP_ENTRYrr(AND, 0,v, I,z),   /* rAX, Iz */
     [0xAA] = X86_OP_ENTRYwr(STOS, Y,b, 0,b),
     [0xAB] = X86_OP_ENTRYwr(STOS, Y,v, 0,v),
     /* Manual writeback because REP LODS (!) has to write EAX/RAX after every LODS.  */
@@ -3468,20 +2825,6 @@ static void disas_insn(DisasContext *s, CPUState *cpu)
             }
         }
     }
-
-    /*
-     * Which rule the bytes reached, stated once the entry is final.
-     *
-     * Here and not earlier: every route above this point goes to illegal_op,
-     * gp_fault or unknown_op, and an encoding that ends there reached no rule
-     * -- the decoder declined it, which a consumer must be able to tell from
-     * a rule that ran.  Here and not at the gen call: the statement is about
-     * the rule, not about the code it emits, and the two gen call sites below
-     * would state it twice.
-     */
-    insn_dataflow_note_rule(decode.e.rule);
-    insn_dataflow_note_word(decode.e.word);
-    x86_df_note_decoder_facts(s, &decode);
 
     if (decode.e.special == X86_SPECIAL_MMX &&
         !(s->prefix & (PREFIX_REPZ | PREFIX_REPNZ | PREFIX_DATA))) {

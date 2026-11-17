@@ -73,15 +73,6 @@ struct DisasContextBase {
     int max_insns;
     bool plugin_enabled;
     bool fake_insn;
-    /*
-     * v4 repair (maintainer-vetoable): true while a never-split
-     * (plugin-registered atomic sequence) extension is active in this
-     * translation.  Targets may relax their own mid-TB page-crossing
-     * refusals while set — never beyond the TB's two-page window.
-     * False for every ordinary translation, so stock behaviour is
-     * byte-identical when no sequence prefix has been matched.
-     */
-    bool nosplit_extend;
     struct TCGOp *insn_start;
     void *host_addr[2];
 
@@ -129,29 +120,6 @@ typedef struct TranslatorOps {
     void (*translate_insn)(DisasContextBase *db, CPUState *cpu);
     void (*tb_stop)(DisasContextBase *db, CPUState *cpu);
     bool (*disas_log)(const DisasContextBase *db, CPUState *cpu, FILE *f);
-
-    /*
-     * v4 repair (maintainer-vetoable): never-split retreat support.
-     * Both hooks are optional and are only consulted when never-split
-     * sequences are registered (a plugin feature; see
-     * translator_nosplit_continue in accel/tcg/translator.c).
-     *
-     * @nosplit_checkpoint: called once per instruction, before
-     * insn_start, to capture a target-private state word for a possible
-     * later retreat to this instruction's boundary (MIPS: hflags, so a
-     * retreat that re-opens a delay slot re-arms the pending branch).
-     *
-     * @nosplit_retreat: the translator is about to end the TB at
-     * @retreat_pc, dropping every op emitted from that boundary on.
-     * Re-sync private decode state (a cached pc, a lazily-flushed
-     * condition-code spill) to that boundary and return true, or
-     * return false to veto the retreat (the TB then splits in place).
-     * The dropped instructions are always a byte-prefix of a registered
-     * sequence — immediate-load instructions by construction.
-     */
-    uint64_t (*nosplit_checkpoint)(DisasContextBase *db, CPUState *cpu);
-    bool (*nosplit_retreat)(DisasContextBase *db, CPUState *cpu,
-                            vaddr retreat_pc, uint64_t checkpoint);
 } TranslatorOps;
 
 /**
@@ -295,27 +263,5 @@ size_t translator_st_len(const DisasContextBase *db);
  * translation blocks are allowed to cross page boundaries.
  */
 bool translator_is_same_page(const DisasContextBase *db, vaddr addr);
-
-/**
- * translator_plugin_cond_branch
- * @db: disassembly context
- * @branch_pc: virtual address of the conditional branch instruction
- * @taken: the arm this generated code belongs to (true = taken edge,
- *         false = fall-through edge)
- *
- * Emit TCG that publishes, to a loaded plugin, which arm of a conditional
- * branch actually executes.  Called once on each arm with a translation-time
- * constant @taken, right before that arm's goto_tb/exit, so at runtime the
- * per-vCPU CPUState fields plugin_cond_branch_pc / plugin_cond_branch_taken
- * hold the branch's own PC and its resolved direction.  This is QEMU's real
- * runtime outcome — the only honest source of the direction for a branch
- * whose taken target coincides with its fall-through, where a PC-based
- * inference can never tell the two outcomes apart.  A no-op when no plugin is
- * instrumenting this TB (DisasContextBase::plugin_enabled is false) and when
- * CONFIG_PLUGIN is not configured.  Targets call it only on genuinely
- * conditional direct branches; an unconditional transfer names no direction.
- */
-void translator_plugin_cond_branch(const DisasContextBase *db,
-                                   uint64_t branch_pc, bool taken);
 
 #endif /* EXEC__TRANSLATOR_H */

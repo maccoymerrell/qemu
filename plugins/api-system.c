@@ -15,11 +15,8 @@
 #include "qapi/error.h"
 #include "migration/blocker.h"
 #include "hw/boards.h"
-#include "exec/target_page.h"
 #include "qemu/plugin-memory.h"
 #include "qemu/plugin.h"
-#include "qemu/timer.h"
-#include "system/cpu-timers.h"
 
 /*
  * In system mode we cannot trace the binary being executed so the
@@ -63,17 +60,7 @@ struct qemu_plugin_hwaddr *qemu_plugin_get_hwaddr(qemu_plugin_meminfo_t info,
 
     if (!tlb_plugin_lookup(cpu, vaddr, mmu_idx,
                            hwaddr_info.is_store, &hwaddr_info)) {
-        /*
-         * A lookup miss during a plugin speculative (wrong-path)
-         * excursion is expected, not misuse: the access address is
-         * derived from mispredicted register state, so it frequently
-         * has no TLB-resident translation.  Return NULL silently
-         * there; keep the warning for correct-path misses, which do
-         * indicate a misplaced call.
-         */
-        if (!cpu->plugin_spec_mode) {
-            error_report("invalid use of qemu_plugin_get_hwaddr");
-        }
+        error_report("invalid use of qemu_plugin_get_hwaddr");
         return NULL;
     }
 
@@ -109,7 +96,6 @@ const char *qemu_plugin_hwaddr_device_name(const struct qemu_plugin_hwaddr *h)
     }
 }
 
-
 /*
  * Time control
  */
@@ -142,37 +128,4 @@ void qemu_plugin_update_ns(const void *handle, int64_t new_time)
                          advance_virtual_time__async,
                          RUN_ON_CPU_HOST_ULONG(new_time));
     }
-}
-
-/*
- * Guest clock queries.  These are the system-mode halves of a pair whose
- * user-mode halves live in api-user.c: api.c is built once for every
- * emulator, so a mode test there is never compiled in, and a user-only build
- * has neither the icount state nor the virtual clock to link against.
- */
-bool qemu_plugin_icount_enabled(void)
-{
-    return icount_enabled();
-}
-
-/*
- * Read side of the same clock qemu_plugin_vclock_pause() freezes.  A plugin
- * that pauses for its own cost needs to be able to see what the guest was
- * left believing: guest-ns per host-ns is the guest realtime factor, and
- * guest instructions per guest-second is the rate the guest's periodic tick
- * load is charged against.  Read-only, so no BQL and no runstate interaction.
- */
-int64_t qemu_plugin_vclock_ns(void)
-{
-    if (icount_enabled()) {
-        /*
-         * Under icount the virtual clock IS the instruction counter, and
-         * reading it from a vCPU callback with cpu->running && !can_do_io
-         * aborts ("Bad icount read").  There is also nothing to learn: icount
-         * pins guest time to instructions by construction, so the factor this
-         * call exists to measure is a constant of the configuration.
-         */
-        return 0;
-    }
-    return qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
 }

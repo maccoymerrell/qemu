@@ -23,78 +23,9 @@
 #include "tcg/tcg-op-common.h"
 #include "tcg/tcg-op-gvec-common.h"
 #include "tcg/tcg-gvec-desc.h"
-#include "exec/insn-dataflow.h"
 #include "tcg-has.h"
 
 #define MAX_UNROLL  4
-
-/*
- * A gvec helper reaches its operands as pointers built from tcg_env, and a
- * pointer argument states neither how many bytes it spans nor which way the
- * helper uses it.  Here both are known: the offsets were just computed and
- * oprsz is in hand.  Saying so is what lets a reader of the op stream record
- * the actual vector registers instead of "somewhere in env, both ways".
- *
- * The destination's extent is oprsz, not maxsz: the bytes between the two are
- * cleared by expand_clr() with ordinary stores, which carry their own offsets
- * and need no statement.
- *
- * @src_rd_mask says which of @srcofs the helper actually reads, bit i for
- * srcofs[i].  A pointer the helper is handed and never dereferences is not an
- * input, and saying it is would put an edge on the wire the machine does not
- * have.  This layer cannot tell the difference -- it is handed offsets, not
- * the helper's body -- so the caller that knows says so; the entry points
- * without the mask pass all-read, which is what a plain expansion does.
- *
- * THE DESTINATION IS BOTH DIRECTIONS, AND THAT IS NOT A HEDGE.  Every caller
- * of this function is an out-of-line form -- _ool or _ptr -- that hands the
- * destination's address to a helper whose body this layer never sees, and a
- * helper is free to leave bytes of it alone.  RISC-V's vector helpers do
- * exactly that: under the undisturbed policies vext_set_elems_1s() returns
- * without storing, so the masked-off and tail elements of vd keep the value
- * they had, and vd's new contents are a function of its old ones.  Saying
- * write-only here would delete that edge.  The inline expansions this file
- * generates do write the whole destination, but they do not come through
- * here -- all nine call sites are helper calls -- so the read half costs
- * precision only where a helper happens to overwrite everything, and the
- * pessimistic direction is the one this machinery keeps.
- */
-static void gvec_note_operands(uint32_t dofs, uint32_t oprsz,
-                               const uint32_t *srcofs, unsigned n_src,
-                               unsigned src_rd_mask)
-{
-    insn_dataflow_note_vec_operand(dofs, oprsz, INSN_DF_RD | INSN_DF_WR);
-    for (unsigned i = 0; i < n_src; i++) {
-        if (src_rd_mask & (1u << i)) {
-            insn_dataflow_note_vec_operand(srcofs[i], oprsz, INSN_DF_RD);
-        }
-    }
-}
-
-/*
- * The element size and operand size the expansion was called with.
- *
- * Both are static facts of the encoding -- a target's decoder works them out
- * of the opcode and the vector-length bit and hands them here -- and neither
- * survives expansion: what comes out is a run of ordinary ops over a byte
- * range, or a call to a helper whose name encodes the width and whose
- * arguments do not.  A consumer modelling per-lane dependence cannot recover
- * them afterwards, so the one place that holds them says so.
- *
- * Stated at the entry points that take a vece, which is every expansion whose
- * caller knows one.  The out-of-line forms (tcg_gen_gvec_N_ool) are not among
- * them: their element size lives inside the helper the target picked and this
- * layer is never told it, and a shape invented here would be a guess wearing
- * a fact's clothes.
- *
- * insn_dataflow_note_vec_shape() is first-wins, so an instruction that runs
- * several expansions publishes the first -- the one the encoding names, with
- * the later passes being QEMU's lowering of it.
- */
-static void gvec_note_shape(unsigned vece, uint32_t oprsz)
-{
-    insn_dataflow_note_vec_shape(vece, oprsz);
-}
 
 #ifdef CONFIG_DEBUG_TCG
 static const TCGOpcode vecop_list_empty[1] = { 0 };
@@ -203,11 +134,6 @@ void tcg_gen_gvec_2_ool(uint32_t dofs, uint32_t aofs,
     a0 = tcg_temp_ebb_new_ptr();
     a1 = tcg_temp_ebb_new_ptr();
 
-    {
-        const uint32_t srcofs[] = { aofs };
-
-        gvec_note_operands(dofs, oprsz, srcofs, ARRAY_SIZE(srcofs), ~0u);
-    }
     tcg_gen_addi_ptr(a0, tcg_env, dofs);
     tcg_gen_addi_ptr(a1, tcg_env, aofs);
 
@@ -229,11 +155,6 @@ void tcg_gen_gvec_2i_ool(uint32_t dofs, uint32_t aofs, TCGv_i64 c,
     a0 = tcg_temp_ebb_new_ptr();
     a1 = tcg_temp_ebb_new_ptr();
 
-    {
-        const uint32_t srcofs[] = { aofs };
-
-        gvec_note_operands(dofs, oprsz, srcofs, ARRAY_SIZE(srcofs), ~0u);
-    }
     tcg_gen_addi_ptr(a0, tcg_env, dofs);
     tcg_gen_addi_ptr(a1, tcg_env, aofs);
 
@@ -255,11 +176,6 @@ void tcg_gen_gvec_3_ool(uint32_t dofs, uint32_t aofs, uint32_t bofs,
     a1 = tcg_temp_ebb_new_ptr();
     a2 = tcg_temp_ebb_new_ptr();
 
-    {
-        const uint32_t srcofs[] = { aofs, bofs };
-
-        gvec_note_operands(dofs, oprsz, srcofs, ARRAY_SIZE(srcofs), ~0u);
-    }
     tcg_gen_addi_ptr(a0, tcg_env, dofs);
     tcg_gen_addi_ptr(a1, tcg_env, aofs);
     tcg_gen_addi_ptr(a2, tcg_env, bofs);
@@ -284,11 +200,6 @@ void tcg_gen_gvec_4_ool(uint32_t dofs, uint32_t aofs, uint32_t bofs,
     a2 = tcg_temp_ebb_new_ptr();
     a3 = tcg_temp_ebb_new_ptr();
 
-    {
-        const uint32_t srcofs[] = { aofs, bofs, cofs };
-
-        gvec_note_operands(dofs, oprsz, srcofs, ARRAY_SIZE(srcofs), ~0u);
-    }
     tcg_gen_addi_ptr(a0, tcg_env, dofs);
     tcg_gen_addi_ptr(a1, tcg_env, aofs);
     tcg_gen_addi_ptr(a2, tcg_env, bofs);
@@ -316,11 +227,6 @@ void tcg_gen_gvec_5_ool(uint32_t dofs, uint32_t aofs, uint32_t bofs,
     a3 = tcg_temp_ebb_new_ptr();
     a4 = tcg_temp_ebb_new_ptr();
 
-    {
-        const uint32_t srcofs[] = { aofs, bofs, cofs, xofs };
-
-        gvec_note_operands(dofs, oprsz, srcofs, ARRAY_SIZE(srcofs), ~0u);
-    }
     tcg_gen_addi_ptr(a0, tcg_env, dofs);
     tcg_gen_addi_ptr(a1, tcg_env, aofs);
     tcg_gen_addi_ptr(a2, tcg_env, bofs);
@@ -348,11 +254,6 @@ void tcg_gen_gvec_2_ptr(uint32_t dofs, uint32_t aofs,
     a0 = tcg_temp_ebb_new_ptr();
     a1 = tcg_temp_ebb_new_ptr();
 
-    {
-        const uint32_t srcofs[] = { aofs };
-
-        gvec_note_operands(dofs, oprsz, srcofs, ARRAY_SIZE(srcofs), ~0u);
-    }
     tcg_gen_addi_ptr(a0, tcg_env, dofs);
     tcg_gen_addi_ptr(a1, tcg_env, aofs);
 
@@ -368,22 +269,6 @@ void tcg_gen_gvec_3_ptr(uint32_t dofs, uint32_t aofs, uint32_t bofs,
                         TCGv_ptr ptr, uint32_t oprsz, uint32_t maxsz,
                         int32_t data, gen_helper_gvec_3_ptr *fn)
 {
-    tcg_gen_gvec_3_ptr_srcrd(dofs, aofs, bofs, ptr, oprsz, maxsz, data,
-                             ~0u, fn);
-}
-
-/*
- * As tcg_gen_gvec_3_ptr(), for a helper that does not read every pointer it
- * is handed: bit i of @src_rd_mask says whether it reads source i, counting
- * aofs as 0.  The generated code is the same either way -- the mask decides
- * only what this expansion states about the operands, and a pointer the
- * helper never dereferences is not an input.
- */
-void tcg_gen_gvec_3_ptr_srcrd(uint32_t dofs, uint32_t aofs, uint32_t bofs,
-                              TCGv_ptr ptr, uint32_t oprsz, uint32_t maxsz,
-                              int32_t data, unsigned src_rd_mask,
-                              gen_helper_gvec_3_ptr *fn)
-{
     TCGv_ptr a0, a1, a2;
     TCGv_i32 desc = tcg_constant_i32(simd_desc(oprsz, maxsz, data));
 
@@ -391,12 +276,6 @@ void tcg_gen_gvec_3_ptr_srcrd(uint32_t dofs, uint32_t aofs, uint32_t bofs,
     a1 = tcg_temp_ebb_new_ptr();
     a2 = tcg_temp_ebb_new_ptr();
 
-    {
-        const uint32_t srcofs[] = { aofs, bofs };
-
-        gvec_note_operands(dofs, oprsz, srcofs, ARRAY_SIZE(srcofs),
-                           src_rd_mask);
-    }
     tcg_gen_addi_ptr(a0, tcg_env, dofs);
     tcg_gen_addi_ptr(a1, tcg_env, aofs);
     tcg_gen_addi_ptr(a2, tcg_env, bofs);
@@ -415,17 +294,6 @@ void tcg_gen_gvec_4_ptr(uint32_t dofs, uint32_t aofs, uint32_t bofs,
                         uint32_t maxsz, int32_t data,
                         gen_helper_gvec_4_ptr *fn)
 {
-    tcg_gen_gvec_4_ptr_srcrd(dofs, aofs, bofs, cofs, ptr, oprsz, maxsz, data,
-                             ~0u, fn);
-}
-
-/* As tcg_gen_gvec_3_ptr_srcrd(), with three sources.  */
-void tcg_gen_gvec_4_ptr_srcrd(uint32_t dofs, uint32_t aofs, uint32_t bofs,
-                              uint32_t cofs, TCGv_ptr ptr, uint32_t oprsz,
-                              uint32_t maxsz, int32_t data,
-                              unsigned src_rd_mask,
-                              gen_helper_gvec_4_ptr *fn)
-{
     TCGv_ptr a0, a1, a2, a3;
     TCGv_i32 desc = tcg_constant_i32(simd_desc(oprsz, maxsz, data));
 
@@ -434,12 +302,6 @@ void tcg_gen_gvec_4_ptr_srcrd(uint32_t dofs, uint32_t aofs, uint32_t bofs,
     a2 = tcg_temp_ebb_new_ptr();
     a3 = tcg_temp_ebb_new_ptr();
 
-    {
-        const uint32_t srcofs[] = { aofs, bofs, cofs };
-
-        gvec_note_operands(dofs, oprsz, srcofs, ARRAY_SIZE(srcofs),
-                           src_rd_mask);
-    }
     tcg_gen_addi_ptr(a0, tcg_env, dofs);
     tcg_gen_addi_ptr(a1, tcg_env, aofs);
     tcg_gen_addi_ptr(a2, tcg_env, bofs);
@@ -469,11 +331,6 @@ void tcg_gen_gvec_5_ptr(uint32_t dofs, uint32_t aofs, uint32_t bofs,
     a3 = tcg_temp_ebb_new_ptr();
     a4 = tcg_temp_ebb_new_ptr();
 
-    {
-        const uint32_t srcofs[] = { aofs, bofs, cofs, eofs };
-
-        gvec_note_operands(dofs, oprsz, srcofs, ARRAY_SIZE(srcofs), ~0u);
-    }
     tcg_gen_addi_ptr(a0, tcg_env, dofs);
     tcg_gen_addi_ptr(a1, tcg_env, aofs);
     tcg_gen_addi_ptr(a2, tcg_env, bofs);
@@ -1348,7 +1205,6 @@ void tcg_gen_gvec_2(uint32_t dofs, uint32_t aofs,
     uint32_t some;
 
     check_size_align(oprsz, maxsz, dofs | aofs);
-    gvec_note_shape(g->vece, oprsz);
     check_overlap_2(dofs, aofs, maxsz);
 
     type = 0;
@@ -1413,7 +1269,6 @@ void tcg_gen_gvec_2i(uint32_t dofs, uint32_t aofs, uint32_t oprsz,
     uint32_t some;
 
     check_size_align(oprsz, maxsz, dofs | aofs);
-    gvec_note_shape(g->vece, oprsz);
     check_overlap_2(dofs, aofs, maxsz);
 
     type = 0;
@@ -1480,7 +1335,6 @@ void tcg_gen_gvec_2s(uint32_t dofs, uint32_t aofs, uint32_t oprsz,
     TCGType type;
 
     check_size_align(oprsz, maxsz, dofs | aofs);
-    gvec_note_shape(g->vece, oprsz);
     check_overlap_2(dofs, aofs, maxsz);
 
     type = 0;
@@ -1561,7 +1415,6 @@ void tcg_gen_gvec_3(uint32_t dofs, uint32_t aofs, uint32_t bofs,
     uint32_t some;
 
     check_size_align(oprsz, maxsz, dofs | aofs | bofs);
-    gvec_note_shape(g->vece, oprsz);
     check_overlap_3(dofs, aofs, bofs, maxsz);
 
     type = 0;
@@ -1629,7 +1482,6 @@ void tcg_gen_gvec_3i(uint32_t dofs, uint32_t aofs, uint32_t bofs,
     uint32_t some;
 
     check_size_align(oprsz, maxsz, dofs | aofs | bofs);
-    gvec_note_shape(g->vece, oprsz);
     check_overlap_3(dofs, aofs, bofs, maxsz);
 
     type = 0;
@@ -1698,7 +1550,6 @@ void tcg_gen_gvec_4(uint32_t dofs, uint32_t aofs, uint32_t bofs, uint32_t cofs,
     uint32_t some;
 
     check_size_align(oprsz, maxsz, dofs | aofs | bofs | cofs);
-    gvec_note_shape(g->vece, oprsz);
     check_overlap_4(dofs, aofs, bofs, cofs, maxsz);
 
     type = 0;
@@ -1769,7 +1620,6 @@ void tcg_gen_gvec_4i(uint32_t dofs, uint32_t aofs, uint32_t bofs, uint32_t cofs,
     uint32_t some;
 
     check_size_align(oprsz, maxsz, dofs | aofs | bofs | cofs);
-    gvec_note_shape(g->vece, oprsz);
     check_overlap_4(dofs, aofs, bofs, cofs, maxsz);
 
     type = 0;
@@ -1850,7 +1700,6 @@ void tcg_gen_gvec_mov(unsigned vece, uint32_t dofs, uint32_t aofs,
         tcg_gen_gvec_2(dofs, aofs, oprsz, maxsz, &g);
     } else {
         check_size_align(oprsz, maxsz, dofs);
-        gvec_note_shape(vece, oprsz);
         if (oprsz < maxsz) {
             expand_clr(dofs + oprsz, maxsz - oprsz);
         }
@@ -1861,7 +1710,6 @@ void tcg_gen_gvec_dup_i32(unsigned vece, uint32_t dofs, uint32_t oprsz,
                           uint32_t maxsz, TCGv_i32 in)
 {
     check_size_align(oprsz, maxsz, dofs);
-    gvec_note_shape(vece, oprsz);
     tcg_debug_assert(vece <= MO_32);
     do_dup(vece, dofs, oprsz, maxsz, in, NULL, 0);
 }
@@ -1870,7 +1718,6 @@ void tcg_gen_gvec_dup_i64(unsigned vece, uint32_t dofs, uint32_t oprsz,
                           uint32_t maxsz, TCGv_i64 in)
 {
     check_size_align(oprsz, maxsz, dofs);
-    gvec_note_shape(vece, oprsz);
     tcg_debug_assert(vece <= MO_64);
     do_dup(vece, dofs, oprsz, maxsz, NULL, in, 0);
 }
@@ -1879,7 +1726,6 @@ void tcg_gen_gvec_dup_mem(unsigned vece, uint32_t dofs, uint32_t aofs,
                           uint32_t oprsz, uint32_t maxsz)
 {
     check_size_align(oprsz, maxsz, dofs);
-    gvec_note_shape(vece, oprsz);
     if (vece <= MO_64) {
         TCGType type = choose_vector_type(NULL, vece, oprsz, 0);
         if (type != 0) {
@@ -1987,7 +1833,6 @@ void tcg_gen_gvec_dup_imm(unsigned vece, uint32_t dofs, uint32_t oprsz,
                           uint32_t maxsz, uint64_t x)
 {
     check_size_align(oprsz, maxsz, dofs);
-    gvec_note_shape(vece, oprsz);
     do_dup(vece, dofs, oprsz, maxsz, NULL, NULL, x);
 }
 
@@ -3304,7 +3149,6 @@ do_gvec_shifts(unsigned vece, uint32_t dofs, uint32_t aofs, TCGv_i32 shift,
     uint32_t some;
 
     check_size_align(oprsz, maxsz, dofs | aofs);
-    gvec_note_shape(vece, oprsz);
     check_overlap_2(dofs, aofs, maxsz);
 
     /* If the backend has a scalar expansion, great.  */
@@ -3925,7 +3769,6 @@ void tcg_gen_gvec_cmp(TCGCond cond, unsigned vece, uint32_t dofs,
     uint32_t some;
 
     check_size_align(oprsz, maxsz, dofs | aofs | bofs);
-    gvec_note_shape(vece, oprsz);
     check_overlap_3(dofs, aofs, bofs, maxsz);
 
     if (cond == TCG_COND_NEVER || cond == TCG_COND_ALWAYS) {
@@ -4046,7 +3889,6 @@ void tcg_gen_gvec_cmps(TCGCond cond, unsigned vece, uint32_t dofs,
     TCGType type;
 
     check_size_align(oprsz, maxsz, dofs | aofs);
-    gvec_note_shape(vece, oprsz);
     check_overlap_2(dofs, aofs, maxsz);
 
     if (cond == TCG_COND_NEVER || cond == TCG_COND_ALWAYS) {

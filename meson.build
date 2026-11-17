@@ -2609,7 +2609,6 @@ config_host_data.set('CONFIG_DEBUG_GRAPH_LOCK', get_option('debug_graph_lock'))
 config_host_data.set('CONFIG_DEBUG_MUTEX', get_option('debug_mutex'))
 config_host_data.set('CONFIG_DEBUG_STACK_USAGE', get_option('debug_stack_usage'))
 config_host_data.set('CONFIG_DEBUG_TCG', get_option('debug_tcg'))
-config_host_data.set('CONFIG_ORACLE', get_option('oracle'))
 config_host_data.set('CONFIG_DEBUG_REMAP', get_option('debug_remap'))
 config_host_data.set('CONFIG_QOM_CAST_DEBUG', get_option('qom_cast_debug'))
 config_host_data.set('CONFIG_REPLICATION', get_option('replication').allowed())
@@ -4128,11 +4127,6 @@ if host_os == 'darwin'
   entitlement = find_program('scripts/entitlement.sh')
 endif
 
-# See the static-TLS guard attached to each emulator below.
-if host_os != 'windows' and host_os != 'darwin'
-  static_tls_readelf = find_program('readelf', 'llvm-readelf')
-endif
-
 traceable = []
 emulators = {}
 foreach target : target_dirs
@@ -4330,25 +4324,6 @@ foreach target : target_dirs
                                install_input)
     else
       emulators += {exe['name']: emulator}
-    endif
-
-    # Static-TLS budget tripwire.  glibc places a thread's static TLS block
-    # inside the stack allocation pthread_create is given, and linux-user's
-    # do_fork() asks for a 256 KiB guest-thread stack, so an emulator that
-    # accumulates large __thread storage stops being able to create guest
-    # threads at all; every thread the process creates also pays for it.
-    # The ceiling leaves the great majority of that stack for the stack.
-    # ELF/glibc concern, so skipped on Windows and Darwin; readelf is
-    # required (a check that cannot find its subject must fail, not skip) --
-    # llvm-readelf is an accepted stand-in.
-    if host_os != 'windows' and host_os != 'darwin'
-      custom_target(exe_name + '-tls-guard',
-                    input: emulator,
-                    output: exe_name + '_tls_guard.ok',
-                    command: [files('tests/check-emulator-static-tls.sh'),
-                              static_tls_readelf, '@INPUT@', '@OUTPUT@',
-                              '65536'],
-                    build_by_default: true)
     endif
 
     traceable += [{
@@ -4692,7 +4667,6 @@ if config_all_accel.has_key('CONFIG_TCG')
   endif
   summary_info += {'TCG plugins':       get_option('plugins')}
   summary_info += {'TCG debug enabled': get_option('debug_tcg')}
-  summary_info += {'behavioural oracle': get_option('oracle')}
   if have_linux_user or have_bsd_user
     summary_info += {'syscall buffer debugging support': get_option('debug_remap')}
   endif

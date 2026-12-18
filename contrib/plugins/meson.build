@@ -39,7 +39,8 @@ if get_option('plugins') and host_os != 'windows'
   add_languages('cpp', native: false)
   qemu_headers = meson.project_source_root() / 'include' / 'qemu'
   t += shared_module('champsim_tracer',
-                     files('champsim_tracer/champsim_tracer.cc'),
+                     files('champsim_tracer/champsim_tracer.cc',
+                           'champsim_tracer/champsim_tracer_vocab.cc'),
                      include_directories: 'champsim_tracer',
                      cpp_args: ['-idirafter', qemu_headers, '-Wall', '-Wextra'],
                      override_options: ['cpp_std=c++17'],

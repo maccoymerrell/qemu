@@ -48,8 +48,24 @@ if get_option('plugins') and host_os != 'windows'
                      dependencies: glib)
 endif
 
-if t.length() > 0
-  alias_target('contrib-plugins', t)
+# ChampSim Tracer offline tools: each is one C++17 translation unit over the
+# one reading of the wire, champsim_tracer/tools/cst_reader.h.  They read a
+# finished container and never load into QEMU, so they include no QEMU header.
+# PLAN 04 §1.2: "`contrib/plugins/champsim_tracer/tools/` | T11 | new:
+# `cst_decode`, `cst_audit`, `cst_visualize`, `cst_attach`, `cst_referee.py`"
+# PLAN 03 §T11: "consume the container; they never run in-process"
+cst_tools = []
+if get_option('plugins') and host_os != 'windows'
+  cst_tools += executable('cst_decode',
+                          files('champsim_tracer/tools/cst_decode.cc'),
+                          include_directories: 'champsim_tracer/tools',
+                          cpp_args: ['-Wall', '-Wextra'],
+                          override_options: ['cpp_std=c++17'],
+                          dependencies: threads)
+endif
+
+if t.length() + cst_tools.length() > 0
+  alias_target('contrib-plugins', t + cst_tools)
 else
   run_target('contrib-plugins', command: find_program('true'))
 endif

@@ -62,6 +62,14 @@ if get_option('plugins') and host_os != 'windows'
                           cpp_args: ['-Wall', '-Wextra'],
                           override_options: ['cpp_std=c++17'],
                           dependencies: threads)
+  # PLAN 04 §4.2: "**`cst_audit`** (new): byte budget by section, rolling up
+  # to 100 %."
+  cst_tools += executable('cst_audit',
+                          files('champsim_tracer/tools/cst_audit.cc'),
+                          include_directories: 'champsim_tracer/tools',
+                          cpp_args: ['-Wall', '-Wextra'],
+                          override_options: ['cpp_std=c++17'],
+                          dependencies: threads)
 endif
 
 if t.length() + cst_tools.length() > 0

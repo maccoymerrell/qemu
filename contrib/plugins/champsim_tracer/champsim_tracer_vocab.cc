@@ -36,7 +36,7 @@ struct Row {
 
 // The one table of words, every ISA's.  A word names what an instruction does, as
 // `domain.operation`; it never names a branch kind, a call, a return or a condition, which
-// pass through as `kind` and `flags`, so every control transfer is the one word `branch`.
+// pass through as `kind` and `flags`, so a control transfer is the word `branch`.
 // PLAN 04 §2.1: "the words are `domain.operation` names such as `int.add`, `fp.mul`, `mem.load`,
 // `branch`, `sys.call`, `fence`"
 // PLAN 04 §2.1: "fixed by T1's table; a word is stated with the same rule on every ISA"
@@ -47,11 +47,15 @@ struct Row {
 // compare-and-swap is an exchange, a load- or store-exclusive is a load or a store, each flagged
 // atomic; a fence is the fence opcode with no access"
 //
-// `sys.ret` is the exception return (eret, sret, mret, iret); a function return is a `branch`.
+// `sys.ret` is the exception return (eret, sret, mret, iret); a function return is a `branch`,
+// and `ret` is only an encoding whose one meaning is a return (cm.popret), its RETURN flag still
+// the decode rule's.  `sys.wait` retires as a no-op.
 // `undefined` is the word of bytes that decode to nothing: the opcode that names no operation.
 // PLAN 02 §1.6: "The instruction is classified as illegal, with its length, in its block's
 // template."
 //
+// The reserved fallback opcodes (GEN_OP_INT_ALU_SHORT .. GEN_OP_VEC_ALU_LONG) have no word: no
+// decode rule of this tracer emits them.
 // The rows are sorted by strcmp, for the bisection in find().
 const Row rows[] = {
     { "atomic.add", GEN_OP_INT_ADD },
@@ -70,29 +74,34 @@ const Row rows[] = {
     { "cache.inval", GEN_OP_CACHE_FLUSH },
     { "fence", GEN_OP_FENCE },
     { "fp.add", GEN_OP_FP_ADD },
-    { "fp.alu.long", GEN_OP_FP_ALU_LONG },
-    { "fp.alu.short", GEN_OP_FP_ALU_SHORT },
+    { "fp.class", GEN_OP_FP_CMP },
     { "fp.cmp", GEN_OP_FP_CMP },
     { "fp.cvt", GEN_OP_FP_CVT },
     { "fp.div", GEN_OP_FP_DIV },
     { "fp.madd", GEN_OP_FP_MADD },
+    { "fp.max", GEN_OP_FP_CMP },
+    { "fp.min", GEN_OP_FP_CMP },
     { "fp.mov", GEN_OP_FP_MOV },
     { "fp.msub", GEN_OP_FP_MSUB },
     { "fp.mul", GEN_OP_FP_MUL },
+    { "fp.round", GEN_OP_FP_CVT },
     { "fp.sqrt", GEN_OP_FP_SQRT },
     { "fp.sub", GEN_OP_FP_SUB },
+    // PLAN 04 §2.1: "fixed by T1's table; a word is stated with the same rule on every ISA"
     { "int.add", GEN_OP_INT_ADD },
     { "int.addr", GEN_OP_LEA },
-    { "int.alu.long", GEN_OP_INT_ALU_LONG },
-    { "int.alu.short", GEN_OP_INT_ALU_SHORT },
     { "int.and", GEN_OP_AND },
     { "int.bitmanip", GEN_OP_BITMANIP },
+    { "int.clmul", GEN_OP_INT_MUL },
     { "int.cmov", GEN_OP_CMOV },
     { "int.cmp", GEN_OP_CMP },
+    { "int.crypto", GEN_OP_BITMANIP },
     { "int.dec", GEN_OP_DEC },
     { "int.div", GEN_OP_INT_DIV },
     { "int.inc", GEN_OP_INC },
     { "int.madd", GEN_OP_INT_MADD },
+    { "int.max", GEN_OP_CMOV },
+    { "int.min", GEN_OP_CMOV },
     { "int.mov", GEN_OP_MOV },
     { "int.msub", GEN_OP_INT_MSUB },
     { "int.mul", GEN_OP_INT_MUL },
@@ -115,22 +124,39 @@ const Row rows[] = {
     { "mem.push", GEN_OP_PUSH },
     { "mem.store", GEN_OP_STORE },
     { "nop", GEN_OP_NOP },
+    { "ret", GEN_OP_RET },
     { "sys.call", GEN_OP_SYSCALL },
     { "sys.mov", GEN_OP_MOV },
     { "sys.ret", GEN_OP_RET },
+    { "sys.wait", GEN_OP_NOP },
     { "tlb.flush", GEN_OP_TLB_FLUSH },
     { "undefined", GEN_OP_UNKNOWN },
+    // The opcode set does not grow: a vector word with no row of its own in its domain takes
+    // the nearest vector row, a scalar word the row whose description fits the hardware.
+    // PLAN 02 §10: "a convention of the generic vocabulary (01 §3.1), consistent with
+    // hardware but not forced by it"
     { "vec.add", GEN_OP_VEC_ADD },
-    { "vec.alu.long", GEN_OP_VEC_ALU_LONG },
-    { "vec.alu.short", GEN_OP_VEC_ALU_SHORT },
+    { "vec.bitmanip", GEN_OP_VEC_LOGIC },
+    { "vec.class", GEN_OP_VEC_LOGIC },
+    { "vec.clmul", GEN_OP_VEC_MUL },
+    { "vec.cmp", GEN_OP_VEC_SUB },
+    { "vec.crypto", GEN_OP_VEC_LOGIC },
+    { "vec.cvt", GEN_OP_VEC_ADD },
     { "vec.div", GEN_OP_VEC_DIV },
+    { "vec.ext", GEN_OP_VEC_MOV },
     { "vec.load", GEN_OP_VEC_LOAD },
     { "vec.logic", GEN_OP_VEC_LOGIC },
     { "vec.madd", GEN_OP_VEC_MADD },
+    { "vec.max", GEN_OP_VEC_SUB },
+    { "vec.min", GEN_OP_VEC_SUB },
     { "vec.mov", GEN_OP_VEC_MOV },
     { "vec.msub", GEN_OP_VEC_MSUB },
     { "vec.mul", GEN_OP_VEC_MUL },
     { "vec.prefetch", GEN_OP_VEC_PREFETCH },
+    { "vec.rol", GEN_OP_VEC_LOGIC },
+    { "vec.ror", GEN_OP_VEC_LOGIC },
+    { "vec.shl", GEN_OP_VEC_LOGIC },
+    { "vec.shr", GEN_OP_VEC_LOGIC },
     { "vec.shuf", GEN_OP_VEC_SHUF },
     { "vec.sqrt", GEN_OP_VEC_SQRT },
     { "vec.store", GEN_OP_VEC_STORE },

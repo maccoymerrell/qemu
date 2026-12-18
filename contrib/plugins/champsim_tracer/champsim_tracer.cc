@@ -1,0 +1,514 @@
+/*
+ * PLAN 04 §1.1: "`qemu_plugin_install`, option parsing, install refusals, callback
+ * registration, the per-vCPU table"
+ *
+ * ChampSim Tracer: the plugin entry
+ *
+ * Copyright (c) 2026 Maccoy Merrell
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+
+// This file is where QEMU meets the plugin.  It turns the plugin's arguments into Options,
+// refuses a configuration that cannot produce a trace before the first vCPU runs, holds the
+// state every part shares, and registers the parts' callbacks.
+// PLAN 04 §2.8: "`qemu_plugin_install`, `qemu_plugin_bool_parse`, `qemu_plugin_outs`,
+// `qemu_plugin_num_vcpus`"
+//
+// A part's callbacks are registered here by the commit that lands the part, so the module
+// never names an entry point the emulator it is loaded into does not yet define.  At the base
+// that is the vCPU's init callback alone.
+// PLAN 04 §7: "the plugin's files compile to `libchampsim_tracer.so` with `qemu_plugin_install`
+// parsing options and refusing as §3.1"
+
+#include <algorithm>
+#include <cstdint>
+#include <cstdlib>
+#include <fstream>
+#include <iterator>
+#include <limits>
+#include <string>
+#include <vector>
+
+#include "champsim_tracer_common.h"
+#include "champsim_tracer_marker.h"
+#include "champsim_tracer_window.h"
+
+// The interface version the plugin was built against, which QEMU checks when it loads it.
+QEMU_PLUGIN_EXPORT int qemu_plugin_version = QEMU_PLUGIN_VERSION;
+
+namespace champsim_tracer {
+
+namespace {
+
+// The per-vCPU table: one `Vcpu *` per vCPU, kept in QEMU's own per-vCPU storage, which grows
+// with the vCPUs and is read without a lock.
+// PLAN 04 §2.8: "`_atexit_cb`; `qemu_plugin_scoreboard_*`, `qemu_plugin_u64_*`"
+struct qemu_plugin_scoreboard *vcpu_board;
+
+// One `key=value` piece of the plugin's arguments or of a window's key list.
+struct Arg {
+    std::string key;
+    std::string value;
+};
+
+// The largest count: a window with no stop never reaches it.
+const uint64_t NO_STOP = std::numeric_limits<uint64_t>::max();
+
+Arg split(const std::string &text, const char *what)
+{
+    size_t equals = text.find('=');
+
+    if (equals == std::string::npos || equals == 0) {
+        refuse("%s `%s` is not key=value", what, text.c_str());
+    }
+    return { text.substr(0, equals), text.substr(equals + 1) };
+}
+
+// A count is decimal digits and nothing else.
+// PLAN 04 §3.1: "An unknown key, a malformed value, a window key from another mode → refuse."
+uint64_t count_of(const Arg &arg)
+{
+    bool digits = !arg.value.empty() && arg.value.size() <= 19 &&
+                  arg.value.find_first_not_of("0123456789") == std::string::npos;
+
+    if (!digits) {
+        refuse("malformed value: %s=%s is not a count", arg.key.c_str(), arg.value.c_str());
+    }
+    return std::strtoull(arg.value.c_str(), nullptr, 10);
+}
+
+// A flag is 0 or 1, as reference.rst writes it, or a spelling QEMU's own parser takes: QEMU
+// hands the plugin a bare `key` as `key=on`, which is not a form the plugin could refuse as
+// bare.
+// PLAN 04 §2.8: "`qemu_plugin_install`, `qemu_plugin_bool_parse`, `qemu_plugin_outs`,
+// `qemu_plugin_num_vcpus`"
+bool flag_of(const Arg &arg)
+{
+    bool value = false;
+
+    if (arg.value == "0" || arg.value == "1") {
+        return arg.value == "1";
+    }
+    if (!qemu_plugin_bool_parse(arg.key.c_str(), arg.value.c_str(), &value)) {
+        refuse("malformed value: %s=%s is not 0 or 1", arg.key.c_str(), arg.value.c_str());
+    }
+    return value;
+}
+
+// A count no greater than `most`.
+unsigned int small_of(const Arg &arg, unsigned int most)
+{
+    uint64_t value = count_of(arg);
+
+    if (value > most) {
+        refuse("malformed value: %s=%s is past %u", arg.key.c_str(), arg.value.c_str(), most);
+    }
+    return static_cast<unsigned int>(value);
+}
+
+// ---- trace_window ----
+
+// The keys each window mode takes, as quickstart.rst "Segmentation" lists them.  A marker
+// window also takes the keys that compose a SimPoint schedule onto it.
+struct ModeKeys {
+    const char *name;
+    WindowMode mode;
+    std::vector<std::string> keys;
+};
+
+const ModeKeys MODES[] = {
+    { "icount", WindowMode::ICOUNT, { "start", "stop" } },
+    { "simpoint", WindowMode::SIMPOINT, { "file", "interval", "warmup", "simulation" } },
+    { "symbol", WindowMode::SYMBOL, { "name", "occurrence", "simulation" } },
+    { "marker", WindowMode::MARKER, { "simulation", "policy", "simpoints", "interval", "warmup" } },
+};
+
+// PLAN 02 §8.1: "The user picks exactly one, as the golden's `quickstart` documents them, with
+// the defaults and refusals stated there"
+const ModeKeys &mode_of(const std::string &name)
+{
+    for (const ModeKeys &mode : MODES) {
+        if (name == mode.name) {
+            return mode;
+        }
+    }
+    refuse("unknown window mode `%s`: trace_window takes icount, simpoint, symbol or marker",
+           name.c_str());
+}
+
+// The count the window's `key` gives, or `fallback`, which is then written into the keys so
+// that every later reader sees the value in force.
+// PLAN 02 §8.6: "The user-facing surface is the golden's, as `quickstart` and `reference`
+// document it, options and defaults alike"
+uint64_t key_count(Window &window, const char *key, uint64_t fallback)
+{
+    auto found = window.keys.find(key);
+
+    if (found == window.keys.end()) {
+        window.keys[key] = std::to_string(fallback);
+        return fallback;
+    }
+    return count_of({ std::string("trace_window ") + key, found->second });
+}
+
+void need_key(const Window &window, const char *mode, const char *key)
+{
+    auto found = window.keys.find(key);
+
+    if (found == window.keys.end() || found->second.empty()) {
+        refuse("trace_window=%s needs %s=", mode, key);
+    }
+}
+
+void finish_icount(Window &window)
+{
+    window.start = key_count(window, "start", 0);
+    window.stop = window.keys.count("stop") ? key_count(window, "stop", 0) : NO_STOP;
+    if (window.stop <= window.start) {
+        refuse("trace_window=icount: stop must be past start");
+    }
+}
+
+void finish_simpoint(Window &window)
+{
+    need_key(window, "simpoint", "file");
+    if (key_count(window, "interval", 100000000) == 0) {
+        refuse("trace_window=simpoint: interval must be positive");
+    }
+    key_count(window, "warmup", 0);
+    key_count(window, "simulation", 0);
+}
+
+void finish_symbol(Window &window)
+{
+    uint64_t simulation;
+
+    need_key(window, "symbol", "name");
+    if (key_count(window, "occurrence", 1) == 0) {
+        refuse("trace_window=symbol: occurrence counts from 1");
+    }
+    simulation = key_count(window, "simulation", 0);
+    window.stop = simulation ? simulation : NO_STOP;
+}
+
+// PLAN 04 §3.1: "system mode without `marker`; `icount`/`symbol`/bare `simpoint` under system
+// mode; a composed schedule under user mode; `trace-all` with a schedule"
+void finish_marker(Window &window)
+{
+    std::string policy = window.keys.emplace("policy", "latch").first->second;
+    bool schedule = window.keys.count("simpoints") != 0;
+
+    window.stop = key_count(window, "simulation", 1000000);
+    if (window.stop == 0) {
+        refuse("trace_window=marker: simulation must be positive");
+    }
+    if (policy != "latch" && policy != "trace-all") {
+        refuse("trace_window=marker: policy is latch or trace-all, not `%s`", policy.c_str());
+    }
+    if (!schedule && (window.keys.count("interval") || window.keys.count("warmup"))) {
+        refuse("trace_window=marker: interval= and warmup= position a schedule; give "
+               "simpoints=<path> with them");
+    }
+    if (schedule && policy == "trace-all") {
+        refuse("trace_window=marker: policy=trace-all has no single clock to position a "
+               "schedule on; drop simpoints= or use policy=latch");
+    }
+    if (schedule) {
+        need_key(window, "marker", "simpoints");
+        if (key_count(window, "interval", 100000000) == 0) {
+            refuse("trace_window=marker: interval must be positive");
+        }
+        key_count(window, "warmup", 0);
+    }
+}
+
+// trace_window=MODE:KEY=VALUE+KEY=VALUE..., with `;` taken for `+`.
+// PLAN 03 §T7: "Window { mode ∈ {ICOUNT, SYMBOL, SIMPOINT, MARKER}, start, stop (budget end),
+// keys }"
+Window window_of(const std::string &value)
+{
+    size_t colon = value.find(':');
+    std::string name = value.substr(0, colon);
+    std::string list = colon == std::string::npos ? "" : value.substr(colon + 1);
+    const ModeKeys &mode = mode_of(name);
+    Window window;
+
+    window.mode = mode.mode;
+    for (size_t at = 0; at < list.size();) {
+        size_t end = std::min(list.find_first_of("+;", at), list.size());
+        Arg key = split(list.substr(at, end - at), "window key");
+
+        if (std::find(mode.keys.begin(), mode.keys.end(), key.key) == mode.keys.end()) {
+            refuse("window key `%s` does not belong to window mode `%s`", key.key.c_str(),
+                   mode.name);
+        }
+        if (!window.keys.emplace(key.key, key.value).second) {
+            refuse("window key `%s` is given twice", key.key.c_str());
+        }
+        at = end + 1;
+    }
+    switch (mode.mode) {
+    case WindowMode::ICOUNT:
+        finish_icount(window);
+        break;
+    case WindowMode::SIMPOINT:
+        finish_simpoint(window);
+        break;
+    case WindowMode::SYMBOL:
+        finish_symbol(window);
+        break;
+    case WindowMode::MARKER:
+        finish_marker(window);
+        break;
+    }
+    return window;
+}
+
+// ---- the plugin's arguments ----
+// PLAN 02 §8.6: "capture (`memdata`, `regdata`, `faults`, `interrupts`, `devio`, `physaddr`),
+// wrong path (`wp`, `wpdepth`, `wp_memdata`, `wp_regdata`, `wpprune`)"
+
+// The arguments that are one flag, one count or one string, by name (reference.rst "Plugin
+// arguments").
+struct FlagField {
+    const char *key;
+    bool Options::*member;
+};
+
+struct CountField {
+    const char *key;
+    uint64_t Options::*member;
+};
+
+struct TextField {
+    const char *key;
+    std::string Options::*member;
+};
+
+const FlagField FLAG_FIELDS[] = {
+    { "wp", &Options::wp },
+    { "memdata", &Options::memdata },
+    { "regdata", &Options::regdata },
+    { "faults", &Options::faults },
+    { "interrupts", &Options::interrupts },
+    { "devio", &Options::devio },
+    { "physaddr", &Options::physaddr },
+    { "static_templates", &Options::static_templates },
+};
+
+const CountField COUNT_FIELDS[] = {
+    { "wpdepth", &Options::wpdepth },
+    { "histogram", &Options::histogram },
+    { "iframe_rate", &Options::iframe_rate },
+    { "latch_timeout", &Options::latch_timeout },
+    { "latch_idle_insns", &Options::latch_idle_insns },
+    { "stall_ceiling_any", &Options::stall_ceiling_any },
+};
+
+const TextField TEXT_FIELDS[] = {
+    { "outfile", &Options::outfile },
+    { "compress", &Options::compress },
+    { "program", &Options::program },
+    { "comment", &Options::comment },
+};
+
+// Which of the arguments whose default is another argument's value were given.
+struct Given {
+    bool wp_memdata = false;
+    bool wp_regdata = false;
+};
+
+// One plain argument, stored through its table row.  False when no table names the key.
+// PLAN 02 §8.6: "windows and ending, `static_templates`/`static_depth`, outputs (`outfile`,
+// `compress`, the stats log, `histogram`)"
+bool set_field(Options &options, const Arg &arg)
+{
+    for (const FlagField &field : FLAG_FIELDS) {
+        if (arg.key == field.key) {
+            options.*field.member = flag_of(arg);
+            return true;
+        }
+    }
+    for (const CountField &field : COUNT_FIELDS) {
+        if (arg.key == field.key) {
+            options.*field.member = count_of(arg);
+            return true;
+        }
+    }
+    for (const TextField &field : TEXT_FIELDS) {
+        if (arg.key == field.key) {
+            options.*field.member = arg.value;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool set_special(Options &options, Given &given, const Arg &arg)
+{
+    if (arg.key == "wp_memdata") {
+        options.wp_memdata = flag_of(arg);
+        given.wp_memdata = true;
+    } else if (arg.key == "wp_regdata") {
+        options.wp_regdata = flag_of(arg);
+        given.wp_regdata = true;
+    } else if (arg.key == "wpprune") {
+        options.wpprune = small_of(arg, 2);
+    } else if (arg.key == "static_depth") {
+        options.static_depth = small_of(arg, std::numeric_limits<unsigned int>::max());
+    } else if (arg.key == "trace_window") {
+        options.window = window_of(arg.value);
+    } else {
+        return false;
+    }
+    return true;
+}
+
+// PLAN 04 §3.1: "Parse options into `Options` (the golden's surface, 02 §8.6"
+// PLAN 04 §0.4: "No environment variable changes behaviour (02 §8.6, 02a §10)."
+Options parse_options(int argc, char **argv)
+{
+    Options options;
+    Given given;
+
+    for (int i = 0; i < argc; i++) {
+        Arg arg = split(argv[i], "plugin argument");
+
+        if (!set_field(options, arg) && !set_special(options, given, arg)) {
+            refuse("unknown plugin argument `%s`", arg.key.c_str());
+        }
+    }
+    if (!given.wp_memdata) {
+        options.wp_memdata = options.memdata;
+    }
+    if (!given.wp_regdata) {
+        options.wp_regdata = options.regdata;
+    }
+    if (options.outfile.empty()) {
+        refuse("malformed value: outfile= names no file");
+    }
+    return options;
+}
+
+// ---- install ----
+
+// The refusals that need the whole configuration.  Each names what the user must change.
+// PLAN 04 §0.4: "Every refusal (install, START) goes through one function that prints the cause
+// and exits non-zero."
+// PLAN 02 §8.1: "a bare clock window is refused at install"
+// PLAN 04 §3.1: "a system capture with `stall_ceiling_any=0` and neither dead latch"
+// PLAN 04 §3.1: "root register (MIPS without a walker); `wpdepth <= 0` with `wp=1`"
+//
+// Two install refusals ask a part that has not landed and are added here by its commit: a
+// core with no root register, by P4, whose `qemu_plugin_addr_space_root` answers it; and a
+// pipe as `outfile`, by the T9 writer, which is what needs the file seekable.
+// PLAN 04 §3.11: "`outfile` must therefore be a seekable file; a pipe is refused at install."
+void check_install(const Tracer &state)
+{
+    const Options &options = state.options;
+    bool marker = options.window && options.window->mode == WindowMode::MARKER;
+    bool composed = marker && options.window->keys.count("simpoints") != 0;
+    bool endless = options.stall_ceiling_any == 0 && options.latch_idle_insns == 0 &&
+                   options.latch_timeout == 0;
+    struct CstMarkerSeq sequence;
+
+    // PLAN 04 §3.1: "Build `Vocab` and `RegMap` for `info->target_name` (T1); refuse an unknown
+    // target."
+    // The targets the tracer covers are the ones the marker header has a sequence for.  T1's
+    // commit builds `Vocab` and `RegMap` here, and their refusal takes this one's place.
+    if (!cst_marker_seq(state.target_name.c_str(), CST_MARKER_MAGIC, &sequence)) {
+        refuse("unknown target `%s`: the tracer covers x86_64, aarch64, riscv64 and mipsel",
+               state.target_name.c_str());
+    }
+    if (state.system && !marker) {
+        refuse("a system-mode capture needs a marker window: a clock cannot say whose "
+               "instructions it counts.  Use trace_window=marker:simulation=<insns>, and "
+               "compose a SimPoint schedule onto it with +simpoints=<path>");
+    }
+    if (!state.system && composed) {
+        refuse("a schedule composed onto a marker is a system-mode window; under qemu-user "
+               "use trace_window=simpoint:file=<path>");
+    }
+    if (state.system && endless) {
+        refuse("this capture cannot end: stall_ceiling_any=0 with neither latch_idle_insns "
+               "nor latch_timeout");
+    }
+    if (options.wp && options.wpdepth == 0) {
+        refuse("wpdepth must be positive when wp=1");
+    }
+}
+
+// The QEMU command line, for the header's provenance.
+// PLAN 02 §8.6: "provenance in every header (`program`, `comment`, the QEMU command line, the
+// ISA)"
+std::string command_line()
+{
+    std::ifstream file("/proc/self/cmdline", std::ios::binary);
+    std::string line((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+
+    std::replace(line.begin(), line.end(), '\0', ' ');
+    while (!line.empty() && line.back() == ' ') {
+        line.pop_back();
+    }
+    return line;
+}
+
+// PLAN 04 §3.1: "allocate the per-vCPU record: `VcpuDecode`, `VcpuBuild`, `Context`,
+// `Exclusion`, the access buffer"
+void vcpu_init(qemu_plugin_id_t, unsigned int vcpu)
+{
+    Vcpu **slot = static_cast<Vcpu **>(qemu_plugin_scoreboard_find(vcpu_board, vcpu));
+
+    if (*slot == nullptr) {
+        *slot = new Vcpu();
+    }
+}
+
+} // namespace
+
+// The run's state is made at first use and never destroyed, and neither is a vCPU's record:
+// the process can exit while other vCPU threads are still inside the plugin, and they must
+// find both whole.
+Tracer &tracer()
+{
+    static Tracer *const state = new Tracer();
+
+    return *state;
+}
+
+Vcpu &vcpu_of(unsigned int vcpu)
+{
+    return **static_cast<Vcpu **>(qemu_plugin_scoreboard_find(vcpu_board, vcpu));
+}
+
+} // namespace champsim_tracer
+
+// PLAN 02a §8: "the plugin's refusals happen before the first vCPU runs"
+QEMU_PLUGIN_EXPORT int qemu_plugin_install(qemu_plugin_id_t id, const qemu_info_t *info,
+                                           int argc, char **argv)
+{
+    using namespace champsim_tracer;
+    Tracer &state = tracer();
+
+    state.system = info->system_emulation;
+    state.target_name = info->target_name;
+    state.command = command_line();
+    state.options = parse_options(argc, argv);
+    check_install(state);
+    if (state.options.window) {
+        auto policy = state.options.window->keys.find("policy");
+
+        if (policy != state.options.window->keys.end() && policy->second == "trace-all") {
+            state.latches.policy = Policy::TRACE_ALL;
+        }
+    }
+
+    // PLAN 04 §3.1: "`vcpu_tb_trans` (T2.translate + T7.tick registration)"
+    // That registration and every other part's is added by the part's own commit, and so is
+    // the last step of 04 §3.1, the first segment of a whole-run capture, which is T7's to
+    // open.
+    vcpu_board = qemu_plugin_scoreboard_new(sizeof(Vcpu *));
+    qemu_plugin_register_vcpu_init_cb(id, vcpu_init);
+    return 0;
+}

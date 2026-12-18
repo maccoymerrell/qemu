@@ -65,11 +65,17 @@ typedef uint64_t qemu_plugin_id_t;
  *
  * version 4:
  * - added qemu_plugin_read_memory_vaddr
+ *
+ * version 5:
+ * - added the ChampSim Tracer instrument interface: the decode facts,
+ *   the execution facts, the event queue, the state view, the speculative
+ *   session, the never-split sequences and the lifecycle hooks.
+ *   PLAN 04 §1.2: "`QEMU_PLUGIN_VERSION` bumped once for the rebuild"
  */
 
 extern QEMU_PLUGIN_EXPORT int qemu_plugin_version;
 
-#define QEMU_PLUGIN_VERSION 4
+#define QEMU_PLUGIN_VERSION 5
 
 /**
  * struct qemu_info_t - system information for plugins
@@ -1001,5 +1007,427 @@ void qemu_plugin_u64_set(qemu_plugin_u64 entry, unsigned int vcpu_index,
  */
 QEMU_PLUGIN_API
 uint64_t qemu_plugin_u64_sum(qemu_plugin_u64 entry);
+
+/*
+ * PLAN 04 §2.8: "Every `qemu_plugin_*` entry point the plugin calls,
+ * upstream's or new. Nothing else crosses the boundary."
+ * PLAN 03 §0: "No interface mentions a translation block, a TLB, a cflag
+ * or a host address; it answers in the architecture's terms."
+ *
+ * ChampSim Tracer instrument interface
+ *
+ * SKELETON: declarations only.  Each part (P1..P8) fills in the functions
+ * behind its own block and adds nothing to this section.
+ */
+
+/* Widest value the interface carries, in bytes (01 §3.10: 512 bits). */
+#define QEMU_PLUGIN_VALUE_MAX 64
+
+/*
+ * PLAN 03 §1: "Kind = { NONE, DIRECT, INDIRECT, SYSCALL, ERET, SELFLOOP }"
+ * Every kind but KIND_NONE ends a block (02 §2).
+ */
+typedef enum Kind {
+    KIND_NONE,
+    KIND_DIRECT,
+    KIND_INDIRECT,
+    KIND_SYSCALL,
+    KIND_ERET,
+    KIND_SELFLOOP,
+} Kind;
+
+/* A bitset: the three flags of 02 §2 combine freely with a Kind. */
+typedef enum Flags {
+    FLAG_CONDITIONAL = 1 << 0,
+    FLAG_CALL        = 1 << 1,
+    FLAG_RETURN      = 1 << 2,
+} Flags;
+
+/*
+ * The architectural role a decode rule gives a register.  The plugin maps
+ * (role, arch_id) to a generic register id; nothing here is a generic id.
+ * PLAN 03 §P1: "GPR, FPR, VEC, PRED, FLAGS, FPCTRL, VECCTRL, THREADPTR,
+ * SP, PC, LR, SYS"
+ */
+typedef enum RegRole {
+    REG_ROLE_GPR,
+    REG_ROLE_FPR,
+    REG_ROLE_VEC,
+    REG_ROLE_PRED,
+    REG_ROLE_FLAGS,
+    REG_ROLE_FPCTRL,
+    REG_ROLE_VECCTRL,
+    REG_ROLE_THREADPTR,
+    REG_ROLE_SP,
+    REG_ROLE_PC,
+    REG_ROLE_LR,
+    REG_ROLE_SYS,
+} RegRole;
+
+/*
+ * One architectural register an instruction may read or may write.
+ * PLAN 02a §1: "a narrow write names the whole register with its extent."
+ */
+typedef struct RegRef {
+    uint16_t arch_id;   /* the target's own number within the role */
+    uint8_t role;       /* RegRole */
+    uint16_t width;     /* bytes of the whole register, as declared */
+    uint16_t extent;    /* bytes of it this access covers; <= width */
+} RegRef;
+
+typedef enum AccessDir {
+    ACCESS_LOAD,
+    ACCESS_STORE,
+} AccessDir;
+
+/*
+ * One memory access, as it happens.
+ * PLAN 03 §P2: "An address-only operation (prefetch, cache or TLB
+ * maintenance by address) fires one memory callback with `size = 0` and
+ * the synthesized address."
+ */
+typedef struct Access {
+    uint8_t dir;            /* AccessDir */
+    bool absent;            /* a read the session did not make (02 §6.3) */
+    bool has_phys_page;
+    uint8_t value_len;      /* 0: no value (address and size still stand) */
+    uint32_t size;          /* bytes; 0 for an address-only operation */
+    uint64_t addr;
+    uint64_t phys_page;
+    uint8_t value[QEMU_PLUGIN_VALUE_MAX];
+} Access;
+
+/*
+ * PLAN 03 §0: "`PRIV` is the architecture's privilege level with
+ * `PRIV_USER` its least privileged value."
+ */
+typedef unsigned int PRIV;
+#define PRIV_USER 0
+
+/*
+ * P1 -- decode statements (03 P1, 04 §2.1)
+ *
+ * PLAN 03 §P1: "Each fact has one home: a self-loop is `kind == SELFLOOP`;
+ * an undefined encoding is `word == UNDEFINED`; the slot instruction is
+ * the one with `delay_slot`."
+ */
+
+/* The word of bytes that decode to nothing; compare with strcmp(). */
+#define QEMU_PLUGIN_WORD_UNDEFINED "undefined"
+
+/*
+ * The dependency map.  Every mask is @limbs 64-bit limbs, least
+ * significant first.
+ * PLAN 03 §P1: "bits index src[], then load positions, then imm"
+ */
+typedef struct InsnDep {
+    uint8_t limbs;
+    const uint64_t *dst_dep;         /* n_dst masks */
+    const uint64_t *store_data_dep;  /* n_stores masks */
+    const uint64_t *load_addr_dep;   /* n_loads masks */
+    const uint64_t *store_addr_dep;  /* n_stores masks */
+} InsnDep;
+
+/*
+ * Vector geometry.  An operand index counts src[] first, then dst[], then
+ * the registers stated once more as memory fills them: a register memory
+ * fills otherwise than lane for lane from its lowest active lane (only some
+ * of the lanes written, or one element for several lanes) has an operand of
+ * its own there, which its load positions name, and whose lane count is the
+ * lanes memory holds for it.  Registers an execution fills or drains one
+ * after another, how many of them being the execution's to say, have theirs
+ * there with the first of them last, and their positions name that one: an
+ * access whose operand has no lane left moves the next lanes of the operand
+ * before it.  A position that names no operand moves no vector lanes.  Lane
+ * masks are not here: they are computed per execution (02 §1.3).
+ */
+typedef struct InsnVec {
+    uint8_t elem_width;                 /* bytes per element */
+    bool lane_parallel;
+    uint16_t n_operands;                /* the length of lanes_per_operand */
+    const uint8_t *lanes_per_operand;
+    const uint16_t *pos_operand;        /* n_loads then n_stores indices */
+} InsnVec;
+
+/* What a decode rule states about one instruction; static per execution. */
+typedef struct InsnFacts {
+    uint64_t pc;
+    uint8_t len;
+    const uint8_t *bytes;
+    const char *word;           /* the generic word the decode rule names */
+    uint8_t kind;               /* Kind */
+    uint8_t flags;              /* Flags */
+    bool delay_slot;
+    bool has_static_target;     /* KIND_DIRECT only */
+    bool has_imm;
+    uint64_t static_target;
+    int64_t imm;
+    uint16_t n_src;
+    uint16_t n_dst;
+    const RegRef *src;          /* the architecture's full read set */
+    const RegRef *dst;          /* the architecture's full write set */
+    uint16_t n_loads;           /* positions: the most it may perform */
+    uint16_t n_stores;
+    InsnDep dep;
+    const InsnVec *vec;         /* NULL: not a vector instruction */
+} InsnFacts;
+
+/* Valid during the translation callback only. */
+QEMU_PLUGIN_API
+const InsnFacts *qemu_plugin_insn_facts(const struct qemu_plugin_insn *insn);
+
+/*
+ * P2 -- execution delivery (03 P2, 04 §2.2)
+ *
+ * PLAN 02a §2: "available at the instruction's completion and not later"
+ *
+ * The memory callback has no entry point here: it is registered through
+ * qemu_plugin_register_vcpu_mem_cb(), and the plugin fills an Access from
+ * what that callback delivers.
+ * PLAN 04 §2.2: "Upstream's `qemu_plugin_register_vcpu_mem_cb` emission"
+ * PLAN 04 §2.8: "upstream, extended: the value up to 64 bytes, `size = 0`
+ * for an address-only operation"
+ */
+typedef enum RaiseKind {
+    RAISE_REEXEC,
+    RAISE_TRAP,
+    RAISE_IFETCH,
+} RaiseKind;
+
+/*
+ * The dynamic facts of one execution of one instruction.  The (template,
+ * index) key of 03 P2 is the callback's userdata.
+ * PLAN 03 §P2: "in user mode a SYSCALL's target is NONE: the OS is outside"
+ */
+typedef struct InsnExec {
+    bool raised;                /* the instruction did not retire */
+    uint8_t raise_kind;         /* RaiseKind, when @raised */
+    bool has_attempt;           /* @attempt: the access that raised */
+    bool has_outcome;           /* kind != KIND_NONE: where control went */
+    bool taken;
+    bool has_target;            /* false: KIND_SYSCALL in user mode */
+    bool has_vector;            /* an unfired conditional trap's handler */
+    bool has_iteration;         /* KIND_SELFLOOP */
+    uint64_t target;
+    uint64_t vector;
+    uint64_t iteration;         /* 1 for the first iteration */
+    Access attempt;
+    /* n_dst values after the instruction; length 0 is "not observable" */
+    const uint8_t (*dst_values)[QEMU_PLUGIN_VALUE_MAX];
+    const uint8_t *dst_value_len;
+    const uint64_t *absent;     /* bitset over dst; NULL: none (02 §6.3) */
+    const uint64_t *lanes;      /* active-lane mask per operand, or NULL */
+} InsnExec;
+
+typedef void (*qemu_plugin_after_insn_cb_t)(unsigned int vcpu_index,
+                                            const InsnExec *exec,
+                                            void *userdata);
+
+/*
+ * PLAN 03 §P2: "fired after every instruction including a block's last"
+ */
+QEMU_PLUGIN_API
+void qemu_plugin_register_after_insn_cb(struct qemu_plugin_insn *insn,
+                                        qemu_plugin_after_insn_cb_t cb,
+                                        void *userdata);
+
+/*
+ * P3 -- event queue (03 P3, 04 §2.3)
+ *
+ * PLAN 03 §P3: "The queue never drops. The plugin drains at the start of
+ * every `after` callback"
+ */
+typedef enum EventType {
+    EVENT_EXC_ENTER,
+    EVENT_EXC_RETURN,
+    EVENT_INT_ENTER,
+    EVENT_INT_RETURN,
+    EVENT_AS_CHANGE,
+    EVENT_TP_WRITE,
+    EVENT_THREAD_CREATE,
+    EVENT_THREAD_EXIT,
+    EVENT_EXEC,
+    EVENT_SIGNAL,
+    EVENT_SIGRETURN,
+} EventType;
+
+/*
+ * PLAN 03 §P3: "in force AFTER the event; the plugin holds the before"
+ */
+typedef struct EventStamp {
+    unsigned int vcpu;
+    PRIV priv;
+    uint64_t root;
+} EventStamp;
+
+typedef struct Event {
+    uint8_t type;               /* EventType */
+    uint8_t exc_kind;           /* EXC_ENTER: RAISE_REEXEC or RAISE_TRAP */
+    bool has_user_sp;           /* an endpoint at user privilege */
+    EventStamp stamp;
+    /* resume_pc, target_pc or departure_pc, by @type */
+    uint64_t pc;
+    uint64_t user_sp;
+    /* AS_CHANGE: new_root; TP_WRITE: new_value; THREAD_*: thread_handle */
+    uint64_t value;
+    /* SIGNAL, SIGRETURN: every register the OS changed, with its value */
+    uint16_t n_changed;
+    const RegRef *changed;
+    const uint8_t (*changed_values)[QEMU_PLUGIN_VALUE_MAX];
+} Event;
+
+QEMU_PLUGIN_API
+void qemu_plugin_cpu_events_set(unsigned int vcpu_index, bool on);
+
+/* In order, every event since the last drain; valid until the next push. */
+QEMU_PLUGIN_API
+const Event *qemu_plugin_drain_cpu_events(unsigned int vcpu_index,
+                                          size_t *n);
+
+/*
+ * P4 -- state view (03 P4, 04 §2.4)
+ *
+ * PLAN 03 §P4: "`fetchable` is decided from the real mappings at `PRIV`
+ * (U/S permission, execute permission, the page's backing being RAM or
+ * ROM); never from a TLB or from QEMU's translation cache."
+ */
+
+/* Page permissions reported by qemu_plugin_walk_mappings(). */
+#define QEMU_PLUGIN_PERM_R (1 << 0)
+#define QEMU_PLUGIN_PERM_W (1 << 1)
+#define QEMU_PLUGIN_PERM_X (1 << 2)
+#define QEMU_PLUGIN_PERM_U (1 << 3)
+
+typedef void (*qemu_plugin_mapping_cb_t)(uint64_t vaddr, uint64_t size,
+                                         unsigned int perms,
+                                         bool has_ppage, uint64_t ppage,
+                                         void *userdata);
+
+QEMU_PLUGIN_API
+PRIV qemu_plugin_priv_level(unsigned int vcpu_index);
+
+/* False: the core has no programmed root. */
+QEMU_PLUGIN_API
+bool qemu_plugin_addr_space_root(unsigned int vcpu_index, uint64_t *root);
+
+QEMU_PLUGIN_API
+bool qemu_plugin_paging_enabled(unsigned int vcpu_index);
+
+QEMU_PLUGIN_API
+bool qemu_plugin_fetchable(unsigned int vcpu_index, uint64_t vaddr,
+                           PRIV priv);
+
+QEMU_PLUGIN_API
+bool qemu_plugin_vaddr_is_kernel(unsigned int vcpu_index, uint64_t vaddr);
+
+/* False for a device or no translation. */
+QEMU_PLUGIN_API
+bool qemu_plugin_phys_page(unsigned int vcpu_index, uint64_t vaddr,
+                           uint64_t *ppage);
+
+/*
+ * PLAN 03 §P4: "decode only, no execution, stops at kind != NONE"
+ * Returns the number of InsnFacts written to @out, at most @max.
+ */
+QEMU_PLUGIN_API
+int qemu_plugin_decode_at(unsigned int vcpu_index, uint64_t vaddr,
+                          int max, InsnFacts *out);
+
+QEMU_PLUGIN_API
+void qemu_plugin_walk_mappings(unsigned int vcpu_index,
+                               qemu_plugin_mapping_cb_t cb, void *userdata);
+
+/*
+ * P5 -- speculative session (03 P5, 04 §2.5)
+ *
+ * PLAN 03 §P5: "a back-end raise is reported in `InsnExec.raise` and
+ * execution continues at the next instruction"
+ * PLAN 03 §P5: "`spec_begin` fails if `paging_enabled` is false."
+ *
+ * SpecSession is QEMU-owned and per vCPU; a Session is the plugin's
+ * handle on it, NULL when spec_begin failed.
+ */
+typedef struct SpecSession SpecSession;
+typedef SpecSession *Session;
+
+typedef enum SpecEnd {
+    SPEC_END_TERMINATOR,
+    SPEC_END_IFETCH_FAULT,
+    SPEC_END_RERUN,
+} SpecEnd;
+
+typedef struct Result {
+    uint8_t ended_by;           /* SpecEnd */
+    uint64_t insns_executed;    /* delivered `after` callbacks */
+} Result;
+
+QEMU_PLUGIN_API
+Session qemu_plugin_spec_begin(unsigned int vcpu_index);
+
+QEMU_PLUGIN_API
+void qemu_plugin_spec_set_pc(Session session, uint64_t pc);
+
+/* Runs until the first kind != KIND_NONE instruction retires. */
+QEMU_PLUGIN_API
+Result qemu_plugin_spec_exec_block(Session session);
+
+QEMU_PLUGIN_API
+void qemu_plugin_spec_end(Session session);
+
+/*
+ * P7 -- never-split sequences (03 P7, 04 §2.7)
+ *
+ * PLAN 03 §P7: "a translation block never ends inside a registered byte
+ * pattern"
+ * @patterns: @n byte patterns of @len bytes each, back to back.
+ */
+QEMU_PLUGIN_API
+void qemu_plugin_register_nosplit_sequences(const uint8_t *patterns,
+                                            size_t n, size_t len);
+
+/*
+ * P8 -- lifecycle hooks (03 P8, 04 §2.7)
+ *
+ * PLAN 04 §2.7: "dispatched on a vCPU thread before teardown with
+ * `in_guest_insn`"
+ */
+typedef void (*qemu_plugin_vm_event_cb_t)(unsigned int vcpu_index,
+                                          bool in_guest_insn);
+
+typedef enum DevioDir {
+    DEVIO_READ,
+    DEVIO_WRITE,
+    DEVIO_FLUSH,
+} DevioDir;
+
+/*
+ * PLAN 04 §2.7: "owner absent when no doorbell was observed"
+ */
+typedef struct DevioRequest {
+    uint64_t id;
+    uint8_t dir;                /* DevioDir */
+    bool has_doorbell_vcpu;
+    unsigned int doorbell_vcpu;
+    uint64_t bytes;
+    uint64_t block;
+} DevioRequest;
+
+typedef void (*qemu_plugin_devio_issue_cb_t)(const DevioRequest *req);
+typedef void (*qemu_plugin_devio_complete_cb_t)(uint64_t id);
+typedef void (*qemu_plugin_devio_doorbell_cb_t)(unsigned int vcpu_index);
+
+QEMU_PLUGIN_API
+void qemu_plugin_register_vm_shutdown_cb(qemu_plugin_id_t id,
+                                         qemu_plugin_vm_event_cb_t cb);
+
+QEMU_PLUGIN_API
+void qemu_plugin_register_vm_reset_cb(qemu_plugin_id_t id,
+                                      qemu_plugin_vm_event_cb_t cb);
+
+QEMU_PLUGIN_API
+void qemu_plugin_register_devio_cb(qemu_plugin_id_t id,
+                                   qemu_plugin_devio_issue_cb_t issue_cb,
+                                   qemu_plugin_devio_complete_cb_t complete_cb,
+                                   qemu_plugin_devio_doorbell_cb_t doorbell_cb);
 
 #endif /* QEMU_QEMU_PLUGIN_H */

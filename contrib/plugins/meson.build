@@ -21,6 +21,31 @@ if get_option('plugins')
     endif
   endforeach
 endif
+
+# ChampSim Tracer: one C++17 module, built from its entry file and the files
+# of the parts that have landed.  QEMU's own headers come after the system's
+# (-idirafter): include/qemu/ctype.h would otherwise shadow <ctype.h> for the
+# C++ standard library.
+# PLAN 04 §1.2: "`contrib/plugins/meson.build` | build | the plugin's sources
+# and the tools"
+# PLAN 04 §0.4: "C++17, one translation unit per part, no C TUs beyond QEMU's
+# own"
+#
+# The two gates, champsim_tracer/tools/vocab_check.py and sites_check.py,
+# become build steps here in the commit that lands the first per-target
+# tables and the vocabulary: each fails when it has nothing to check.
+# PLAN 04 §3.2: "the script also fails when a words file is missing"
+if get_option('plugins') and host_os != 'windows'
+  add_languages('cpp', native: false)
+  qemu_headers = meson.project_source_root() / 'include' / 'qemu'
+  t += shared_module('champsim_tracer',
+                     files('champsim_tracer/champsim_tracer.cc'),
+                     include_directories: 'champsim_tracer',
+                     cpp_args: ['-idirafter', qemu_headers, '-Wall', '-Wextra'],
+                     override_options: ['cpp_std=c++17'],
+                     dependencies: glib)
+endif
+
 if t.length() > 0
   alias_target('contrib-plugins', t)
 else

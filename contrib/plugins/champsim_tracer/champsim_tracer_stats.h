@@ -1,0 +1,134 @@
+/*
+ * PLAN 04 §1.1: "`champsim_tracer_stats.{h,cc}` | T10 | counters, alerts, the stats sidecar"
+ *
+ * ChampSim Tracer, part T10: statistics and alerts
+ *
+ * Copyright (c) 2026 Maccoy Merrell
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+
+// Every condition the tracer counts instead of refusing has one counter here.  A segment's
+// counters are its own, and they are written beside its trace when the segment is finalized.
+// PLAN 04 §3.12: "written to `<name>.stats.log` at finalize with the segment's `close`, run time
+// and close time reported separately"
+//
+// The sidecar is the one place a reader learns why a segment closed and whether its trace is
+// whole; nothing in it is part of the trace.
+// PLAN 02 §8.6: "a trace that lost bytes never presents as complete"
+//
+// SKELETON: declarations only.  Part T10 writes champsim_tracer_stats.cc behind them.
+
+#ifndef CHAMPSIM_TRACER_STATS_H
+#define CHAMPSIM_TRACER_STATS_H
+
+#include <atomic>
+#include <string>
+#include <vector>
+
+#include "champsim_tracer_common.h"
+#include "champsim_tracer_entry.h"
+#include "champsim_tracer_vocab.h"
+
+namespace champsim_tracer {
+
+// Why a segment closed (03 T7 `Segment.close`).
+// PLAN 02 §8.5: "A segment closes by exactly one of: its budget; END; program exit (user mode);"
+enum class Close : uint8_t { BUDGET, END, EXIT, SHUTDOWN, RESET, CEILING, IDLE };
+constexpr unsigned int CLOSE_COUNT = 7;
+
+// A close that stopped a thread where no block boundary was coming leaves the segment
+// incomplete, and the sidecar says so.
+// PLAN 03 §T7: "SHUTDOWN, RESET, CEILING with a window open are the incomplete closes"
+inline bool close_incomplete(Close close)
+{
+    return close == Close::SHUTDOWN || close == Close::RESET || close == Close::CEILING;
+}
+
+// The conditions under which the architecture cannot tell threads apart (03 T4 "Alerts").
+// PLAN 02 §5.2: "the tracer **alerts loudly** at the condition, continues, and counts it"
+enum class Alert : uint8_t {
+    RESUME_WITHOUT_SWITCH,      // a return to user resumes a different thread, no switch seen
+    THREAD_ON_TWO_VCPUS,        // a thread appears live on two vCPUs at once
+    NO_THREAD_POINTER,          // the CPU model has no per-thread pointer register
+};
+constexpr unsigned int ALERT_COUNT = 3;
+
+// What executed, by class: the body of the statistics summary and of each histogram interval.
+// It is summed from the entries the emitter pushes, so it is touched only under the emitter's
+// lock.
+struct Usage {
+    uint64_t insns = 0;
+    uint64_t loads = 0;
+    uint64_t stores = 0;
+    uint64_t by_opcode[GEN_OP_VEC_ALU_LONG + 1] = {};
+    uint64_t by_kind[KIND_SELFLOOP + 1] = {};
+    uint64_t by_src[256] = {};              // indexed by generic register id
+    uint64_t by_dst[256] = {};
+};
+
+// One Usage for each path.
+struct Profile {
+    Usage cp;                               // the correct path
+    Usage wp;                               // the wrong path
+};
+
+// `histogram=N`: the segment's span cut into N equal slices of its correct-path instruction
+// count, each with the Profile of what executed in it.  Empty when the option is off.
+// PLAN 02 §8.6: "outputs (`outfile`, `compress`, the stats log, `histogram`)"
+struct Histogram {
+    uint64_t interval = 0;                  // correct-path instructions per bucket
+    std::vector<Profile> buckets;
+};
+
+// A counter any vCPU's thread may bump.
+using Counter = std::atomic<uint64_t>;
+
+// The counters of one segment (03 T7 `Segment.counters`).
+struct Counters {
+    // PLAN 02 §1.2: "its record states the number it carries and the number it made, and the
+    // overflow is counted"
+    Counter access_overflows{0};
+    Counter excluded_handlers{0};           // handler excursions excluded (02 §4)
+    Counter returns_without_level{0};       // an exception return with no open level (03 T4)
+    // PLAN 03 §T4: "Each: one line per segment, a counter, a flag in the segment-close record."
+    Counter alerts[ALERT_COUNT]{};
+    // PLAN 02 §8.3: "If the run ends before the last scheduled region is traced, the tracer
+    // alarms loudly, naming the regions not traced"
+    Counter unopened_regions{0};
+    // PLAN 02 §9.2: "an address that would fault is skipped and counted"
+    Counter static_skips{0};
+    Counter rerun_sessions{0};              // sessions ended by RERUN and run again (03 T6.run)
+    Counter closes[CLOSE_COUNT]{};          // one per close reason
+
+    Profile total;                          // the statistics summary
+    Histogram histogram;
+};
+
+// Count one alert against the segment and, the first time it occurs in the segment, print its
+// line on stderr.
+void alert(Counters &counters, Alert which);
+
+// Add one pushed entry, with its wrong path, to the segment's summary and to the histogram
+// bucket its position falls in.  Called by the emitter under its lock.
+void account(Counters &counters, const Entry &entry);
+
+// The times a segment reports.
+// PLAN 04 §2.6: "reported in the stats sidecar beside run and close time"
+struct Times {
+    uint64_t run_ns = 0;                    // from the segment's open to the start of its close
+    uint64_t close_ns = 0;                  // the close itself: finalize, drain, container
+    uint64_t time_shift_ns = 0;             // the measured shift of guest-visible time (02 §7.2)
+};
+
+// Write `<name>.stats.log`: the close reason and whether it leaves the segment incomplete, the
+// counters, one flag per alert, the times, the summary and the histogram.  `write_error` is the
+// writer's error when one closed the segment, empty otherwise.
+// PLAN 03 §T10: "Written to the stats sidecar with the segment's `close`."
+// PLAN 03 §T9: "a write error is reported and closes the segment with that error as its reason"
+void write_stats(const std::string &name, const Counters &counters, Close close,
+                 const std::string &write_error, const Times &times);
+
+} // namespace champsim_tracer
+
+#endif // CHAMPSIM_TRACER_STATS_H

@@ -400,9 +400,8 @@ Options parse_options(int argc, char **argv)
 // PLAN 04 §3.1: "a system capture with `stall_ceiling_any=0` and neither dead latch"
 // PLAN 04 §3.1: "root register (MIPS without a walker); `wpdepth <= 0` with `wp=1`"
 //
-// Two install refusals ask a part that has not landed and are added here by its commit: a
-// core with no root register, by P4, whose `qemu_plugin_addr_space_root` answers it; and a
-// pipe as `outfile`, by the T9 writer, which is what needs the file seekable.
+// One install refusal asks a part that has not landed and is added here by its commit: a core
+// with no root register, by P4, whose `qemu_plugin_addr_space_root` answers it.
 // PLAN 04 §3.11: "`outfile` must therefore be a seekable file; a pipe is refused at install."
 void check_install(const Tracer &state)
 {
@@ -432,6 +431,11 @@ void check_install(const Tracer &state)
     }
     if (options.wp && options.wpdepth == 0) {
         refuse("wpdepth must be positive when wp=1");
+    }
+    if (!outfile_seekable(options.outfile + ".cst")) {
+        refuse("outfile=%s: %s.cst is not a regular file; the container's member headers are "
+               "patched in place at its close, so it cannot be a pipe or a device",
+               options.outfile.c_str(), options.outfile.c_str());
     }
 }
 

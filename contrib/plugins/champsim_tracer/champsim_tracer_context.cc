@@ -141,6 +141,11 @@ void apply(unsigned int vcpu, const Event *e)
         self.build.thread_ends = true;
         break;
     case EVENT_SIGNAL:
+        // A signal taken between a branch and its delay slot returns to the branch.
+        // PLAN 02 §2: "fault in a slot re-executes the branch: neither retires, and the
+        // entry's range"
+        branch_restarts(self.build);
+        [[fallthrough]];
     case EVENT_SIGRETURN:
         // Execution left the block the thread was in, if it was in one: its entry ends there,
         // ahead of the registers the OS changed.

@@ -374,11 +374,9 @@ void decoded_at(const InsnFacts *facts, size_t n)
     std::vector<const Insn *> decoded;
 
     for (size_t i = 0; i < n; i++) {
-        decoded.push_back(
-            tracer().decoded.put(decoded_insn(reg_map(), facts[i], nullptr)));
+        decoded.push_back(tracer().decoded.put(decoded_insn(reg_map(), facts[i], nullptr)));
     }
     place(decoded);
 }
-
 
 } // namespace champsim_tracer

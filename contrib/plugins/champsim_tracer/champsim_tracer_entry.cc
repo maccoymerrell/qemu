@@ -144,6 +144,8 @@ void record(Vcpu &self, const Insn *insn, const InsnExec *exec, bool regdata)
 
 // T3.5: where control went, as the delivery that ends the block carries it.  A system call
 // the host has completed went to the instruction after it: the OS is outside the trace.
+// Its direction is the delivery's: a conditional trap that got there fired.
+// PLAN 02 §2: "taken when it fires, not taken when it falls through"
 // PLAN 03 §T3: "`open.outcome = exec.outcome` (user-mode `SYSCALL`: not taken, the
 // fall-through)"
 std::optional<Outcome> outcome_of(const Insn *insn, const InsnExec *exec)
@@ -152,7 +154,7 @@ std::optional<Outcome> outcome_of(const Insn *insn, const InsnExec *exec)
         return std::nullopt;
     }
     if (!exec->has_target) {
-        return Outcome{ false, insn->next_pc() };
+        return Outcome{ exec->taken, insn->next_pc() };
     }
     return Outcome{ exec->taken, exec->target };
 }
@@ -184,6 +186,8 @@ void locate(std::unique_lock<std::mutex> &hold, unsigned int vcpu, const Insn *i
     VcpuBuild &build = self.build;
 
     if (build.index != 0 && insn->pc != build.expect) {
+        // A block left between a branch and its delay slot is left at the branch.
+        branch_restarts(build);
         build.cuts[self.ctx.thread][build.expect] = Cut{ build.start_pc, build.index };
         if (build.open) {
             seal_locked(hold, vcpu, SealHow::CUT);
@@ -206,14 +210,17 @@ void locate(std::unique_lock<std::mutex> &hold, unsigned int vcpu, const Insn *i
 }
 
 // The instruction has retired: execution is one instruction further in its block, or, where
-// it ends the block, between blocks.  Says whether it does.
+// the delivery ends the block, between blocks.  Says whether it does.
 // PLAN 03 §T3: "at most one; the PC it expects next is its last insn's pc + len"
-bool advance(VcpuBuild &build, const Insn *insn)
+bool advance(VcpuBuild &build, const Insn *insn, const InsnExec *exec)
 {
     build.index++;
     build.expect = insn->next_pc();
-    // The block ends at the delivery that carries its outcome: its terminator's.
-    if (insn->ends_block()) {
+    build.branch = insn->slot_follows ? insn : nullptr;
+    // The block ends at the delivery that carries its outcome: its terminator's, its delay
+    // slot's, and that of a branch which left without its slot.
+    // PLAN 02 §2: "A not-taken branch-likely annuls its slot: the slot is never recorded."
+    if (insn->ends_block() || exec->has_outcome) {
         build.index = 0;
         return true;
     }
@@ -222,13 +229,16 @@ bool advance(VcpuBuild &build, const Insn *insn)
 
 // The block of an instruction that executed, decoded from there to its end.  The emulator
 // translates no further than it has come: a block may run on behind an instruction that always
-// raises, or over a page's end.  Where execution goes elsewhere from there (a handler that does
-// not return to the block) no translation brings the rest, and the block has it all the same;
-// no entry of the block can be written before its length is known.  So what the log does not
-// hold is decoded from its bytes.  The Tracer's lock is released for it, since a decode takes
-// the emulator's translation lock and a translation takes the Tracer's under that.  What no
-// fetch would reach stays out, and its block open, until one does.
+// raises, over a page's end, or into the slot of a branch that annulled it.  Where execution
+// goes elsewhere from there (a handler that does not return to the block) no translation brings
+// the rest, and the block has it all the same; no entry of the block can be written before its
+// length is known.  So what the log does not hold is decoded from its bytes: after a branch,
+// the branch again, which brings its slot.  The Tracer's lock is released for it, since a
+// decode takes the emulator's translation lock and a translation takes the Tracer's under
+// that.  What no fetch would reach stays out, and its block open, until one does.
 // PLAN 02 §0: "its extent follows from its bytes, it is never minted at another length"
+// PLAN 04 §2.1: "returns the facts up to and including the first `kind != NONE` instruction
+// and, on MIPS, its slot"
 void decode_rest(std::unique_lock<std::mutex> &hold, unsigned int vcpu, const Insn *insn)
 {
     Decoded &log = tracer().decoded;
@@ -241,14 +251,17 @@ void decode_rest(std::unique_lock<std::mutex> &hold, unsigned int vcpu, const In
         hold.lock();
     }
     for (const Insn *last = log.reach(insn); !last->ends_block(); last = log.reach(last)) {
+        const int slot = last->slot_follows ? 1 : 0;
+
         hold.unlock();
-        const int n = qemu_plugin_decode_at(vcpu, last->next_pc(), 32, facts);
+        const int n = qemu_plugin_decode_at(vcpu, slot ? last->pc : last->next_pc(),
+                                            slot ? 2 : 32, facts);
 
         hold.lock();
-        if (n <= 0) {
+        if (n <= slot || facts[slot].delay_slot != (slot == 1)) {
             return;
         }
-        decoded_at(facts, n);
+        decoded_at(&facts[slot], n - slot);
     }
     insn->whole_at = log.changes.load();
 }
@@ -258,18 +271,39 @@ void decode_rest(std::unique_lock<std::mutex> &hold, unsigned int vcpu, const In
 // the block, so no cut is kept: the position continues it.
 // PLAN 03 §T4: "if `was && !gated`: seal `open` as CUT (unresolved; the block departed into
 // an untraced span)"
-void untraced(std::unique_lock<std::mutex> &hold, unsigned int vcpu, const Insn *insn)
+void untraced(std::unique_lock<std::mutex> &hold, unsigned int vcpu, const Insn *insn,
+              const InsnExec *exec)
 {
     Vcpu &self = vcpu_of(vcpu);
 
     if (self.build.open) {
         seal_locked(hold, vcpu, SealHow::CUT);
     }
-    advance(self.build, insn);
+    advance(self.build, insn, exec);
     self.accesses.clear();
 }
 
 } // namespace
+
+// PLAN 02 §2: "fault in a slot re-executes the branch: neither retires, and the entry's range"
+void branch_restarts(VcpuBuild &build)
+{
+    const Insn *branch = build.branch;
+
+    if (build.index == 0 || branch == nullptr) {
+        return;
+    }
+    build.index--;
+    build.expect = branch->pc;
+    build.branch = nullptr;
+    if (build.open) {
+        build.open->insn.pop_back();
+        build.ran.pop_back();
+        if (--build.open->last == build.open->first) {
+            build.open.reset();
+        }
+    }
+}
 
 // PLAN 03 §P2: "An address-only operation (prefetch, cache or TLB maintenance by address) fires
 // one memory callback with `size = 0` and the synthesized address."
@@ -360,16 +394,18 @@ void after(unsigned int vcpu, const InsnExec *exec, void *udata)
     }
     // An instruction that raised did not retire: it is in no range, and what its attempt
     // reported does not stand.  The emulator may simply make the attempt again; whether
-    // execution left the block is what the next instruction to arrive shows.
+    // execution left the block is what the next instruction to arrive shows.  A delay slot
+    // that raised leaves its branch to execute again.
     // PLAN 03 §T3: "`last = i` (the instruction is not in the range)"
     if (exec->raised) {
+        branch_restarts(build);
         self.accesses.clear();
         return;
     }
     locate(hold, vcpu, insn);
     // PLAN 04 §3.4: "Step 2: the ungated case (`!ctx.gated`) returns after step 1."
     if (!self.ctx.gated) {
-        untraced(hold, vcpu, insn);
+        untraced(hold, vcpu, insn, exec);
         return;
     }
     if (!build.open) {
@@ -377,7 +413,7 @@ void after(unsigned int vcpu, const InsnExec *exec, void *udata)
         open_entry(self);
     }
     record(self, insn, exec, state.options.regdata);
-    if (advance(build, insn)) {
+    if (advance(build, insn, exec)) {
         build.open->outcome = outcome_of(insn, exec);
         seal_locked(hold, vcpu, SealHow::TERMINATOR);
         // What a completed system call changed beside its stated destinations has no place in

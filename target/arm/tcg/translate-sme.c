@@ -184,7 +184,13 @@ static bool trans_MOVA(DisasContext *s, arg_MOVA *a)
     return true;
 }
 
-static bool trans_LDST1(DisasContext *s, arg_LDST1 *a)
+/*
+ * A load and a store are decode sites of their own, as the SME forms that
+ * have an SVE instruction's name are.
+ * PLAN 04 §2.1: "A decode site is the unit that states facts; the set of sites
+ * per target is closed and enumerable from the base's own sources"
+ */
+static bool do_ldst1(DisasContext *s, arg_ldst *a)
 {
     typedef void GenLdSt1(TCGv_env, TCGv_ptr, TCGv_ptr, TCGv, TCGv_i32);
 
@@ -221,6 +227,17 @@ static bool trans_LDST1(DisasContext *s, arg_LDST1 *a)
     if (!dc_isar_feature(aa64_sme, s)) {
         return false;
     }
+    /*
+     * The accesses the helper makes, to the elements of a slice of the ZA
+     * array, which is no operand.  They are stated ahead of the check that
+     * the array is enabled: the instruction has them whatever state the
+     * machine translates it in.
+     * PLAN 04 §2.1: "one load or store position the instruction performs
+     * inside a helper, invisible to the op-walk"
+     * PLAN 02a §1: "from its own decode rule, the facts that do not change
+     * between executions"
+     */
+    facts_zmem(s, 0, 0, a->pg, 1 << a->esz, 0, a->st);
     if (!sme_smza_enabled_check(s)) {
         return true;
     }
@@ -251,6 +268,12 @@ static bool do_ldst_r(DisasContext *s, arg_ldstr *a, GenLdStR *fn)
     int imm = a->imm;
     TCGv_ptr base;
 
+    /*
+     * Stated ahead of the check that the array is enabled, as above.
+     * PLAN 02 §1.2: "an access the emulator splits is one access, and an
+     * unaligned access is one access"
+     */
+    facts_whole_access(REG_ROLE_VEC, -1, fn == gen_sve_str);
     if (!sme_za_enabled_check(s)) {
         return true;
     }
@@ -262,8 +285,14 @@ static bool do_ldst_r(DisasContext *s, arg_ldstr *a, GenLdStR *fn)
     return true;
 }
 
-TRANS_FEAT(LDR, aa64_sme, do_ldst_r, a, gen_sve_ldr)
-TRANS_FEAT(STR, aa64_sme, do_ldst_r, a, gen_sve_str)
+/*
+ * PLAN 04 §2.1: "A decode site is the unit that states facts; the set of sites
+ * per target is closed and enumerable from the base's own sources"
+ */
+TRANS(LD1_za, do_ldst1, a)
+TRANS(ST1_za, do_ldst1, a)
+TRANS_FEAT(LDR_za, aa64_sme, do_ldst_r, a, gen_sve_ldr)
+TRANS_FEAT(STR_za, aa64_sme, do_ldst_r, a, gen_sve_str)
 
 static bool do_adda(DisasContext *s, arg_adda *a, MemOp esz,
                     gen_helper_gvec_4 *fn)

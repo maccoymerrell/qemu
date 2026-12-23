@@ -581,8 +581,16 @@ static bool trans_XAR(DisasContext *s, arg_rrri_esz *a)
     return true;
 }
 
-TRANS_FEAT(EOR3, aa64_sve2, gen_gvec_fn_arg_zzzz, gen_gvec_eor3, a)
-TRANS_FEAT(BCAX, aa64_sve2, gen_gvec_fn_arg_zzzz, gen_gvec_bcax, a)
+TRANS(XAR_z, trans_XAR, a)
+
+/*
+ * An SVE form that has the name of an A64 instruction is a decode site of
+ * its own, and is named so.
+ * PLAN 04 §2.1: "A decode site is the unit that states facts; the set of
+ * sites per target is closed and enumerable from the base's own sources"
+ */
+TRANS_FEAT(EOR3_z, aa64_sve2, gen_gvec_fn_arg_zzzz, gen_gvec_eor3, a)
+TRANS_FEAT(BCAX_z, aa64_sve2, gen_gvec_fn_arg_zzzz, gen_gvec_bcax, a)
 
 static void gen_bsl(unsigned vece, uint32_t d, uint32_t n, uint32_t m,
                     uint32_t a, uint32_t oprsz, uint32_t maxsz)
@@ -770,14 +778,20 @@ TRANS_FEAT(SEL_zpzz, aa64_sve, do_sel_z, a->rd, a->rn, a->rm, a->pg, a->esz)
     };                                                              \
     TRANS_FEAT(NAME, FEAT, gen_gvec_ool_arg_zpz, name##_fns[a->esz], a, 0)
 
-DO_ZPZ(CLS, aa64_sve, sve_cls)
-DO_ZPZ(CLZ, aa64_sve, sve_clz)
+/*
+ * An SVE form that has the name of an A64 instruction is a decode site of
+ * its own, and is named so.
+ * PLAN 04 §2.1: "A decode site is the unit that states facts; the set of
+ * sites per target is closed and enumerable from the base's own sources"
+ */
+DO_ZPZ(CLS_z, aa64_sve, sve_cls)
+DO_ZPZ(CLZ_z, aa64_sve, sve_clz)
 DO_ZPZ(CNT_zpz, aa64_sve, sve_cnt_zpz)
 DO_ZPZ(CNOT, aa64_sve, sve_cnot)
 DO_ZPZ(NOT_zpz, aa64_sve, sve_not_zpz)
 DO_ZPZ(ABS, aa64_sve, sve_abs)
 DO_ZPZ(NEG, aa64_sve, sve_neg)
-DO_ZPZ(RBIT, aa64_sve, sve_rbit)
+DO_ZPZ(RBIT_z, aa64_sve, sve_rbit)
 
 static gen_helper_gvec_3 * const fabs_fns[4] = {
     NULL,                  gen_helper_sve_fabs_h,
@@ -872,11 +886,17 @@ DO_VPZ(ORV, orv)
 DO_VPZ(ANDV, andv)
 DO_VPZ(EORV, eorv)
 
+/*
+ * An SVE form that has the name of an A64 instruction is a decode site of
+ * its own, and is named so.
+ * PLAN 04 §2.1: "A decode site is the unit that states facts; the set of
+ * sites per target is closed and enumerable from the base's own sources"
+ */
 DO_VPZ(UADDV, uaddv)
-DO_VPZ(SMAXV, smaxv)
-DO_VPZ(UMAXV, umaxv)
-DO_VPZ(SMINV, sminv)
-DO_VPZ(UMINV, uminv)
+DO_VPZ(SMAXV_z, smaxv)
+DO_VPZ(UMAXV_z, umaxv)
+DO_VPZ(SMINV_z, sminv)
+DO_VPZ(UMINV_z, uminv)
 
 static gen_helper_gvec_reduc * const saddv_fns[4] = {
     gen_helper_sve_saddv_b, gen_helper_sve_saddv_h,
@@ -2014,6 +2034,8 @@ static bool do_zz_dbm(DisasContext *s, arg_rr_dbm *a, GVecGen2iFn *gvec_fn)
                                 extract32(a->dbm, 6, 6))) {
         return false;
     }
+    /* PLAN 03 §P1: "bits index src[], then load positions, then imm" */
+    facts_imm(imm);
     return gen_gvec_fn_zzi(s, gvec_fn, MO_64, a->rd, a->rn, imm);
 }
 
@@ -2033,6 +2055,7 @@ static bool trans_DUPM(DisasContext *s, arg_DUPM *a)
                                 extract32(a->dbm, 6, 6))) {
         return false;
     }
+    facts_imm(imm);
     if (sve_access_check(s)) {
         do_dupi_z(s, a->rd, imm);
     }
@@ -2072,6 +2095,8 @@ static bool trans_FCPY(DisasContext *s, arg_FCPY *a)
     if (a->esz == 0 || !dc_isar_feature(aa64_sve, s)) {
         return false;
     }
+    /* PLAN 03 §P1: "bits index src[], then load positions, then imm" */
+    facts_imm(vfp_expand_imm(a->esz, a->imm));
     if (sve_access_check(s)) {
         /* Decode the VFP immediate.  */
         uint64_t imm = vfp_expand_imm(a->esz, a->imm);
@@ -2115,8 +2140,36 @@ static bool trans_CPY_z_i(DisasContext *s, arg_CPY_z_i *a)
  *** SVE Permute Extract Group
  */
 
+/*
+ * The register after @reg, which an instruction of two consecutive
+ * registers reads and no field names.
+ * PLAN 04 §2.1: "every register the instruction may read and may write,
+ * from the decode rule"
+ */
+static int facts_src_next(int reg)
+{
+    reg = (reg + 1) % 32;
+    facts_reg(REG_ROLE_VEC, reg, 0, false);
+    return reg;
+}
+
 static bool do_EXT(DisasContext *s, int rd, int rn, int rm, int imm)
 {
+    /*
+     * The second of two consecutive registers, which no field names.
+     * PLAN 04 §2.1: "every register the instruction may read and may write,
+     * from the decode rule"
+     */
+    facts_reg(REG_ROLE_VEC, rm, 0, false);
+    /*
+     * Both registers feed the result, at every offset and vector length:
+     * the operations show the one they copy from and hand the other to a
+     * helper, or fold it away.
+     * PLAN 04 §2.1: "an architectural dependency the implementation does not
+     * exhibit"
+     */
+    facts_feeds(REG_ROLE_VEC, rn);
+    facts_feeds(REG_ROLE_VEC, rm);
     if (!sve_access_check(s)) {
         return true;
     }
@@ -2253,8 +2306,13 @@ static gen_helper_gvec_4 * const sve2_tbl_fns[4] = {
     gen_helper_sve2_tbl_b, gen_helper_sve2_tbl_h,
     gen_helper_sve2_tbl_s, gen_helper_sve2_tbl_d
 };
+/*
+ * The second of two consecutive registers, which no field names.
+ * PLAN 04 §2.1: "every register the instruction may read and may write,
+ * from the decode rule"
+ */
 TRANS_FEAT(TBL_sve2, aa64_sve2, gen_gvec_ool_zzzz, sve2_tbl_fns[a->esz],
-           a->rd, a->rn, (a->rn + 1) % 32, a->rm, 0)
+           a->rd, a->rn, facts_src_next(a->rn), a->rm, 0)
 
 static gen_helper_gvec_3 * const tbx_fns[4] = {
     gen_helper_sve2_tbx_b, gen_helper_sve2_tbx_h,
@@ -2439,6 +2497,11 @@ static void find_last_active(DisasContext *s, TCGv_i32 ret, int esz, int pg)
     desc = FIELD_DP32(desc, PREDDESC, OPRSZ, pred_full_reg_size(s));
     desc = FIELD_DP32(desc, PREDDESC, ESZ, esz);
 
+    /*
+     * PLAN 04 §2.1: "an architectural dependency the implementation does
+     * not exhibit"
+     */
+    facts_feeds(REG_ROLE_PRED, pg);
     tcg_gen_addi_ptr(t_p, tcg_env, pred_full_reg_offset(s, pg));
 
     gen_helper_sve_last_active_element(ret, t_p, tcg_constant_i32(desc));
@@ -2515,6 +2578,11 @@ static TCGv_i64 load_last_active(DisasContext *s, TCGv_i32 last,
         tcg_gen_xori_i32(last, last, 8 - (1 << esz));
     }
 #endif
+    /*
+     * PLAN 04 §2.1: "an architectural dependency the implementation does
+     * not exhibit"
+     */
+    facts_feeds(REG_ROLE_VEC, rm);
     tcg_gen_ext_i32_ptr(p, last);
     tcg_gen_add_ptr(p, p, tcg_env);
 
@@ -2533,6 +2601,13 @@ static bool do_clast_vector(DisasContext *s, arg_rprr_esz *a, bool before)
         return true;
     }
 
+    /*
+     * Where no element is active the destination keeps the first operand,
+     * by a branch around the store.
+     * PLAN 04 §2.1: "an architectural dependency the implementation does
+     * not exhibit"
+     */
+    facts_feeds(REG_ROLE_VEC, a->rn);
     last = tcg_temp_new_i32();
     over = gen_new_label();
 
@@ -2733,8 +2808,13 @@ TRANS_FEAT(REVD, aa64_sme, gen_gvec_ool_arg_zpz, gen_helper_sme_revd_q, a, 0)
 TRANS_FEAT(SPLICE, aa64_sve, gen_gvec_ool_arg_zpzz,
            gen_helper_sve_splice, a, a->esz)
 
+/*
+ * The second of two consecutive registers, which no field names.
+ * PLAN 04 §2.1: "every register the instruction may read and may write,
+ * from the decode rule"
+ */
 TRANS_FEAT(SPLICE_sve2, aa64_sve2, gen_gvec_ool_zzzp, gen_helper_sve_splice,
-           a->rd, a->rn, (a->rn + 1) % 32, a->pg, a->esz)
+           a->rd, a->rn, facts_src_next(a->rn), a->pg, a->esz)
 
 /*
  *** SVE Integer Compare - Vectors Group
@@ -2955,6 +3035,15 @@ static void do_cntp(DisasContext *s, TCGv_i64 val, int esz, int pn, int pg)
 {
     unsigned psz = pred_full_reg_size(s);
 
+    /*
+     * The count is of the two predicates, which a helper counts where they
+     * are longer than a word: what is made of the count depends on them at
+     * every vector length.
+     * PLAN 04 §2.1: "an architectural dependency the implementation does not
+     * exhibit"
+     */
+    facts_feeds(REG_ROLE_PRED, pn);
+    facts_feeds(REG_ROLE_PRED, pg);
     if (psz <= 8) {
         uint64_t psz_mask;
 
@@ -3027,6 +3116,13 @@ static bool trans_INCDECP_z(DisasContext *s, arg_incdec2_pred *a)
         TCGv_i64 val = tcg_temp_new_i64();
         GVecGen2sFn *gvec_fn = a->d ? tcg_gen_gvec_subs : tcg_gen_gvec_adds;
 
+        /*
+         * PLAN 04 §2.1: "an architectural dependency the implementation does
+         * not exhibit"
+         * The vector the count is added to, which a helper reads where the
+         * vector is long.
+         */
+        facts_feeds(REG_ROLE_VEC, a->rn);
         do_cntp(s, val, a->esz, a->pg, a->pg);
         gvec_fn(a->esz, vec_full_reg_offset(s, a->rd),
                 vec_full_reg_offset(s, a->rn), val, vsz, vsz);
@@ -3071,6 +3167,12 @@ static bool trans_SINCDECP_z(DisasContext *s, arg_incdec2_pred *a)
     }
     if (sve_access_check(s)) {
         TCGv_i64 val = tcg_temp_new_i64();
+        /*
+         * PLAN 04 §2.1: "an architectural dependency the implementation does
+         * not exhibit"
+         * The vector the count is added to, which a helper reads.
+         */
+        facts_feeds(REG_ROLE_VEC, a->rn);
         do_cntp(s, val, a->esz, a->pg, a->pg);
         do_sat_addsub_vec(s, a->esz, a->rd, a->rn, val, a->u, a->d);
     }
@@ -3284,6 +3386,8 @@ static bool trans_FDUP(DisasContext *s, arg_FDUP *a)
     if (a->esz == 0 || !dc_isar_feature(aa64_sve, s)) {
         return false;
     }
+    /* PLAN 03 §P1: "bits index src[], then load positions, then imm" */
+    facts_imm(vfp_expand_imm(a->esz, a->imm));
     if (sve_access_check(s)) {
         unsigned vsz = vec_full_reg_size(s);
         int dofs = vec_full_reg_offset(s, a->rd);
@@ -3860,6 +3964,8 @@ static bool do_fp_imm(DisasContext *s, arg_rpri_esz *a, uint64_t imm,
     if (fn == NULL) {
         return false;
     }
+    /* PLAN 03 §P1: "bits index src[], then load positions, then imm" */
+    facts_imm(imm);
     if (sve_access_check(s)) {
         do_fp_scalar(s, a->rd, a->rn, a->pg, a->esz == MO_16,
                      tcg_constant_i64(imm), fn);
@@ -4171,6 +4277,11 @@ void gen_sve_ldr(DisasContext *s, TCGv_ptr base, int vofs,
 
     dirty_addr = tcg_temp_new_i64();
     tcg_gen_addi_i64(dirty_addr, cpu_reg_sp(s, rn), imm);
+    /*
+     * PLAN 02 §1.2: "an access the emulator splits is one access, and an
+     * unaligned access is one access"
+     */
+    insn_facts_own_mem(tcg_ctx->insn_facts, true);
     clean_addr = gen_mte_checkN(s, dirty_addr, false, rn != 31, len, MO_8);
 
     /*
@@ -4258,6 +4369,11 @@ void gen_sve_ldr(DisasContext *s, TCGv_ptr base, int vofs,
         }
         tcg_gen_st_i64(t0, base, vofs + len_align);
     }
+    /*
+     * PLAN 02 §1.2: "an access the emulator splits is one access, and an
+     * unaligned access is one access"
+     */
+    insn_facts_own_mem(tcg_ctx->insn_facts, false);
 }
 
 /* Similarly for stores.  */
@@ -4273,6 +4389,11 @@ void gen_sve_str(DisasContext *s, TCGv_ptr base, int vofs,
 
     dirty_addr = tcg_temp_new_i64();
     tcg_gen_addi_i64(dirty_addr, cpu_reg_sp(s, rn), imm);
+    /*
+     * PLAN 02 §1.2: "an access the emulator splits is one access, and an
+     * unaligned access is one access"
+     */
+    insn_facts_own_mem(tcg_ctx->insn_facts, true);
     clean_addr = gen_mte_checkN(s, dirty_addr, false, rn != 31, len, MO_8);
 
     /* Note that unpredicated load/store of vector/predicate registers
@@ -4356,6 +4477,11 @@ void gen_sve_str(DisasContext *s, TCGv_ptr base, int vofs,
             g_assert_not_reached();
         }
     }
+    /*
+     * PLAN 02 §1.2: "an access the emulator splits is one access, and an
+     * unaligned access is one access"
+     */
+    insn_facts_own_mem(tcg_ctx->insn_facts, false);
 }
 
 static bool trans_LDR_zri(DisasContext *s, arg_rri *a)
@@ -4366,6 +4492,11 @@ static bool trans_LDR_zri(DisasContext *s, arg_rri *a)
     if (sve_access_check(s)) {
         int size = vec_full_reg_size(s);
         int off = vec_full_reg_offset(s, a->rd);
+        /*
+         * PLAN 02 §1.2: "an access the emulator splits is one access, and
+         * an unaligned access is one access"
+         */
+        facts_whole_access(REG_ROLE_VEC, a->rd, false);
         gen_sve_ldr(s, tcg_env, off, size, a->rn, a->imm * size);
     }
     return true;
@@ -4379,6 +4510,7 @@ static bool trans_LDR_pri(DisasContext *s, arg_rri *a)
     if (sve_access_check(s)) {
         int size = pred_full_reg_size(s);
         int off = pred_full_reg_offset(s, a->rd);
+        facts_whole_access(REG_ROLE_PRED, a->rd, false);
         gen_sve_ldr(s, tcg_env, off, size, a->rn, a->imm * size);
     }
     return true;
@@ -4392,6 +4524,7 @@ static bool trans_STR_zri(DisasContext *s, arg_rri *a)
     if (sve_access_check(s)) {
         int size = vec_full_reg_size(s);
         int off = vec_full_reg_offset(s, a->rd);
+        facts_whole_access(REG_ROLE_VEC, a->rd, true);
         gen_sve_str(s, tcg_env, off, size, a->rn, a->imm * size);
     }
     return true;
@@ -4405,6 +4538,7 @@ static bool trans_STR_pri(DisasContext *s, arg_rri *a)
     if (sve_access_check(s)) {
         int size = pred_full_reg_size(s);
         int off = pred_full_reg_offset(s, a->rd);
+        facts_whole_access(REG_ROLE_PRED, a->rd, true);
         gen_sve_str(s, tcg_env, off, size, a->rn, a->imm * size);
     }
     return true;
@@ -4431,6 +4565,16 @@ static const uint8_t dtype_esz[16] = {
     3, 2, 2, 3,
     3, 2, 1, 3
 };
+
+/*
+ * The element size of an SVE load's data type: what the lanes row of a
+ * load names by `dtype(@dtype)`.
+ * PLAN 02a §1: "the element width and lane count of each vector operand"
+ */
+int facts_dtype_esz(int dtype)
+{
+    return dtype_esz[dtype];
+}
 
 uint32_t make_svemte_desc(DisasContext *s, unsigned vsz, uint32_t nregs,
                           uint32_t msz, bool is_write, uint32_t data)
@@ -4476,6 +4620,16 @@ static void do_mem_zpa(DisasContext *s, int zt, int pg, TCGv_i64 addr,
     t_pg = tcg_temp_new_ptr();
 
     tcg_gen_addi_ptr(t_pg, tcg_env, pred_full_reg_offset(s, pg));
+    /*
+     * The registers of a group after the first, which the helper has by
+     * number, and the accesses it makes.
+     * PLAN 04 §2.1: "one load or store position the instruction performs
+     * inside a helper, invisible to the op-walk"
+     */
+    for (uint32_t r = 1; r < nregs; r++) {
+        facts_reg(REG_ROLE_VEC, (zt + r) % 32, 0, !is_write);
+    }
+    facts_zmem(s, zt, nregs, pg, 1 << dtype_msz(dtype), 0, is_write);
     fn(tcg_env, t_pg, addr, tcg_constant_i32(desc));
 }
 
@@ -4887,6 +5041,11 @@ static void do_ldrq(DisasContext *s, int zt, int pg, TCGv_i64 addr, int dtype)
     gen_helper_gvec_mem *fn
         = ldr_fns[s->mte_active[0]][s->be_data == MO_BE][dtype][0];
     desc = make_svemte_desc(s, 16, 1, dtype_msz(dtype), false, zt);
+    /*
+     * PLAN 04 §2.1: "one load or store position the instruction performs
+     * inside a helper, invisible to the op-walk"
+     */
+    facts_zmem(s, zt, 1, pg, 1 << dtype_msz(dtype), 16, false);
     fn(tcg_env, t_pg, addr, tcg_constant_i32(desc));
 
     /* Replicate that first quadword.  */
@@ -4916,6 +5075,11 @@ static bool trans_LD1RQ_zpri(DisasContext *s, arg_rpri_load *a)
     if (!dc_isar_feature(aa64_sve, s)) {
         return false;
     }
+    /*
+     * The immediate is the offset in bytes, the field scaled.
+     * PLAN 03 §P1: "bits index src[], then load positions, then imm"
+     */
+    facts_offset(a->imm * 16);
     if (sve_access_check(s)) {
         TCGv_i64 addr = tcg_temp_new_i64();
         tcg_gen_addi_i64(addr, cpu_reg_sp(s, a->rn), a->imm * 16);
@@ -4932,6 +5096,14 @@ static void do_ldro(DisasContext *s, int zt, int pg, TCGv_i64 addr, int dtype)
     int poff, doff;
     uint32_t desc;
 
+    /*
+     * PLAN 04 §2.1: "one load or store position the instruction performs
+     * inside a helper, invisible to the op-walk"
+     * PLAN 02a §1: "the facts that do not change between executions"
+     * Stated ahead of the vector length's check: the length is the
+     * machine's state, and the positions are the instruction's.
+     */
+    facts_zmem(s, zt, 1, pg, 1 << dtype_msz(dtype), 32, false);
     if (vsz < 32) {
         /*
          * Note that this UNDEFINED check comes after CheckSVEEnabled()
@@ -5013,6 +5185,8 @@ static bool trans_LD1RO_zpri(DisasContext *s, arg_rpri_load *a)
         return false;
     }
     s->is_nonstreaming = true;
+    /* PLAN 03 §P1: "bits index src[], then load positions, then imm" */
+    facts_offset(a->imm * 32);
     if (sve_access_check(s)) {
         TCGv_i64 addr = tcg_temp_new_i64();
         tcg_gen_addi_i64(addr, cpu_reg_sp(s, a->rn), a->imm * 32);
@@ -5035,6 +5209,8 @@ static bool trans_LD1R_zpri(DisasContext *s, arg_rpri_load *a)
     if (!dc_isar_feature(aa64_sve, s)) {
         return false;
     }
+    /* PLAN 03 §P1: "bits index src[], then load positions, then imm" */
+    facts_offset(a->imm << msz);
     if (!sve_access_check(s)) {
         return true;
     }
@@ -5063,6 +5239,17 @@ static bool trans_LD1R_zpri(DisasContext *s, arg_rpri_load *a)
 
     memop = finalize_memop(s, dtype_mop[a->dtype]);
     clean_addr = gen_mte_check1(s, temp, false, true, memop);
+    /*
+     * The one element loaded fills every element the predicate governs.
+     * PLAN 03 §P1: "pos_operand[]: load/store position → operand index"
+     * PLAN 02 §1.3: "computed from the active-lane state at this execution
+     * (predicate, mask, `vl`); the opcode kind only says where to read them"
+     * PLAN 04 §2.1: "an architectural dependency the implementation does
+     * not exhibit"
+     */
+    facts_vpos(a->rd, true, 1);
+    facts_feeds(REG_ROLE_PRED, a->pg);
+    facts_load_feeds();
     tcg_gen_qemu_ld_i64(temp, clean_addr, get_mem_index(s), memop);
 
     /* Broadcast to *all* elements.  */
@@ -5252,6 +5439,11 @@ static void do_mem_zpz(DisasContext *s, int zt, int pg, int zm,
     tcg_gen_addi_ptr(t_zt, tcg_env, vec_full_reg_offset(s, zt));
 
     desc = make_svemte_desc(s, vec_full_reg_size(s), 1, msz, is_write, scale);
+    /*
+     * PLAN 04 §2.1: "one load or store position the instruction performs
+     * inside a helper, invisible to the op-walk"
+     */
+    facts_zmem(s, zt, 1, pg, 1 << msz, 0, is_write);
     fn(tcg_env, t_zt, t_pg, t_zm, scalar, tcg_constant_i32(desc));
 }
 
@@ -5624,6 +5816,8 @@ static bool trans_LD1_zpiz(DisasContext *s, arg_LD1_zpiz *a)
     if (!dc_isar_feature(aa64_sve, s)) {
         return false;
     }
+    /* PLAN 03 §P1: "bits index src[], then load positions, then imm" */
+    facts_offset(a->imm << a->msz);
     s->is_nonstreaming = true;
     if (!sve_access_check(s)) {
         return true;
@@ -5814,6 +6008,8 @@ static bool trans_ST1_zpiz(DisasContext *s, arg_ST1_zpiz *a)
     if (!dc_isar_feature(aa64_sve, s)) {
         return false;
     }
+    /* PLAN 03 §P1: "bits index src[], then load positions, then imm" */
+    facts_offset(a->imm << a->msz);
     s->is_nonstreaming = true;
     if (!sve_access_check(s)) {
         return true;
@@ -5874,12 +6070,18 @@ static bool trans_STNT1_zprz(DisasContext *s, arg_ST1_zprz *a)
  * Prefetches
  */
 
+/*
+ * Prefetch is a nop within QEMU; what it names is where it prefetches.
+ * PLAN 02 §1.2: "A software prefetch, a cache operation by address and a
+ * TLB maintenance operation by address carry a synthesized effective
+ * address"
+ */
 static bool trans_PRF(DisasContext *s, arg_PRF *a)
 {
     if (!dc_isar_feature(aa64_sve, s)) {
         return false;
     }
-    /* Prefetch is a nop within QEMU.  */
+    facts_address_only(0);
     (void)sve_access_check(s);
     return true;
 }
@@ -5889,21 +6091,33 @@ static bool trans_PRF_rr(DisasContext *s, arg_PRF_rr *a)
     if (a->rm == 31 || !dc_isar_feature(aa64_sve, s)) {
         return false;
     }
-    /* Prefetch is a nop within QEMU.  */
+    facts_address_only(0);
     (void)sve_access_check(s);
     return true;
 }
 
-static bool trans_PRF_ns(DisasContext *s, arg_PRF_ns *a)
+/* A gather prefetch, of an address to an element of its vector. */
+static bool do_prf_ns(DisasContext *s, int pg)
 {
     if (!dc_isar_feature(aa64_sve, s)) {
         return false;
     }
-    /* Prefetch is a nop within QEMU.  */
+    facts_zmem(s, 0, 0, pg, 0, 0, false);
     s->is_nonstreaming = true;
     (void)sve_access_check(s);
     return true;
 }
+
+TRANS(PRF_ns, do_prf_ns, a->pg)
+
+/* Its immediate is the offset in bytes, the field scaled as a gather load's. */
+static bool do_prf_ns_zi(DisasContext *s, int pg, int offset)
+{
+    facts_offset(offset);
+    return do_prf_ns(s, pg);
+}
+
+TRANS(PRF_ns_zi, do_prf_ns_zi, a->pg, a->imm << a->msz)
 
 /*
  * Move Prefix
@@ -7131,22 +7345,28 @@ TRANS_FEAT(SQRDCMLAH_zzzz, aa64_sve2, gen_gvec_ool_zzzz,
 TRANS_FEAT(USDOT_zzzz, aa64_sve_i8mm, gen_gvec_ool_arg_zzzz,
            a->esz == 2 ? gen_helper_gvec_usdot_b : NULL, a, 0)
 
-TRANS_FEAT_NONSTREAMING(AESMC, aa64_sve2_aes, gen_gvec_ool_zz,
+/*
+ * An SVE form that has the name of an A64 instruction is a decode site of
+ * its own, and is named so.
+ * PLAN 04 §2.1: "A decode site is the unit that states facts; the set of
+ * sites per target is closed and enumerable from the base's own sources"
+ */
+TRANS_FEAT_NONSTREAMING(AESMC_z, aa64_sve2_aes, gen_gvec_ool_zz,
                         gen_helper_crypto_aesmc, a->rd, a->rd, 0)
-TRANS_FEAT_NONSTREAMING(AESIMC, aa64_sve2_aes, gen_gvec_ool_zz,
+TRANS_FEAT_NONSTREAMING(AESIMC_z, aa64_sve2_aes, gen_gvec_ool_zz,
                         gen_helper_crypto_aesimc, a->rd, a->rd, 0)
 
-TRANS_FEAT_NONSTREAMING(AESE, aa64_sve2_aes, gen_gvec_ool_arg_zzz,
+TRANS_FEAT_NONSTREAMING(AESE_z, aa64_sve2_aes, gen_gvec_ool_arg_zzz,
                         gen_helper_crypto_aese, a, 0)
-TRANS_FEAT_NONSTREAMING(AESD, aa64_sve2_aes, gen_gvec_ool_arg_zzz,
+TRANS_FEAT_NONSTREAMING(AESD_z, aa64_sve2_aes, gen_gvec_ool_arg_zzz,
                         gen_helper_crypto_aesd, a, 0)
 
-TRANS_FEAT_NONSTREAMING(SM4E, aa64_sve2_sm4, gen_gvec_ool_arg_zzz,
+TRANS_FEAT_NONSTREAMING(SM4E_z, aa64_sve2_sm4, gen_gvec_ool_arg_zzz,
                         gen_helper_crypto_sm4e, a, 0)
-TRANS_FEAT_NONSTREAMING(SM4EKEY, aa64_sve2_sm4, gen_gvec_ool_arg_zzz,
+TRANS_FEAT_NONSTREAMING(SM4EKEY_z, aa64_sve2_sm4, gen_gvec_ool_arg_zzz,
                         gen_helper_crypto_sm4ekey, a, 0)
 
-TRANS_FEAT_NONSTREAMING(RAX1, aa64_sve2_sha3, gen_gvec_fn_arg_zzz,
+TRANS_FEAT_NONSTREAMING(RAX1_z, aa64_sve2_sha3, gen_gvec_fn_arg_zzz,
                         gen_gvec_rax1, a)
 
 TRANS_FEAT(FCVTNT_sh, aa64_sve2, gen_gvec_fpst_arg_zpz,
@@ -7199,11 +7419,17 @@ TRANS_FEAT(FMLALT_zzxw, aa64_sve2, do_FMLAL_zzxw, a, false, true)
 TRANS_FEAT(FMLSLB_zzxw, aa64_sve2, do_FMLAL_zzxw, a, true, false)
 TRANS_FEAT(FMLSLT_zzxw, aa64_sve2, do_FMLAL_zzxw, a, true, true)
 
-TRANS_FEAT_NONSTREAMING(SMMLA, aa64_sve_i8mm, gen_gvec_ool_arg_zzzz,
+/*
+ * An SVE form that has the name of an A64 instruction is a decode site of
+ * its own, and is named so.
+ * PLAN 04 §2.1: "A decode site is the unit that states facts; the set of
+ * sites per target is closed and enumerable from the base's own sources"
+ */
+TRANS_FEAT_NONSTREAMING(SMMLA_z, aa64_sve_i8mm, gen_gvec_ool_arg_zzzz,
                         gen_helper_gvec_smmla_b, a, 0)
-TRANS_FEAT_NONSTREAMING(USMMLA, aa64_sve_i8mm, gen_gvec_ool_arg_zzzz,
+TRANS_FEAT_NONSTREAMING(USMMLA_z, aa64_sve_i8mm, gen_gvec_ool_arg_zzzz,
                         gen_helper_gvec_usmmla_b, a, 0)
-TRANS_FEAT_NONSTREAMING(UMMLA, aa64_sve_i8mm, gen_gvec_ool_arg_zzzz,
+TRANS_FEAT_NONSTREAMING(UMMLA_z, aa64_sve_i8mm, gen_gvec_ool_arg_zzzz,
                         gen_helper_gvec_ummla_b, a, 0)
 
 TRANS_FEAT(BFDOT_zzzz, aa64_sve_bf16, gen_gvec_env_arg_zzzz,
@@ -7211,7 +7437,7 @@ TRANS_FEAT(BFDOT_zzzz, aa64_sve_bf16, gen_gvec_env_arg_zzzz,
 TRANS_FEAT(BFDOT_zzxz, aa64_sve_bf16, gen_gvec_env_arg_zzxz,
            gen_helper_gvec_bfdot_idx, a)
 
-TRANS_FEAT_NONSTREAMING(BFMMLA, aa64_sve_bf16, gen_gvec_env_arg_zzzz,
+TRANS_FEAT_NONSTREAMING(BFMMLA_z, aa64_sve_bf16, gen_gvec_env_arg_zzzz,
                         gen_helper_gvec_bfmmla, a, 0)
 
 static bool do_BFMLAL_zzzw(DisasContext *s, arg_rrrr_esz *a, bool sel)
@@ -7274,6 +7500,11 @@ static bool trans_PSEL(DisasContext *s, arg_psel *a)
     /* Load the predicate word. */
     tcg_gen_trunc_i64_ptr(ptr, didx);
     tcg_gen_add_ptr(ptr, ptr, tcg_env);
+    /*
+     * PLAN 04 §2.1: "an architectural dependency the implementation does
+     * not exhibit"
+     */
+    facts_feeds(REG_ROLE_PRED, a->pm);
     tcg_gen_ld8u_i64(tmp, ptr, pred_full_reg_offset(s, a->pm));
 
     /* Extract the predicate bit and replicate to MO_64. */

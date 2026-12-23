@@ -51,7 +51,14 @@
 #define IF_MAX_OWN      16
 #define IF_MASK_BITS    (64 * INSN_FACTS_MASK_LIMBS)
 #define IF_MAX_BYTES    16
-#define IF_SCRATCH      256
+/*
+ * PLAN 04 §2.1: "It holds, for the instruction being translated: the
+ * statement fields a decode site wrote"
+ * A site's scratch has room for the vector register of every memory position
+ * an instruction may have, which AArch64's sites keep until its geometry is
+ * stated.
+ */
+#define IF_SCRATCH      1024
 
 /*
  * One declared architectural register: at its place in env
@@ -59,7 +66,9 @@
  * (insn_facts_regfile_reader), or both.  One env keeps at no one place has
  * an offset no op has; one env keeps at a place in a form of its own has
  * the place, by which an op names it, and the function, which gives its
- * value.
+ * value.  One env keeps at several places (AArch64's four flags) is
+ * declared at each: the first is the register, and the others are places
+ * alone (if_places), by which an op names it too.
  * PLAN 04 §2.2: "the read goes through `cpu_compute_eflags`"
  * PLAN 03 §0: "No interface mentions a translation block, a TLB, a cflag or
  * a host address; it answers in the architecture's terms."
@@ -88,6 +97,14 @@ static struct {
     InsnFactsRegRead *read;
     InsnFactsRegHas *has;
 } if_numbered[REG_ROLE_SYS + 1];
+
+/*
+ * The further places of a register declared at more than one.  The file
+ * holds a register once, whatever the number of its places.
+ * PLAN 04 §2.4: "declaration serves the op-walk, the `after` values and the
+ * register-file records."
+ */
+static GArray *if_places;
 
 /*
  * The registers the architecture hardwires to zero, as the target declared
@@ -433,18 +450,20 @@ void insn_facts_word(InsnFactsCtx *ctx, const char *word)
  * PLAN 04 §2.1: "A `ld_i32/i64` from `env` at a declared offset makes the
  * result temporary carry that register as a term"
  * An env access names the register declared at its offset, and that one
- * alone where the access runs on past the register's end.
+ * alone where the access runs on past the register's end.  A further place
+ * of a register names it as its first place does.
  */
 static const IFReg *declared_by_offset(intptr_t offset)
 {
-    if (!if_regfile) {
-        return NULL;
-    }
-    for (guint i = 0; i < if_regfile->len; i++) {
-        const IFReg *r = &g_array_index(if_regfile, IFReg, i);
+    GArray *const held[] = { if_regfile, if_places };
 
-        if (offset >= r->offset && offset < r->offset + r->width) {
-            return r;
+    for (unsigned int k = 0; if_regfile && k < ARRAY_SIZE(held); k++) {
+        for (guint i = 0; i < held[k]->len; i++) {
+            const IFReg *r = &g_array_index(held[k], IFReg, i);
+
+            if (offset >= r->offset && offset < r->offset + r->width) {
+                return r;
+            }
         }
     }
     return NULL;
@@ -578,7 +597,6 @@ const RegRef *insn_facts_operand(InsnFactsCtx *ctx, bool write, unsigned int i)
     }
     return write ? &ctx->st.dst[i] : &ctx->st.src[i];
 }
-
 
 /*
  * PLAN 04 §2.1: "plus the class's implicit operands from a per-target table"
@@ -1030,22 +1048,36 @@ void insn_facts_undefined(InsnFactsCtx *ctx)
  * PLAN 04 §2.1: "A write to an `env` offset with no declaration is an
  * emulator-internal temporary and is not an operand (02 §1.1)."
  * A register declared again (one call per vCPU at its init) is one
- * declaration.
+ * declaration.  A register declared at a second place is the one register
+ * still: the place goes beside the file.
  */
+static bool declared_at(const GArray *held, const IFReg *r)
+{
+    for (guint i = 0; i < held->len; i++) {
+        const IFReg *d = &g_array_index(held, IFReg, i);
+
+        if (d->offset == r->offset && d->role == r->role &&
+            d->arch_id == r->arch_id) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static void regfile_declare(IFReg r)
 {
     if (!if_regfile) {
         if_regfile = g_array_new(false, false, sizeof(IFReg));
+        if_places = g_array_new(false, false, sizeof(IFReg));
     }
-    for (guint i = 0; i < if_regfile->len; i++) {
-        const IFReg *d = &g_array_index(if_regfile, IFReg, i);
-
-        if (d->offset == r.offset && d->role == r.role &&
-            d->arch_id == r.arch_id) {
-            return;
-        }
+    if (declared_at(if_regfile, &r) || declared_at(if_places, &r)) {
+        return;
     }
-    g_array_append_val(if_regfile, r);
+    if (declared_by_id(r.role, r.arch_id)) {
+        g_array_append_val(if_places, r);
+    } else {
+        g_array_append_val(if_regfile, r);
+    }
 }
 
 void insn_facts_regfile_role(intptr_t env_offset, RegRole role,
@@ -1496,6 +1528,32 @@ static IFTerms env_temp_get(IFWalk *w, intptr_t offset, int size)
     return t;
 }
 
+/*
+ * The terms of a load of bytes [@at, @at + @size) of declared register @r.
+ * A register the statement names a destination and no source holds the
+ * instruction's own result where its stores covered those bytes, or where a
+ * helper it called has run, whose stores the ops do not show: the load is
+ * then no read of the register, and carries what the stores left.
+ * PLAN 02a §2: "Nothing an instruction's implementation does beyond the
+ * architecture is reported: no merge reads, no temporaries"
+ */
+static IFTerms load_reg(InsnFactsCtx *ctx, const IFReg *r, unsigned int at,
+                        unsigned int size)
+{
+    IFWalk *w = &ctx->walk;
+    int d = find_reg(ctx->st.dst, ctx->st.n_dst, r->role, r->arch_id);
+    uint64_t want = cover_bits(at, size);
+    IFTerms t = {};
+
+    if (d >= 0 &&
+        find_reg(ctx->st.src, ctx->st.n_src, r->role, r->arch_id) < 0 &&
+        (w->called || (want && (w->dst_cover[d] & want) == want))) {
+        return w->dst_terms[d];
+    }
+    read_reg(ctx, r, &t);
+    return t;
+}
+
 static void walk_env_access(InsnFactsCtx *ctx, TCGOp *op)
 {
     IFWalk *w = &ctx->walk;
@@ -1530,7 +1588,7 @@ static void walk_env_access(InsnFactsCtx *ctx, TCGOp *op)
         return;
     }
     if (r) {
-        read_reg(ctx, r, &t);
+        t = load_reg(ctx, r, offset - r->offset, size);
     } else if (in_env) {
         t = env_temp_get(w, offset, size);
     } else {
@@ -1803,7 +1861,10 @@ static void cross_check(InsnFactsCtx *ctx)
  * encoding, and whatever ops a site emitted before it declined are not the
  * instruction's.  Where none was named, the instruction has no load or
  * store position, reads no declared register and writes none but one of
- * role PC.
+ * role PC.  A site that accepted the encoding's pattern and found the
+ * encoding undefined says so itself (insn_facts_undefined): the word its
+ * pattern states is not the instruction's, and it must have raised the
+ * exception.
  */
 static bool undefined_encoding(InsnFactsCtx *ctx)
 {

@@ -1092,6 +1092,15 @@ static inline bool cp_access_ok(int current_el,
 uint64_t read_raw_cp_reg(CPUARMState *env, const ARMCPRegInfo *ri);
 
 /*
+ * The value of the register of key @encoded_cp itself, whatever an access by
+ * its name is redirected to, as a read of it gives it.  False where there is
+ * no such register or nothing to read (an end of interrupt, an operation);
+ * with @value NULL that is all it answers, and nothing is read.
+ * PLAN 04 §2.2: "`dst_values[i]` = the current value of `facts->dst[i]`"
+ */
+bool arm_cp_reg_value(CPUARMState *env, uint32_t encoded_cp, uint64_t *value);
+
+/*
  * Return true if the cp register encoding is in the "feature ID space" as
  * defined by FEAT_IDST (and thus should be reported with ER_ELx.EC
  * as EC_SYSTEMREGISTERTRAP rather than EC_UNCATEGORIZED).

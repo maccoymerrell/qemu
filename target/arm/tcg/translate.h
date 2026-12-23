@@ -164,6 +164,12 @@ typedef struct DisasContext {
     /* True if FPCR.NEP is 1 (FEAT_AFP scalar upper-element result handling) */
     bool fpcr_nep;
     /*
+     * PSTATE.SP: SP is the exception level's own stack pointer, not EL0's
+     * PLAN 02 §1.1: "two architectural registers share one ID exactly when a
+     * consumer ordering one against the other is right"
+     */
+    bool spsel;
+    /*
      * >= 0, a copy of PSTATE.BTYPE, which will be 0 without v8.5-BTI.
      *  < 0, set by the current instruction.
      */

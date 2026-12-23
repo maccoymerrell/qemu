@@ -162,6 +162,36 @@ struct tb_desc {
     uint32_t cflags;
 };
 
+/*
+ * PLAN 03 §P7: "a translation block never ends inside a registered byte
+ * pattern"
+ * so a block may hold instructions on the page after its first one without
+ * an incomplete instruction having taken it there: a breakpoint there
+ * concerns it, and its second page is asked for without a fault.
+ */
+static bool nosplit_next_page(vaddr pc, vaddr addr)
+{
+#ifdef CONFIG_PLUGIN
+    return plugin_nosplit_sequences(NULL, NULL) &&
+           (addr & TARGET_PAGE_MASK) ==
+           (pc & TARGET_PAGE_MASK) + TARGET_PAGE_SIZE;
+#else
+    return false;
+#endif
+}
+
+static bool nosplit_page_fetchable(CPUArchState *env, vaddr page)
+{
+#ifdef CONFIG_PLUGIN
+    CPUState *cpu = env_cpu(env);
+
+    return !plugin_nosplit_sequences(NULL, NULL) ||
+           plugin_fetch_page(cpu, page, plugin_priv_level(cpu), NULL, NULL);
+#else
+    return true;
+#endif
+}
+
 static bool tb_lookup_cmp(const void *p, const void *d)
 {
     const TranslationBlock *tb = p;
@@ -181,15 +211,20 @@ static bool tb_lookup_cmp(const void *p, const void *d)
             vaddr virt_page1;
 
             /*
-             * We know that the first page matched, and an otherwise valid TB
-             * encountered an incomplete instruction at the end of that page,
-             * therefore we know that generating a new TB from the current PC
-             * must also require reading from the next page -- even if the
-             * second pages do not match, and therefore the resulting insn
-             * is different for the new TB.  Therefore any exception raised
-             * here by the faulting lookup is not premature.
+             * PLAN 04 §2.7: "checks whether the block's final bytes are a
+             * proper prefix of a pattern and continues through it"
+             * The first page matched.  An otherwise valid TB reached the
+             * next page through an incomplete instruction at the end of the
+             * first, or by continuing through a never-split sequence.  In
+             * the first case a new TB from the current PC must read the
+             * next page too, so a fault raised by the lookup is not
+             * premature; in the second it need not, so the next page is
+             * asked for first without a fault.
              */
-            virt_page1 = TARGET_PAGE_ALIGN(desc->pc);
+            virt_page1 = (desc->pc & TARGET_PAGE_MASK) + TARGET_PAGE_SIZE;
+            if (!nosplit_page_fetchable(desc->env, virt_page1)) {
+                return false;
+            }
             phys_page1 = get_page_addr_code(desc->env, virt_page1);
             if (tb_phys_page1 == phys_page1) {
                 return true;
@@ -350,7 +385,13 @@ static bool check_for_breakpoints_slow(CPUState *cpu, vaddr pc,
                 cpu->exception_index = EXCP_DEBUG;
                 return true;
             }
-        } else if (((pc ^ bp->pc) & TARGET_PAGE_MASK) == 0) {
+        } else if (((pc ^ bp->pc) & TARGET_PAGE_MASK) == 0 ||
+                   nosplit_next_page(pc, bp->pc)) {
+            /*
+             * PLAN 02a §7: "The translator never ends a translation block
+             * inside a registered byte sequence": a block from @pc may hold
+             * instructions on the next page too.
+             */
             match_page = true;
         }
     }
@@ -1726,6 +1767,18 @@ static inline void cpu_loop_exec_tb(CPUState *cpu, TranslationBlock *tb,
         assert(insns_left <= CF_COUNT_MASK);
         assert(cpu->icount_extra == 0);
         cpu->cflags_next_tb = (tb->cflags & ~CF_COUNT_MASK) | insns_left;
+        /*
+         * PLAN 04 §2.7: "checks whether the block's final bytes are a proper
+         * prefix of a pattern and continues through it, extending
+         * `max_insns`": a block made for the instructions left and longer
+         * than them holds a never-split sequence whole, and asking for it
+         * again finds it again.  It is lent the difference, counted as any
+         * instruction is: the deadline passes by less than a sequence.
+         */
+        if ((tb->cflags & CF_COUNT_MASK) == insns_left) {
+            cpu->icount_budget += tb->icount - insns_left;
+            cpu->neg.icount_decr.u16.low = tb->icount;
+        }
     }
 #endif
 }

@@ -700,6 +700,42 @@ void qemu_plugin_cpu_events_set(unsigned int vcpu_index, bool on)
 }
 
 /*
+ * PLAN 04 §2.7: "P7: `qemu_plugin_register_nosplit_sequences` stores the
+ * patterns; `translator_loop`, at a clean"
+ * Stored once, at install, before a vCPU runs; translation reads them
+ * without a lock because nothing writes them again.
+ */
+static uint8_t *nosplit_patterns;
+static size_t nosplit_n, nosplit_len;
+
+void qemu_plugin_register_nosplit_sequences(const uint8_t *patterns,
+                                            size_t n, size_t len)
+{
+    if (nosplit_patterns || !patterns || n == 0 || len == 0 ||
+        len > QEMU_PLUGIN_NOSPLIT_MAX_LEN) {
+        error_report("qemu_plugin_register_nosplit_sequences: refused "
+                     "(%s; n=%zu, len=%zu, at most %d bytes)",
+                     nosplit_patterns ? "already registered" : "bad patterns",
+                     n, len, QEMU_PLUGIN_NOSPLIT_MAX_LEN);
+        exit(EXIT_FAILURE);
+    }
+    nosplit_patterns = g_memdup2(patterns, n * len);
+    nosplit_n = n;
+    nosplit_len = len;
+}
+
+const uint8_t *plugin_nosplit_sequences(size_t *n, size_t *len)
+{
+    if (n) {
+        *n = nosplit_n;
+    }
+    if (len) {
+        *len = nosplit_len;
+    }
+    return nosplit_patterns;
+}
+
+/*
  * PLAN 04 §2.3: "a drain hands out the array and resets its length"
  * Two arrays take turns: the one handed out stays as it is until the next
  * drain, and pushes meanwhile go to the other.

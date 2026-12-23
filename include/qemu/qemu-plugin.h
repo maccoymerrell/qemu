@@ -1518,8 +1518,32 @@ void qemu_plugin_spec_end(Session session);
  *
  * PLAN 03 §P7: "a translation block never ends inside a registered byte
  * pattern"
+ * PLAN 04 §2.7: "checks whether the block's final bytes are a proper prefix
+ * of a pattern and continues through it"
  * @patterns: @n byte patterns of @len bytes each, back to back.
+ *
+ * Where a block would end at a clean boundary (a page's end, the
+ * instruction limit, a full op buffer) inside an occurrence of a pattern,
+ * it continues through the pattern one instruction at a time, onto the next
+ * page where a fetch reaches it; where it cannot, it ends before the
+ * pattern's first instruction, so the pattern opens the next block whole.
+ * The patterns' instructions are plain register writes, which no translator
+ * ends a block after for their own sake.  A pattern whose rest is on a page
+ * no fetch reaches is matched by the part a fetch does reach: where it
+ * opens the block the fetch of its rest is made before the block has run,
+ * and its fault is the guest's, so that the pattern is whole in the block
+ * translated once the guest has mapped the page.  A pattern is still cut
+ * where the guest's own state ends a block at every instruction (an
+ * architectural single step, an instruction-count trigger, the end of an
+ * interrupt shadow) and where the emulator limits a block that a pattern
+ * opens to fewer instructions than the pattern holds (a breakpoint's page,
+ * a debugger's step).  A block the emulator counts out (-icount, an I/O
+ * recompile) is limited as by the instruction limit.  Called once, at
+ * install, before a vCPU runs; the patterns are copied and a second call is
+ * refused.  @n is at least 1 and @len 1 to QEMU_PLUGIN_NOSPLIT_MAX_LEN.
  */
+#define QEMU_PLUGIN_NOSPLIT_MAX_LEN 64
+
 QEMU_PLUGIN_API
 void qemu_plugin_register_nosplit_sequences(const uint8_t *patterns,
                                             size_t n, size_t len);

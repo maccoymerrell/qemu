@@ -161,6 +161,159 @@ bool translator_use_goto_tb(DisasContextBase *db, vaddr dest)
     return translator_is_same_page(db, dest);
 }
 
+/*
+ * PLAN 04 §2.7: "checks whether the block's final bytes are a proper prefix
+ * of a pattern and continues through it, extending `max_insns`; where it
+ * cannot extend it ends the block before the sequence's first instruction
+ * so the sequence opens the next block whole."
+ * A pattern begins where an instruction begins, so the block keeps where
+ * its last instructions end, by number, as far back as a pattern reaches.
+ */
+typedef struct NosplitWatch {
+    int *max_insns;     /* the caller's own, shortened for a restart */
+    int capacity;       /* the instructions the caller can take */
+    int limit;          /* of them, as many as the request names */
+    vaddr extended_at;  /* where the block last continued */
+    vaddr ends[QEMU_PLUGIN_NOSPLIT_MAX_LEN]; /* instruction ends, by number */
+} NosplitWatch;
+
+#ifdef CONFIG_PLUGIN
+/*
+ * Copy up to @want guest bytes at @at into @buf: from the block's own pages
+ * where it holds them, else from a page a fetch at the current privilege
+ * reaches, read without a fault.  Returns the bytes copied.
+ */
+static size_t nosplit_read(CPUState *cpu, const DisasContextBase *db,
+                           vaddr at, uint8_t *buf, size_t want)
+{
+    vaddr page0 = db->pc_first & TARGET_PAGE_MASK;
+    size_t got = 0;
+
+    while (got < want) {
+        vaddr a = at + got;
+        vaddr page = a & TARGET_PAGE_MASK;
+        size_t n = MIN(want - got, page + TARGET_PAGE_SIZE - a);
+        const uint8_t *host;
+        void *h = NULL;
+
+        if (page == page0) {
+            host = (const uint8_t *)db->host_addr[0] + (a - db->pc_first);
+        } else if (page == page0 + TARGET_PAGE_SIZE && db->host_addr[1]) {
+            host = (const uint8_t *)db->host_addr[1] + (a - page);
+        } else if (plugin_fetch_page(cpu, a, plugin_priv_level(cpu), &h,
+                                     NULL) && h) {
+            host = h;
+        } else {
+            break;
+        }
+        memcpy(buf + got, host, n);
+        got += n;
+    }
+    return got;
+}
+
+/*
+ * Whether the block may take one instruction more, its end being inside a
+ * pattern whose earliest start is its instruction @first.  Within the count
+ * the request names it may.  Past that count it may where the pattern opens
+ * the block, the caller can take the instruction, and the request asks for
+ * no exact number of instructions (an instruction executed again, CF_NOIRQ,
+ * and a debugger's step do): such a block is longer than its count by less
+ * than a pattern.
+ */
+static bool nosplit_room(const DisasContextBase *db, const NosplitWatch *w,
+                         int first)
+{
+    if (db->num_insns < w->limit) {
+        return true;
+    }
+    return first == 1 && db->num_insns < w->capacity &&
+           !(tb_cflags(db->tb) & (CF_NOIRQ | CF_SINGLE_STEP | CF_BP_PAGE));
+}
+
+/*
+ * At a clean end of the block (DISAS_TOO_MANY), whether its last bytes begin
+ * a registered pattern at one of its instructions: with the bytes ahead, as
+ * far as a fetch reaches them, they are a prefix of it.  If so, continue
+ * through it one instruction at a time, returning true.  Where that cannot
+ * be done (a count that does not yield, a full op buffer, a third page, a
+ * rest no fetch reaches), translate the block again to end before the
+ * earliest such pattern.  A pattern that opens the block and whose rest no
+ * fetch reaches has the fetch made here, whose fault is taken before
+ * anything of the block has run: the block is translated again, the pattern
+ * whole in it, once the guest has answered the fault.  False where the
+ * block ends here.
+ */
+static bool nosplit_continues(CPUState *cpu, DisasContextBase *db,
+                              NosplitWatch *w)
+{
+    size_t n, len, ahead_n;
+    const uint8_t *pat = plugin_nosplit_sequences(&n, &len);
+    uint8_t ahead[QEMU_PLUGIN_NOSPLIT_MAX_LEN];
+    uint8_t buf[QEMU_PLUGIN_NOSPLIT_MAX_LEN];
+    vaddr page1 = (db->pc_first & TARGET_PAGE_MASK) + TARGET_PAGE_SIZE;
+    vaddr last = 0;
+    bool whole = true;  /* the earliest pattern is read to its end */
+    int first = 0;
+
+    if (!pat || db->is_jmp != DISAS_TOO_MANY || db->arch_step ||
+        tb_page_addr0(db->tb) == -1) {
+        return false;
+    }
+    ahead_n = nosplit_read(cpu, db, db->pc_next, ahead, len - 1);
+    for (int i = db->num_insns;
+         i >= 1 && i > db->num_insns - (QEMU_PLUGIN_NOSPLIT_MAX_LEN - 1);
+         i--) {
+        vaddr start = i == 1 ? db->pc_first
+                      : w->ends[(i - 1) % QEMU_PLUGIN_NOSPLIT_MAX_LEN];
+        size_t m = db->pc_next - start;
+        size_t held;
+
+        if (m >= len) {
+            break;
+        }
+        if (nosplit_read(cpu, db, start, buf, m) != m) {
+            continue;
+        }
+        held = m + MIN(len - m, ahead_n);
+        memcpy(buf + m, ahead, held - m);
+        for (size_t p = 0; p < n; p++) {
+            if (memcmp(buf, pat + p * len, held) == 0) {
+                first = i;
+                whole = held == len;
+                last = MAX(last, start + len - 1);
+            }
+        }
+    }
+    if (!first) {
+        return false;
+    }
+    if (whole && db->pc_next != w->extended_at && !tcg_op_buf_full() &&
+        nosplit_room(db, w, first) && (last & TARGET_PAGE_MASK) <= page1) {
+        db->is_jmp = DISAS_NEXT;
+        db->max_insns = db->num_insns + 1;
+        db->nosplit_end = last;
+        w->extended_at = db->pc_next;
+        return true;
+    }
+    /* past its count a block ends here: shorter, it ends inside its first */
+    if (first > 1 && db->num_insns <= w->limit) {
+        *w->max_insns = first - 1;
+        siglongjmp(tcg_ctx->jmp_trans, TRANSLATOR_NOSPLIT_RESTART);
+    }
+    if (first == 1 && !whole) {
+        cpu_ldub_code(cpu_env(cpu), db->pc_next + ahead_n);
+    }
+    return false;
+}
+#else
+static bool nosplit_continues(CPUState *cpu, DisasContextBase *db,
+                              NosplitWatch *w)
+{
+    return false;
+}
+#endif
+
 void translator_loop(CPUState *cpu, TranslationBlock *tb, int *max_insns,
                      vaddr pc, void *host_pc, const TranslatorOps *ops,
                      DisasContextBase *db)
@@ -169,14 +322,26 @@ void translator_loop(CPUState *cpu, TranslationBlock *tb, int *max_insns,
     TCGOp *icount_start_insn;
     TCGOp *first_insn_start = NULL;
     bool plugin_enabled;
+    /*
+     * PLAN 03 §P7: "a translation block never ends inside a registered byte
+     * pattern"
+     * The caller's count is what the block can hold; the count the request
+     * names is in the flags, and is the one a sequence takes a block past.
+     */
+    int named = cflags & CF_COUNT_MASK;
+    NosplitWatch watch = { .max_insns = max_insns, .capacity = *max_insns,
+                           .limit = MIN(*max_insns, named ? named : INT_MAX),
+                           .extended_at = pc };
 
     /* Initialize DisasContext */
     db->tb = tb;
+    db->arch_step = false;
+    db->nosplit_end = 0;
     db->pc_first = pc;
     db->pc_next = pc;
     db->is_jmp = DISAS_NEXT;
     db->num_insns = 0;
-    db->max_insns = *max_insns;
+    db->max_insns = watch.limit;
     db->insn_start = NULL;
     db->fake_insn = false;
     db->host_addr[0] = host_pc;
@@ -229,8 +394,16 @@ void translator_loop(CPUState *cpu, TranslationBlock *tb, int *max_insns,
             plugin_gen_insn_end();
         }
 
+        /*
+         * PLAN 02a §7: "The translator never ends a translation block inside
+         * a registered byte sequence": at each end below, nosplit_continues
+         * continues through one, or translates the block again before it.
+         */
+        watch.ends[db->num_insns % QEMU_PLUGIN_NOSPLIT_MAX_LEN] = db->pc_next;
+
         /* Stop translation if translate_insn so indicated.  */
-        if (db->is_jmp != DISAS_NEXT) {
+        if (db->is_jmp != DISAS_NEXT &&
+            !nosplit_continues(cpu, db, &watch)) {
             break;
         }
 
@@ -238,7 +411,9 @@ void translator_loop(CPUState *cpu, TranslationBlock *tb, int *max_insns,
            or we have executed all of the allowed instructions.  */
         if (tcg_op_buf_full() || db->num_insns >= db->max_insns) {
             db->is_jmp = DISAS_TOO_MANY;
-            break;
+            if (!nosplit_continues(cpu, db, &watch)) {
+                break;
+            }
         }
     }
 

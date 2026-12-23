@@ -296,6 +296,11 @@ TranslationBlock *tb_gen_code(CPUState *cpu,
     tb_page_addr_t phys_pc, phys_p2;
     tcg_insn_unit *gen_code_buf;
     int gen_code_size, search_size, max_insns;
+    /*
+     * PLAN 03 §P7: "a translation block never ends inside a registered byte
+     * pattern": what an attempt may hold, for the one made again as it was.
+     */
+    int insns_allowed;
     int64_t ti;
     void *host_pc;
 
@@ -309,10 +314,13 @@ TranslationBlock *tb_gen_code(CPUState *cpu,
         cflags = (cflags & ~CF_COUNT_MASK) | 1;
     }
 
-    max_insns = cflags & CF_COUNT_MASK;
-    if (max_insns == 0) {
-        max_insns = TCG_MAX_INSNS;
-    }
+    /*
+     * PLAN 04 §2.7: "checks whether the block's final bytes are a proper
+     * prefix of a pattern and continues through it, extending `max_insns`"
+     * so max_insns is what the block can hold: the translator keeps to the
+     * count the flags name, and takes a block past it for a sequence alone.
+     */
+    max_insns = TCG_MAX_INSNS;
     QEMU_BUILD_BUG_ON(CF_COUNT_MASK + 1 != TCG_MAX_INSNS);
 
  buffer_overflow:
@@ -357,6 +365,8 @@ TranslationBlock *tb_gen_code(CPUState *cpu,
 
  restart_translate:
     trace_translate_block(tb, pc, tb->tc.ptr);
+    /* what this attempt may hold: the translator counts in max_insns */
+    insns_allowed = max_insns;
 
     gen_code_size = setjmp_gen_code(env, tb, pc, host_pc, &max_insns, &ti);
     if (unlikely(gen_code_size < 0)) {
@@ -416,6 +426,31 @@ TranslationBlock *tb_gen_code(CPUState *cpu,
              */
             qemu_log_mask(CPU_LOG_TB_OP | CPU_LOG_TB_OP_OPT,
                           "Restarting code generation with re-locked pages");
+            /*
+             * PLAN 03 §P7: "a translation block never ends inside a
+             * registered byte pattern": the attempt is made again, not
+             * shortened to the instruction that reached the second page,
+             * which a block continuing through a sequence does not end at.
+             */
+            max_insns = insns_allowed;
+            goto restart_translate;
+
+        case TRANSLATOR_NOSPLIT_RESTART:
+            /*
+             * PLAN 04 §2.7: "where it cannot extend it ends the block before
+             * the sequence's first instruction so the sequence opens the
+             * next block whole."  max_insns is already shortened; as for
+             * -2, the shorter block takes the second page's lock again only
+             * if it reaches that page.
+             */
+            qemu_log_mask(CPU_LOG_TB_OP | CPU_LOG_TB_OP_OPT,
+                          "Restarting code generation before a never-split "
+                          "sequence (max %d insns)\n", max_insns);
+            phys_p2 = tb_page_addr1(tb);
+            if (unlikely(phys_p2 != -1)) {
+                tb_unlock_page1(phys_pc, phys_p2);
+                tb_set_page_addr1(tb, -1);
+            }
             goto restart_translate;
 
         default:

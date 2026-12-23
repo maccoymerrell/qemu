@@ -302,6 +302,14 @@ bool plugin_fetch_page(CPUState *cpu, vaddr addr, unsigned int priv,
 void plugin_walk_user_mappings(qemu_plugin_mapping_cb_t leaf, void *opaque);
 
 /*
+ * PLAN 04 §2.7: "P7: `qemu_plugin_register_nosplit_sequences` stores the
+ * patterns; `translator_loop`, at a clean"
+ * The registered patterns, back to back, with their number in @n and their
+ * length in @len where those are not NULL; NULL while none is registered.
+ */
+const uint8_t *plugin_nosplit_sequences(size_t *n, size_t *len);
+
+/*
  * PLAN 04 §2.2: "lands in `cpu_exec`'s `sigsetjmp` frame. There,
  * `plugin_deliver_raise(cpu)`: if"
  * plugin_attempt() records the access a faulting instruction was making,

@@ -2872,7 +2872,9 @@ static void decode_tb_init(CPUState *cpu, TranslationBlock *tb, vaddr pc,
  * PLAN 02 §9.2: "Only bytes a fetch could reach are decoded (§6.4); an
  * address that would fault is skipped and counted."
  * How a decode-only translation leaves when its next byte is in a page no
- * fetch would reach: beside tb_gen_code's own restarts, -1 to -3.
+ * fetch would reach: beside tb_gen_code's own restarts, -1 to -3, and
+ * PLAN 04 §2.7: "where it cannot extend it ends the block before the
+ * sequence's first instruction" (TRANSLATOR_NOSPLIT_RESTART, -5).
  */
 #define DECODE_UNFETCHABLE (-4)
 
@@ -2921,7 +2923,7 @@ static vaddr decode_block(CPUState *cpu, vaddr pc, int limit, size_t *n_insns)
     uint64_t page;
     tb_page_addr_t phys_pc;
     uint32_t cflags = (curr_cflags(cpu) & ~CF_COUNT_MASK) | CF_NO_GOTO_TB;
-    int max_insns = MIN(TCG_MAX_INSNS, limit), ret;
+    int max_insns = MIN(TCG_MAX_INSNS, limit), allowed = max_insns, ret;
 
     *n_insns = 0;
     if (!plugin_fetch_page(cpu, pc, plugin_priv_level(cpu), &host_pc, &page)) {
@@ -2931,14 +2933,22 @@ static vaddr decode_block(CPUState *cpu, vaddr pc, int limit, size_t *n_insns)
     decode_tb_init(cpu, &tb, pc, phys_pc, cflags);
     tb_lock_page0(phys_pc);
     while ((ret = decode_setjmp(cpu, &tb, pc, host_pc, &max_insns)) != 0) {
-        /* tb_gen_code's restarts: -2 halves the block, -3 re-locks */
+        /*
+         * tb_gen_code's restarts: -2 halves the block, -3 re-locks and is
+         * allowed what the attempt was, and
+         * PLAN 04 §2.7: "where it cannot extend it ends the block before
+         * the sequence's first instruction" (max_insns already shortened)
+         */
         if (ret == -2) {
             assert(max_insns > 1);
             max_insns /= 2;
-            if (tb_page_addr1(&tb) != -1) {
-                tb_unlock_page1(phys_pc, tb_page_addr1(&tb));
-                tb_set_page_addr1(&tb, -1);
-            }
+        } else if (ret == -3) {
+            max_insns = allowed;
+        }
+        if ((ret == -2 || ret == TRANSLATOR_NOSPLIT_RESTART) &&
+            tb_page_addr1(&tb) != -1) {
+            tb_unlock_page1(phys_pc, tb_page_addr1(&tb));
+            tb_set_page_addr1(&tb, -1);
         }
         /* the decode's own: the block is the instructions it had whole */
         if (ret == DECODE_UNFETCHABLE) {
@@ -2952,6 +2962,7 @@ static vaddr decode_block(CPUState *cpu, vaddr pc, int limit, size_t *n_insns)
                 break;
             }
         }
+        allowed = max_insns;
     }
     tb_unlock_pages(&tb);
     tcg_ctx->gen_tb = NULL;

@@ -73,6 +73,18 @@ struct DisasContextBase {
     int max_insns;
     bool plugin_enabled;
     bool fake_insn;
+    /*
+     * PLAN 02a §7: "The translator never ends a translation block inside a
+     * registered byte sequence, so the plugin sees a marker whole at
+     * translation (02 §8.4)."
+     * @arch_step: the guest's own state ends the block at every instruction
+     * (an architectural single step, an instruction-count trigger), so no
+     * block continues through a sequence; the target sets it.
+     * @nosplit_end: the last byte of the sequence the block continues
+     * through, or 0.
+     */
+    bool arch_step;
+    vaddr nosplit_end;
     struct TCGOp *insn_start;
     void *host_addr[2];
 
@@ -143,10 +155,22 @@ typedef struct TranslatorOps {
  * - When the TCG operation buffer is full.
  * - When single-stepping is enabled (system-wide or on the current vCPU).
  * - When too many instructions have been translated.
+ * Where that end falls inside a registered never-split sequence, the block
+ * continues through it, or is translated again to end before it.
+ * PLAN 04 §2.7: "checks whether the block's final bytes are a proper prefix
+ * of a pattern and continues through it".
  */
 void translator_loop(CPUState *cpu, TranslationBlock *tb, int *max_insns,
                      vaddr pc, void *host_pc, const TranslatorOps *ops,
                      DisasContextBase *db);
+
+/*
+ * PLAN 04 §2.7: "where it cannot extend it ends the block before the
+ * sequence's first instruction so the sequence opens the next block whole."
+ * The value translator_loop leaves a translation with, through
+ * tcg_ctx->jmp_trans, so that it is made again with *max_insns shortened.
+ */
+#define TRANSLATOR_NOSPLIT_RESTART (-5)
 
 /**
  * translator_use_goto_tb

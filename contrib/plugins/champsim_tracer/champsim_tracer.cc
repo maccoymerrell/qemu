@@ -488,6 +488,12 @@ void vcpu_init(qemu_plugin_id_t, unsigned int vcpu)
 
         seal(vcpu, SealHow::CUT);
     }
+    // A segment opened before any vCPU started, the whole run's among them, has its page
+    // mappings from the first that does: the program is loaded by then, and none of it has
+    // run.
+    // PLAN 02 §9.6: "The page mappings in force when the segment opens are recorded as a
+    // separate member of the trace container"
+    record_mappings(vcpu);
     // A user-mode vCPU is one guest thread for as long as it runs, in the process's one
     // address space: its thread is minted as it starts, with the registers the loader or the
     // clone call left it.  A system-mode thread is minted where it first returns to user.

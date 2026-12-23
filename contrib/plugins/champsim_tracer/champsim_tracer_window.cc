@@ -40,6 +40,20 @@ namespace {
     _exit(EXIT_FAILURE);
 }
 
+// One leaf of the instrument's walk, kept as it is reported.
+// PLAN 02a §4: "an enumeration of the pages mapped in the current address space, with their
+// physical frames where they exist"
+void keep_leaf(uint64_t vaddr, uint64_t size, unsigned int perms, bool has_ppage,
+               uint64_t ppage, void *list)
+{
+    Mapping leaf{ vaddr, size, perms, {} };
+
+    if (has_ppage) {
+        leaf.ppage = ppage;
+    }
+    static_cast<Mappings *>(list)->push_back(leaf);
+}
+
 } // namespace
 
 // The container takes the user's `outfile` as its name.
@@ -56,6 +70,43 @@ Segment *open_segment(const Window &window)
                                                     state.target_name);
     state.segments.push_back(std::move(segment));
     return state.segments.back().get();
+}
+
+// The walk is made once, on the vCPU that asks, for however many segments wait; its leaves
+// are put in ascending order, which the member's encoding counts on.
+// PLAN 02 §9.6: "The page mappings in force when the segment opens are recorded as a separate
+// member of the trace container"
+// PLAN 04 §3.10: "a sorted run-length list of `(vaddr, size, perms, ppage?)` leaves, from
+// `walk_mappings` at the segment's open"
+//
+// The walk is made outside the Tracer's lock, which is held only to see whether a segment
+// waits and to hand the leaves over.  A user-mode walk takes the emulator's lock on the
+// guest's map, which a translation holds while it calls T2, and T2 takes the Tracer's lock: a
+// walk made under it waits on a translation that waits on it.
+// PLAN 03 §4: "guarded by one lock held for the duration of a mutation, never across a session"
+void record_mappings(unsigned int vcpu)
+{
+    Tracer &state = tracer();
+    Mappings list;
+    auto waits = [](const std::unique_ptr<Segment> &segment) { return !segment->mapped; };
+
+    {
+        std::lock_guard<std::mutex> hold(state.lock);
+        if (std::none_of(state.segments.begin(), state.segments.end(), waits)) {
+            return;
+        }
+    }
+    qemu_plugin_walk_mappings(vcpu, keep_leaf, &list);
+    std::sort(list.begin(), list.end(),
+              [](const Mapping &a, const Mapping &b) { return a.vaddr < b.vaddr; });
+
+    std::lock_guard<std::mutex> hold(state.lock);
+    for (std::unique_ptr<Segment> &segment : state.segments) {
+        if (waits(segment)) {
+            segment->encoder->mappings(list);
+            segment->mapped = true;
+        }
+    }
 }
 
 // The templates no entry referenced are written here, in id order, so the dictionary a run

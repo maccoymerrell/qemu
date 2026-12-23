@@ -22,10 +22,10 @@
 // PLAN 03 §T7: "Install refusals (02 §8.1, §8.6): unknown option; a window key from another
 // mode"
 //
-// SKELETON: open_segment, close_segment and finalize are written; the clock's tick, the
-// markers, the schedule and segment_name are declarations only.  What another part brings to
-// a segment's open and close lands with that part: the page mappings at the open (P4), the
-// cuts of a close with no boundary coming (T3), the sidecar (T10).
+// SKELETON: open_segment, record_mappings, close_segment and finalize are written; the
+// clock's tick, the markers, the schedule and segment_name are declarations only.  What
+// another part brings to a segment's close lands with that part: the cuts of a close with no
+// boundary coming (T3), the sidecar (T10).
 
 #ifndef CHAMPSIM_TRACER_WINDOW_H
 #define CHAMPSIM_TRACER_WINDOW_H
@@ -86,6 +86,11 @@ struct Segment {
     // PLAN 03 §T9: "segment finalize | `END` with the entry count"
     EmitState emit;
     std::optional<Close> close;             // the reason, once the segment is to close
+    // Whether the page mappings in force at the open are with the encoder.  A segment opened
+    // where no vCPU runs yet is owed them until one starts.
+    // PLAN 02 §9.6: "The page mappings in force when the segment opens are recorded as a
+    // separate member of the trace container"
+    bool mapped = false;
 };
 
 // One region of a SimPoint schedule.
@@ -218,8 +223,16 @@ void marker_start(unsigned int vcpu, Template *tmpl, uint32_t k);
 void marker_end(unsigned int vcpu, Template *tmpl, uint32_t k);
 
 // Open a segment for `window` and add it to the open segments: a fresh store, encoder, writer
-// and counters, and the page mappings in force handed to the encoder.
+// and counters.  Its page mappings are record_mappings's to hand over.
 Segment *open_segment(const Window &window);
+
+// The page mappings in force, as vCPU `vcpu` has them, to every open segment that has none
+// yet.  The vCPU that opens a segment calls it at the open; a segment opened at install, where
+// no vCPU runs and no program is loaded, has them from the first vCPU that starts.  The
+// caller does not hold the Tracer's lock: the walk is made outside it.
+// PLAN 04 §3.10: "a sorted run-length list of `(vaddr, size, perms, ppage?)` leaves, from
+// `walk_mappings` at the segment's open"
+void record_mappings(unsigned int vcpu);
 
 // Close for `reason` and finalize.  BUDGET closes the segments tick marked, once the block that
 // completed their budget has sealed; every other reason closes every open segment.

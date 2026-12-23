@@ -444,6 +444,21 @@ static bool riscv_vaddr_is_kernel(CPUState *cs, vaddr addr)
     }
     return extract64(addr, riscv_cpu_sxl(env) == MXL_RV32 ? 31 : 63, 1);
 }
+
+/*
+ * PLAN 04 §2.3: "RISC-V a GPR write to `x4` (`tp`) emitted by the translator
+ * at S/M privilege"
+ * The thread pointer is x4 and the stack pointer x2.
+ */
+static void riscv_plugin_context(CPUState *cs, uint64_t *pc, uint64_t *tp,
+                                 uint64_t *sp)
+{
+    CPURISCVState *env = cpu_env(cs);
+
+    *pc = env->pc;
+    *tp = env->gpr[4];
+    *sp = env->gpr[2];
+}
 #endif
 
 static const TCGCPUOps riscv_tcg_ops = {
@@ -466,6 +481,7 @@ static const TCGCPUOps riscv_tcg_ops = {
      */
     .plugin_state = riscv_plugin_state,
     .vaddr_is_kernel = riscv_vaddr_is_kernel,
+    .plugin_context = riscv_plugin_context,
     .probe_translate = riscv_probe_translate,
     .probe_translate_idx = riscv_probe_translate_idx,
     .walk_page_tables = riscv_walk_page_tables,

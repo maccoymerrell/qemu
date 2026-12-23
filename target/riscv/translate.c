@@ -557,9 +557,74 @@ static TCGv get_gprh(DisasContext *ctx, int reg_num)
     return cpu_gprh[reg_num];
 }
 
+/*
+ * PLAN 04 §2.3: "RISC-V a GPR write to `x4` (`tp`) emitted by the translator
+ * at S/M privilege, excluding the `csrrw tp, sscratch, tp` trap-entry/exit
+ * swap"
+ * A write of tp at any privilege but the user's is watched (tp_watched()).
+ * A watched write's destination is a temporary (dest_gpr(), dest_fpr()),
+ * so the value it replaces is still in tp when the write is set:
+ * tp_watch() takes it there through a helper, the instrument's own look (a
+ * copy in the ops would be a read of tp the instruction does not make), and
+ * tp_written() hands it to the helper, which reads the value written.
+ */
+#ifndef CONFIG_USER_ONLY
+/*
+ * An instruction that reads a trap's scratch register into tp: the swap at
+ * a trap's entry and exit, or the read by which a trap taken in the kernel
+ * takes back the value its entry swapped away.  The CSR, rd = tp and the
+ * SYSTEM opcode (0x73) name it, whatever it writes to the CSR.
+ * PLAN 02a §3: "**A kernel write of the per-thread pointer register to a
+ * different value**, excluding the architecture's trap-scratch swaps"
+ */
+static bool tp_from_scratch(DisasContext *ctx)
+{
+    uint32_t csr = ctx->opcode >> 20;
+
+    if ((ctx->opcode & 0xfff) != (4 << 7 | 0x73)) {
+        return false;
+    }
+    return ctx->priv == PRV_M ? csr == CSR_MSCRATCH || csr == CSR_MNSCRATCH :
+                                csr == CSR_SSCRATCH;
+}
+#endif
+
+static bool tp_watched(DisasContext *ctx, int reg_num)
+{
+#ifdef CONFIG_USER_ONLY
+    return false;
+#else
+    return reg_num == 4 && ctx->base.plugin_enabled && ctx->priv != PRV_U &&
+           !tp_from_scratch(ctx);
+#endif
+}
+
+static TCGv tp_watch(DisasContext *ctx, int reg_num)
+{
+    TCGv was = NULL;
+
+#ifndef CONFIG_USER_ONLY
+    if (tp_watched(ctx, reg_num)) {
+        was = tcg_temp_new();
+        gen_helper_plugin_tp_was(was, tcg_env);
+    }
+#endif
+    return was;
+}
+
+static void tp_written(TCGv was)
+{
+#ifndef CONFIG_USER_ONLY
+    if (was) {
+        gen_helper_plugin_tp_write(tcg_env, was);
+    }
+#endif
+}
+
 static TCGv dest_gpr(DisasContext *ctx, int reg_num)
 {
-    if (reg_num == 0 || get_olen(ctx) < TARGET_LONG_BITS) {
+    if (reg_num == 0 || get_olen(ctx) < TARGET_LONG_BITS ||
+        tp_watched(ctx, reg_num)) {
         return tcg_temp_new();
     }
     return cpu_gpr[reg_num];
@@ -575,6 +640,12 @@ static TCGv dest_gprh(DisasContext *ctx, int reg_num)
 
 static void gen_set_gpr(DisasContext *ctx, int reg_num, TCGv t)
 {
+    /*
+     * PLAN 04 §2.3: "a GPR write to `x4` (`tp`) emitted by the translator at
+     * S/M privilege"
+     */
+    TCGv tp_was = tp_watch(ctx, reg_num);
+
     /*
      * PLAN 04 §2.1: "every register the instruction may read and may write,
      * from the decode rule"
@@ -597,10 +668,13 @@ static void gen_set_gpr(DisasContext *ctx, int reg_num, TCGv t)
             tcg_gen_sari_tl(cpu_gprh[reg_num], cpu_gpr[reg_num], 63);
         }
     }
+    tp_written(tp_was);
 }
 
 static void gen_set_gpri(DisasContext *ctx, int reg_num, target_long imm)
 {
+    TCGv tp_was = tp_watch(ctx, reg_num);
+
     /*
      * PLAN 04 §2.1: "every register the instruction may read and may write,
      * from the decode rule"
@@ -623,10 +697,13 @@ static void gen_set_gpri(DisasContext *ctx, int reg_num, target_long imm)
             tcg_gen_movi_tl(cpu_gprh[reg_num], -(imm < 0));
         }
     }
+    tp_written(tp_was);
 }
 
 static void gen_set_gpr128(DisasContext *ctx, int reg_num, TCGv rl, TCGv rh)
 {
+    TCGv tp_was = tp_watch(ctx, reg_num);
+
     assert(get_ol(ctx) == MXL_RV128);
     /*
      * PLAN 04 §2.1: "every register the instruction may read and may write,
@@ -637,6 +714,7 @@ static void gen_set_gpr128(DisasContext *ctx, int reg_num, TCGv rl, TCGv rh)
         tcg_gen_mov_tl(cpu_gpr[reg_num], rl);
         tcg_gen_mov_tl(cpu_gprh[reg_num], rh);
     }
+    tp_written(tp_was);
 }
 
 /*
@@ -726,7 +804,13 @@ static TCGv_i64 dest_fpr(DisasContext *ctx, int reg_num)
         return tcg_temp_new_i64();
 #ifdef TARGET_RISCV64
     case MXL_RV64:
-        return cpu_gpr[reg_num];
+        /*
+         * PLAN 04 §2.3: "a GPR write to `x4` (`tp`) emitted by the
+         * translator at S/M privilege": a watched write is set through a
+         * temporary (tp_watched())
+         */
+        return tp_watched(ctx, reg_num) ? tcg_temp_new_i64() :
+                                          cpu_gpr[reg_num];
 #endif
     default:
         g_assert_not_reached();
@@ -740,11 +824,14 @@ static void gen_set_fpr_hs(DisasContext *ctx, int reg_num, TCGv_i64 t)
      * PLAN 04 §2.1: "every register the instruction may read and may write,
      * from the decode rule"
      */
+    TCGv tp_was;
+
     facts_fpr(ctx, reg_num, false, true);
     if (!ctx->cfg_ptr->ext_zfinx) {
         tcg_gen_mov_i64(cpu_fpr[reg_num], t);
         return;
     }
+    tp_was = tp_watch(ctx, reg_num);
     if (reg_num != 0) {
         switch (get_xl(ctx)) {
         case MXL_RV32:
@@ -761,10 +848,13 @@ static void gen_set_fpr_hs(DisasContext *ctx, int reg_num, TCGv_i64 t)
             g_assert_not_reached();
         }
     }
+    tp_written(tp_was);
 }
 
 static void gen_set_fpr_d(DisasContext *ctx, int reg_num, TCGv_i64 t)
 {
+    TCGv tp_was;
+
     /*
      * PLAN 04 §2.1: "every register the instruction may read and may write,
      * from the decode rule"
@@ -775,6 +865,7 @@ static void gen_set_fpr_d(DisasContext *ctx, int reg_num, TCGv_i64 t)
         return;
     }
 
+    tp_was = tp_watch(ctx, reg_num);
     if (reg_num != 0) {
         switch (get_xl(ctx)) {
         case MXL_RV32:
@@ -793,6 +884,7 @@ static void gen_set_fpr_d(DisasContext *ctx, int reg_num, TCGv_i64 t)
             g_assert_not_reached();
         }
     }
+    tp_written(tp_was);
 }
 
 #ifndef CONFIG_USER_ONLY

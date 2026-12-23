@@ -17,6 +17,10 @@
  *  along with this program; if not, see <http://www.gnu.org/licenses/>.
  */
 #include "qemu/osdep.h"
+/*
+ * PLAN 04 §2.3: "`do_sigreturn`/`do_rt_sigreturn` after the restore"
+ */
+#include "qemu/plugin.h"
 #include "qemu.h"
 #include "user-internals.h"
 #include "signal-common.h"
@@ -179,10 +183,21 @@ static void restore_ucontext(CPURISCVState *env, struct target_ucontext *uc)
     restore_sigcontext(env, &uc->uc_mcontext);
 }
 
+/*
+ * PLAN 04 §2.3: "`do_sigreturn`/`do_rt_sigreturn` after the restore"
+ * The call retired where it was made, and is delivered so before the
+ * registers it leaves are replaced: what the OS then changes is the
+ * event's, for the instruction the thread returns to.  A frame that cannot
+ * be read restores nothing, and the call is delivered where any is.
+ * PLAN 02 §3.4: "Each is recorded as a register-file update of every
+ * register the OS changed, plus the redirect to its target."
+ */
 long do_rt_sigreturn(CPURISCVState *env)
 {
+    CPUState *cs = env_cpu(env);
     struct target_rt_sigframe *frame;
     abi_ulong frame_addr;
+    GByteArray *before;
 
     frame_addr = env->gpr[xSP];
     trace_user_do_sigreturn(env, frame_addr);
@@ -190,10 +205,13 @@ long do_rt_sigreturn(CPURISCVState *env)
         goto badframe;
     }
 
+    plugin_syscall_completed(cs);
+    before = plugin_regfile_snapshot(cs);
     restore_ucontext(env, &frame->uc);
     target_restore_altstack(&frame->uc.uc_stack, env);
 
     unlock_user_struct(frame, frame_addr, 0);
+    plugin_os_transfer(cs, EVENT_SIGRETURN, env->pc, before);
     return -QEMU_ESIGRETURN;
 
 badframe:

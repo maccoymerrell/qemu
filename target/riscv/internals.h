@@ -264,6 +264,8 @@ static inline int riscv_satp_mode(CPURISCVState *env, uint64_t *root)
     *root = (uint64_t)get_field(env->satp, SATP64_PPN) << PGSHIFT;
     return get_field(env->satp, SATP64_MODE);
 }
+
+void riscv_root_governs(CPURISCVState *env);
 #endif
 
 #endif

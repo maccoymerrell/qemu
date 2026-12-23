@@ -132,6 +132,12 @@ DEF_HELPER_6(csrrw_i128, tl, env, int, tl, tl, tl, tl)
 DEF_HELPER_1(sret, tl, env)
 DEF_HELPER_1(mret, tl, env)
 DEF_HELPER_1(mnret, tl, env)
+/*
+ * PLAN 04 §2.3: "RISC-V a GPR write to `x4` (`tp`) emitted by the translator
+ * at S/M privilege"
+ */
+DEF_HELPER_FLAGS_1(plugin_tp_was, TCG_CALL_NO_WG, tl, env)
+DEF_HELPER_2(plugin_tp_write, void, env, tl)
 DEF_HELPER_1(ctr_clear, void, env)
 DEF_HELPER_1(wfi, void, env)
 DEF_HELPER_1(wrs_nto, void, env)

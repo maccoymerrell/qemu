@@ -52,6 +52,8 @@ static TCGv_i64 get_gpr_pair(DisasContext *ctx, int reg_num)
 
 static void gen_set_gpr_pair(DisasContext *ctx, int reg_num, TCGv_i64 t)
 {
+    TCGv tp_was = tp_watch(ctx, reg_num);
+
     assert(get_ol(ctx) == MXL_RV32);
 
     facts_reg(REG_ROLE_GPR, reg_num, true);
@@ -69,6 +71,7 @@ static void gen_set_gpr_pair(DisasContext *ctx, int reg_num, TCGv_i64 t)
             tcg_gen_sari_tl(cpu_gprh[reg_num + 1], cpu_gpr[reg_num + 1], 63);
         }
     }
+    tp_written(tp_was);
 }
 
 static bool gen_cmpxchg64(DisasContext *ctx, arg_atomic *a, MemOp mop)

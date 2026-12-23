@@ -27,6 +27,7 @@
 #include "exec/helper-proto.h"
 /* PLAN 02a §2: "address, size, direction, and the value moved" */
 #include "qemu/plugin.h"
+#include "accel/tcg/cpu-ops.h"
 #include "trace.h"
 
 /* Exceptions processing helpers */
@@ -351,6 +352,13 @@ target_ulong helper_sret(CPURISCVState *env)
                             src_priv, src_virt);
     }
 
+    /*
+     * PLAN 04 §2.3: "each target's exception-return instruction helper
+     * (`helper_iret_protected`/`helper_sysret`/`helper_sysexit`,"
+     * The thread is returned to in its own address space, once that governs.
+     */
+    riscv_root_governs(env);
+    plugin_exc_return(env_cpu(env), retpc);
     return retpc;
 }
 
@@ -437,6 +445,12 @@ target_ulong helper_mret(CPURISCVState *env)
                             PRV_M, false);
     }
 
+    /*
+     * PLAN 04 §2.3: "after the new state is in place; `user_sp` when the new
+     * privilege is `PRIV_USER`"
+     */
+    riscv_root_governs(env);
+    plugin_exc_return(env_cpu(env), retpc);
     return retpc;
 }
 
@@ -485,7 +499,41 @@ target_ulong helper_mnret(CPURISCVState *env)
     }
     env->mnstatus = set_field(env->mnstatus, MNSTATUS_MNPELP, 0);
 
+    /*
+     * PLAN 04 §2.3: "after the new state is in place; `user_sp` when the new
+     * privilege is `PRIV_USER`"
+     */
+    riscv_root_governs(env);
+    plugin_exc_return(env_cpu(env), retpc);
     return retpc;
+}
+
+/*
+ * PLAN 01 §3.6: "architecture's per-thread pointer register shows where a
+ * switch inside the kernel is, and never"
+ * tp holds the user's value in user mode and the kernel's in the kernel.  On
+ * its way out a kernel leaves its own value in the scratch register of its
+ * privilege, for the swap at the next trap, and then loads the user's: the
+ * swap's other half in two instructions, and no switch.  The value replaced is
+ * the one parked there; a switch replaces a value parked nowhere.
+ * PLAN 02a §3: "**A kernel write of the per-thread pointer register to a
+ * different value**, excluding the architecture's trap-scratch swaps"
+ */
+target_ulong helper_plugin_tp_was(CPURISCVState *env)
+{
+    return env->gpr[4];
+}
+
+void helper_plugin_tp_write(CPURISCVState *env, target_ulong was)
+{
+    bool parked = env->priv == PRV_M ?
+                  was == env->mscratch || was == env->mnscratch :
+                  was == env->sscratch;
+
+    /* A scratch register at 0 parks nothing. */
+    if (was == 0 || !parked) {
+        plugin_tp_write(env_cpu(env), was, env->gpr[4]);
+    }
 }
 
 void helper_ctr_add_entry(CPURISCVState *env, target_ulong src,

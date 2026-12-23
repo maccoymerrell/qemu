@@ -332,9 +332,12 @@ GOLDEN_ISA = re.compile(r'\bisa=(\d+) \(')
 # The registers the golden numbers otherwise than the trace, by ISA.  On x86 it numbers the
 # general registers in its decoder's order without rsp and rbp, so its REG_GPR4..13 are rsi,
 # rdi and r8..r15: the trace's REG_GPR6..15, each register under its architectural number.
+# A MIPS FP register it names REG_FPRn; the trace names the vector register of its number,
+# whose low element the FP register is.
 # PLAN 04 §3.2: "per ISA, by `role`: `GPR n → REG_GPR{n}` (RISC-V `x0`, MIPS"
 GOLDEN_REGISTERS = {
     'x86_64': {'REG_GPR%d' % n: 'REG_GPR%d' % (n + 2) for n in range(4, 14)},
+    'mipsel': {'REG_FPR%d' % n: 'REG_VEC%d' % n for n in range(32)},
 }
 
 
@@ -1000,7 +1003,185 @@ GOLDEN_A64 = GOLDEN_COMMON + [
         'source pointer does not feed the destination pointer'),
 ]
 
-GOLDEN_ROWS = {'riscv64': GOLDEN_RISCV, 'x86_64': GOLDEN_X86, 'aarch64': GOLDEN_A64}
+MIPS_CC = r'REG_PRED\d'
+MIPS_OPERAND = GPR + r'|REG_VEC\d+|' + MIPS_CC
+
+GOLDEN_MIPS = GOLDEN_COMMON + [
+    # the opcode class
+    Row('choice', 'opcode', 'GEN_OP_SHL', 'GEN_OP_SHL', 'GEN_OP_NOP',
+        'the opcode is the word of the decode rule: nop is the sll of $zero it is encoded as, '
+        'and an idiom is not treated specially (02 §1.1, 04 §2.1)'),
+    Row('choice', 'opcode', 'GEN_OP_BRANCH', 'GEN_OP_BRANCH', 'GEN_OP_RET',
+        'a MIPS return is the jr of $ra the architected hint names, a branch carrying the '
+        'return flag; the golden gives it a class of its own (02 §2, 04 §2.1)'),
+    Row('choice', 'opcode', 'GEN_OP_CMP', 'GEN_OP_CMP', 'GEN_OP_SYSCALL',
+        'a conditional trap is the comparison it computes; that it traps is its kind, the '
+        'syscall kind with the conditional flag (02 §2)'),
+    Row('choice', 'opcode', 'GEN_OP_OR', 'GEN_OP_OR', 'GEN_OP_NOT',
+        'nor is the or its decode rule names, complemented; `not` is a decoder\'s alias of '
+        'the nor with $zero'),
+    # the registers
+    Row('choice', 'dsts', ANY, NOTHING, 'REG_PC',
+        'a branch\'s write of the PC is its resolved target and a trap\'s redirect is the '
+        'trap\'s; the golden names REG_PC where the emulator ends a block (02 §1.1)'),
+    # PLAN 02 §3.2: "the registers it changed (the return value and whatever else it wrote)
+    # are recorded as the syscall's destinations"
+    Row('choice', 'dsts', 'GEN_OP_SYSCALL', 'REG_GPR(2|7)', NOTHING,
+        'in user mode the registers the OS changed are the syscall\'s destinations: $v0, its '
+        'result, and $a3, its error flag'),
+    Row('choice', 'srcs', 'GEN_OP_BRANCH', NOTHING, 'REG_PC',
+        'a direct branch\'s target is the static target its template carries, and the PC is a '
+        'source only of the link value a call writes; the golden lists it on every '
+        'PC-relative branch'),
+    Row('defect', 'srcs', 'GEN_OP_BRANCH', GPR, NOTHING,
+        'a branch that compares a register with itself reads it all the same; the golden '
+        'lists no register for it'),
+    Row('choice', 'srcs|dsts', 'GEN_OP_FP_CMP|GEN_OP_BRANCH|GEN_OP_CMOV', MIPS_CC, 'REG_FCSR',
+        'an FP condition code is a predicate register of its number, which a compare writes '
+        'and a branch or a conditional move reads; the golden names the whole control '
+        'register (04 §3.2)'),
+    Row('defect', 'srcs', 'GEN_OP_CMOV', GPR + r'|REG_VEC\d+', NOTHING,
+        'a conditional move that does not move keeps its destination: the old value is a '
+        'source, as both sources of a conditional move are (04 §2.1); the golden leaves it '
+        'out'),
+    Row('defect', r'dst_dep:.*', 'GEN_OP_CMOV', MIPS_OPERAND, NOTHING,
+        'what a conditional move leaves in its destination depends on the operand it moves, '
+        'on the value it keeps where it does not, and on what its condition is taken of '
+        '(04 §2.1); the golden\'s map names one operand'),
+    Row('defect', 'srcs|dsts|dst_dep:.*', 'GEN_OP_MOV', 'REG_FCSR|' + MIPS_CC, NOTHING,
+        'cfc1 reads and ctc1 writes the FP control register and, with it, the condition '
+        'codes it holds; the golden states neither'),
+    Row('defect', 'srcs|dst_dep:.*', 'GEN_OP_MOV', 'REG_TLS', NOTHING,
+        'rdhwr $29 reads the thread pointer; the golden states no source for it'),
+    # the system instructions
+    Row('defect', 'srcs|dsts|dst_dep:.*', 'GEN_OP_MOV', 'REG_SYS', NOTHING,
+        'mfc0 reads and mtc0 writes the coprocessor 0 register it names, and di and ei the '
+        'status register; the golden names REG_PC as written, or nothing'),
+    Row('defect', 'dsts', 'GEN_OP_MOV', 'REG_TLS', NOTHING,
+        'mtc0 to UserLocal writes the thread pointer; the golden names REG_PC'),
+    Row('defect', 'opcode', 'GEN_OP_MOV|GEN_OP_TLB_FLUSH', 'GEN_OP_MOV|GEN_OP_TLB_FLUSH',
+        'GEN_OP_UNKNOWN',
+        'di and ei move the status register to rt and change its interrupt enable, and tlbp, '
+        'tlbr, tlbwi and tlbwr maintain the TLB; the golden has no class for them'),
+    Row('defect', 'srcs|dsts', 'GEN_OP_TLB_FLUSH|GEN_OP_RET', 'REG_SYS', NOTHING,
+        'the TLB instructions read and write EntryHi, EntryLo, Index and their kin, and eret '
+        'reads EPC and Status and clears the exception level; the golden lists no operand'),
+    # PLAN 02 §3.2: "its own architectural writes (x86 `SYSCALL` writes RCX and R11) are its
+    # destinations in either mode"
+    Row('defect', 'srcs', 'GEN_OP_SYSCALL|GEN_OP_CMP', 'REG_PC|REG_SYS', NOTHING,
+        'a system call, a break and a trap that is taken read their own address, which goes '
+        'to EPC, and the Status whose exception level they set; the golden lists neither'),
+    Row('defect', 'dsts', 'GEN_OP_SYSCALL|GEN_OP_CMP', 'REG_SYS', NOTHING,
+        'a system call, a break and a trap that is taken write EPC, Cause and Status '
+        '(02 §3.2); the golden names REG_PC alone'),
+    Row('defect', 'opcode', 'GEN_OP_FENCE', 'GEN_OP_FENCE', 'GEN_OP_NOP',
+        'ehb is the barrier execution hazards are cleared at, a fence; the golden reads the '
+        'shift of $zero its encoding is taken from'),
+    Row('defect', 'flags', 'GEN_OP_FENCE', NOTHING, 'CST_INSN_FLAG_HAS_IMM',
+        'ehb holds no immediate: the 3 in the shift amount\'s field is what names it; the '
+        'golden, reading a shift, carries it'),
+    Row('defect', 'srcs|dsts', 'GEN_OP_FENCE', NOTHING, 'REG_ZERO',
+        'ehb names no register: the fields the golden reads $zero from are zero by the '
+        'encoding'),
+    Row('defect', 'dst_dep:REG_ACC0', 'GEN_OP_INT_MADD', NOTHING, 'REG_ACCHI0',
+        'the low word of a multiply-accumulate takes no carry from the high one: LO is of '
+        'LO and the two operands; the golden names HI in it'),
+    # PLAN 02 §2: "**Exception return:** `eret`, `sret`, `mret`, `iret`, `sysret`, `sysexit`."
+    Row('choice', 'kind', 'GEN_OP_RET', 'BRANCH_ERET', 'BRANCH_INDIRECT',
+        'an exception return is its own kind (02 §2); the golden has no flavour for it'),
+    Row('choice', 'flags', 'GEN_OP_RET', NOTHING, 'CST_INSN_FLAG_RETURN',
+        'eret returns from no call: the return flag is the architected hint of a function '
+        'return (02 §2), and the golden\'s one flavour gives it to both'),
+    Row('defect', 'flags', 'GEN_OP_TLB_FLUSH|GEN_OP_CACHE_FLUSH',
+        'CST_INSN_FLAG_ATOMIC|CST_INSN_FLAG_HAS_IMM', NOTHING,
+        'reference.rst gives a TLB flush and a cache flush the atomic flag always, and cache '
+        'holds its operation in the encoding; the golden\'s trace states neither'),
+    Row('defect', 'srcs|dst_dep:.*', 'GEN_OP_MOV', NOTHING, 'REG_ZERO',
+        'lui has no source register: the field the golden reads $zero from is zero by the '
+        'encoding'),
+    Row('defect', 'srcs', 'GEN_OP_FP_.*', 'REG_FCSR', NOTHING,
+        'FP arithmetic that rounds by the dynamic mode reads the FP control register, MIPS '
+        'FCSR.RM (02 §1.3); the golden lists it on no FP instruction'),
+    Row('defect', r'dst_dep:.*', 'GEN_OP_FP_.*', 'REG_FCSR', NOTHING,
+        'a result rounded by the dynamic mode depends on the FP control register it reads '
+        '(02 §1.3)'),
+    # the zero register
+    Row('choice', 'srcs|dsts', ANY, 'REG_ZERO', NOTHING,
+        'the zero register is a real register: a read or a write of it is recorded (02 §1.1)'),
+    # PLAN 04 §3.10: "`HAS_DEP_BLOCK` when any dep bit is set, `SYSTEM` from `t.system`"
+    Row('choice', r'dst_dep:REG_ZERO', ANY, ANY, NOTHING,
+        'a destination that is $zero depends on nothing, here as in the golden; where it is '
+        'the only row of its instruction (a nop) no bit is set and no block is written, which '
+        'reads as every source, and the golden writes the empty row'),
+    Row('defect', r'dst_dep:.*', ANY, 'REG_ZERO', NOTHING,
+        'the golden leaves $zero out of what a result depends on, where it lists it as a '
+        'source and where, on a branch, it does not'),
+    # PLAN 02 §1.1: "the zero register (`x0`, `$zero`, `xzr`) is a real register the
+    # architecture names, so a read or write of it is recorded"
+    Row('choice', r'(store_data|load_addr|store_addr)_dep:.*', ANY, 'REG_ZERO', NOTHING,
+        'an instruction that states the zero register as a source names it in every row of '
+        'the map it writes: the datum of a store of $zero, which the golden leaves out, and '
+        'the store\'s address with it, since which rows it feeds is not told apart and '
+        'naming it is always right (maintainer, 2026-11-25)'),
+    # immediates and the link value
+    Row('defect', r'\w+_dep:.*', ANY, 'imm', NOTHING,
+        'the wire gives the immediate a bit in every mask (format §3); the golden does not '
+        'set it'),
+    Row('choice', 'imm', 'GEN_OP_MOV', ANY, ANY,
+        'lui\'s immediate is the value it moves, its field shifted left by sixteen; the '
+        'golden carries the field'),
+    Row('defect', r'dst_dep:' + GPR, 'GEN_OP_BRANCH', NOTHING, GPR,
+        'the link value is the address after the delay slot: it does not depend on the '
+        'register the target comes from'),
+    # the flags
+    Row('choice', 'flags', 'GEN_OP_BRANCH', NOTHING, 'CST_INSN_FLAG_BRANCH_COND',
+        'b and bal are the unconditional branch and call the architecture names, the beq of '
+        '$zero and $zero and the bgezal of $zero: neither is conditional; the golden flags '
+        'each'),
+    Row('defect', 'flags', 'GEN_OP_BRANCH|GEN_OP_PREFETCH', 'CST_INSN_FLAG_HAS_IMM',
+        'CST_INSN_FLAG_HAS_IMM',
+        'the golden carries no immediate for bc1t, bc1f and pref, whose encodings hold one, '
+        'and flags one on jr and jalr, whose encodings hold none'),
+    Row('defect', 'flags', 'GEN_OP_CMP|GEN_OP_SYSCALL|GEN_OP_FENCE|GEN_OP_BITMANIP',
+        'CST_INSN_FLAG_HAS_IMM', NOTHING,
+        'the golden carries no immediate for the code of a trap, a break and a system call, '
+        'the type of a sync and the constant of a DSP replicate or extract; the encoding '
+        'holds one'),
+    Row('defect', 'flags', ANY, 'CST_INSN_FLAG_VEC|CST_INSN_FLAG_LANE_PARALLEL', NOTHING,
+        'the vector flag is on every instruction with a vector or predicate register operand '
+        'and the lane-parallel one where each lane of the result is of the same lane of the '
+        'sources (03 P1): an FP register is the low element of the vector register of its '
+        'number and an FP condition code a predicate; the golden sets neither flag'),
+    Row('choice', 'flags', 'GEN_OP_CMP', 'CST_INSN_FLAG_BRANCH_COND', NOTHING,
+        'a conditional trap carries the conditional flag on its syscall kind (02 §2); the '
+        'golden\'s kind has no flag'),
+    Row('defect', 'flags', 'GEN_OP_FENCE', 'CST_INSN_FLAG_ATOMIC', NOTHING,
+        'reference.rst gives every fence the atomic flag; the golden\'s trace leaves it off '
+        'sync'),
+    # the memory positions
+    Row('choice', 'loads', 'GEN_OP_STORE', '0', '1',
+        'a store-conditional reads no memory; the golden states the load of the emulator\'s '
+        'compare-and-swap (02 §1.1: nothing the emulator does to implement an instruction is '
+        'an operand)'),
+    Row('choice', DEPENDS, 'GEN_OP_STORE', GPR, 'load0',
+        'a store-conditional\'s status follows from the reservation on its address and its '
+        'data from rt, not from a load it does not perform (02 §1.1)'),
+    Row('defect', r'dst_dep:' + GPR, 'GEN_OP_LOAD', 'load0', GPR,
+        'the register a load-linked fills takes the datum it loads; the golden names the base '
+        'its address is formed from'),
+    Row('defect', 'loads', 'GEN_OP_LOAD', '1', '2',
+        'lwl and lwr are one access each, of the bytes of the word their address selects; '
+        'the golden states two loads'),
+    Row('defect', r'dst_dep:.*', 'GEN_OP_LOAD', 'load0', 'load1',
+        'the register a lwl or lwr merges into takes the bytes of its one load; the golden '
+        'names the second of its two'),
+    Row('defect', 'stores', 'GEN_OP_STORE', '1', '4',
+        'swl and swr are one store each, of the bytes of the word their address selects; '
+        'the golden states a store for each byte the emulator writes'),
+]
+
+GOLDEN_ROWS = {'riscv64': GOLDEN_RISCV, 'x86_64': GOLDEN_X86, 'aarch64': GOLDEN_A64,
+               'mipsel': GOLDEN_MIPS}
 
 
 # --- Spike's commit log --------------------------------------------------------------------------

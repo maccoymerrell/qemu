@@ -118,6 +118,22 @@ int get_physical_address(CPUMIPSState *env, hwaddr *physical,
                          int *prot, target_ulong real_address,
                          MMUAccessType access_type, int mmu_idx);
 hwaddr mips_cpu_get_phys_page_debug(CPUState *cpu, vaddr addr);
+int mips_translate_query(CPUMIPSState *env, hwaddr *physical, int *prot,
+                         target_ulong address, MMUAccessType access_type,
+                         int mmu_idx);
+
+/*
+ * PLAN 04 §2.4: "`Config3.PW && PWCtl.PWEn` (else not programmed), paging = the
+ * walker on."
+ * A PRIV is the MMU index KSU gives, counted from the kernel: kernel 2
+ * (EXL, ERL and debug mode run as the kernel), supervisor 1, user 0.
+ */
+#define MIPS_PRIV_KERNEL 2
+
+static inline unsigned int mips_priv(CPUMIPSState *env)
+{
+    return MIPS_PRIV_KERNEL - (env->hflags & MIPS_HFLAG_KSU);
+}
 
 typedef struct r4k_tlb_t r4k_tlb_t;
 struct r4k_tlb_t {

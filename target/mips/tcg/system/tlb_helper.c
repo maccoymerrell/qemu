@@ -27,6 +27,11 @@
 #include "exec/cpu_ldst.h"
 #include "exec/log.h"
 #include "exec/helper-proto.h"
+/*
+ * PLAN 04 §2.4: "calling `cb(vaddr, size, perms, ppage)` per leaf; user mode:
+ * `walk_memory_regions` with page"
+ */
+#include "qemu/plugin.h"
 
 /* TLB management */
 static void r4k_mips_tlb_flush_extra(CPUMIPSState *env, int first)
@@ -47,13 +52,17 @@ static inline uint64_t get_tlb_pfn_from_entrylo(uint64_t entrylo)
 #endif
 }
 
-static void r4k_fill_tlb(CPUMIPSState *env, int idx)
+/*
+ * PLAN 04 §2.4: "forbids accessed/dirty writeback and TLB install (the `in_debug`-style
+ * flag each already has or"
+ * The entry a TLB write makes of EntryHi, PageMask and EntryLo0/1.  The
+ * page walker's query fills one of its own and writes none.
+ */
+static void r4k_fill_tlb_entry(CPUMIPSState *env, r4k_tlb_t *tlb)
 {
-    r4k_tlb_t *tlb;
     uint64_t mask = env->CP0_PageMask >> (TARGET_PAGE_BITS + 1);
 
     /* XXX: detect conflicting TLBs and raise a MCHECK exception when needed */
-    tlb = &env->tlb->mmu.r4k.tlb[idx];
     if (env->CP0_EntryHi & (1 << CP0EnHi_EHINV)) {
         tlb->EHINV = 1;
         return;
@@ -79,6 +88,11 @@ static void r4k_fill_tlb(CPUMIPSState *env, int idx)
     tlb->XI1 = (env->CP0_EntryLo1 >> CP0EnLo_XI) & 1;
     tlb->RI1 = (env->CP0_EntryLo1 >> CP0EnLo_RI) & 1;
     tlb->PFN[1] = (get_tlb_pfn_from_entrylo(env->CP0_EntryLo1) & ~mask) << 12;
+}
+
+static void r4k_fill_tlb(CPUMIPSState *env, int idx)
+{
+    r4k_fill_tlb_entry(env, &env->tlb->mmu.r4k.tlb[idx]);
 }
 
 static void r4k_helper_tlbinv(CPUMIPSState *env)
@@ -388,6 +402,46 @@ static int fixed_mmu_map_address(CPUMIPSState *env, hwaddr *physical,
     return TLBRET_MATCH;
 }
 
+/*
+ * PLAN 02 §9.6: "The member answers one question — which pages fault and which do
+ * not,"
+ * What an entry that matches @address gives an access: where the access
+ * lands and what the page allows, whatever the access, and then whether
+ * this access may be made.  A page whose RI bit is set allows no read, so a
+ * fetch or a store that puts it in QEMU's TLB leaves no read allowed there
+ * and the load that follows raises TLBRI, as on the machine (upstream
+ * allowed a read wherever the entry was valid).  Where the access lands is
+ * said of an entry whose V bit is clear too: the entry names its frame all
+ * the same, and a debugger's look goes there
+ * (mips_cpu_get_phys_page_debug()).
+ */
+static int r4k_map_entry(const r4k_tlb_t *tlb, hwaddr *physical, int *prot,
+                         target_ulong address, MMUAccessType access_type)
+{
+    target_ulong mask = tlb->PageMask | ~(TARGET_PAGE_MASK << 1);
+    int n = !!(address & mask & ~(mask >> 1));
+    bool ri = n ? tlb->RI1 : tlb->RI0;
+    bool xi = n ? tlb->XI1 : tlb->XI0;
+    bool dirty = n ? tlb->D1 : tlb->D0;
+
+    *physical = tlb->PFN[n] | (address & (mask >> 1));
+    if (!(n ? tlb->V1 : tlb->V0)) {
+        return TLBRET_INVALID;
+    }
+    *prot = (ri ? 0 : PAGE_READ) | (dirty ? PAGE_WRITE : 0) |
+            (xi ? 0 : PAGE_EXEC);
+    if (access_type == MMU_INST_FETCH && xi) {
+        return TLBRET_XI;
+    }
+    if (access_type == MMU_DATA_LOAD && ri) {
+        return TLBRET_RI;
+    }
+    if (access_type == MMU_DATA_STORE && !dirty) {
+        return TLBRET_DIRTY;
+    }
+    return TLBRET_MATCH;
+}
+
 /* MIPS32/MIPS64 R4000-style MMU emulation */
 static int r4k_map_address(CPUMIPSState *env, hwaddr *physical, int *prot,
                            target_ulong address, MMUAccessType access_type)
@@ -413,30 +467,12 @@ static int r4k_map_address(CPUMIPSState *env, hwaddr *physical, int *prot,
         /* Check ASID/MMID, virtual page number & size */
         tlb_mmid = mi ? tlb->MMID : (uint32_t) tlb->ASID;
         if ((tlb->G == 1 || tlb_mmid == MMID) && VPN == tag && !tlb->EHINV) {
-            /* TLB match */
-            int n = !!(address & mask & ~(mask >> 1));
-            /* Check access rights */
-            if (!(n ? tlb->V1 : tlb->V0)) {
-                return TLBRET_INVALID;
-            }
-            if (access_type == MMU_INST_FETCH && (n ? tlb->XI1 : tlb->XI0)) {
-                return TLBRET_XI;
-            }
-            if (access_type == MMU_DATA_LOAD && (n ? tlb->RI1 : tlb->RI0)) {
-                return TLBRET_RI;
-            }
-            if (access_type != MMU_DATA_STORE || (n ? tlb->D1 : tlb->D0)) {
-                *physical = tlb->PFN[n] | (address & (mask >> 1));
-                *prot = PAGE_READ;
-                if (n ? tlb->D1 : tlb->D0) {
-                    *prot |= PAGE_WRITE;
-                }
-                if (!(n ? tlb->XI1 : tlb->XI0)) {
-                    *prot |= PAGE_EXEC;
-                }
-                return TLBRET_MATCH;
-            }
-            return TLBRET_DIRTY;
+            /*
+             * TLB match
+             * PLAN 04 §5: "`get_physical_address` + `page_table_walk`
+             * (`tlb_helper.c`)"
+             */
+            return r4k_map_entry(tlb, physical, prot, address, access_type);
         }
     }
     return TLBRET_NOMATCH;
@@ -593,22 +629,37 @@ static void raise_mmu_exception(CPUMIPSState *env, target_ulong address,
  * resulting in a TLB or XTLB Refill exception.
  */
 
-static bool get_pte(CPUMIPSState *env, uint64_t vaddr, MemOp op,
-                    uint64_t *pte, unsigned ptw_mmu_idx)
+/*
+ * PLAN 02 §1.2: "One access per architectural access, with its true address and
+ * size; an access the"
+ * The walker's reads are the machine's and no instruction's: they are made
+ * at @paddr, the physical address of @vaddr, where no memory callback sees
+ * them (upstream loaded them through QEMU's TLB, and where the access that
+ * missed was a helper's, a plugin was told the instruction had made each).
+ * A query reads a table only where it is RAM or ROM.
+ */
+static bool get_pte(CPUMIPSState *env, uint64_t vaddr, hwaddr paddr,
+                    MemOp op, uint64_t *pte, bool query)
 {
-    MemOpIdx oi;
+    unsigned int size = memop_size(op);
+    uint8_t buf[8];
+    const void *src = buf;
 
-    if ((vaddr & (memop_size(op) - 1)) != 0) {
+    if ((vaddr & (size - 1)) != 0) {
         return false;
     }
-
-    oi = make_memop_idx(op | mo_endian_env(env), ptw_mmu_idx);
-    if (op == MO_64) {
-        *pte = cpu_ldq_mmu(env, vaddr, oi, 0);
-    } else {
-        *pte = cpu_ldl_mmu(env, vaddr, oi, 0);
+    if (query) {
+        src = cpu_ram_ptr(env_cpu(env), paddr, MEMTXATTRS_UNSPECIFIED, size,
+                          NULL);
+    } else if (address_space_read(env_cpu(env)->as, paddr,
+                                  MEMTXATTRS_UNSPECIFIED, buf, size)) {
+        src = NULL;
     }
-
+    if (!src) {
+        return false;
+    }
+    *pte = mo_endian_env(env) == MO_BE ? ldn_be_p(src, size)
+                                       : ldn_le_p(src, size);
     return true;
 }
 
@@ -628,10 +679,15 @@ static uint64_t get_tlb_entry_layout(CPUMIPSState *env, uint64_t entry,
     return result;
 }
 
+/*
+ * PLAN 04 §2.4: "walk of the real page tables at the `mmu_idx` of `priv` — each
+ * target's own translate function"
+ * @query: the walk is made as a query (page_table_walk_refill()).
+ */
 static int walk_directory(CPUMIPSState *env, uint64_t *vaddr,
         int directory_index, bool *huge_page, bool *hgpg_directory_hit,
         uint64_t *pw_entrylo0, uint64_t *pw_entrylo1,
-        MemOp directory_mop, MemOp leaf_mop, int ptw_mmu_idx)
+        MemOp directory_mop, MemOp leaf_mop, int ptw_mmu_idx, bool query)
 {
     int dph = (env->CP0_PWCtl >> CP0PC_DPH) & 0x1;
     int psn = (env->CP0_PWCtl >> CP0PC_PSN) & 0x3F;
@@ -648,7 +704,7 @@ static int walk_directory(CPUMIPSState *env, uint64_t *vaddr,
         /* wrong base address */
         return 0;
     }
-    if (!get_pte(env, *vaddr, directory_mop, &entry, ptw_mmu_idx)) {
+    if (!get_pte(env, *vaddr, paddr, directory_mop, &entry, query)) {
         return 0;
     }
 
@@ -674,7 +730,11 @@ static int walk_directory(CPUMIPSState *env, uint64_t *vaddr,
                                      ptw_mmu_idx) != TLBRET_MATCH) {
                 return 0;
             }
-            if (!get_pte(env, vaddr2, leaf_mop, &entry, ptw_mmu_idx)) {
+            /*
+             * PLAN 04 §5: "`get_physical_address` + `page_table_walk`
+             * (`tlb_helper.c`)"
+             */
+            if (!get_pte(env, vaddr2, paddr, leaf_mop, &entry, query)) {
                 return 0;
             }
             entry = get_tlb_entry_layout(env, entry, leaf_mop, pf_ptew);
@@ -693,8 +753,14 @@ static int walk_directory(CPUMIPSState *env, uint64_t *vaddr,
     }
 }
 
+/*
+ * PLAN 04 §2.4: "walk of the real page tables at the `mmu_idx` of `priv` — each
+ * target's own translate function"
+ * With @query the walk is the TLB refill made as a query: the entry is
+ * filled there, and written into no TLB.
+ */
 static bool page_table_walk_refill(CPUMIPSState *env, vaddr address,
-                                   int ptw_mmu_idx)
+                                   int ptw_mmu_idx, r4k_tlb_t *query)
 {
     int gdw = (env->CP0_PWSize >> CP0PS_GDW) & 0x3F;
     int udw = (env->CP0_PWSize >> CP0PS_UDW) & 0x3F;
@@ -772,12 +838,16 @@ static bool page_table_walk_refill(CPUMIPSState *env, vaddr address,
     ptoffset0 = (ptindex >> 1) << (leaf_mop + 1);
     ptoffset1 = ptoffset0 | (1 << (leaf_mop));
 
-    /* Global Directory */
+    /*
+     * Global Directory
+     * PLAN 04 §5: "`get_physical_address` + `page_table_walk`
+     * (`tlb_helper.c`)"
+     */
     if (gdw > 0) {
         vaddr |= goffset;
         switch (walk_directory(env, &vaddr, pf_gdw, &huge_page, &hgpg_gdhit,
                                &pw_entrylo0, &pw_entrylo1,
-                               directory_mop, leaf_mop, ptw_mmu_idx))
+                               directory_mop, leaf_mop, ptw_mmu_idx, query))
         {
         case 0:
             return false;
@@ -794,7 +864,7 @@ static bool page_table_walk_refill(CPUMIPSState *env, vaddr address,
         vaddr |= uoffset;
         switch (walk_directory(env, &vaddr, pf_udw, &huge_page, &hgpg_udhit,
                                &pw_entrylo0, &pw_entrylo1,
-                               directory_mop, leaf_mop, ptw_mmu_idx))
+                               directory_mop, leaf_mop, ptw_mmu_idx, query))
         {
         case 0:
             return false;
@@ -811,7 +881,7 @@ static bool page_table_walk_refill(CPUMIPSState *env, vaddr address,
         vaddr |= moffset;
         switch (walk_directory(env, &vaddr, pf_mdw, &huge_page, &hgpg_mdhit,
                                &pw_entrylo0, &pw_entrylo1,
-                               directory_mop, leaf_mop, ptw_mmu_idx))
+                               directory_mop, leaf_mop, ptw_mmu_idx, query))
         {
         case 0:
             return false;
@@ -823,13 +893,17 @@ static bool page_table_walk_refill(CPUMIPSState *env, vaddr address,
         }
     }
 
-    /* Leaf Level Page Table - First half of PTE pair */
+    /*
+     * Leaf Level Page Table - First half of PTE pair
+     * PLAN 04 §5: "`get_physical_address` + `page_table_walk`
+     * (`tlb_helper.c`)"
+     */
     vaddr |= ptoffset0;
     if (get_physical_address(env, &paddr, &prot, vaddr, MMU_DATA_LOAD,
                              ptw_mmu_idx) != TLBRET_MATCH) {
         return false;
     }
-    if (!get_pte(env, vaddr, leaf_mop, &dir_entry, ptw_mmu_idx)) {
+    if (!get_pte(env, vaddr, paddr, leaf_mop, &dir_entry, query)) {
         return false;
     }
     dir_entry = get_tlb_entry_layout(env, dir_entry, leaf_mop, pf_ptew);
@@ -841,7 +915,7 @@ static bool page_table_walk_refill(CPUMIPSState *env, vaddr address,
                              ptw_mmu_idx) != TLBRET_MATCH) {
         return false;
     }
-    if (!get_pte(env, vaddr, leaf_mop, &dir_entry, ptw_mmu_idx)) {
+    if (!get_pte(env, vaddr, paddr, leaf_mop, &dir_entry, query)) {
         return false;
     }
     dir_entry = get_tlb_entry_layout(env, dir_entry, leaf_mop, pf_ptew);
@@ -894,7 +968,15 @@ refill:
          * identical to a TLBWR instruction as executed by the software refill
          * handler.
          */
-        r4k_helper_tlbwr(env);
+        /*
+         * PLAN 04 §5: "`get_physical_address` + `page_table_walk`
+         * (`tlb_helper.c`)"
+         */
+        if (query) {
+            r4k_fill_tlb_entry(env, query);
+        } else {
+            r4k_helper_tlbwr(env);
+        }
 
         env->CP0_EntryHi = tmp_entryhi;
         env->CP0_PageMask = tmp_pagemask;
@@ -902,6 +984,15 @@ refill:
         env->CP0_EntryLo1 = tmp_entrylo1;
     }
     return true;
+}
+
+/*
+ * Memory reads during hardware page table walking are performed
+ * as if they were kernel-mode load instructions.
+ */
+static int ptw_mmu_index(CPUMIPSState *env)
+{
+    return env->hflags & MIPS_HFLAG_ERL ? MMU_ERL_IDX : MMU_KERNEL_IDX;
 }
 #endif
 
@@ -939,13 +1030,10 @@ bool mips_cpu_tlb_fill(CPUState *cs, vaddr address, int size,
 #if !defined(TARGET_MIPS64)
     if ((ret == TLBRET_NOMATCH) && (env->tlb->nb_tlb > 1)) {
         /*
-         * Memory reads during hardware page table walking are performed
-         * as if they were kernel-mode load instructions.
+         * PLAN 04 §5: "`get_physical_address` + `page_table_walk`
+         * (`tlb_helper.c`)"
          */
-        int ptw_mmu_idx = (env->hflags & MIPS_HFLAG_ERL ?
-                           MMU_ERL_IDX : MMU_KERNEL_IDX);
-
-        if (page_table_walk_refill(env, address, ptw_mmu_idx)) {
+        if (page_table_walk_refill(env, address, ptw_mmu_index(env), NULL)) {
             ret = get_physical_address(env, &physical, &prot, address,
                                        access_type, mmu_idx);
             if (ret == TLBRET_MATCH) {
@@ -963,6 +1051,132 @@ bool mips_cpu_tlb_fill(CPUState *cs, vaddr address, int size,
 
     raise_mmu_exception(env, address, access_type, ret);
     do_raise_exception_err(env, cs->exception_index, env->error_code, retaddr);
+}
+
+/*
+ * PLAN 04 §2.4: "walk of the real page tables at the `mmu_idx` of `priv` — each
+ * target's own translate function"
+ * PLAN 04 §5: "`get_physical_address` + `page_table_walk` (`tlb_helper.c`)"
+ * The translation mips_cpu_tlb_fill() makes, made as a query: the segment,
+ * then the TLB, then, where the TLB holds no entry, the walker's tables,
+ * whose entry is matched and written nowhere.  Nothing is left behind.
+ */
+int mips_translate_query(CPUMIPSState *env, hwaddr *physical, int *prot,
+                         target_ulong address, MMUAccessType access_type,
+                         int mmu_idx)
+{
+    int ret = get_physical_address(env, physical, prot, address, access_type,
+                                   mmu_idx);
+#if !defined(TARGET_MIPS64)
+    r4k_tlb_t entry = { 0 };
+
+    if (ret == TLBRET_NOMATCH && env->tlb->nb_tlb > 1 &&
+        page_table_walk_refill(env, address, ptw_mmu_index(env), &entry)) {
+        ret = r4k_map_entry(&entry, physical, prot, address, access_type);
+    }
+#endif
+    return ret;
+}
+
+/*
+ * PLAN 04 §2.4: "`probe_translate(cpu, vaddr, access ∈ {FETCH, DATA}, priv, &paddr,
+ * &prot)`: one side-effect-free"
+ * Made at the MMU index of @priv: the vCPU's own where @priv is its own,
+ * so that ERL counts.  A processor has one address space.
+ */
+bool mips_probe_translate(CPUState *cs, vaddr addr, MMUAccessType access,
+                          unsigned int priv, hwaddr *paddr, int *prot,
+                          MemTxAttrs *attrs)
+{
+    CPUMIPSState *env = cpu_env(cs);
+    int mmu_idx = priv >= MIPS_PRIV_KERNEL ? MMU_KERNEL_IDX
+                                           : MIPS_PRIV_KERNEL - priv;
+
+    if (priv == mips_priv(env)) {
+        mmu_idx = mips_env_mmu_index(env);
+    }
+    return mips_probe_translate_idx(cs, addr, access, mmu_idx, paddr, prot,
+                                    attrs);
+}
+
+/*
+ * The same walk at the MMU index an access was made at: an EVA load or
+ * store is made as user mode's by the kernel, and a programmed segment maps
+ * the two modes' addresses each its own way.
+ * PLAN 02 §1: "in system mode with
+ * `physaddr=1` the physical page it touched"
+ */
+bool mips_probe_translate_idx(CPUState *cs, vaddr addr, MMUAccessType access,
+                              int mmu_idx, hwaddr *paddr, int *prot,
+                              MemTxAttrs *attrs)
+{
+    *attrs = MEMTXATTRS_UNSPECIFIED;
+    return mips_translate_query(cpu_env(cs), paddr, prot, addr, access,
+                                mmu_idx) == TLBRET_MATCH;
+}
+
+/*
+ * PLAN 04 §2.4: "level, Arm stage-1 of the regime, RISC-V Sv39/48/57 by
+ * `satp.MODE`, MIPS the walker's tables)"
+ * PLAN 02 §9.6: "The member answers one question — which pages fault and which do
+ * not,"
+ * Each page of the 32-bit address space is asked of the translation the
+ * machine makes (the query above, at the user's MMU index and, where the
+ * user may not address the page, at the kernel's), so that no entry of the
+ * walker's tables is decoded a second way.  A page is a leaf where a load,
+ * a store or a fetch made there meets no fault of its translation: on MIPS
+ * that is the walker's tables where the TLB holds no entry, the TLB where it
+ * does, and the fixed translation of an unmapped segment.  @root is
+ * PWBase, which the walker reads itself.  A run of pages that goes on with
+ * the same permissions and frames is one leaf.
+ */
+typedef struct MIPSLeafRun {
+    uint64_t vaddr;
+    uint64_t size;
+    uint64_t ppage;
+    unsigned int perms;
+} MIPSLeafRun;
+
+void mips_walk_page_tables(CPUState *cs, uint64_t root,
+                           void (*leaf)(uint64_t vaddr, uint64_t size,
+                                        unsigned int perms, bool has_ppage,
+                                        uint64_t ppage, void *opaque),
+                           void *opaque)
+{
+    CPUMIPSState *env = cpu_env(cs);
+    MIPSLeafRun run = { 0 };
+
+    for (uint64_t addr = 0; addr <= UINT32_MAX; addr += TARGET_PAGE_SIZE) {
+        unsigned int perms = QEMU_PLUGIN_PERM_U;
+        hwaddr pa = 0;
+        int prot = 0;
+        int ret = mips_translate_query(env, &pa, &prot, addr, MMU_DATA_LOAD,
+                                       MMU_USER_IDX);
+
+        if (ret == TLBRET_BADADDR) {
+            perms = 0;
+            ret = mips_translate_query(env, &pa, &prot, addr, MMU_DATA_LOAD,
+                                       MMU_KERNEL_IDX);
+        }
+        if (ret != TLBRET_MATCH && ret != TLBRET_RI) {
+            prot = 0;
+        }
+        perms |= (prot & PAGE_READ ? QEMU_PLUGIN_PERM_R : 0) |
+                 (prot & PAGE_WRITE ? QEMU_PLUGIN_PERM_W : 0) |
+                 (prot & PAGE_EXEC ? QEMU_PLUGIN_PERM_X : 0);
+        if (run.size && run.perms == perms && run.vaddr + run.size == addr &&
+            run.ppage + run.size == pa) {
+            run.size += TARGET_PAGE_SIZE;
+            continue;
+        }
+        if (run.size) {
+            leaf(run.vaddr, run.size, run.perms, true, run.ppage, opaque);
+        }
+        run = (MIPSLeafRun) { addr, prot ? TARGET_PAGE_SIZE : 0, pa, perms };
+    }
+    if (run.size) {
+        leaf(run.vaddr, run.size, run.perms, true, run.ppage, opaque);
+    }
 }
 
 hwaddr cpu_mips_translate_address(CPUMIPSState *env, target_ulong address,

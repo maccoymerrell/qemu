@@ -76,6 +76,20 @@ void cpu_mips_tlb_flush(CPUMIPSState *env);
 bool mips_cpu_tlb_fill(CPUState *cs, vaddr address, int size,
                        MMUAccessType access_type, int mmu_idx,
                        bool probe, uintptr_t retaddr);
+/*
+ * PLAN 04 §2.4: "One `TCGCPUOps` hook per fact; `plugins/api.c` wraps each"
+ */
+bool mips_probe_translate(CPUState *cs, vaddr addr, MMUAccessType access,
+                          unsigned int priv, hwaddr *paddr, int *prot,
+                          MemTxAttrs *attrs);
+bool mips_probe_translate_idx(CPUState *cs, vaddr addr, MMUAccessType access,
+                              int mmu_idx, hwaddr *paddr, int *prot,
+                              MemTxAttrs *attrs);
+void mips_walk_page_tables(CPUState *cs, uint64_t root,
+                           void (*leaf)(uint64_t vaddr, uint64_t size,
+                                        unsigned int perms, bool has_ppage,
+                                        uint64_t ppage, void *opaque),
+                           void *opaque);
 
 void mips_semihosting(CPUMIPSState *env);
 

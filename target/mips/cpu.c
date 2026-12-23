@@ -590,6 +590,46 @@ static int mips_exception_class(CPUState *cs)
     }
 }
 
+#if !defined(CONFIG_USER_ONLY)
+/*
+ * PLAN 04 §2.4: "`Config3.PW && PWCtl.PWEn` (else not programmed), paging = the
+ * walker on."
+ * The root is PWBase as it stands.  A core without the hardware page walker
+ * has no root register (QEMU emulates the walker for a 32-bit core alone).
+ */
+static const char *mips_plugin_state(CPUState *cs, unsigned int *priv,
+                                     uint64_t *root, bool *programmed,
+                                     bool *paging)
+{
+    CPUMIPSState *env = cpu_env(cs);
+
+    *priv = mips_priv(env);
+    *root = env->CP0_PWBase;
+    *programmed = *paging = extract32(env->CP0_PWCtl, CP0PC_PWEN, 1);
+#if defined(TARGET_MIPS64)
+    return "no hardware page walker";
+#else
+    return env->CP0_Config3 & (1 << CP0C3_PW) ? NULL
+                                              : "no hardware page walker";
+#endif
+}
+
+/*
+ * PLAN 04 §2.4: "the sign of the virtual address under the active mode, MIPS kseg
+ * vs useg), needing no walk."
+ * The kernel's addresses are those user mode may not address: the segment
+ * decides, as Segmentation Control has it set up.
+ */
+static bool mips_vaddr_is_kernel(CPUState *cs, vaddr addr)
+{
+    hwaddr physical;
+    int prot;
+
+    return get_physical_address(cpu_env(cs), &physical, &prot, addr,
+                                MMU_DATA_LOAD, MMU_USER_IDX) ==
+           TLBRET_BADADDR;
+}
+#endif /* !CONFIG_USER_ONLY */
 
 /*
  * PLAN 04 §2.2: "`TCGCPUOps::active_lanes`: SVE predicate bits, AVX-512
@@ -619,6 +659,7 @@ static void mips_active_lanes(CPUState *cs, const uint16_t *rule,
         }
     }
 }
+
 static const TCGCPUOps mips_tcg_ops = {
     .initialize = mips_tcg_init,
     .translate_code = mips_translate_code,
@@ -635,6 +676,14 @@ static const TCGCPUOps mips_tcg_ops = {
     .do_transaction_failed = mips_cpu_do_transaction_failed,
     .do_unaligned_access = mips_cpu_do_unaligned_access,
     .io_recompile_replay_branch = mips_io_recompile_replay_branch,
+    /*
+     * PLAN 04 §2.4: "One `TCGCPUOps` hook per fact; `plugins/api.c` wraps each"
+     */
+    .plugin_state = mips_plugin_state,
+    .vaddr_is_kernel = mips_vaddr_is_kernel,
+    .probe_translate = mips_probe_translate,
+    .probe_translate_idx = mips_probe_translate_idx,
+    .walk_page_tables = mips_walk_page_tables,
 #endif /* !CONFIG_USER_ONLY */
 };
 #endif /* CONFIG_TCG */

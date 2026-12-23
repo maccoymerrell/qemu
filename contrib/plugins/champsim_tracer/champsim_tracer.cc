@@ -479,6 +479,19 @@ void vcpu_init(qemu_plugin_id_t, unsigned int vcpu)
     if (*slot == nullptr) {
         *slot = new Vcpu();
     }
+    // A user-mode vCPU is one guest thread for as long as it runs, in the process's one
+    // address space: its thread is minted as it starts, with the registers the loader or the
+    // clone call left it.  A system-mode thread is minted where it first returns to user.
+    // PLAN 02 §5.3: "In user mode each `clone` is its own thread and its exit is recorded"
+    if (!tracer().system) {
+        Context &ctx = (*slot)->ctx;
+        const char *reason = nullptr;
+        uint64_t root = 0;
+
+        qemu_plugin_addr_space_root(vcpu, &root, &reason);
+        ctx.space = space_index(root);
+        ctx.thread = mint_thread(vcpu, ctx.space);
+    }
 }
 
 // The program's exit closes every segment still open.

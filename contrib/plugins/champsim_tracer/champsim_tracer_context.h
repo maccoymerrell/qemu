@@ -20,7 +20,8 @@
 // PLAN 01 §3.6: "No page-table root, ASID, or process id is ever stored or compared as the
 // identity of what is traced"
 //
-// SKELETON: declarations only.  Part T4 writes champsim_tracer_context.cc behind them.
+// SKELETON: space_index and mint_thread are written; refresh, apply and return_to_user are
+// declarations only, and land with the instrument's event queue.
 
 #ifndef CHAMPSIM_TRACER_CONTEXT_H
 #define CHAMPSIM_TRACER_CONTEXT_H
@@ -130,6 +131,11 @@ struct LatchSet {
     Policy policy = Policy::LATCH;
 };
 
+// The index of the address space whose page-table root is `root`: a new one where the root
+// has not been seen before.  It takes the Tracer's lock.
+// PLAN 03 §T4: "an address space is its page-table root; `space` indexes this list"
+uint32_t space_index(uint64_t root);
+
 // Recompute the vCPU's content gate: under TRACE_ALL any latch gates every context; otherwise
 // the context is gated when the START sequence's bytes are readable at a latched address.
 // It runs at every AS_CHANGE, at vCPU start, and at the vCPU's next tick after a latch change.
@@ -147,6 +153,7 @@ void apply(unsigned int vcpu, const Event *e);
 void return_to_user(unsigned int vcpu, uint64_t sp, uint64_t target_pc);
 
 // A new thread in `space`, with its full register file sent to T9 ahead of its first entry.
+// The registers are those of the calling vCPU, as they stand; it takes the Tracer's lock.
 // PLAN 03 §T4: "A thread's full register file is emitted when the thread is minted, so no flag
 // records it."
 Thread *mint_thread(unsigned int vcpu, uint32_t space);

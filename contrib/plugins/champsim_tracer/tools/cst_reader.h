@@ -1762,6 +1762,20 @@ private:
         return b;
     }
 
+    // Whether a record has set the cell of (fam, slot) at `ipos`, on either layer.  A cell no
+    // record has set is a fact the trace does not carry, whatever default it would read as.
+    // PLAN format §5.3: "by the absence of the ``LOAD_DATA[k]`` / ``STORE_DATA[k]`` field, never
+    // by its content"
+    bool held(const Tmpl &t, Layers layers, int fam, uint64_t slot, uint64_t ipos) const
+    {
+        int64_t fid = fids_.fid(fam, slot);
+        if (fid < 0) {
+            return false;
+        }
+        uint64_t key = cell_key(ipos, (uint64_t)fid);
+        return layers.top->find(t.id, key) || (layers.under && layers.under->find(t.id, key));
+    }
+
     // PLAN format §3.1: "A slot's absence is not an error and is not the same as the slot
     // being present with a zero value."
     // Append the cell of (fam, slot) at `ipos` when the trace names it; its value, else 0.
@@ -1802,7 +1816,9 @@ private:
         for (uint64_t k = 0; k < n; k++) {
             push(b, t, layers, i, addr, k);
             push(b, t, layers, i, size, k);
-            if (h_.flags & ids_.mem_data) {
+            // PLAN format §5.3: "A data slot is therefore OPTIONAL independently of its address
+            // slot"
+            if ((h_.flags & ids_.mem_data) && held(t, layers, data, k, i)) {
                 push(b, t, layers, i, data, k);
             }
             if (h_.flags & ids_.physaddr) {

@@ -332,10 +332,40 @@ const SysRow aarch64_sys[] = {
     { a64(2, 0, 0, 2, 2), REG_DEBUG }, { a64(3, 3, 13, 0, 3), REG_TLS },
 };
 
+// mipsel.  GPR n is $<n>: $0 the zero register, $29 the stack pointer, $30 the frame pointer
+// ($fp), $31 the link register.  No scalar FP bank: an FP register is the low half of the MSA
+// register of its number, VEC n for n below 32; VEC 32 + n is the MXU register XR<n>, of which
+// XR0 is always zero.  PRED n is the condition code $fcc<n> of the FCSR.  FPCTRL is the FCSR and
+// THREADPTR UserLocal, each by its role.  A SYS register's number is the translator's
+// (target/mips/tcg/translate.h):
+// below 256 a CP0 register, its number * 8 + its select; 256 + n LO<n> and 260 + n HI<n>, the
+// halves of accumulator n; 264 DSPControl; 265 MSACSR; 266 the MXU control register.
+// UserLocal under its CP0 number (register 4, select 2), which a move to or from CP0 names, is
+// the register RDHWR $29 reads, REG_TLS.  The MXU control register and every other CP0
+// register are REG_SYS.
+// PLAN 04 §3.2: "MIPS `HI/LO n → REG_ACCHI{n}/REG_ACC{n}`, `DSPControl → REG_DSPCTRL`"
+// PLAN 04 §3.2: "`vcsr`/MSACSR → `REG_VCSR`, every other `SYS → REG_SYS`."
+// PLAN 04 §3.2: "The rule deciding a new register's home is 01 §3.4 (shared id exactly when
+// ordering one against the other is right)"
+constexpr GenericRegId acc(int n)
+{
+    return static_cast<GenericRegId>(REG_ACC0 + n);
+}
+
+constexpr GenericRegId acchi(int n)
+{
+    return static_cast<GenericRegId>(REG_ACCHI0 + n);
+}
+
+const SysRow mipsel_sys[] = {
+    { 256, acc(0) },   { 257, acc(1) },   { 258, acc(2) },   { 259, acc(3) },
+    { 260, acchi(0) }, { 261, acchi(1) }, { 262, acchi(2) }, { 263, acchi(3) },
+    { 264, REG_DSPCTRL }, { 265, REG_VCSR }, { 4 * 8 + 2, REG_TLS },
+};
+
 } // namespace
 
-// The targets with rows, each with the rows above of its name.  MIPS's rows land with its own
-// decode statements.
+// The targets with rows, each with the rows above of its name.
 // PLAN 04 §3.1: "Build `Vocab` and `RegMap` for `info->target_name` (T1); refuse an unknown
 // target."
 RegMap::RegMap(const char *target_name)
@@ -347,6 +377,8 @@ RegMap::RegMap(const char *target_name)
         { "x86_64", 16, 8, 16, 0, -1, 4, -1, 5, -1, x86_64_sys, std::size(x86_64_sys), seg(3) },
         { "aarch64", 32, 0, 32, 16, 31, -1, 30, 29, -1, aarch64_sys, std::size(aarch64_sys),
           REG_TLS },
+        { "mipsel", 32, 0, 48, 8, 0, 29, 31, 30, 32, mipsel_sys, std::size(mipsel_sys),
+          REG_TLS },
     };
 
     for (const Isa &isa : known) {
@@ -355,8 +387,8 @@ RegMap::RegMap(const char *target_name)
             return;
         }
     }
-    refuse("unknown target `%s`: the register map has rows for riscv64, x86_64 and aarch64 "
-           "only", target_name);
+    refuse("unknown target `%s`: the register map has rows for riscv64, x86_64, aarch64 and "
+           "mipsel only", target_name);
 }
 
 GenericRegId RegMap::thread_pointer() const

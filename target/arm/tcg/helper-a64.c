@@ -27,6 +27,11 @@
 #include "qemu/main-loop.h"
 #include "qemu/bitops.h"
 #include "internals.h"
+/*
+ * PLAN 04 §2.3: "each target's exception-return instruction helper
+ * (`helper_iret_protected`/`helper_sysret`/`helper_sysexit`,"
+ */
+#include "qemu/plugin.h"
 #include "qemu/crc32c.h"
 #include "exec/cpu-common.h"
 #include "exec/exec-all.h"
@@ -637,6 +642,13 @@ void HELPER(exception_return)(CPUARMState *env, uint64_t new_pc)
     uint32_t spsr = env->banked_spsr[spsr_idx];
     int new_el;
     bool return_to_aa64 = (spsr & PSTATE_nRW) == 0;
+#ifndef CONFIG_USER_ONLY
+    /*
+     * PLAN 02a §3: "**A committed change of the address space governing
+     * execution** (the root register write that takes effect), with the new"
+     */
+    uint64_t root = arm_plugin_root(env);
+#endif
 
     aarch64_save_sp(env, cur_el);
 
@@ -759,6 +771,21 @@ void HELPER(exception_return)(CPUARMState *env, uint64_t new_pc)
     bql_lock();
     arm_call_el_change_hook(cpu);
     bql_unlock();
+#ifndef CONFIG_USER_ONLY
+    /*
+     * PLAN 04 §2.3: "each target's exception-return instruction helper
+     * (`helper_iret_protected`/`helper_sysret`/`helper_sysexit`,
+     * `helper_exception_return`,"
+     * An illegal return leaves the level where it is and returns from none.
+     * PLAN 02 §5.2: "A thread is named by its user stack pointer at the true
+     * endpoints of its kernel excursions, in its address space."
+     * A return out of EL2's or EL3's regime puts the root of the level it
+     * goes to in force, whoever wrote it and when.  The return is made into
+     * that address space, so the change is queued first.
+     */
+    arm_plugin_root_was(env, root);
+    plugin_exc_return(env_cpu(env), is_a64(env) ? env->pc : env->regs[15]);
+#endif
 
     return;
 
@@ -782,6 +809,19 @@ illegal_return:
     qemu_log_mask(LOG_GUEST_ERROR, "Illegal exception return at EL%d: "
                   "resuming execution at 0x%" PRIx64 "\n", cur_el, env->pc);
 }
+
+#ifndef CONFIG_USER_ONLY
+/*
+ * PLAN 04 §2.3: "at kernel privilege: x86 `FS_BASE` write (`wrmsr`,
+ * `wrfsbase`); Arm `TPIDR_EL0` write;"
+ * The translator calls it before a write of TPIDR_EL0 above EL0; the user's
+ * own write is no switch.
+ */
+void HELPER(plugin_tpidr_write)(CPUARMState *env, uint64_t now)
+{
+    plugin_tp_write(env_cpu(env), env->cp15.tpidr_el[0], now);
+}
+#endif
 
 void HELPER(dc_zva)(CPUARMState *env, uint64_t vaddr_in)
 {

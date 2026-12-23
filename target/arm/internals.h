@@ -1590,6 +1590,20 @@ bool get_phys_addr(CPUARMState *env, vaddr address,
  */
 const char *arm_plugin_state(CPUState *cs, unsigned int *priv, uint64_t *root,
                              bool *programmed, bool *paging);
+#ifndef CONFIG_USER_ONLY
+/*
+ * PLAN 02a §3: "**A committed change of the address space governing
+ * execution** (the root register write that takes effect), with the new
+ * value (02 §5.1, §5.4)."
+ * arm_plugin_root() is the root in force.  A place that may put another in
+ * force reads it before it begins and gives it to arm_plugin_root_was() once
+ * it is done, which queues AS_CHANGE where the root is another: a write of
+ * a TTBR0, and an exception's delivery or return, which gives the regime of
+ * the level it goes to its own TTBR0.
+ */
+uint64_t arm_plugin_root(CPUARMState *env);
+void arm_plugin_root_was(CPUARMState *env, uint64_t was);
+#endif
 bool arm_vaddr_is_kernel(CPUState *cs, vaddr addr);
 bool arm_probe_translate(CPUState *cs, vaddr addr, MMUAccessType access,
                          unsigned int priv, hwaddr *paddr, int *prot,

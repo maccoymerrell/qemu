@@ -254,7 +254,14 @@ static void arm_cpu_reset_hold(Object *obj, ResetType type)
         /* 64 bit CPUs always start in 64 bit mode */
         env->aarch64 = true;
 #if defined(CONFIG_USER_ONLY)
-        env->pstate = PSTATE_MODE_EL0t;
+        /*
+         * A process starts at EL0 with every flag clear, as Linux starts it
+         * (start_thread: PSR_MODE_EL0t).  NZCV live outside env->pstate, Z
+         * inverted, so that assigning the field alone left Z set.
+         * PLAN 02 §9.4: "each thread's full register file at its first
+         * appearance in a segment"
+         */
+        pstate_write(env, PSTATE_MODE_EL0t);
         /* Userspace expects access to DC ZVA, CTL_EL0 and the cache ops */
         env->cp15.sctlr_el[1] |= SCTLR_UCT | SCTLR_UCI | SCTLR_DZE;
         /* Enable all PAC keys.  */
@@ -2731,6 +2738,23 @@ static void arm_active_lanes(CPUState *cs, const uint16_t *rule,
     }
 }
 
+#ifndef CONFIG_USER_ONLY
+/*
+ * PLAN 04 §2.3: "at kernel privilege: x86 `FS_BASE` write (`wrmsr`,
+ * `wrfsbase`); Arm `TPIDR_EL0` write;"
+ * The thread pointer is TPIDR_EL0 and the stack pointer the one in force.
+ */
+static void arm_plugin_context(CPUState *cs, uint64_t *pc, uint64_t *tp,
+                               uint64_t *sp)
+{
+    CPUARMState *env = cpu_env(cs);
+
+    *pc = is_a64(env) ? env->pc : env->regs[15];
+    *tp = env->cp15.tpidr_el[0];
+    *sp = is_a64(env) ? env->xregs[31] : env->regs[13];
+}
+#endif
+
 static const TCGCPUOps arm_tcg_ops = {
     .initialize = arm_translate_init,
     .translate_code = arm_translate_code,
@@ -2755,6 +2779,7 @@ static const TCGCPUOps arm_tcg_ops = {
      */
     .plugin_state = arm_plugin_state,
     .vaddr_is_kernel = arm_vaddr_is_kernel,
+    .plugin_context = arm_plugin_context,
     .probe_translate = arm_probe_translate,
     .probe_translate_idx = arm_probe_translate_idx,
     .walk_page_tables = arm_walk_page_tables,

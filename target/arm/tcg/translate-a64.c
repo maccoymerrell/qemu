@@ -4648,6 +4648,16 @@ static void handle_sys(DisasContext *s, bool isread,
             }
             gen_helper_set_cp_reg64(tcg_env, tcg_ri, tcg_rt);
         } else {
+#ifndef CONFIG_USER_ONLY
+            /*
+             * PLAN 04 §2.3: "at kernel privilege: x86 `FS_BASE` write
+             * (`wrmsr`, `wrfsbase`); Arm `TPIDR_EL0` write;"
+             */
+            if (s->base.plugin_enabled && s->current_el != 0 &&
+                ri->fieldoffset == offsetof(CPUARMState, cp15.tpidr_el[0])) {
+                gen_helper_plugin_tpidr_write(tcg_env, tcg_rt);
+            }
+#endif
             tcg_gen_st_i64(tcg_rt, tcg_env, ri->fieldoffset);
         }
     }

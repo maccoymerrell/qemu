@@ -17,6 +17,10 @@
  *  along with this program; if not, see <http://www.gnu.org/licenses/>.
  */
 #include "qemu/osdep.h"
+/*
+ * PLAN 04 §2.3: "`do_sigreturn`/`do_rt_sigreturn` after the restore"
+ */
+#include "qemu/plugin.h"
 #include "qemu.h"
 #include "user-internals.h"
 #include "signal-common.h"
@@ -738,10 +742,26 @@ void setup_frame(int sig, struct target_sigaction *ka,
     target_setup_frame(sig, ka, 0, set, env);
 }
 
+/*
+ * PLAN 04 §2.3: "`do_sigreturn`/`do_rt_sigreturn` after the restore"
+ * The call retired where it was made, and is delivered so before the
+ * registers it leaves are replaced: what the OS then changes is the
+ * event's, for the instruction the thread returns to.  A frame that cannot
+ * be read restores nothing: the call answers 0, as Linux answers it, and
+ * is delivered with that result where any call is.  A frame that is
+ * refused part-way has changed registers all the same (the general ones
+ * are restored before its records are read), and Linux answers 0 over
+ * them: they are queued before the signal that answers it is delivered,
+ * and the loop writes no result behind a context replaced.
+ * PLAN 02 §3.4: "Each is recorded as a register-file update of every
+ * register the OS changed, plus the redirect to its target."
+ */
 long do_rt_sigreturn(CPUARMState *env)
 {
+    CPUState *cs = env_cpu(env);
     struct target_rt_sigframe *frame = NULL;
     abi_ulong frame_addr = env->xregs[31];
+    GByteArray *before;
 
     trace_user_do_rt_sigreturn(env, frame_addr);
     if (frame_addr & 15) {
@@ -752,19 +772,26 @@ long do_rt_sigreturn(CPUARMState *env)
         goto badframe;
     }
 
+    plugin_syscall_completed(cs);
+    before = plugin_regfile_snapshot(cs);
     if (target_restore_sigframe(env, frame)) {
-        goto badframe;
+        env->xregs[0] = 0;
+        plugin_os_transfer(cs, EVENT_SIGRETURN, env->pc, before);
+        unlock_user_struct(frame, frame_addr, 0);
+        force_sig(TARGET_SIGSEGV);
+        return -QEMU_ESIGRETURN;
     }
 
     target_restore_altstack(&frame->uc.tuc_stack, env);
 
+    plugin_os_transfer(cs, EVENT_SIGRETURN, env->pc, before);
     unlock_user_struct(frame, frame_addr, 0);
     return -QEMU_ESIGRETURN;
 
  badframe:
     unlock_user_struct(frame, frame_addr, 0);
     force_sig(TARGET_SIGSEGV);
-    return -QEMU_ESIGRETURN;
+    return 0;
 }
 
 long do_sigreturn(CPUARMState *env)

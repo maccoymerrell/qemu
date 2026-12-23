@@ -505,10 +505,10 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_install(qemu_plugin_id_t id, const qemu_info_
     }
 
     // PLAN 04 §3.1: "`vcpu_tb_trans` (T2.translate + T7.tick registration)"
-    // That registration and every other part's is added by the part's own commit, and so is
-    // the last step of 04 §3.1, the first segment of a whole-run capture, which is T7's to
-    // open.
+    // Every other part's registration is added by the part's own commit, and so is the last
+    // step of 04 §3.1, the first segment of a whole-run capture, which is T7's to open.
     vcpu_board = qemu_plugin_scoreboard_new(sizeof(Vcpu *));
     qemu_plugin_register_vcpu_init_cb(id, vcpu_init);
+    qemu_plugin_register_vcpu_tb_trans_cb(id, translate);
     return 0;
 }

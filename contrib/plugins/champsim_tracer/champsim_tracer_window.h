@@ -133,7 +133,8 @@ struct Vcpu {
     // The arena the vCPU's entries, and the vectors inside them, are allocated from.
     // PLAN 04 §0.4: "Hot-path allocation only from per-vCPU arenas."
     std::pmr::unsynchronized_pool_resource arena;
-    VcpuDecode decode;
+    // No VcpuDecode: a block whose terminator is not decoded yet is found through its
+    // segment's store, by the PC it expects next (TemplateStore::expecting).
     VcpuBuild build;
     Context ctx;
     std::optional<Exclusion> exclusion;     // present while a handler is being excluded
@@ -157,6 +158,7 @@ struct Tracer {
     std::string target_name;                // the ISA, as QEMU names it
     std::string command;                    // the QEMU command line, for the header
     std::mutex lock;                        // the one lock
+    Decoded decoded;                        // the facts of every translated instruction
     ThreadTable threads;
     SpaceTable spaces;
     LatchSet latches;

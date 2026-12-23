@@ -67,8 +67,8 @@ std::optional<uint64_t> choose(unsigned int vcpu, const Entry &entry, const Insn
 // budget is spent or the next fetch would fault; a RERUN ends the session and starts over from
 // `start`; end the session.
 //
-// The session translates wrong-path code, so the vCPU's VcpuDecode.open is saved and restored
-// around it.
+// The session translates wrong-path code, and what it translates takes no part in the
+// correct path's unfinished blocks (TemplateStore::expecting).
 // PLAN 04 §3.6: "a session translates wrong-path code and must not extend a correct-path open
 // template"
 // PLAN 03 §T6: "Inside the session the context does not change (02 §6.3): `ctx` is read, never

@@ -1,0 +1,356 @@
+/*
+ * PLAN 04 §1.1: "`Insn`, `Template`, `TemplateStore`, `VcpuDecode`, `translate`, the history
+ * update"
+ *
+ * ChampSim Tracer, part T2: the template builder and the template store
+ *
+ * Copyright (c) 2026 Maccoy Merrell
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+
+#include "champsim_tracer_template.h"
+
+#include <algorithm>
+#include <cstring>
+#include <mutex>
+
+#include "champsim_tracer_window.h"
+
+namespace champsim_tracer {
+
+namespace {
+
+// PLAN 03 §T2: "MIPS branches and jumps have one; traps, syscalls and exception returns do not"
+bool slot_follows(const Tracer &state, uint8_t kind)
+{
+    return state.target_name == "mipsel" && (kind == KIND_DIRECT || kind == KIND_INDIRECT);
+}
+
+// The registers of one direction, each under its generic id.
+// PLAN 03 §T2: "generic register id (01 §3.4); width and extent as decoded"
+std::vector<RegRef> generic_regs(const RegMap &regs, const ::RegRef *stated, size_t n)
+{
+    std::vector<RegRef> out;
+
+    out.reserve(n);
+    for (size_t i = 0; i < n; i++) {
+        out.push_back(RegRef{ static_cast<uint8_t>(regs.generic(stated[i])), stated[i].width,
+                              stated[i].extent });
+    }
+    return out;
+}
+
+template <typename T> std::vector<T> copied(const T *from, size_t n)
+{
+    return from != nullptr ? std::vector<T>(from, from + n) : std::vector<T>();
+}
+
+// PLAN 03 §T2: "the dependency map and its positions, as P1 delivers them"
+Dep copied_dep(const InsnFacts &facts)
+{
+    size_t limbs = facts.dep.limbs;
+    Dep dep;
+
+    dep.limbs = facts.dep.limbs;
+    dep.dst_dep = copied(facts.dep.dst_dep, facts.n_dst * limbs);
+    dep.store_data_dep = copied(facts.dep.store_data_dep, facts.n_stores * limbs);
+    dep.load_addr_dep = copied(facts.dep.load_addr_dep, facts.n_loads * limbs);
+    dep.store_addr_dep = copied(facts.dep.store_addr_dep, facts.n_stores * limbs);
+    return dep;
+}
+
+// One instruction as the plugin keeps it: the facts of 03 P1, the word as its opcode (T1), the
+// registers under their generic ids.
+// PLAN 03 §T2: "Append `f` as an `Insn` (`opcode = Vocab[f.word]`) to the template"
+Insn decoded_insn(const Tracer &state, const RegMap &regs, const InsnFacts &facts,
+                  const char *symbol)
+{
+    Insn insn;
+
+    insn.pc = facts.pc;
+    insn.bytes.assign(facts.bytes, facts.bytes + facts.len);
+    insn.opcode = Vocab::lookup(facts.word);
+    insn.undefined = std::strcmp(facts.word, QEMU_PLUGIN_WORD_UNDEFINED) == 0;
+    insn.atomic = Vocab::atomic(facts.word);
+    insn.kind = static_cast<Kind>(facts.kind);
+    insn.flags = facts.flags;
+    insn.has_static_target = facts.has_static_target;
+    insn.static_target = facts.static_target;
+    insn.delay_slot = facts.delay_slot;
+    insn.slot_follows = slot_follows(state, facts.kind);
+    insn.src = generic_regs(regs, facts.src, facts.n_src);
+    insn.dst = generic_regs(regs, facts.dst, facts.n_dst);
+    insn.has_imm = facts.has_imm;
+    insn.imm = facts.imm;
+    insn.n_loads = facts.n_loads;
+    insn.n_stores = facts.n_stores;
+    insn.dep = copied_dep(facts);
+    if (facts.vec != nullptr) {
+        insn.has_vec = true;
+        insn.vec.elem_width = facts.vec->elem_width;
+        insn.vec.lane_parallel = facts.vec->lane_parallel;
+        insn.vec.lanes_per_operand = copied(facts.vec->lanes_per_operand,
+                                            size_t(facts.vec->n_operands));
+        insn.vec.pos_operand = copied(facts.vec->pos_operand,
+                                      size_t(facts.n_loads) + facts.n_stores);
+    }
+    insn.symbol = symbol;
+    return insn;
+}
+
+// PLAN 03 §T2: "of insns' bytes; survives when insns are dropped (memory limit)"
+uint64_t hash_of(const Template &tmpl)
+{
+    uint64_t hash = 0xcbf29ce484222325ull;      // FNV-1a, 64 bits
+
+    for (const Insn *insn : tmpl.insns) {
+        for (uint8_t byte : insn->bytes) {
+            hash = (hash ^ byte) * 0x100000001b3ull;
+        }
+    }
+    return hash;
+}
+
+// 03 T2.1 in one segment's store, for one translation's instructions: the templates that expect
+// an instruction's PC take what the log now holds from it on.
+// PLAN 03 §T2: "If `VcpuDecode.open` exists and `f.pc == open.next_pc()`"
+//
+// No template is made here.  A block begins at a branch target, and a translation begins
+// wherever the emulator began translating: at the rest of a block a fault cut, at the second page
+// of a block, at code translated again, all of them the middle of a block.  Nor is a block a
+// translation holds one that runs: the segment may close, or its gate be off, before it does,
+// and a template's id says it executed.  T3 makes the template where an entry first names the
+// block, from the log (find_or_create).
+// PLAN 02 §0: "the instructions from a branch target up to and including the"
+// PLAN 01 §3.2: "every *true basic block* the program ran (branch target → next branch)"
+void place(TemplateStore &store, const Decoded &log, const std::vector<const Insn *> &decoded)
+{
+    for (const Insn *insn : decoded) {
+        store.resume(insn->pc, log);
+    }
+}
+
+} // namespace
+
+const Insn *Decoded::put(Insn &&insn)
+{
+    std::vector<Insn *> &list = at[insn.pc];
+    auto same = std::find_if(list.begin(), list.end(), [&insn](const Insn *known) {
+        return known->bytes == insn.bytes && known->opcode == insn.opcode &&
+               known->undefined == insn.undefined && known->delay_slot == insn.delay_slot;
+    });
+
+    // Where another decode was the most recent here, a block that runs through this PC may run
+    // on to where nothing was decoded yet.
+    // PLAN 02 §1.7: "Changed bytes under a block's start PC mint a new revision of that block"
+    if (!list.empty() && same != list.begin()) {
+        changes++;
+    }
+    if (same != list.end()) {
+        // the instruction may have been decoded first for a block that runs into it
+        if ((*same)->symbol == nullptr) {
+            (*same)->symbol = insn.symbol;
+        }
+        std::rotate(list.begin(), same, same + 1);
+    } else {
+        insns.push_back(std::move(insn));
+        list.insert(list.begin(), &insns.back());
+    }
+    return list.front();
+}
+
+const Insn *Decoded::reach(const Insn *insn) const
+{
+    while (!insn->ends_block()) {
+        const Insn *next = newest(insn->next_pc(), insn->slot_follows);
+
+        if (next == nullptr) {
+            break;
+        }
+        insn = next;
+    }
+    return insn;
+}
+
+const Insn *Decoded::newest(uint64_t pc, bool slot) const
+{
+    auto found = at.find(pc);
+
+    if (found == at.end()) {
+        return nullptr;
+    }
+    auto held = std::find_if(found->second.begin(), found->second.end(),
+                             [slot](const Insn *insn) { return insn->delay_slot == slot; });
+    return held != found->second.end() ? *held : nullptr;
+}
+
+bool Template::complete() const
+{
+    return !insns.empty() && insns.back()->ends_block();
+}
+
+uint64_t Template::next_pc() const
+{
+    return insns.empty() ? start_pc : insns.back()->next_pc();
+}
+
+uint64_t Template::fall_through_pc() const
+{
+    return next_pc();
+}
+
+const Insn *Template::terminator() const
+{
+    auto first = std::find_if(insns.begin(), insns.end(),
+                              [](const Insn *insn) { return insn->kind != KIND_NONE; });
+    return first != insns.end() ? *first : nullptr;
+}
+
+// The template under the PCs it expects next (`on`), or out from under them.
+void TemplateStore::expect(Template &tmpl, bool on)
+{
+    uint64_t pcs[2] = { tmpl.next_pc(), tmpl.next_pc() };
+
+    if (!tmpl.insns.empty() && tmpl.insns.back()->undefined) {
+        pcs[1] = tmpl.insns.back()->pc;
+    }
+    for (int i = 0; i < (pcs[0] == pcs[1] ? 1 : 2); i++) {
+        if (on) {
+            expecting.emplace(pcs[i], &tmpl);
+            continue;
+        }
+        auto range = expecting.equal_range(pcs[i]);
+        auto held = std::find_if(range.first, range.second,
+                                 [&tmpl](const auto &pair) { return pair.second == &tmpl; });
+        if (held != range.second) {
+            expecting.erase(held);
+        }
+    }
+}
+
+// Whether the template still stands for the bytes in memory: each of its instructions is the
+// most recent decode at its PC of what it is there, a slot or none.  An undefined last
+// instruction of a template not yet written gives way first to a decode of the same bytes that
+// has a word: the guest enabled what the instruction needs and ran it again.
+// PLAN 02 §1.7: "Changed bytes under a block's start PC mint a new revision of that block"
+bool TemplateStore::current(Template &tmpl, const Decoded &log) const
+{
+    if (tmpl.insns.back()->undefined && !tmpl.written) {
+        const Insn *tail = tmpl.insns.back();
+        const Insn *now = log.newest(tail->pc, tail->delay_slot);
+
+        if (now != tail && !now->undefined && now->bytes == tail->bytes) {
+            tmpl.insns.back() = now;
+        }
+    }
+    return std::all_of(tmpl.insns.begin(), tmpl.insns.end(), [&log](const Insn *insn) {
+        return log.newest(insn->pc, insn->delay_slot) == insn;
+    });
+}
+
+// 03 T2.4 and T2.5: a template whose end is not in yet takes the instructions the log holds
+// from the PC it expects, up to its terminator and the terminator's slot: after a branch that
+// has one, the decode of the next instruction as its slot.
+// PLAN 03 §T2: "the template is complete; compute `hash`; `by_terminator[terminator pc] +=
+// template`"
+void TemplateStore::extend(Template &tmpl, const Decoded &log)
+{
+    while (!tmpl.complete()) {
+        const Insn *next = log.newest(tmpl.next_pc(), tmpl.insns.back()->slot_follows);
+
+        if (next == nullptr) {
+            expect(tmpl, true);
+            return;
+        }
+        tmpl.insns.push_back(next);
+    }
+    tmpl.hash = hash_of(tmpl);
+    if (const Insn *terminator = tmpl.terminator()) {
+        by_terminator[terminator->pc].push_back(&tmpl);
+    }
+}
+
+void TemplateStore::resume(uint64_t pc, const Decoded &log)
+{
+    std::vector<Template *> waiting;
+    auto range = expecting.equal_range(pc);
+
+    for (auto it = range.first; it != range.second; ++it) {
+        waiting.push_back(it->second);
+    }
+    for (Template *tmpl : waiting) {
+        expect(*tmpl, false);
+        if (current(*tmpl, log)) {
+            extend(*tmpl, log);
+        } else {
+            expect(*tmpl, true);
+        }
+    }
+}
+
+Template *TemplateStore::find_or_create(uint64_t start_pc, bool slot, const Decoded &log,
+                                        Origin origin, bool system)
+{
+    std::vector<Template *> &revisions = by_start[start_pc];
+    const Insn *first = log.newest(start_pc, slot);
+
+    for (Template *known : revisions) {
+        // Whether its end is still awaited is asked first: an undefined last instruction
+        // that gives way to a terminator ends the template here.
+        const bool awaited = !known->complete();
+
+        if (known->insns.front()->delay_slot != slot) {
+            continue;
+        }
+        if (awaited) {
+            expect(*known, false);
+        }
+        if (current(*known, log)) {
+            if (awaited) {
+                extend(*known, log);
+            }
+            return known;
+        }
+        if (awaited) {
+            expect(*known, true);
+        }
+    }
+
+    auto made = std::make_unique<Template>();
+    Template *tmpl = made.get();
+
+    tmpl->id = origin == Origin::STATIC ? next_static_id++ : next_id++;
+    tmpl->start_pc = start_pc;
+    tmpl->insns.push_back(first);
+    tmpl->origin = origin;
+    // PLAN 03 §T2: "vaddr_is_kernel(start_pc); one value per block"
+    tmpl->system = system;
+    tmpl->symbol = first->symbol != nullptr ? first->symbol : "";
+    by_id[tmpl->id] = std::move(made);
+    revisions.insert(revisions.begin(), tmpl);
+    extend(*tmpl, log);
+    return tmpl;
+}
+
+void translate(qemu_plugin_id_t, struct qemu_plugin_tb *tb)
+{
+    Tracer &state = tracer();
+    static const RegMap regs(state.target_name.c_str());
+    std::lock_guard<std::mutex> hold(state.lock);
+    std::vector<const Insn *> decoded;
+
+    for (size_t i = 0; i < qemu_plugin_tb_n_insns(tb); i++) {
+        struct qemu_plugin_insn *insn = qemu_plugin_tb_get_insn(tb, i);
+
+        decoded.push_back(state.decoded.put(decoded_insn(state, regs,
+                                                         *qemu_plugin_insn_facts(insn),
+                                                         qemu_plugin_insn_symbol(insn))));
+    }
+    for (std::unique_ptr<Segment> &segment : state.segments) {
+        place(segment->store, state.decoded, decoded);
+    }
+}
+
+
+} // namespace champsim_tracer

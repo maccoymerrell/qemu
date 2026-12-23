@@ -15,7 +15,13 @@
 // translation block of the emulator is not a block, and one block may be decoded across several
 // of them.
 //
-// SKELETON: declarations only.  Parts T2 and T5 write champsim_tracer_template.cc behind them.
+// What a translation gives is the decoded facts of its instructions, and those belong to no
+// segment: the emulator translates code once and runs it under every segment that is open
+// then or opens later.  The run keeps them in one log (`Decoded`), and a segment's store builds
+// a block's template from the log where execution first starts the block, and completes one
+// whose rest was not yet decoded when that rest is translated.
+//
+// T5's two functions are declared here and written by part T5.
 
 #ifndef CHAMPSIM_TRACER_TEMPLATE_H
 #define CHAMPSIM_TRACER_TEMPLATE_H
@@ -66,16 +72,23 @@ struct Count : std::atomic<uint32_t> {
     using std::atomic<uint32_t>::operator=;
 };
 
-// One instruction of a template (03 T2 `Insn`).
+// One decoded instruction (03 T2 `Insn`): what the emulator's decode rule states of the bytes
+// at one PC.  It is made once, when it is first decoded, and never moves; templates point at
+// it.  What it states never changes: the two fields at its end are the log's.
 struct Insn {
     uint64_t pc = 0;
     std::vector<uint8_t> bytes;
     GenericOpcode opcode = GEN_OP_UNKNOWN;  // from T1
+    // PLAN 02 §1.6: "The instruction is classified as illegal, with its length, in its block's
+    // template."
+    bool undefined = false;
+    bool atomic = false;                    // its word carries the atomic flag (T1)
     Kind kind = KIND_NONE;
     uint8_t flags = 0;                      // Flags bits
     bool has_static_target = false;
     uint64_t static_target = 0;
     bool delay_slot = false;
+    bool slot_follows = false;              // a terminator whose delay slot comes after it
     std::vector<RegRef> src;
     std::vector<RegRef> dst;
     bool has_imm = false;
@@ -85,13 +98,41 @@ struct Insn {
     Dep dep;
     bool has_vec = false;
     Vec vec;
+    // QEMU's symbol at pc; the string lives for the run.  Only a translation brings it.
+    const char *symbol = nullptr;
+    // Decoded::changes when the log was last seen to hold the rest of the block from here on.
+    mutable Count whole_at;
 
-    // The execution callbacks of this instruction are registered with a pointer to it, so an
-    // Insn never moves once its template holds it.
-    // PLAN 04 §3.3: "the `Insn` carries a back-pointer to its template, so the key `(template,
-    // index)` is one pointer"
-    Template *owner = nullptr;
-    uint32_t index = 0;
+    uint64_t next_pc() const { return pc + bytes.size(); }
+    // PLAN 03 §T2: "If `f.kind != NONE` and no delay slot follows it (MIPS branches and jumps
+    // have one; traps, syscalls and exception returns do not), or `f.delay_slot`: the template
+    // is complete"
+    bool ends_block() const { return delay_slot || (kind != KIND_NONE && !slot_follows); }
+};
+
+// Every decode of the run, by PC.  The list at a PC holds one instruction per distinct decode
+// of the bytes there, the most recent decode first.
+// PLAN 02 §1.7: "bytes that return to an earlier form are that earlier revision again"
+//
+// The bytes at one PC can be a branch's delay slot and, reached by a jump, the first
+// instruction of a block.  Those are two decodes, each the most recent of its own kind: the
+// slot ends its branch's block, and the other runs on to a terminator of its own.
+// PLAN 03 §P1: "the slot instruction is the one with `delay_slot`"
+struct Decoded {
+    std::deque<Insn> insns;                 // a deque: an Insn never moves once it is in
+    std::unordered_map<uint64_t, std::vector<Insn *>> at;
+    Count changes = 1;                      // how often a decode took another's place at its PC
+
+    // The log's instruction for this decode: the one already held where the bytes at its PC
+    // decoded to the same before, a new one otherwise; either way the most recent at its PC.
+    const Insn *put(Insn &&insn);
+    // The most recent decode at `pc` as a delay slot (`slot`) or as none; null where nothing
+    // was decoded so.
+    const Insn *newest(uint64_t pc, bool slot) const;
+    // The last instruction held of the block `insn` is in, from `insn` on: the one that ends
+    // the block, unless some of what follows was never decoded.
+    // PLAN 02 §0: "its extent follows from its bytes, it is never minted at another length"
+    const Insn *reach(const Insn *insn) const;
 };
 
 enum class Origin : uint8_t { CP, WP, STATIC };
@@ -104,7 +145,7 @@ using Targets = std::vector<std::pair<uint64_t, uint64_t>>;
 struct Template {
     uint32_t id = 0;
     uint64_t start_pc = 0;
-    std::deque<Insn> insns;                 // a deque: appending never moves an Insn
+    std::vector<const Insn *> insns;        // the log's instructions, in address order
 
     // PLAN 03 §T2: "vaddr_is_kernel(start_pc); one value per block"
     bool system = false;
@@ -122,14 +163,19 @@ struct Template {
     bool complete() const;
     // The PC after the terminator, after its delay slot where there is one.
     uint64_t fall_through_pc() const;
-    // The last instruction whose kind is not KIND_NONE; null while the template is incomplete.
+    // PLAN 03 §1: "A block runs from its start to and including the first instruction with
+    // `kind != NONE` (its **terminator**) and, on MIPS, that terminator's delay slot."
+    // Null while no instruction with a kind is decoded.  A delay slot can have a kind of its
+    // own (a conditional trap): the block's terminator, and its outcome's place, is the branch.
     const Insn *terminator() const;
     // The PC after the last instruction decoded so far.
     uint64_t next_pc() const;
 };
 
 // The templates of one segment (03 T2 `TemplateStore`).  A store carries nothing from another
-// segment's, so a SimPoint region's dictionary and history are its own (02 §8.3).
+// segment's, so a SimPoint region's dictionary and history are its own.
+// PLAN 02 §8.3: "carrying nothing from a prior region, no branch history, no dictionary state,
+// no counts"
 struct TemplateStore {
     // Revisions at one start PC, most recent first: changed bytes mint a new revision, bytes
     // that return to an earlier form select that revision again (02 §1.7).
@@ -137,6 +183,13 @@ struct TemplateStore {
     std::unordered_map<uint32_t, std::unique_ptr<Template>> by_id;    // owns every template
     // PLAN 03 §T2: "every template ending at this branch (overlapping blocks share one)"
     std::unordered_map<uint64_t, std::vector<Template *>> by_terminator;
+    // The templates whose terminator has not been decoded yet, by the PC each expects next: the
+    // PC after its last instruction and, where that instruction is undefined, its own PC as
+    // well, since the bytes there may decode once the guest has enabled what they need.  03
+    // keeps one such block per vCPU; a block is completed by whichever translation fetches the
+    // rest, whatever was translated in between and whichever vCPU translates it.
+    // PLAN 02 §3.1: "completed under the same id when the rest is fetched"
+    std::unordered_multimap<uint64_t, Template *> expecting;
 
     uint32_t next_id = 1;                   // executed templates: 1, 2, 3, ...
     // PLAN 03 §T2: "STATIC templates: from a high base, written at close (02 §9.2)"
@@ -144,25 +197,37 @@ struct TemplateStore {
     uint64_t wp_bytes = 0;                  // size of the wrong-path-minted templates held
     uint64_t wp_limit = 0;                  // the memory limit on them (02 §8.6)
 
-    // 03 T2.2: the revision at start_pc whose bytes are bytes_at_pc, by content or, where the
-    // content was dropped, by hash; a new template with the next id when none matches.
-    Template *find_or_create(uint64_t start_pc, const uint8_t *bytes_at_pc, size_t n_bytes,
-                             Origin origin);
-};
+    // 03 T2.1: every template that expects `pc` and still stands for the bytes in memory takes
+    // the instructions the log holds from there on.
+    void resume(uint64_t pc, const Decoded &log);
+    // 03 T2.2: the revision at start_pc whose instructions are the log's most recent decodes,
+    // extended as far as the log knows the block; a new template with the next id when no
+    // revision matches.  The log must hold a decode at start_pc, as the delay slot or not that
+    // `slot` says the block's first instruction is.  It is none in every flow the architecture
+    // has; the emulator enters a block at a slot where it goes on from a call it served in a
+    // branch's slot with the branch still pending.  A new template lies on the side of the
+    // kernel/user split `system` names: the block's, judged by the caller in the state the
+    // block runs in.
+    // PLAN 03 §T2: "a revision whose bytes match the bytes at `f.pc` exists and is complete,
+    // select it"
+    // PLAN 03 §T2: "`by_terminator[terminator pc] += template`; `system`, `symbol` from P4"
+    Template *find_or_create(uint64_t start_pc, bool slot, const Decoded &log, Origin origin,
+                             bool system);
 
-// Per vCPU.
-// PLAN 03 §T2: "the block whose terminator has not been decoded yet"
-struct VcpuDecode {
-    Template *open = nullptr;
+private:
+    bool current(Template &tmpl, const Decoded &log) const;
+    void extend(Template &tmpl, const Decoded &log);
+    void expect(Template &tmpl, bool on);
 };
 
 // PLAN 04 §3.3: "the translation callback, 03 T2.1–T2.7 step for step"
 //
-// For each instruction of the translation block, in order: extend the open template or select or
-// create the one at this PC (T2.1 to T2.3); append the instruction and register its `after` and
-// memory callbacks (T2.4); complete the template at its terminator or slot (T2.5); test the
-// block's bytes against the marker sequences (T2.6); apply the memory limit (T2.7).
-void translate(unsigned int vcpu, struct qemu_plugin_tb *tb);
+// Every instruction of the translation goes into the run's log.  Then, in the store of each
+// open segment, a template that expects one of the translation's PCs takes the instructions the
+// log holds from there on (T2.1), until its terminator, or its slot, is in (T2.4, T2.5).  No
+// template is made at translation: where a block begins is known only from execution, and T3
+// makes the template where an entry first names the block (TemplateStore::find_or_create).
+void translate(qemu_plugin_id_t id, struct qemu_plugin_tb *tb);
 
 // T5, at a correct-path terminator seal: one more run of the entry's template, one more visit of
 // the target its outcome names.

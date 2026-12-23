@@ -258,55 +258,95 @@ struct RegMap::Isa {
     GenericRegId thread_pointer;
 };
 
-// The targets with rows.  The other three targets' rows land with their own decode statements.
-// PLAN 04 §7: "RISC-V, whose decode sites are all decodetree, and for which Spike and gem5 both
-// exist"
+namespace {
+
+// riscv64.  GPR n is x<n>: x0 the zero register, x1 the link register, x2 the stack pointer, x8
+// the frame pointer (s0).  FPR n is f<n>, VEC n is v<n>; no predicate bank (the mask is v0).
+// FPCTRL is frm/fflags/fcsr and VECCTRL vl/vtype, each by its role.  A SYS register's number is
+// its CSR address: vstart 0x008 is REG_VSTART; vxsat 0x009, vxrm 0x00a and vcsr 0x00f are the
+// one vcsr word, REG_VCSR; sstatus 0x100 is the view of mstatus 0x300 that S-mode reads and
+// writes, and both are REG_FLAGS.
+// PLAN 04 §3.2: "RISC-V `vstart → REG_VSTART`, `vcsr`/MSACSR → `REG_VCSR`, every other
+// `SYS → REG_SYS`."
+// PLAN 04 §3.2: "The rule deciding a new register's home is 01 §3.4 (shared id exactly when
+// ordering one against the other is right)"
+const SysRow riscv64_sys[] = {
+    { 0x008, REG_VSTART }, { 0x009, REG_VCSR }, { 0x00a, REG_VCSR },
+    { 0x00f, REG_VCSR },   { 0x100, REG_FLAGS }, { 0x300, REG_FLAGS },
+};
+
+// x86_64.  GPR n is the register of that number: 4 the stack pointer, 5 the frame pointer
+// (rbp); no zero register and no link register.  FPR n is the x87 register of that physical
+// number, which the MMX register n shares; VEC n is xmm/ymm<n>.  FPCTRL is what FP arithmetic
+// rounds by, MXCSR and the x87 control word.  A SYS register's number is the translator's
+// (X86SysReg in target/i386/tcg/translate.c): 0..5 the segments in the emulator's order (es cs
+// ss ds fs gs), 0x10 + n the control registers, 0x20 + n the debug registers, 0x30 + n the
+// bound registers; every other one (the direction flag, XCR0, PKRU, the descriptor-table
+// registers, the model-specific registers, the bound configuration and status, and the x87
+// status word with the tags, which every x87 instruction moves and which is therefore no FP
+// control) is REG_SYS.
+// The segment ids are reference.rst's: cs, ds, es, fs, gs, ss from REG_SEG0.
+// PLAN 04 §3.2: "x86 segments → `REG_SEG{n}`, MIPS `HI/LO n → REG_ACCHI{n}/REG_ACC{n}`"
+constexpr GenericRegId seg(int n)
+{
+    return static_cast<GenericRegId>(REG_SEG0 + n);
+}
+
+constexpr GenericRegId bound(int n)
+{
+    return static_cast<GenericRegId>(REG_BOUND0 + n);
+}
+
+const SysRow x86_64_sys[] = {
+    { 0x00, seg(2) }, { 0x01, seg(0) }, { 0x02, seg(5) }, { 0x03, seg(1) },
+    { 0x04, seg(3) }, { 0x05, seg(4) },
+    { 0x10, REG_CTRL }, { 0x11, REG_CTRL }, { 0x12, REG_CTRL }, { 0x13, REG_CTRL },
+    { 0x14, REG_CTRL }, { 0x18, REG_CTRL },
+    { 0x20, REG_DEBUG }, { 0x21, REG_DEBUG }, { 0x22, REG_DEBUG }, { 0x23, REG_DEBUG },
+    { 0x24, REG_DEBUG }, { 0x25, REG_DEBUG }, { 0x26, REG_DEBUG }, { 0x27, REG_DEBUG },
+    { 0x30, bound(0) }, { 0x31, bound(1) }, { 0x32, bound(2) }, { 0x33, bound(3) },
+};
+
+// aarch64.  GPR n is x<n> for n below 31: x29 the frame pointer, x30 the link register.  GPR 31
+// is the zero register; the stack pointer, which the same field of an encoding names
+// elsewhere, comes under its own role.  No scalar FP bank: an FP register is the low part of
+// its vector register.  VEC n is v/z<n>, PRED n is p<n>.  FLAGS is NZCV, FPCTRL is FPCR and
+// FPSR, VECCTRL the vector length (what ZCR, SMCR and SVCR set) and FFR, THREADPTR is
+// TPIDR_EL0, each by its role.
+// PLAN 04 §3.2: "`FPCTRL → REG_FCSR`, `VECCTRL → REG_VCTRL`, `THREADPTR → REG_TLS`"
+// A SYS register's number is its encoding, op0:op1:CRn:CRm:op2, packed as the translator packs
+// it (FACTS_SYS_ID in target/arm/tcg/translate-a64.h).  The ids are reference.rst's: SCTLR, of
+// EL1, EL2 and EL3 and EL1's under its EL12 name, is REG_CTRL; MDSCR_EL1 is REG_DEBUG;
+// TPIDRRO_EL0, the thread pointer user code may only read, is REG_TLS with TPIDR_EL0.
+// TPIDR_EL1, the kernel's per-CPU base, and every other one are REG_SYS.
+// PLAN 04 §3.2: "The rule deciding a new register's home is 01 §3.4 (shared id exactly when
+// ordering one against the other is right)"
+constexpr uint16_t a64(int op0, int op1, int crn, int crm, int op2)
+{
+    return static_cast<uint16_t>(op0 << 14 | op1 << 11 | crn << 7 | crm << 3 | op2);
+}
+
+const SysRow aarch64_sys[] = {
+    { a64(3, 0, 1, 0, 0), REG_CTRL }, { a64(3, 4, 1, 0, 0), REG_CTRL },
+    { a64(3, 6, 1, 0, 0), REG_CTRL }, { a64(3, 5, 1, 0, 0), REG_CTRL },
+    { a64(2, 0, 0, 2, 2), REG_DEBUG }, { a64(3, 3, 13, 0, 3), REG_TLS },
+};
+
+} // namespace
+
+// The targets with rows, each with the rows above of its name.  MIPS's rows land with its own
+// decode statements.
 // PLAN 04 §3.1: "Build `Vocab` and `RegMap` for `info->target_name` (T1); refuse an unknown
 // target."
 RegMap::RegMap(const char *target_name)
 {
     // The per-thread pointer registers: x4 (tp), the fs segment's base, TPIDR_EL0, UserLocal.
-    // riscv64.  GPR n is x<n>: x0 the zero register, x1 the link register, x2 the stack
-    // pointer, x8 the frame pointer (s0).  FPR n is f<n>, VEC n is v<n>; no predicate bank (the
-    // mask is v0).  FPCTRL is frm/fflags/fcsr and VECCTRL vl/vtype, each by its role.  A SYS
-    // register's number is its CSR address: vstart 0x008 is REG_VSTART; vxsat 0x009, vxrm
-    // 0x00a and vcsr 0x00f are the one vcsr word, REG_VCSR; sstatus 0x100 is the view of
-    // mstatus 0x300 that S-mode reads and writes, and both are REG_FLAGS.
-    // PLAN 04 §3.2: "RISC-V `vstart → REG_VSTART`, `vcsr`/MSACSR → `REG_VCSR`, every other
-    // `SYS → REG_SYS`."
-    // PLAN 04 §3.2: "The rule deciding a new register's home is 01 §3.4 (shared id exactly
-    // when ordering one against the other is right)"
-    static const SysRow riscv64_sys[] = {
-        { 0x008, REG_VSTART }, { 0x009, REG_VCSR }, { 0x00a, REG_VCSR },
-        { 0x00f, REG_VCSR },   { 0x100, REG_FLAGS }, { 0x300, REG_FLAGS },
-    };
-    // x86_64.  GPR n is the register of that number: 4 the stack pointer, 5 the frame
-    // pointer (rbp); no zero register and no link register.  FPR n is the x87 register of
-    // that physical number, which the MMX register n shares; VEC n is xmm/ymm<n>.  FPCTRL
-    // is what FP arithmetic rounds by, MXCSR and the x87 control word.  A SYS register's
-    // number is the translator's (X86SysReg in target/i386/tcg/translate.c): 0..5 the
-    // segments in the emulator's order (es cs ss ds fs gs), 0x10 + n the control registers,
-    // 0x20 + n the debug registers, 0x30 + n the bound registers; every other one (the
-    // direction flag, XCR0, PKRU, the descriptor-table registers, the model-specific
-    // registers, the x87 status and tag words, which every x87 instruction moves and which
-    // are therefore no FP control) is REG_SYS.
-    // The segment ids are reference.rst's: cs, ds, es, fs, gs, ss from REG_SEG0.
-    // PLAN 04 §3.2: "x86 segments → `REG_SEG{n}`, MIPS `HI/LO n → REG_ACCHI{n}/REG_ACC{n}`"
-    constexpr auto seg = [](int n) { return static_cast<GenericRegId>(REG_SEG0 + n); };
-    constexpr auto bound = [](int n) { return static_cast<GenericRegId>(REG_BOUND0 + n); };
-    static const SysRow x86_64_sys[] = {
-        { 0x00, seg(2) }, { 0x01, seg(0) }, { 0x02, seg(5) }, { 0x03, seg(1) },
-        { 0x04, seg(3) }, { 0x05, seg(4) },
-        { 0x10, REG_CTRL }, { 0x11, REG_CTRL }, { 0x12, REG_CTRL }, { 0x13, REG_CTRL },
-        { 0x14, REG_CTRL }, { 0x18, REG_CTRL },
-        { 0x20, REG_DEBUG }, { 0x21, REG_DEBUG }, { 0x22, REG_DEBUG }, { 0x23, REG_DEBUG },
-        { 0x24, REG_DEBUG }, { 0x25, REG_DEBUG }, { 0x26, REG_DEBUG }, { 0x27, REG_DEBUG },
-        { 0x30, bound(0) }, { 0x31, bound(1) }, { 0x32, bound(2) }, { 0x33, bound(3) },
-    };
     static const Isa known[] = {
         { "riscv64", 32, 32, 32, 0, 0, 2, 1, 8, -1, riscv64_sys, std::size(riscv64_sys),
           static_cast<GenericRegId>(REG_GPR0 + 4) },
         { "x86_64", 16, 8, 16, 0, -1, 4, -1, 5, -1, x86_64_sys, std::size(x86_64_sys), seg(3) },
+        { "aarch64", 32, 0, 32, 16, 31, -1, 30, 29, -1, aarch64_sys, std::size(aarch64_sys),
+          REG_TLS },
     };
 
     for (const Isa &isa : known) {
@@ -315,8 +355,8 @@ RegMap::RegMap(const char *target_name)
             return;
         }
     }
-    refuse("unknown target `%s`: the register map has rows for riscv64 and x86_64 only",
-           target_name);
+    refuse("unknown target `%s`: the register map has rows for riscv64, x86_64 and aarch64 "
+           "only", target_name);
 }
 
 GenericRegId RegMap::thread_pointer() const

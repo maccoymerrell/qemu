@@ -171,14 +171,20 @@ def symbols_of(target, program):
 
 
 # PLAN 04 §1.1: "the START/END byte sequences per ISA (the same encodings `cst_attach` writes)"
-def build_guest(isa, target, out):
-    """The marker macros, the guest program and the program with no marker; the guest's
-    {function: (start, end)} and the [start, end) of the other program's code.  The cells
-    cannot run on a guest whose START marker shares its MARKER_PAGE bytes with anything."""
+def write_markers(isa, out):
+    """The target's two marker sequences as assembler macros, in the file markers.inc of out."""
     generator = os.path.join(out, 'system_markers')
     must(tool(['c++', '-O1', '-std=c++17', '-I' + PLUGIN_SOURCE, '-o', generator,
                os.path.join(HERE, 'system_markers.cc')]), 'the marker generator does not build')
     write(os.path.join(out, 'markers.inc'), must(tool([generator, isa]), 'no marker'))
+
+
+# PLAN 04 §1.1: "the START/END byte sequences per ISA (the same encodings `cst_attach` writes)"
+def build_guest(isa, target, out):
+    """The marker macros, the guest program and the program with no marker; the guest's
+    {function: (start, end)} and the [start, end) of the other program's code.  The cells
+    cannot run on a guest whose START marker shares its MARKER_PAGE bytes with anything."""
+    write_markers(isa, out)
     guest, other = os.path.join(out, 'system_guest'), os.path.join(out, 'system_other')
     defines = ['-D%s=%d' % count for count in COUNTS + (('MARKER_PAGE', MARKER_PAGE),)]
     cxx = [target.tool + 'g++', '-O1', '-std=c++17', '-static']

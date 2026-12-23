@@ -12697,6 +12697,11 @@ static void aarch64_tr_init_disas_context(DisasContextBase *dcbase,
         bound = 1;
     }
     dc->base.max_insns = MIN(dc->base.max_insns, bound);
+    /*
+     * PLAN 03 §P7: "a translation block never ends inside a registered
+     * byte pattern" -- except where the guest's own step ends every block.
+     */
+    dc->base.arch_step = dc->ss_active;
 }
 
 static void aarch64_tr_tb_start(DisasContextBase *db, CPUState *cpu)

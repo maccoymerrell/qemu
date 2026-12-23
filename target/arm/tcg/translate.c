@@ -7654,6 +7654,11 @@ static void arm_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cs)
     if (dc->ss_active) {
         dc->base.max_insns = 1;
     }
+    /*
+     * PLAN 03 §P7: "a translation block never ends inside a registered
+     * byte pattern" -- except where the guest's own step ends every block.
+     */
+    dc->base.arch_step = dc->ss_active;
 
     /* ARM is a fixed-length ISA.  Bound the number of insns to execute
        to those left on the page.  */

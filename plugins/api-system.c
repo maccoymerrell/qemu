@@ -172,6 +172,196 @@ unsigned int plugin_priv_level(CPUState *cpu)
     return state_view(cpu).priv;
 }
 
+/*
+ * The events a target's delivery of an exception or an interrupt, its
+ * exception return, its root write and its kernel's thread-pointer write
+ * make (03 P3), each from a call at the site.
+ * PLAN 04 §2.3: "the same delivery functions for asynchronous classes; the
+ * vCPU records `{departure_pc, root, thread pointer}`"
+ * The context that runs is its privilege and root, and the PC it resumes
+ * at, the thread pointer and the stack pointer the target names.
+ */
+static void plugin_context_now(CPUState *cpu, struct PluginContext *c)
+{
+    const TCGCPUOps *ops = cpu->cc->tcg_ops;
+    StateView s = state_view(cpu);
+
+    *c = (struct PluginContext) {
+        .pc = cpu->cc->get_pc(cpu), .priv = s.priv, .root = s.root
+    };
+    if (ops->plugin_context) {
+        ops->plugin_context(cpu, &c->pc, &c->tp, &c->sp);
+    }
+}
+
+/*
+ * PLAN 04 §2.3: "`cpu_exec`'s block lookup, when the PC about to run equals
+ * the recorded departure PC and the root and thread pointer equal the
+ * recorded ones (the departed context)"
+ * The departed context runs again with its stack pointer too, which the
+ * return restores exactly: a handler reaching the same PC in the same root
+ * and thread (a function both call) does so on another stack.  A context
+ * an interrupt is taken in again before it runs has run again all the same.
+ */
+void plugin_departure_check(CPUState *cpu, uint64_t pc)
+{
+    GArray *left = cpu->plugin_departures;
+    struct PluginContext now;
+
+    for (guint i = 0; left && i < left->len; i++) {
+        const struct PluginContext *was =
+            &g_array_index(left, struct PluginContext, i);
+
+        if (was->pc != pc) {
+            continue;
+        }
+        plugin_context_now(cpu, &now);
+        if (now.root == was->root && now.tp == was->tp && now.sp == was->sp) {
+            g_array_remove_index(left, i);
+            cpu_plugin_event_push(cpu, (Event) { .type = EVENT_INT_RETURN,
+                                                 .pc = pc });
+            return;
+        }
+    }
+}
+
+/*
+ * PLAN 04 §2.3: "each target's synchronous exception delivery (x86
+ * `do_interrupt_all` for faults/traps,"
+ * A delivery calls plugin_exc_departs() as it begins and
+ * plugin_exc_entered() once the new state is in place.  An instruction of
+ * syscall kind whose `after` is still owed retired into its trap, and the
+ * level returns after it; any other exception returns to the instruction it
+ * stopped.  An instruction of another kind whose `after` is owed is taking
+ * an event itself (x86 VMRUN, one it injects), and the level returns to the
+ * first instruction of the context it has put in place.
+ */
+void plugin_exc_departs(CPUState *cpu)
+{
+    const struct qemu_plugin_after *rec = cpu->plugin_after;
+
+    cpu->plugin_takes_event = rec && rec->kind != KIND_SYSCALL;
+    if (cpu->plugin_events_on) {
+        plugin_context_now(cpu, &cpu->plugin_departing);
+        plugin_departure_check(cpu, cpu->plugin_departing.pc);
+        cpu->plugin_departing.trap = rec && rec->kind == KIND_SYSCALL;
+        if (cpu->plugin_departing_regs) {
+            g_byte_array_free(cpu->plugin_departing_regs, true);
+        }
+        cpu->plugin_departing_regs = plugin_regfile_snapshot(cpu);
+    }
+}
+
+/*
+ * PLAN 02 §4: "every register that differs from the departure state is
+ * recorded as a register-file update"
+ * The file departed, at the PC departed, and the registers the delivery
+ * changed from it; the departure's snapshot is taken back.
+ */
+static void plugin_departure_regs(CPUState *cpu, Event *event)
+{
+    GByteArray *left = cpu->plugin_departing_regs;
+    uint8_t (*values)[QEMU_PLUGIN_VALUE_MAX];
+    GByteArray *copy;
+    RegRef *changed;
+
+    if (!left) {
+        return;
+    }
+    copy = g_byte_array_sized_new(left->len);
+    g_byte_array_append(copy, left->data, left->len);
+    event->n_changed = plugin_regfile_diff(cpu, copy, &changed, &values);
+    event->changed = changed;
+    event->changed_values = values;
+    plugin_event_regfile(cpu, event, left, cpu->plugin_departing.pc);
+    cpu->plugin_departing_regs = NULL;
+}
+
+/*
+ * PLAN 04 §2.3: "`user_sp` = the user stack pointer register when the
+ * entering privilege was `PRIV_USER`"
+ */
+void plugin_exc_entered(CPUState *cpu, bool async)
+{
+    const struct PluginContext *was = &cpu->plugin_departing;
+    const TCGCPUOps *ops = cpu->cc->tcg_ops;
+    Event event = { .type = async ? EVENT_INT_ENTER : EVENT_EXC_ENTER,
+                    .exc_kind = RAISE_REEXEC, .pc = was->pc };
+
+    cpu->plugin_takes_event = false;
+    if (!cpu->plugin_events_on) {
+        return;
+    }
+    if (was->priv == PRIV_USER) {
+        event.has_user_sp = true;
+        event.user_sp = was->sp;
+    }
+    if (async) {
+        if (!cpu->plugin_departures) {
+            cpu->plugin_departures = g_array_new(false, false, sizeof(*was));
+        }
+        g_array_append_val(cpu->plugin_departures, *was);
+    } else if (was->trap && cpu->plugin_after) {
+        event.exc_kind = RAISE_TRAP;
+        event.pc = cpu->plugin_after->next_pc;
+    } else if (ops->exception_class &&
+               ops->exception_class(cpu) != RAISE_REEXEC) {
+        /*
+         * PLAN 04 §2.3: "`kind` by `exception_class`; `user_sp` = the user
+         * stack pointer register"
+         * A trap taken behind an instruction that has retired resumes where
+         * it was taken from.
+         */
+        event.exc_kind = RAISE_TRAP;
+    }
+    plugin_departure_regs(cpu, &event);
+    cpu_plugin_event_follow(cpu, event);
+}
+
+/*
+ * PLAN 04 §2.3: "after the new state is in place; `user_sp` when the new
+ * privilege is `PRIV_USER`"
+ */
+void plugin_exc_return(CPUState *cpu, uint64_t target_pc)
+{
+    Event event = { .type = EVENT_EXC_RETURN, .pc = target_pc };
+    struct PluginContext now;
+
+    if (!cpu->plugin_events_on) {
+        return;
+    }
+    plugin_context_now(cpu, &now);
+    if (now.priv == PRIV_USER) {
+        event.has_user_sp = true;
+        event.user_sp = now.sp;
+    }
+    plugin_event_regfile(cpu, &event, NULL, target_pc);
+    cpu_plugin_event_follow(cpu, event);
+}
+
+/*
+ * PLAN 04 §2.3: "the committed root write: x86 `cpu_x86_update_cr3`; Arm
+ * `TTBR0_EL1` write"
+ */
+void plugin_as_change(CPUState *cpu)
+{
+    cpu_plugin_event_follow(cpu, (Event) { .type = EVENT_AS_CHANGE,
+                                           .value = state_view(cpu).root });
+}
+
+/*
+ * PLAN 04 §2.3: "MIPS `mtc0 UserLocal`. Pushed only when the new value
+ * differs"
+ */
+void plugin_tp_write(CPUState *cpu, uint64_t was, uint64_t now)
+{
+    if (was != now) {
+        cpu_plugin_event_follow(cpu, (Event) { .type = EVENT_TP_WRITE,
+                                               .value = now,
+                                               .old_value = was });
+    }
+}
+
 PRIV qemu_plugin_priv_level(unsigned int vcpu_index)
 {
     return plugin_priv_level(plugin_asking_cpu(vcpu_index));

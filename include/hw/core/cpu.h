@@ -561,6 +561,55 @@ struct CPUState {
      */
     GByteArray *plugin_syscall_before;
     /*
+     * PLAN 04 §2.3: "single producer and single consumer, both the owning
+     * vCPU thread; never drops"
+     * @plugin_events holds the events since the last drain and
+     * @plugin_events_out those the last drain handed out, which stay as
+     * they are until the next; nothing is queued while @plugin_events_on
+     * is false.
+     */
+    GArray *plugin_events;
+    GArray *plugin_events_out;
+    bool plugin_events_on;
+    /*
+     * PLAN 04 §2.3: "the same delivery functions for asynchronous classes;
+     * the vCPU records `{departure_pc, root, thread pointer}`"
+     * @plugin_events_held holds the events the instruction in flight made,
+     * which follow its facts.  @plugin_departing is the context an exception
+     * or interrupt delivery in flight leaves: its PC, privilege, root, thread
+     * pointer and stack pointer, and whether an instruction left it by its
+     * own trap; @plugin_departures holds the contexts interrupts left that
+     * have not run again.
+     */
+    GArray *plugin_events_held;
+    struct PluginContext {
+        uint64_t pc, root, tp, sp;
+        unsigned int priv;
+        bool trap;
+    } plugin_departing;
+    GArray *plugin_departures;
+    /*
+     * PLAN 02 §3.2: "The instruction retires and ends its block; its own
+     * architectural writes"
+     * The delivery in flight is of an event an instruction takes itself, its
+     * own work done (x86 VMRUN, one it injects into its guest).
+     */
+    bool plugin_takes_event;
+    /*
+     * PLAN 02 §4: "every register that differs from the departure state
+     * is recorded as a register-file update"
+     * The register file of the context the delivery in flight leaves,
+     * taken as the delivery begins.
+     */
+    GByteArray *plugin_departing_regs;
+    /*
+     * PLAN 02 §4: "every register that differs from the departure state
+     * is recorded as a register-file update"
+     * The bytes of the state the raise of a fault wrote ahead of the
+     * fault's delivery, each as it was before the raise wrote it.
+     */
+    GArray *plugin_raise_held;
+    /*
      * PLAN 04 §2.1: "returns the facts up to and including the first
      * `kind != NONE` instruction and, on MIPS, its slot."
      * The facts the last decode asked on this vCPU returned, which stay as

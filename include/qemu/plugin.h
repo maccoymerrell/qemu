@@ -329,6 +329,20 @@ GByteArray *plugin_regfile_snapshot(CPUState *cpu);
 unsigned int plugin_regfile_diff(CPUState *cpu, GByteArray *before,
                                  RegRef **changed,
                                  uint8_t (**values)[QEMU_PLUGIN_VALUE_MAX]);
+/*
+ * plugin_regfile_rows() takes a snapshot of @cpu back and gives every
+ * register in it that the CPU's model has as a row with its value, in the
+ * order declared, the PC's being @pc: how many, and the two arrays, the
+ * caller's to free.  Translated code writes the emulator's own copy of the
+ * PC only where it needs it, so the caller names the PC of the instant.
+ * plugin_event_regfile() gives @event those rows of @snapshot, or of @cpu's
+ * registers as they stand where it is NULL.
+ */
+unsigned int plugin_regfile_rows(CPUState *cpu, GByteArray *snapshot,
+                                 uint64_t pc, RegRef **regs,
+                                 uint8_t (**values)[QEMU_PLUGIN_VALUE_MAX]);
+void plugin_event_regfile(CPUState *cpu, Event *event, GByteArray *snapshot,
+                          uint64_t pc);
 
 /*
  * PLAN 04 §2.2: "else a read-back of the bytes just transferred"
@@ -386,6 +400,72 @@ void qemu_plugin_user_postfork(bool is_child);
 void qemu_plugin_held_fds_lock(void);
 void qemu_plugin_held_fds_unlock(void);
 unsigned int qemu_plugin_held_fd_from(unsigned int fd);
+
+/*
+ * PLAN 04 §2.3: "A per-vCPU grow-only array (`cpu_plugin_event_push(cpu,
+ * Event)`) carrying 03 P3's"
+ * cpu_plugin_event_push(): @event, stamped here, onto @cpu's queue, by
+ * @cpu's own thread; dropped where the queue is not on.
+ * plugin_thread_create(): the THREAD_CREATE of the guest thread that @cpu,
+ * made by another vCPU's thread and not running yet, is to be, under the
+ * name @handle; it is the first event of @cpu's queue.
+ * plugin_thread_exit(): the THREAD_EXIT of the guest thread @cpu is, under
+ * the name @handle.
+ * plugin_os_transfer() takes back a snapshot of @cpu's register file
+ * (plugin_regfile_snapshot()), and queues the registers that differ from it
+ * now as the SIGNAL or SIGRETURN that leaves @cpu at @target_pc.
+ * PLAN 04 §2.3: "`changed` = registers differing from the pre-delivery
+ * snapshot"
+ */
+void cpu_plugin_event_push(CPUState *cpu, Event event);
+void plugin_thread_create(CPUState *cpu, uint64_t handle);
+void plugin_thread_exit(CPUState *cpu, uint64_t handle);
+/*
+ * PLAN 02 §4: "every register that differs from the departure state is
+ * recorded as a register-file update"
+ * plugin_raise_writes(): the raise of a fault is about to write the @size
+ * bytes of @cpu's state at @place, ahead of the fault's delivery.  The
+ * write is the delivery's: plugin_regfile_snapshot() gives the bytes as
+ * they are now until a delivery has taken its difference.
+ */
+void plugin_raise_writes(CPUState *cpu, void *place, size_t size);
+/*
+ * PLAN 03 §P3: "drains at the start of every `after` callback, so each event
+ * is applied before the facts of the"
+ * cpu_plugin_event_follow(): @event, made by the instruction in flight, onto
+ * @cpu's queue once that instruction's `after` is delivered, at which
+ * plugin_events_release() lets it join; with none in flight, at once.
+ * @pc is where that instruction left the vCPU: a TP_WRITE's register file
+ * is read there, as the instruction left it.
+ */
+void cpu_plugin_event_follow(CPUState *cpu, Event event);
+void plugin_events_release(CPUState *cpu, uint64_t pc);
+/*
+ * PLAN 04 §2.3: "each target's synchronous exception delivery (x86
+ * `do_interrupt_all` for faults/traps,"
+ * In system mode, from the target's sites: plugin_exc_departs() as a
+ * delivery of an exception or interrupt begins and plugin_exc_entered()
+ * once its new state is in place (EXC_ENTER, or with @async INT_ENTER);
+ * plugin_exc_return() once an exception return has put the state it returns
+ * to in place, which leaves @cpu at @target_pc; plugin_as_change() once the
+ * root in force is another; plugin_tp_write() once the kernel has written
+ * the thread pointer @was to @now.  plugin_departure_check(): at
+ * `cpu_exec`'s lookups, whether the PC @pc about to run is a departed
+ * context's, which then runs again (INT_RETURN).
+ * PLAN 02a §3: "Delivered in order on the executing vCPU, each stamped with
+ * the privilege and the address space in force at the instant"
+ * EXC_ENTER and INT_ENTER carry the register file departed and the
+ * registers the delivery changed from it, EXC_RETURN the file returned to,
+ * at the return's target.
+ */
+void plugin_exc_departs(CPUState *cpu);
+void plugin_exc_entered(CPUState *cpu, bool async);
+void plugin_exc_return(CPUState *cpu, uint64_t target_pc);
+void plugin_as_change(CPUState *cpu);
+void plugin_tp_write(CPUState *cpu, uint64_t was, uint64_t now);
+void plugin_departure_check(CPUState *cpu, uint64_t pc);
+void plugin_os_transfer(CPUState *cpu, EventType type, uint64_t target_pc,
+                        GByteArray *before);
 
 #else /* !CONFIG_PLUGIN */
 
@@ -508,6 +588,29 @@ static inline unsigned int qemu_plugin_held_fd_from(unsigned int fd)
 }
 
 /*
+ * PLAN 04 §2.3: "single producer and single consumer, both the owning
+ * vCPU thread; never drops"
+ * Without plugins there is no queue, and no register file to hold.
+ */
+static inline void plugin_thread_create(CPUState *cpu, uint64_t handle)
+{ }
+
+static inline void plugin_thread_exit(CPUState *cpu, uint64_t handle)
+{ }
+
+static inline GByteArray *plugin_regfile_snapshot(CPUState *cpu)
+{
+    return NULL;
+}
+
+static inline void plugin_os_transfer(CPUState *cpu, EventType type,
+                                      uint64_t target_pc, GByteArray *before)
+{ }
+
+static inline void plugin_raise_writes(CPUState *cpu, void *place, size_t size)
+{ }
+
+/*
  * PLAN 04 §2.2: "on the current PC is `REEXEC`; a syscall-type or firing trap
  * is `TRAP`"
  * Without plugins no instruction is owed a report.
@@ -516,6 +619,24 @@ static inline bool plugin_trap_owed(const CPUState *cpu)
 {
     return false;
 }
+
+static inline void plugin_exc_departs(CPUState *cpu)
+{ }
+
+static inline void plugin_exc_entered(CPUState *cpu, bool async)
+{ }
+
+static inline void plugin_exc_return(CPUState *cpu, uint64_t target_pc)
+{ }
+
+static inline void plugin_as_change(CPUState *cpu)
+{ }
+
+static inline void plugin_tp_write(CPUState *cpu, uint64_t was, uint64_t now)
+{ }
+
+static inline void plugin_departure_check(CPUState *cpu, uint64_t pc)
+{ }
 
 #endif /* !CONFIG_PLUGIN */
 

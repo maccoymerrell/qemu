@@ -522,6 +522,226 @@ int qemu_plugin_read_register(struct qemu_plugin_register *reg, GByteArray *buf)
     return has;
 }
 
+/*
+ * P3 -- the event queue (03 P3, 04 §2.3)
+ *
+ * PLAN 04 §2.3: "A per-vCPU grow-only array (`cpu_plugin_event_push(cpu,
+ * Event)`) carrying 03 P3's"
+ * An event that carries registers owns the arrays that hold them: they are
+ * let go with the events a drain handed out, at the drain after it.
+ */
+static void plugin_events_let_go(GArray *events)
+{
+    for (guint i = 0; i < events->len; i++) {
+        Event *event = &g_array_index(events, Event, i);
+
+        g_free((void *)event->changed);
+        g_free((void *)event->changed_values);
+        g_free((void *)event->regs);
+        g_free((void *)event->reg_values);
+    }
+    g_array_set_size(events, 0);
+}
+
+void plugin_events_free(CPUState *cpu)
+{
+    if (cpu->plugin_events) {
+        plugin_events_let_go(cpu->plugin_events);
+        plugin_events_let_go(cpu->plugin_events_out);
+        plugin_events_let_go(cpu->plugin_events_held);
+        g_array_free(cpu->plugin_events, true);
+        g_array_free(cpu->plugin_events_out, true);
+        g_array_free(cpu->plugin_events_held, true);
+        cpu->plugin_events = cpu->plugin_events_out = NULL;
+        cpu->plugin_events_held = NULL;
+    }
+    if (cpu->plugin_departures) {
+        g_array_free(cpu->plugin_departures, true);
+        cpu->plugin_departures = NULL;
+    }
+    if (cpu->plugin_departing_regs) {
+        g_byte_array_free(cpu->plugin_departing_regs, true);
+        cpu->plugin_departing_regs = NULL;
+    }
+    if (cpu->plugin_raise_held) {
+        g_array_free(cpu->plugin_raise_held, true);
+        cpu->plugin_raise_held = NULL;
+    }
+    if (cpu->plugin_decoded) {
+        g_ptr_array_free(cpu->plugin_decoded, true);
+        cpu->plugin_decoded = NULL;
+    }
+    cpu->plugin_events_on = false;
+}
+
+/*
+ * PLAN 04 §2.3: "with its stamp `{ vcpu, priv, root }` read at the push
+ * through `TCGCPUOps::plugin_state`"
+ * The stamp is what the state view answers the vCPU at the push, which the
+ * vCPU's own thread makes.
+ */
+static void plugin_event_queue(CPUState *cpu, Event event, GArray *queue)
+{
+    const char *no_root;
+
+    if (!cpu->plugin_events_on) {
+        g_free((void *)event.changed);
+        g_free((void *)event.changed_values);
+        g_free((void *)event.regs);
+        g_free((void *)event.reg_values);
+        return;
+    }
+    event.stamp.vcpu = cpu->cpu_index;
+    event.stamp.priv = qemu_plugin_priv_level(cpu->cpu_index);
+    qemu_plugin_addr_space_root(cpu->cpu_index, &event.stamp.root, &no_root);
+    g_array_append_val(queue, event);
+}
+
+void cpu_plugin_event_push(CPUState *cpu, Event event)
+{
+    plugin_event_queue(cpu, event, cpu->plugin_events);
+}
+
+/*
+ * PLAN 03 §P3: "drains at the start of every `after` callback, so each event
+ * is applied before the facts of the"
+ * An event the instruction in flight makes precedes the instruction after
+ * it: it waits beside the queue until the `after` of the one that made it
+ * has been delivered, and joins the queue then.
+ */
+void cpu_plugin_event_follow(CPUState *cpu, Event event)
+{
+    plugin_event_queue(cpu, event, cpu->plugin_after ?
+                       cpu->plugin_events_held : cpu->plugin_events);
+}
+
+/*
+ * PLAN 02 §9.4: "wherever its registers change with no instruction to show
+ * it"
+ * A TP_WRITE's register file is the state the instruction that wrote the
+ * pointer left, read here, once that instruction's `after` is delivered,
+ * at the PC it left the vCPU at.
+ */
+void plugin_events_release(CPUState *cpu, uint64_t pc)
+{
+    GArray *held = cpu->plugin_events_held;
+
+    for (guint i = 0; held && i < held->len; i++) {
+        Event *event = &g_array_index(held, Event, i);
+
+        if (event->type == EVENT_TP_WRITE) {
+            plugin_event_regfile(cpu, event, NULL, pc);
+        }
+    }
+    if (held && held->len) {
+        g_array_append_vals(cpu->plugin_events, held->data, held->len);
+        g_array_set_size(held, 0);
+    }
+}
+
+void plugin_event_regfile(CPUState *cpu, Event *event, GByteArray *snapshot,
+                          uint64_t pc)
+{
+    uint8_t (*values)[QEMU_PLUGIN_VALUE_MAX];
+    RegRef *regs;
+
+    event->n_regs = plugin_regfile_rows(cpu, snapshot ? snapshot :
+                                        plugin_regfile_snapshot(cpu),
+                                        pc, &regs, &values);
+    event->regs = regs;
+    event->reg_values = values;
+}
+
+/*
+ * PLAN 03 §T4: "its full register file goes to T9 before its first entry"
+ * PLAN 04 §2.3: "single producer and single consumer, both the owning vCPU
+ * thread; never drops"
+ * The thread that creates @cpu may not write to its queue: the event is
+ * work @cpu does itself, behind the plugins' start of it, which turned the
+ * queue on, and ahead of its first instruction and its first signal.  Its
+ * register file is the one the new thread starts with.
+ */
+static void plugin_thread_starts(CPUState *cpu, run_on_cpu_data handle)
+{
+    Event event = {
+        .type = EVENT_THREAD_CREATE, .value = handle.host_ulong,
+        .pc = cpu->cc->get_pc(cpu)
+    };
+
+    if (cpu->plugin_events_on) {
+        plugin_event_regfile(cpu, &event, NULL, event.pc);
+        cpu_plugin_event_push(cpu, event);
+    }
+}
+
+void plugin_thread_create(CPUState *cpu, uint64_t handle)
+{
+    async_run_on_cpu(cpu, plugin_thread_starts, RUN_ON_CPU_HOST_ULONG(handle));
+}
+
+void plugin_thread_exit(CPUState *cpu, uint64_t handle)
+{
+    cpu_plugin_event_push(cpu, (Event) { .type = EVENT_THREAD_EXIT,
+                                         .value = handle });
+}
+
+void qemu_plugin_cpu_events_set(unsigned int vcpu_index, bool on)
+{
+    CPUState *cpu = plugin_asking_cpu(vcpu_index);
+
+    if (!cpu->plugin_events) {
+        cpu->plugin_events = g_array_new(false, true, sizeof(Event));
+        cpu->plugin_events_out = g_array_new(false, true, sizeof(Event));
+        cpu->plugin_events_held = g_array_new(false, true, sizeof(Event));
+    }
+    cpu->plugin_events_on = on;
+}
+
+/*
+ * PLAN 04 §2.3: "a drain hands out the array and resets its length"
+ * Two arrays take turns: the one handed out stays as it is until the next
+ * drain, and pushes meanwhile go to the other.
+ */
+const Event *qemu_plugin_drain_cpu_events(unsigned int vcpu_index, size_t *n)
+{
+    CPUState *cpu = plugin_asking_cpu(vcpu_index);
+    GArray *out = cpu->plugin_events;
+
+    *n = 0;
+    if (!out) {
+        return NULL;
+    }
+    plugin_events_let_go(cpu->plugin_events_out);
+    cpu->plugin_events = cpu->plugin_events_out;
+    cpu->plugin_events_out = out;
+    *n = out->len;
+    return (const Event *)out->data;
+}
+
+/*
+ * PLAN 04 §2.3: "`changed` = registers differing from the pre-delivery
+ * snapshot"
+ * PLAN 02 §3.4: "Each is recorded as a register-file update of every
+ * register the OS changed, plus the redirect to its target."
+ * The difference is the one a system call's completion takes, and the
+ * event owns the two arrays it gives.  A transfer that changed no register
+ * is none, and nothing is queued.
+ */
+void plugin_os_transfer(CPUState *cpu, EventType type, uint64_t target_pc,
+                        GByteArray *before)
+{
+    Event event = { .type = type, .pc = target_pc };
+    uint8_t (*values)[QEMU_PLUGIN_VALUE_MAX];
+    RegRef *changed;
+
+    event.n_changed = plugin_regfile_diff(cpu, before, &changed, &values);
+    event.changed = changed;
+    event.changed_values = values;
+    if (event.n_changed) {
+        cpu_plugin_event_push(cpu, event);
+    }
+}
+
 struct qemu_plugin_scoreboard *qemu_plugin_scoreboard_new(size_t element_size)
 {
     return plugin_scoreboard_new(element_size);

@@ -411,6 +411,13 @@ const void *HELPER(lookup_tb_ptr)(CPUArchState *env)
         cpu_loop_exit(cpu);
     }
 
+#ifndef CONFIG_USER_ONLY
+    /*
+     * PLAN 04 §2.3: "`cpu_exec`'s block lookup, when the PC about to run
+     * equals the recorded departure PC"
+     */
+    plugin_departure_check(cpu, pc);
+#endif
     tb = tb_lookup(cpu, pc, cs_base, flags, cflags);
     if (tb == NULL) {
         return tcg_code_gen_epilogue;
@@ -678,6 +685,13 @@ static void plugin_after_deliver(CPUState *cpu, InsnExec *exec)
     plugin_call_changed(cpu, rec, exec, &call_changed, &call_values);
     cpu->plugin_after = NULL;
     rec->cb(cpu->cpu_index, exec, rec->udata);
+    /*
+     * PLAN 03 §P3: "drains at the start of every `after` callback, so each
+     * event is applied before the facts of the"
+     */
+    plugin_events_release(cpu, exec->has_target ? exec->target :
+                               exec->raised ? cpu->cc->get_pc(cpu) :
+                               rec->next_pc);
     if (values != few) {
         g_free(values);
         g_free(lens);
@@ -817,7 +831,9 @@ void plugin_attempt(CPUState *cpu, uint64_t addr, bool store)
  *    (02 §3.2), and from any other the same exception is a fault.  The
  *    delivery waits for the trap to be taken: in user mode the host
  *    services the call, and in system mode the exception's entry puts the
- *    handler in place (plugin_trap_entered()).
+ *    handler in place (plugin_trap_entered()).  So does one that has
+ *    completed and is taking an event itself (x86 VMRUN, one it injects),
+ *    whose delivery raised: what raised is the delivery.
  *  - it completed and left by the emulator's own exit (a halt).
  * A target whose part is not there delivers nothing.
  * PLAN 04 §2.2: "lands in `cpu_exec`'s `sigsetjmp` frame. There,
@@ -828,10 +844,12 @@ void plugin_deliver_raise(CPUState *cpu)
 {
     const struct qemu_plugin_after *rec = cpu->plugin_after;
     const TCGCPUOps *ops = cpu->cc->tcg_ops;
-    bool attempted = cpu->plugin_attempt.valid;
+    bool takes_event = cpu->plugin_takes_event;
+    bool attempted = cpu->plugin_attempt.valid && !takes_event;
     InsnExec exec = {};
     int kind = RAISE_REEXEC;
 
+    cpu->plugin_takes_event = false;
     cpu->plugin_attempt.valid = false;
     if (!rec) {
         return;
@@ -845,9 +863,12 @@ void plugin_deliver_raise(CPUState *cpu)
         kind = ops->exception_class(cpu);
     } else {
         cpu->plugin_after = NULL;
+        plugin_events_release(cpu, cpu->cc->get_pc(cpu));
         return;
     }
-    if (kind == RAISE_TRAP && rec->kind != KIND_SYSCALL) {
+    if (takes_event && kind >= 0) {
+        kind = RAISE_TRAP;
+    } else if (kind == RAISE_TRAP && rec->kind != KIND_SYSCALL) {
         kind = RAISE_REEXEC;
     }
     /*
@@ -883,6 +904,60 @@ void plugin_syscall_begins(CPUState *cpu)
 }
 
 /*
+ * PLAN 02 §4: "every register that differs from the departure state is
+ * recorded as a register-file update"
+ * The raise of a fault may write a register ahead of the fault's delivery
+ * (x86: the faulting address, in CR2), and the write is the delivery's, not
+ * the instruction's.  The raise names the bytes of the state it is about to
+ * write, and they are held as they then were: a snapshot is taken with them
+ * back in place, and the difference a delivery takes lets them go.  Bytes
+ * held already, by the raise of a delivery that itself faulted, stay as
+ * first held.
+ */
+struct PluginRaiseHeld {
+    uint8_t *place;
+    size_t size;
+    uint8_t bytes[16];
+};
+
+void plugin_raise_writes(CPUState *cpu, void *place, size_t size)
+{
+    struct PluginRaiseHeld held = { .place = place, .size = size };
+    GArray *all = cpu->plugin_raise_held;
+
+    if (!cpu->plugin_events_on) {
+        return;
+    }
+    for (guint i = 0; all && i < all->len; i++) {
+        if (g_array_index(all, struct PluginRaiseHeld, i).place == place) {
+            return;
+        }
+    }
+    if (!all) {
+        all = cpu->plugin_raise_held = g_array_new(false, false, sizeof(held));
+    }
+    g_assert(size <= sizeof(held.bytes));
+    memcpy(held.bytes, place, size);
+    g_array_append_val(all, held);
+}
+
+/* The bytes held and the bytes in place change places. */
+static void plugin_raise_swap(CPUState *cpu)
+{
+    GArray *all = cpu->plugin_raise_held;
+
+    for (guint i = 0; all && i < all->len; i++) {
+        struct PluginRaiseHeld *held =
+            &g_array_index(all, struct PluginRaiseHeld, i);
+        uint8_t now[sizeof(held->bytes)];
+
+        memcpy(now, held->place, held->size);
+        memcpy(held->place, held->bytes, held->size);
+        memcpy(held->bytes, now, held->size);
+    }
+}
+
+/*
  * The snapshot is every declared register, in the order declared: how many
  * of its bytes the CPU has at this instant (two bytes; 0: it has no such
  * register), then its bytes as it is declared.
@@ -894,12 +969,19 @@ GByteArray *plugin_regfile_snapshot(CPUState *cpu)
     intptr_t offset;
     RegRef reg;
 
+    /*
+     * PLAN 02 §4: "every register that differs from the departure state is
+     * recorded as a register-file update"
+     * The walk reads the bytes a raise holds as they were before it.
+     */
+    plugin_raise_swap(cpu);
     for (unsigned int i = 0; insn_facts_regfile_at(i, &reg, &offset); i++) {
         uint16_t has = insn_facts_regfile_in_force(i, cpu_env(cpu));
 
         g_byte_array_append(held, (const uint8_t *)&has, sizeof(has));
         g_byte_array_append(held, env + offset, reg.width);
     }
+    plugin_raise_swap(cpu);
     return held;
 }
 
@@ -942,8 +1024,59 @@ unsigned int plugin_regfile_diff(CPUState *cpu, GByteArray *before,
         was += declared;
     }
     g_byte_array_free(before, true);
+    if (cpu->plugin_raise_held) {
+        g_array_set_size(cpu->plugin_raise_held, 0);
+    }
     n = regs->len;
     *changed = (RegRef *)g_array_free(regs, n == 0);
+    *values = (void *)g_byte_array_free(bytes, n == 0);
+    return n;
+}
+
+/*
+ * PLAN 02 §5.3: "A thread first seen at a return to user with no matching
+ * entry (exec, clone, a reused stack) is recorded with its full register
+ * file."
+ * Each register as plugin_regfile_diff() gives the registers that changed;
+ * the PC, which the target keeps in 4 or 8 bytes, is @pc.  A register the
+ * CPU did not have at the snapshot's instant is no row, and one it had
+ * narrower than it is declared is as wide as the CPU had it: the file is
+ * the one the plugin enumerates (qemu_plugin_get_registers()).
+ */
+unsigned int plugin_regfile_rows(CPUState *cpu, GByteArray *snapshot,
+                                 uint64_t pc, RegRef **regs,
+                                 uint8_t (**values)[QEMU_PLUGIN_VALUE_MAX])
+{
+    const uint8_t *at = snapshot->data;
+    GArray *rows = g_array_new(false, false, sizeof(RegRef));
+    GByteArray *bytes = g_byte_array_new();
+    uint8_t value[QEMU_PLUGIN_VALUE_MAX];
+    uint16_t declared, had;
+    unsigned int n;
+    RegRef reg;
+
+    for (unsigned int i = 0; insn_facts_regfile_at(i, &reg, NULL);
+         i++, at += declared) {
+        declared = reg.width;
+        memcpy(&had, at, sizeof(had));
+        at += sizeof(had);
+        reg.width = reg.extent = had;
+        if (!had) {
+            continue;
+        }
+        memset(value, 0, sizeof(value));
+        memcpy(value, at, MIN(reg.width, sizeof(value)));
+        if (reg.role == REG_ROLE_PC && reg.width == sizeof(uint32_t)) {
+            stl_he_p(value, pc);
+        } else if (reg.role == REG_ROLE_PC) {
+            stq_he_p(value, pc);
+        }
+        g_array_append_val(rows, reg);
+        g_byte_array_append(bytes, value, sizeof(value));
+    }
+    g_byte_array_free(snapshot, true);
+    n = rows->len;
+    *regs = (RegRef *)g_array_free(rows, n == 0);
     *values = (void *)g_byte_array_free(bytes, n == 0);
     return n;
 }
@@ -1412,6 +1545,13 @@ cpu_exec_loop(CPUState *cpu, SyncClocks *sc)
                 break;
             }
 
+#ifndef CONFIG_USER_ONLY
+            /*
+             * PLAN 04 §2.3: "`cpu_exec`'s block lookup, when the PC about to
+             * run equals the recorded departure PC"
+             */
+            plugin_departure_check(cpu, pc);
+#endif
             tb = tb_lookup(cpu, pc, cs_base, flags, cflags);
             if (tb == NULL) {
                 CPUJumpCache *jc;

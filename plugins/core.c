@@ -286,6 +286,11 @@ void qemu_plugin_vcpu_exit_hook(CPUState *cpu)
     success = g_hash_table_remove(plugin.cpu_ht, &cpu->cpu_index);
     g_assert(success);
     qemu_rec_mutex_unlock(&plugin.lock);
+    /*
+     * PLAN 04 §2.3: "single producer and single consumer, both the owning
+     * vCPU thread; never drops"
+     */
+    plugin_events_free(cpu);
 }
 
 struct plugin_for_each_args {

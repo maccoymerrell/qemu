@@ -19,6 +19,11 @@
 #include "qemu/osdep.h"
 #include "qemu/bitops.h"
 #include "qemu/cutils.h"
+/*
+ * PLAN 04 §2.3: "`linux-user/signal.c` `handle_pending_signal` after
+ * `setup_frame`/`setup_rt_frame`"
+ */
+#include "qemu/plugin.h"
 #include "gdbstub/user.h"
 #include "exec/page-protection.h"
 #include "accel/tcg/cpu-ops.h"
@@ -1325,6 +1330,14 @@ static void handle_pending_signal(CPUArchState *cpu_env, int sig,
     } else {
         /* compute the blocked signals during the handler execution */
         sigset_t *blocked_set;
+        /*
+         * PLAN 04 §2.3: "`changed` = registers differing from the
+         * pre-delivery snapshot"
+         * The delivery is the OS's doing, and so is every register it
+         * leaves changed; the handler's first instruction is where it
+         * leaves the thread.
+         */
+        GByteArray *regs_before = plugin_regfile_snapshot(cpu);
 
         target_to_host_sigset(&set, &sa->sa_mask);
         /* SA_NODEFER indicates that the current signal should not be
@@ -1361,6 +1374,8 @@ static void handle_pending_signal(CPUArchState *cpu_env, int sig,
         /* These targets do not have traditional signals.  */
         setup_rt_frame(sig, sa, &k->info, &target_old_set, cpu_env);
 #endif
+        plugin_os_transfer(cpu, EVENT_SIGNAL, cpu->cc->get_pc(cpu),
+                           regs_before);
         if (sa->sa_flags & TARGET_SA_RESETHAND) {
             sa->_sa_handler = TARGET_SIG_DFL;
         }

@@ -7186,6 +7186,20 @@ void clone_fork_end(bool child)
     }
 }
 
+/*
+ * PLAN 02 §3.5: "In user mode `exit`/`exit_group` retire and the thread's
+ * end is recorded there"
+ * The call that ends a thread never comes back to be delivered where a
+ * call is (plugin_syscall_completed()): it is delivered here, behind the
+ * event that says the thread ends with it, under the guest's own name
+ * for the thread.
+ */
+static void plugin_thread_exits(CPUState *cpu)
+{
+    plugin_thread_exit(cpu, vpid_name(sys_gettid()));
+    plugin_syscall_completed(cpu);
+}
+
 /* do_fork() Must return host values and target errnos (unlike most
    do_*() functions). */
 static int do_fork(CPUArchState *env, unsigned int flags, abi_ulong newsp,
@@ -7280,6 +7294,12 @@ static int do_fork(CPUArchState *env, unsigned int flags, abi_ulong newsp,
             /* Wait for the child to initialize.  */
             pthread_cond_wait(&info.cond, &info.mutex);
             ret = info.tid;
+            /*
+             * PLAN 04 §2.3: "`linux-user/syscall.c`: `do_fork` with
+             * `CLONE_VM` (new thread), `exit`/`exit_group`"
+             * The child waits for clone_lock and has run nothing yet.
+             */
+            plugin_thread_create(new_cpu, info.tid);
         } else {
             ret = -1;
         }
@@ -9970,6 +9990,12 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
             return -QEMU_ERESTARTSYS;
         }
 
+        /*
+         * PLAN 02 §3.5: "In user mode `exit`/`exit_group` retire and the
+         * thread's end is recorded there"
+         * Ahead of the lock: the delivery runs a plugin's code.
+         */
+        plugin_thread_exits(cpu);
         pthread_mutex_lock(&clone_lock);
 
         if (CPU_NEXT(first_cpu)) {
@@ -11958,6 +11984,11 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
 #ifdef __NR_exit_group
         /* new thread calls */
     case TARGET_NR_exit_group:
+        /*
+         * PLAN 02 §3.5: "In user mode `exit`/`exit_group` retire and the
+         * thread's end is recorded there"
+         */
+        plugin_thread_exits(cpu);
         preexit_cleanup(cpu_env, arg1);
         return get_errno(exit_group(arg1));
 #endif

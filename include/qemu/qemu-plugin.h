@@ -1348,10 +1348,41 @@ typedef struct Event {
     uint64_t user_sp;
     /* AS_CHANGE: new_root; TP_WRITE: new_value; THREAD_*: thread_handle */
     uint64_t value;
-    /* SIGNAL, SIGRETURN: every register the OS changed, with its value */
+    /*
+     * PLAN 02 §5.2: "Where the kernel writes the per-thread pointer register
+     * to a different value, a switch happened there"
+     * TP_WRITE: the value the write replaced, which the thread switched out
+     * ran under.  The events before it do not tell it: a thread may give the
+     * register a value itself at user privilege, and a write that leaves the
+     * value as it was is no event.
+     */
+    uint64_t old_value;
+    /*
+     * PLAN 02 §9.4: "wherever its registers change with no instruction to
+     * show it (§3.4, §4)"
+     * SIGNAL, SIGRETURN: every register the OS changed, with its value;
+     * EXC_ENTER, INT_ENTER: every register the delivery changed
+     */
     uint16_t n_changed;
     const RegRef *changed;
     const uint8_t (*changed_values)[QEMU_PLUGIN_VALUE_MAX];
+    /*
+     * PLAN 02 §4: "every register that differs from the departure state is
+     * recorded as a register-file update"
+     * PLAN 02 §5.3: "A thread first seen at a return to user with no
+     * matching entry (exec, clone, a reused stack) is recorded with its full
+     * register file."
+     * Every declared register at the event's instant, in the order declared:
+     * EXC_ENTER and INT_ENTER the state departed, EXC_RETURN the state
+     * returned to, THREAD_CREATE the state the new thread starts in,
+     * TP_WRITE the state the writing instruction left once its `after` is
+     * delivered (none where no `after` of it is registered).  The plugin
+     * applies an event at the callback after it, when an instruction may
+     * already have run, so the file of the instant travels with it.
+     */
+    uint16_t n_regs;
+    const RegRef *regs;
+    const uint8_t (*reg_values)[QEMU_PLUGIN_VALUE_MAX];
 } Event;
 
 QEMU_PLUGIN_API

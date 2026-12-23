@@ -244,6 +244,16 @@ struct TCGCPUOps {
                                 uint64_t *root, bool *programmed,
                                 bool *paging);
     /**
+     * @plugin_context: The context @cpu runs in: the PC it resumes at if it
+     * departs now (a MIPS fault in a delay slot resumes at the branch), its
+     * per-thread pointer register and its stack pointer; with the root,
+     * which context runs.
+     * PLAN 04 §2.3: "when the PC about to run equals the recorded departure
+     * PC and the root and thread pointer equal the recorded ones"
+     */
+    void (*plugin_context)(CPUState *cpu, uint64_t *pc, uint64_t *tp,
+                           uint64_t *sp);
+    /**
      * @vaddr_is_kernel: Whether @addr is the kernel's part of the virtual
      * address space in force.
      * PLAN 04 §2.4: "`vaddr_is_kernel(cpu, vaddr)`: the target's own
@@ -296,9 +306,15 @@ struct TCGCPUOps {
      * the attempt again (an atomic step, a recompile), so that what the
      * abandoned attempt reported is not taken for the execution's.  A
      * negative value when it completed and left by one of the emulator's
-     * own exits (a halt).
+     * own exits (a halt), or by an exception that reports what completed (a
+     * debug trap).
+     * Asked again once the exception's entry is made, where no instruction
+     * waits for it: any value but RAISE_REEXEC says that execution resumes
+     * past what the exception reports.
      * PLAN 04 §2.2: "`exception_class` is per target: a page fault / TLB
      * refill /"
+     * PLAN 04 §2.3: "`kind` by `exception_class`; `user_sp` = the user stack
+     * pointer register"
      */
     int (*exception_class)(CPUState *cpu);
     /**

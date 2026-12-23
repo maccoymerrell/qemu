@@ -25,6 +25,8 @@
 #include "arm_ldst.h"
 #include "semihosting/semihost.h"
 #include "cpregs.h"
+/* PLAN 04 §2.2: "`plugin_gen_insn_end`, after the instruction's own ops" */
+#include "exec/plugin-gen.h"
 
 static TCGv_i64 cpu_X[32];
 static TCGv_i64 cpu_pc;
@@ -311,6 +313,12 @@ void facts_reg(RegRole role, int num, int extent, bool write)
  * PLAN 02a §1: "the element width and lane count of each
  * vector operand, and which operand each load or store position in the
  * dependency map fills or drains"
+ *
+ * The lanes of a vector register that take part, where they are not those of
+ * its extent: an element the encoding selects, or the elements a predicate
+ * governs (facts_lane_rule).
+ * PLAN 02 §1.3: "computed from the active-lane state at this execution
+ * (predicate, mask, `vl`); the opcode kind only says where to read them"
  */
 typedef struct FactsPick {
     uint8_t role, reg;
@@ -326,9 +334,10 @@ typedef struct FactsSite {
         uint16_t num;
     } addr[4];
     bool lanes;             /* the elements were stated */
+    bool whole;             /* what it writes, it writes at every length */
     bool parallel;
     uint8_t src_el, dst_el;
-    uint8_t n_own, n_pos;
+    uint8_t n_own, n_pos, n_rule;
     struct {
         uint8_t reg, el;
     } own[4];
@@ -337,6 +346,12 @@ typedef struct FactsSite {
         uint8_t load:1;
         uint8_t held;       /* the lanes memory holds, where it repeats them */
     } pos[255];
+    struct {
+        uint8_t reg;
+        bool write;
+        uint64_t lanes;
+        uint16_t rule;
+    } rule[8];
     uint8_t n_pick;
     FactsPick pick[8];      /* the cells of a rule that selects lanes */
 } FactsSite;
@@ -833,7 +848,7 @@ static void facts_streaming_reset(void)
     facts_reg(REG_ROLE_VECCTRL, INSN_FACTS_REG_ffr, 0, true);
     facts_reg(REG_ROLE_FPCTRL, INSN_FACTS_REG_fpsr, 0, true);
     if (f) {
-        f->lanes = true;
+        f->lanes = f->whole = true;
         f->dst_el = 8;
     }
 }
@@ -868,13 +883,41 @@ void facts_vpos(int reg, bool load, unsigned int held)
 }
 
 /*
+ * The lanes of vector register @reg that take part, as a source or (@write)
+ * as a destination, are @lanes, which the encoding selects; with a @rule,
+ * those of them a predicate governs as the instruction executes
+ * (internals.h).  The first statement for a register takes the place of
+ * what the decode rule says of it, and a further one adds to it.
+ * PLAN 02 §1.3: "computed from the active-lane state at this execution
+ * (predicate, mask, `vl`); the opcode kind only says where to read them"
+ */
+void facts_lane_rule(int reg, bool write, uint64_t lanes, uint16_t rule)
+{
+    FactsSite *f = facts_site();
+
+    if (f) {
+        g_assert(f->n_rule < ARRAY_SIZE(f->rule));
+        f->rule[f->n_rule].reg = reg;
+        f->rule[f->n_rule].write = write;
+        f->rule[f->n_rule].lanes = lanes;
+        f->rule[f->n_rule++].rule = rule;
+    }
+}
+
+/* The first @n lanes of an operand, which has 64 at most. */
+uint64_t facts_first_lanes(unsigned int n)
+{
+    return n ? MAKE_64BIT_MASK(0, MIN(n, 64)) : 0;
+}
+
+/*
  * A cell of the decode rule names the first @bytes of register @reg (0:
  * all of it) in elements of @el bytes, and the instruction reads, or
  * (@write) writes, the lanes of them the rule selects: of each run of @per
  * lanes (0: they are one run) @count from lane @first, or with @half the
  * lower half, or the one above it (@first).  The rule states every vector
  * cell of a side it selects on, so a register two cells name takes part
- * where either says.
+ * where either says (facts_vstate_lanes).
  * PLAN 02 §1.3: "computed from the active-lane state at this execution
  * (predicate, mask, `vl`); the opcode kind only says where to read them"
  */
@@ -891,6 +934,30 @@ void facts_pick(RegRole role, int reg, bool write, int bytes, int el,
             .count = MIN(count, 64),
         };
     }
+}
+
+/*
+ * The lanes cell @p names, of the @n its register has in elements of @el
+ * bytes.  A cell stated in another element is of a register the instruction
+ * reads in two units, which no one mask describes: the register takes part
+ * whole.
+ */
+static uint64_t facts_picked(const FactsPick *p, unsigned int n,
+                             unsigned int el)
+{
+    unsigned int cell = p->bytes ? MIN(MAX(p->bytes / el, 1), n) : n;
+    unsigned int first = p->half ? (p->first ? cell / 2 : 0) : p->first;
+    unsigned int count = p->half ? cell / 2 : p->count;
+    unsigned int per = p->half || !p->per ? cell : p->per;
+    uint64_t lanes = 0;
+
+    if (p->el && p->el != el) {
+        return facts_first_lanes(n);
+    }
+    for (unsigned int at = first; per && at < MIN(cell, 64); at += per) {
+        lanes |= facts_first_lanes(MIN(count, cell - at)) << at;
+    }
+    return lanes;
 }
 
 static G_NORETURN void facts_vgap(DisasContext *s, const char *what)
@@ -915,18 +982,85 @@ static unsigned int facts_vel(const FactsSite *f, const RegRef *r, bool write)
 }
 
 /*
+ * The lanes of each operand that take part.  An operand has the @lanes of
+ * its extent, and an SVE one, a predicate or a whole Z register, those the
+ * vector length in force gives it, unless the site writes at every length:
+ * the length is the translation's own state.  Where the decode rule
+ * selects lanes, a register has those its cells name, each cell of the
+ * lanes above.  A register a site stated lanes for has those in place of
+ * the rule's, with the rule the hook reads a predicate by where one governs
+ * them (arm_active_lanes).  Each of the @n_again operands after the stated
+ * ones is a register stated once more as memory fills it, and has the lanes
+ * of the operand @again names for it.
+ * PLAN 02 §1.3: "Each element access is recorded with the register lane it
+ * fills or drains."
+ * PLAN 02 §1.3: "computed from the active-lane state at this execution
+ * (predicate, mask, `vl`); the opcode kind only says where to read them"
+ */
+static void facts_vstate_lanes(DisasContext *s, const FactsSite *f,
+                               const uint8_t *lanes, const unsigned int *els,
+                               const uint16_t *again, unsigned int n_again)
+{
+    InsnFactsCtx *ctx = tcg_ctx->insn_facts;
+    unsigned int n_src = insn_facts_count(ctx, false);
+    unsigned int n = n_src + insn_facts_count(ctx, true);
+    unsigned int count[2 * 255];
+    uint64_t fixed[2 * 255];
+    uint16_t rule[2 * 255] = {};
+    uint8_t stated[2 * 255] = {};
+
+    for (unsigned int i = 0; i < n; i++) {
+        bool write = i >= n_src;
+        const RegRef *r = insn_facts_operand(ctx, write,
+                                             write ? i - n_src : i);
+        bool sve = r->role == REG_ROLE_PRED ||
+                   (r->role == REG_ROLE_VEC &&
+                    r->extent == sizeof(ARMVectorReg));
+        bool by_vl = sve && lanes[i] > 1 && !(write && f->whole);
+
+        count[i] = by_vl ? s->vl / els[i] : lanes[i];
+        fixed[i] = facts_first_lanes(count[i]);
+    }
+    for (int k = 0; k < f->n_pick; k++) {
+        const FactsPick *p = &f->pick[k];
+        unsigned int at = (p->write ? n_src : 0) +
+                          insn_facts_index(ctx, p->write, p->role, p->reg);
+
+        fixed[at] = (stated[at] ? fixed[at] : 0) |
+                    facts_picked(p, count[at], els[at]);
+        stated[at] = 1;
+    }
+    for (int k = 0; k < f->n_rule; k++) {
+        bool write = f->rule[k].write;
+        unsigned int at = (write ? n_src : 0) +
+                          insn_facts_index(ctx, write, REG_ROLE_VEC,
+                                           f->rule[k].reg);
+
+        fixed[at] = (stated[at] == 2 ? fixed[at] : 0) | f->rule[k].lanes;
+        rule[at] = f->rule[k].rule;
+        stated[at] = 2;
+    }
+    for (unsigned int k = 0; k < n_again; k++) {
+        fixed[n + k] = fixed[again[k]];
+        rule[n + k] = rule[again[k]];
+    }
+    plugin_gen_lanes(fixed, rule, n + n_again);
+}
+
+/*
  * The operand each memory position fills or drains, into @pos: its
  * register's, or where memory holds fewer lanes than the load repeats them
  * over, that register stated once more (insn-facts.h) after the @n stated
- * operands, with the lanes memory holds for it.
+ * operands, with the lanes memory holds for it.  Returns how many registers
+ * are stated so, and in @again the operand each of them is.
  * PLAN 03 §P1: "pos_operand[]: load/store position → operand index"
  */
-static void facts_vpositions(const FactsSite *f, unsigned int n, uint16_t *pos,
-                             uint8_t *lanes, unsigned int *els)
+static unsigned int facts_vpositions(const FactsSite *f, unsigned int n,
+                                     uint16_t *pos, uint8_t *lanes,
+                                     unsigned int *els, uint16_t *again)
 {
     InsnFactsCtx *ctx = tcg_ctx->insn_facts;
     unsigned int n_src = insn_facts_count(ctx, false), n_again = 0;
-    uint16_t again[255];
 
     for (int p = 0; p < f->n_pos; p++) {
         bool load = f->pos[p].load;
@@ -946,6 +1080,7 @@ static void facts_vpositions(const FactsSite *f, unsigned int n, uint16_t *pos,
         }
         pos[p] = f->pos[p].held ? n + k : at;
     }
+    return n_again;
 }
 
 /*
@@ -967,9 +1102,9 @@ static void facts_vstate(DisasContext *s)
     FactsSite *f = facts_site();
     unsigned int n_src = insn_facts_count(ctx, false);
     unsigned int n = n_src + insn_facts_count(ctx, true);
-    unsigned int elem = 0, els[2 * 255] = {};
+    unsigned int elem = 0, els[2 * 255] = {}, n_again;
     uint8_t lanes[2 * 255] = {};
-    uint16_t pos[2 * 255];
+    uint16_t pos[2 * 255], again[255];
 
     for (unsigned int i = 0; f && i < n; i++) {
         bool write = i >= n_src;
@@ -997,11 +1132,16 @@ static void facts_vstate(DisasContext *s)
     for (int p = 0; p < ARRAY_SIZE(pos); p++) {
         pos[p] = INSN_FACTS_NO_OPERAND;
     }
-    facts_vpositions(f, n, pos, lanes, els);
+    n_again = facts_vpositions(f, n, pos, lanes, els, again);
     if (f->n_pos) {
         elem = els[pos[0]];
     }
     insn_facts_vec(ctx, MIN(elem, UINT8_MAX), lanes, pos, f->parallel);
+    /*
+     * PLAN 02 §1.3: "computed from the active-lane state at this execution
+     * (predicate, mask, `vl`); the opcode kind only says where to read them"
+     */
+    facts_vstate_lanes(s, f, lanes, els, again, n_again);
 }
 
 /*
@@ -1081,6 +1221,19 @@ void facts_zmem(DisasContext *s, int zt, int nreg, int pg, int width,
     if (pg >= 0) {
         facts_term(&gov, REG_ROLE_PRED, pg);
     }
+    /*
+     * PLAN 02 §1.3: "Each element access is recorded with the register lane
+     * it fills or drains."
+     * The lanes of each register are the elements of the vector length in
+     * force that the predicate governs; where the instruction loads @bytes
+     * of the register and repeats them over the rest of it, a lane above is
+     * governed as the one it repeats.
+     */
+    for (int r = 0; pg >= 0 && r < nreg; r++) {
+        facts_lane_rule((zt + r) % 32, !store, facts_first_lanes(s->vl / el),
+                        ARM_LANES_GOVERNED(ctz32(el), pg,
+                                           bytes ? ctz32(bytes) : 0));
+    }
     if (!bytes) {
         bytes = sizeof(ARMVectorReg);
     }
@@ -1113,6 +1266,33 @@ void facts_zmem(DisasContext *s, int zt, int nreg, int pg, int width,
         insn_facts_dep(ctx, insn_facts_index(ctx, true, REG_ROLE_VECCTRL,
                                              INSN_FACTS_REG_ffr), &gov, NULL);
     }
+}
+
+/*
+ * Vector register @reg holds an address, or an offset, to each element of an
+ * SVE gather, scatter or gather prefetch: the instruction reads the lanes
+ * of it that predicate @pg governs.
+ * PLAN 02 §1.3: "computed from the active-lane state at this execution
+ * (predicate, mask, `vl`); the opcode kind only says where to read them"
+ */
+void facts_zindex(DisasContext *s, int reg, int pg)
+{
+    InsnFactsCtx *ctx = tcg_ctx->insn_facts;
+    FactsSite *f = facts_site();
+    unsigned int el;
+
+    if (!f) {
+        return;
+    }
+    el = facts_vel(f, insn_facts_operand(ctx, false,
+                                         insn_facts_index(ctx, false,
+                                                          REG_ROLE_VEC, reg)),
+                   false);
+    if (!el) {
+        facts_vgap(s, "a vector of addresses whose element nothing stated");
+    }
+    facts_lane_rule(reg, false, facts_first_lanes(s->vl / el),
+                    ARM_LANES_GOVERNED(ctz32(el), pg, 0));
 }
 
 /*
@@ -1624,6 +1804,53 @@ static void gen_probe_access(DisasContext *s, TCGv_i64 ptr,
 }
 
 /*
+ * The address of an operation by address, which no memory operation of the
+ * translation shows: delivered for a plugin, as a data access has it.
+ * PLAN 04 §2.2: "Address-only operations fire one callback with `size = 0`
+ * at the synthesized address"
+ */
+void gen_plugin_address_only(DisasContext *s, TCGv_i64 addr)
+{
+    if (s->base.plugin_enabled) {
+        plugin_gen_address_only(clean_data_tbi(s, addr), get_mem_index(s),
+                                false);
+    }
+}
+
+/*
+ * One access of @bytes at @addr the instruction has just made, which the
+ * emulator carried out in pieces or in a helper: stated whole for a plugin,
+ * in place of whatever the translation did to memory.
+ * PLAN 02a §2: "an access the emulator performs in pieces is reported as
+ * the one access the architecture performs"
+ */
+void gen_plugin_whole_access(DisasContext *s, TCGv_i64 addr, int bytes,
+                             bool store)
+{
+    if (s->base.plugin_enabled) {
+        plugin_gen_access(clean_data_tbi(s, addr), tcg_constant_i32(bytes),
+                          get_mem_index(s), store, true);
+    }
+}
+
+/*
+ * The block a DC ZVA, a DC GZVA or an STZGM has zeroed, the one that holds
+ * @addr.
+ * PLAN 02 §1.2: "A block zero (DC ZVA, CBO.ZERO) is one block-sized store."
+ */
+static void gen_plugin_block(DisasContext *s, TCGv_i64 addr)
+{
+    int size = 4 << s->dcz_blocksize;
+
+    if (s->base.plugin_enabled) {
+        TCGv_i64 block = tcg_temp_new_i64();
+
+        tcg_gen_andi_i64(block, addr, -size);
+        gen_plugin_whole_access(s, block, size, true);
+    }
+}
+
+/*
  * For MTE, check a single logical or atomic access.  This probes a single
  * address, the exact one specified.  The size and alignment of the access
  * is not relevant to MTE, per se, but watchpoints do require the size,
@@ -1824,6 +2051,13 @@ static void gen_step_complete_exception(DisasContext *s)
      * ISV/EX syndrome bits between completion of the step and generation
      * of the exception, and our syndrome information is always correct.
      */
+    /*
+     * PLAN 04 §2.2: "reached after the target wrote the PC), `taken = (target
+     * != the block's fall-through PC)`;"
+     * The instruction stepped has retired: it is delivered before the
+     * exception its step ends in is raised, which no exit follows.
+     */
+    plugin_gen_before_exit();
     gen_ss_advance(s);
     gen_swstep_exception(s, 1, s->is_ldex);
     s->base.is_jmp = DISAS_NORETURN;
@@ -2029,22 +2263,53 @@ static void write_fp_sreg(DisasContext *s, int reg, TCGv_i32 v)
  * exhibit"
  * PLAN 02a §1: "A read-modify-write that keeps part of a register (a merge)
  * names the old value as a read"
+ * The bit is the translation's own state, and so are the lanes: @reg is
+ * written in its first lane, and under the bit in those above it that it
+ * takes from another register; @mergereg is read in the lanes that hold
+ * what the instruction reads of it as an operand, and in those @reg takes
+ * from it: one more cell of the register, beside those the decode rule
+ * states where it selects lanes, and beside the operand's own where it
+ * does not.  The lanes @reg keeps of its own old value it does not write,
+ * and that value passes them on: they are read of it where the instruction
+ * works lane by lane, for a lane read where it does not is a lane that
+ * feeds every lane written.
+ * format.rst: "an element insert writes one dst lane while reading the rest
+ * as pass-through"
  */
 static void facts_merging(DisasContext *s, int reg, int mergereg, MemOp esz)
 {
     InsnFactsCtx *ctx = tcg_ctx->insn_facts;
     FactsSite *f = facts_site();
     int el = 1 << esz;
+    int above = s->fpcr_nep ? (16 >> esz) - 1 : 0;
+    int taken = mergereg != reg ? above : 0;
+    int read = 0;
+    bool selects = false;
     InsnFactsMask data = {};
 
     if (!f || !dc_isar_feature(aa64_afp, s)) {
         return;
+    }
+    if (insn_facts_stated(ctx, false, REG_ROLE_VEC, mergereg)) {
+        unsigned int i = insn_facts_index(ctx, false, REG_ROLE_VEC, mergereg);
+
+        read = insn_facts_operand(ctx, false, i)->extent;
+    }
+    for (int k = 0; k < f->n_pick; k++) {
+        selects |= !f->pick[k].write;
     }
     facts_reg(REG_ROLE_FPCTRL, INSN_FACTS_REG_fpcr, 0, false);
     facts_reg(REG_ROLE_VEC, mergereg, 16, false);
     facts_src_el(mergereg, el);
     facts_reg(REG_ROLE_VEC, reg, 16, true);
     f->dst_el = el;
+    g_assert(read <= 16);
+    if (read && !selects) {
+        facts_pick(REG_ROLE_VEC, mergereg, false, read, 0, false, 0, 0, 64);
+    }
+    facts_pick(REG_ROLE_VEC, mergereg, false, 16, el, false, 0, 1,
+               taken || f->parallel ? above : 0);
+    facts_lane_rule(reg, true, facts_first_lanes(1 + taken), 0);
     facts_data_terms(&data);
     for (unsigned int d = 0; d < insn_facts_count(ctx, true); d++) {
         insn_facts_dep(ctx, d, &data, NULL);
@@ -3122,6 +3387,11 @@ static bool trans_CBZ(DisasContext *s, arg_cbz *a)
                         tcg_cmp, 0, match.label);
     gen_goto_tb(s, 0, 4);
     set_disas_label(s, match);
+    /*
+     * PLAN 02 §2: "a branch whose target is its own fall-through still
+     * has a direction"
+     */
+    plugin_gen_taken_side();
     gen_goto_tb(s, 1, a->imm);
     return true;
 }
@@ -3142,6 +3412,11 @@ static bool trans_TBZ(DisasContext *s, arg_tbz *a)
                         tcg_cmp, 0, match.label);
     gen_goto_tb(s, 0, 4);
     set_disas_label(s, match);
+    /*
+     * PLAN 02 §2: "a branch whose target is its own fall-through still
+     * has a direction"
+     */
+    plugin_gen_taken_side();
     gen_goto_tb(s, 1, a->imm);
     return true;
 }
@@ -3164,6 +3439,11 @@ static bool trans_B_cond(DisasContext *s, arg_B_cond *a)
         arm_gen_test_cc(a->cond, match.label);
         gen_goto_tb(s, 0, 4);
         set_disas_label(s, match);
+        /*
+         * PLAN 02 §2: "a branch whose target is its own fall-through still
+         * has a direction"
+         */
+        plugin_gen_taken_side();
         gen_goto_tb(s, 1, a->imm);
     } else {
         /* 0xe and 0xf are both "always" conditions */
@@ -3427,16 +3707,42 @@ static bool trans_NOP(DisasContext *s, arg_NOP *a)
  * PLAN 02 §1.2: "A software prefetch, a cache operation by address and a TLB
  * maintenance operation by address carry a synthesized effective address"
  */
-static bool do_prfm(DisasContext *s, unsigned int ea_ext)
+static bool do_prfm(DisasContext *s, unsigned int ea_ext, int rn, int64_t imm)
 {
     facts_address_only(ea_ext);
+    if (s->base.plugin_enabled) {
+        TCGv_i64 addr = tcg_temp_new_i64();
+
+        /* the literal form (@rn negative) is relative to the PC */
+        if (rn < 0) {
+            tcg_gen_movi_i64(addr, s->pc_curr + imm);
+        } else {
+            tcg_gen_addi_i64(addr, cpu_reg_sp(s, rn), imm);
+        }
+        gen_plugin_address_only(s, addr);
+    }
     return true;
 }
 
-TRANS(PRFM_lit, do_prfm, INSN_FACTS_EA_FOLDED_PC)
-TRANS(PRFM_i, do_prfm, 0)
-TRANS(PRFM_ui, do_prfm, 0)
-TRANS(PRFM_r, do_prfm, 0)
+TRANS(PRFM_lit, do_prfm, INSN_FACTS_EA_FOLDED_PC, -1, a->imm)
+TRANS(PRFM_i, do_prfm, 0, a->rn, a->imm)
+TRANS(PRFM_ui, do_prfm, 0, a->rn, a->imm)
+
+/* The register form extends and scales its index as a doubleword load's. */
+static bool do_prfm_r(DisasContext *s, int rn, int rm, int opt, bool scaled)
+{
+    facts_address_only(0);
+    if (s->base.plugin_enabled) {
+        TCGv_i64 addr = tcg_temp_new_i64();
+
+        ext_and_shift_reg(addr, cpu_reg(s, rm), opt, scaled ? 3 : 0);
+        tcg_gen_add_i64(addr, addr, cpu_reg_sp(s, rn));
+        gen_plugin_address_only(s, addr);
+    }
+    return true;
+}
+
+TRANS(PRFM_r, do_prfm_r, a->rn, a->rm, a->o2 << 2 | 2 | a->o0, a->s)
 
 static bool trans_YIELD(DisasContext *s, arg_YIELD *a)
 {
@@ -4251,6 +4557,11 @@ static void handle_sys(DisasContext *s, bool isread,
             tcg_rt = clean_data_tbi(s, cpu_reg(s, rt));
         }
         gen_helper_dc_zva(tcg_env, tcg_rt);
+        /*
+         * PLAN 02 §1.2: "A block zero (DC ZVA, CBO.ZERO) is one block-sized
+         * store."
+         */
+        gen_plugin_block(s, tcg_rt);
         return;
     case ARM_CP_DC_GVA:
         {
@@ -4275,6 +4586,11 @@ static void handle_sys(DisasContext *s, bool isread,
                 tcg_gen_shri_i64(tag, tcg_rt, 56);
                 gen_helper_stzgm_tags(tcg_env, clean_addr, tag);
             }
+            /*
+             * PLAN 04 §2.2: "Address-only operations fire one callback with
+             * `size = 0` at the synthesized address"
+             */
+            gen_plugin_address_only(s, tcg_rt);
         }
         return;
     case ARM_CP_DC_GZVA:
@@ -4286,6 +4602,11 @@ static void handle_sys(DisasContext *s, bool isread,
             tcg_rt = cpu_reg(s, rt);
             clean_addr = clean_data_tbi(s, tcg_rt);
             gen_helper_dc_zva(tcg_env, clean_addr);
+            /*
+             * PLAN 02 §1.2: "A block zero (DC ZVA, CBO.ZERO) is one
+             * block-sized store."
+             */
+            gen_plugin_block(s, clean_addr);
 
             if (s->ata[0]) {
                 /* Extract the tag from the register to match STZGM.  */
@@ -4364,7 +4685,30 @@ static bool trans_SYS(DisasContext *s, arg_SYS *a)
  * maintenance operation by address carry a synthesized effective address"
  * PLAN 02 §1.2: "An operation with no address (by ASID, by set,
  * whole-structure) carries none."
+ * The address is delivered once the operation is carried out.  A cache
+ * operation (CRn 7) has it in Xt.  A TLB maintenance operation has there the
+ * number of a page, VA[55:12], and its address is the page's, as the
+ * operation's own implementation reads it; a range operation's (CRm 2, 5,
+ * 6) is the base of its range, which that implementation derives from the
+ * translation regime and leaves in env->tlbi_range_base.
  */
+static void gen_plugin_sys_address(DisasContext *s, int rt, int crn, int crm)
+{
+    TCGv_i64 addr = tcg_temp_new_i64();
+
+    if (crn == 7) {
+        gen_plugin_address_only(s, cpu_reg(s, rt));
+        return;
+    }
+    if (crm == 2 || crm == 5 || crm == 6) {
+        tcg_gen_ld_i64(addr, tcg_env, offsetof(CPUARMState, tlbi_range_base));
+    } else {
+        tcg_gen_shli_i64(addr, cpu_reg(s, rt), 12);
+        tcg_gen_sextract_i64(addr, addr, 0, 56);
+    }
+    plugin_gen_address_only(addr, get_mem_index(s), false);
+}
+
 static bool do_sys_op(DisasContext *s, arg_sys_op *a, bool by_address)
 {
     uint32_t insn = s->insn;
@@ -4374,6 +4718,10 @@ static bool do_sys_op(DisasContext *s, arg_sys_op *a, bool by_address)
     }
     handle_sys(s, false, 1, extract32(insn, 16, 3), extract32(insn, 5, 3),
                extract32(insn, 12, 4), extract32(insn, 8, 4), a->rt);
+    if (by_address && s->base.plugin_enabled) {
+        gen_plugin_sys_address(s, a->rt, extract32(insn, 12, 4),
+                               extract32(insn, 8, 4));
+    }
     return true;
 }
 
@@ -4533,6 +4881,98 @@ static void gen_load_exclusive(DisasContext *s, int rt, int rt2, int rn,
     tcg_gen_mov_i64(cpu_exclusive_addr, clean_addr);
 }
 
+/*
+ * The datum the register @rt makes at an access of @memop, or @rt and @rt2
+ * (not negative) as one datum, in the order the data's endianness gives
+ * them: its low 64 bits, and in @high the rest of one of 16 bytes.
+ */
+static TCGv_i64 gen_plugin_datum(DisasContext *s, int rt, int rt2,
+                                 MemOp memop, TCGv_i64 *high)
+{
+    TCGv_i64 low = cpu_reg(s, rt), other, val;
+
+    if (rt2 < 0) {
+        return low;
+    }
+    other = cpu_reg(s, rt2);
+    if (s->be_data != MO_LE) {
+        val = low;
+        low = other;
+        other = val;
+    }
+    if ((memop & MO_SIZE) == MO_128) {
+        *high = other;
+        return low;
+    }
+    val = tcg_temp_new_i64();
+    tcg_gen_concat32_i64(val, low, other);
+    return val;
+}
+
+/*
+ * The store a store-exclusive or a compare-and-swap made at @addr, where
+ * @failed says it made one: of @rt, or of @rt and @rt2 (not negative) as
+ * one datum.  The compare-and-swap that carries the instruction out is the
+ * emulator's, and what it does to memory is not reported.  The ops are
+ * emitted for a plugin only.
+ * PLAN 02 §1.5: "A store-exclusive that fails writes its status and performs
+ * no store."
+ */
+static void gen_plugin_stx(DisasContext *s, TCGv_i64 failed, TCGv_i64 addr,
+                           int rt, int rt2, MemOp memop)
+{
+    if (!s->base.plugin_enabled) {
+        return;
+    }
+    if ((memop & MO_SIZE) == MO_128) {
+        TCGLabel *none = gen_new_label();
+
+        tcg_gen_brcondi_i64(TCG_COND_NE, failed, 0, none);
+        gen_plugin_whole_access(s, addr, 16, true);
+        gen_set_label(none);
+        return;
+    }
+    plugin_gen_store_unless(failed, addr,
+                            gen_plugin_datum(s, rt, rt2, memop, NULL),
+                            make_memop_idx(memop, get_mem_index(s)));
+}
+
+/*
+ * The accesses of a compare-and-swap at @addr: the load of what was there,
+ * @low and of 16 bytes @high (else NULL), and the store of @rt (with the
+ * register after it, of a @pair), made where what was there is what @rs
+ * expected.  Where it is not the instruction stores nothing; the emulator's
+ * own operation leaves memory as it was by storing that again or by storing
+ * nothing, which is its own affair.  It is stated while the registers still
+ * hold what they expected.  The ops are emitted for a plugin only.
+ * PLAN 02a §2: "Nothing an instruction's implementation does beyond the
+ * architecture is reported: no merge reads, no temporaries"
+ */
+static void gen_plugin_cas(DisasContext *s, TCGv_i64 addr, TCGv_i64 low,
+                           TCGv_i64 high, int rs, int rt, bool pair,
+                           MemOp memop)
+{
+    TCGv_i64 want, want_high = NULL, failed;
+
+    if (!s->base.plugin_enabled) {
+        return;
+    }
+    want = gen_plugin_datum(s, rs, pair ? rs + 1 : -1, memop, &want_high);
+    failed = tcg_temp_new_i64();
+    tcg_gen_xor_i64(failed, low, want);
+    if (high) {
+        TCGv_i64 rest = tcg_temp_new_i64();
+
+        tcg_gen_xor_i64(rest, high, want_high);
+        tcg_gen_or_i64(failed, failed, rest);
+    } else {
+        tcg_gen_ext_i64(failed, failed, memop & MO_SIZE);
+    }
+    plugin_gen_load_of(addr, low, high,
+                       make_memop_idx(memop, get_mem_index(s)));
+    gen_plugin_stx(s, failed, addr, rt, pair ? rt + 1 : -1, memop);
+}
+
 static void gen_store_exclusive(DisasContext *s, int rd, int rt, int rt2,
                                 int rn, int size, int is_pair)
 {
@@ -4647,6 +5087,11 @@ static void gen_store_exclusive(DisasContext *s, int rd, int rt, int rt2,
         tcg_gen_setcond_i64(TCG_COND_NE, tmp, tmp, cpu_exclusive_val);
     }
     insn_facts_own_mem(tcg_ctx->insn_facts, false);
+    /*
+     * PLAN 02 §1.5: "A store-exclusive that fails writes its status and
+     * performs no store."
+     */
+    gen_plugin_stx(s, tmp, cpu_exclusive_addr, rt, is_pair ? rt2 : -1, memop);
     tcg_gen_mov_i64(cpu_reg(s, rd), tmp);
     tcg_gen_br(done_label);
 
@@ -4661,6 +5106,10 @@ static void gen_compare_and_swap(DisasContext *s, int rs, int rt,
 {
     TCGv_i64 tcg_rs = cpu_reg(s, rs);
     TCGv_i64 tcg_rt = cpu_reg(s, rt);
+    /*
+     * PLAN 02a §2: "The value is the datum transferred, read at the access."
+     */
+    TCGv_i64 old = tcg_temp_new_i64();
     int memidx = get_mem_index(s);
     TCGv_i64 clean_addr;
     MemOp memop;
@@ -4677,8 +5126,14 @@ static void gen_compare_and_swap(DisasContext *s, int rs, int rt,
     }
     memop = check_atomic_align(s, rn, size);
     clean_addr = gen_mte_check1(s, cpu_reg_sp(s, rn), true, rn != 31, memop);
-    tcg_gen_atomic_cmpxchg_i64(tcg_rs, clean_addr, tcg_rs, tcg_rt,
-                               memidx, memop);
+    /*
+     * PLAN 02a §2: "Nothing an instruction's implementation does beyond the
+     * architecture is reported: no merge reads, no temporaries"
+     * The accesses are stated before Xs is written.
+     */
+    tcg_gen_atomic_cmpxchg_i64(old, clean_addr, tcg_rs, tcg_rt, memidx, memop);
+    gen_plugin_cas(s, clean_addr, old, NULL, rs, rt, false, memop);
+    tcg_gen_mov_i64(tcg_rs, old);
 }
 
 static void gen_compare_and_swap_pair(DisasContext *s, int rs, int rt,
@@ -4721,6 +5176,11 @@ static void gen_compare_and_swap_pair(DisasContext *s, int rs, int rt,
         }
 
         tcg_gen_atomic_cmpxchg_i64(cmp, clean_addr, cmp, val, memidx, memop);
+        /*
+         * PLAN 02a §2: "Nothing an instruction's implementation does beyond
+         * the architecture is reported: no merge reads, no temporaries"
+         */
+        gen_plugin_cas(s, clean_addr, cmp, NULL, rs, rt, true, memop);
 
         if (s->be_data == MO_LE) {
             tcg_gen_extr32_i64(s1, s2, cmp);
@@ -4740,6 +5200,17 @@ static void gen_compare_and_swap_pair(DisasContext *s, int rs, int rt,
         }
 
         tcg_gen_atomic_cmpxchg_i128(cmp, clean_addr, cmp, val, memidx, memop);
+        /*
+         * PLAN 02a §2: "Nothing an instruction's implementation does beyond
+         * the architecture is reported: no merge reads, no temporaries"
+         */
+        if (s->base.plugin_enabled) {
+            TCGv_i64 low = tcg_temp_new_i64();
+            TCGv_i64 high = tcg_temp_new_i64();
+
+            tcg_gen_extr_i128_i64(low, high, cmp);
+            gen_plugin_cas(s, clean_addr, low, high, rs, rt, true, memop);
+        }
 
         if (s->be_data == MO_LE) {
             tcg_gen_extr_i128_i64(s1, s2, cmp);
@@ -5739,6 +6210,11 @@ static bool trans_ST_single(DisasContext *s, arg_ldst_single *a)
 
     tcg_ebytes = tcg_constant_i64(1 << a->scale);
     for (xs = 0, rt = a->rt; xs < a->selem; xs++, rt = (rt + 1) % 32) {
+        /*
+         * PLAN 02 §1.3: "Each element access is recorded with the register
+         * lane it fills or drains."
+         */
+        facts_lane_rule(rt, false, 1ull << a->index, 0);
         do_vec_st(s, rt, a->index, clean_addr, mop);
         tcg_gen_add_i64(clean_addr, clean_addr, tcg_ebytes);
     }
@@ -5788,6 +6264,20 @@ static bool trans_LD_single(DisasContext *s, arg_ldst_single *a)
          */
         facts_reg(REG_ROLE_VEC, rt, 16, false);
         facts_reg(REG_ROLE_VEC, rt, 16, true);
+        /*
+         * PLAN 02 §1.3: "Each element access is recorded with the register
+         * lane it fills or drains."
+         * The register keeps its other lanes, which its old value passes
+         * on to it: the lanes read of that value, where the lane loaded is
+         * the one written.
+         * PLAN 02a §1: "A read-modify-write that keeps part of a register (a
+         * merge) names the old value as a read"
+         * format.rst: "an element insert writes one dst lane while reading
+         * the rest as pass-through"
+         */
+        facts_lane_rule(rt, false, facts_first_lanes(16 >> a->scale) &
+                                   ~(1ull << a->index), 0);
+        facts_lane_rule(rt, true, 1ull << a->index, 0);
         facts_keeps(REG_ROLE_VEC, rt);
         do_vec_ld(s, rt, a->index, clean_addr, mop);
         /*
@@ -5892,6 +6382,11 @@ static bool trans_STZGM(DisasContext *s, arg_ldst_tag *a)
     clean_addr = clean_data_tbi(s, addr);
     tcg_gen_andi_i64(clean_addr, clean_addr, -size);
     gen_helper_dc_zva(tcg_env, clean_addr);
+    /*
+     * PLAN 02 §1.2: "A block zero (DC ZVA, CBO.ZERO) is one block-sized
+     * store."
+     */
+    gen_plugin_block(s, clean_addr);
     return true;
 }
 
@@ -5930,6 +6425,11 @@ static bool trans_STGM(DisasContext *s, arg_ldst_tag *a)
         tcg_gen_andi_i64(clean_addr, clean_addr, -size);
         gen_probe_access(s, clean_addr, acc, size);
     }
+    /*
+     * PLAN 04 §2.2: "Address-only operations fire one callback with
+     * `size = 0` at the synthesized address"
+     */
+    gen_plugin_address_only(s, addr);
     return true;
 }
 
@@ -5965,6 +6465,11 @@ static bool trans_LDGM(DisasContext *s, arg_ldst_tag *a)
         /* The result tags are zeros.  */
         tcg_gen_movi_i64(tcg_rt, 0);
     }
+    /*
+     * PLAN 04 §2.2: "Address-only operations fire one callback with
+     * `size = 0` at the synthesized address"
+     */
+    gen_plugin_address_only(s, addr);
     return true;
 }
 
@@ -6005,6 +6510,11 @@ static bool trans_LDG(DisasContext *s, arg_ldst_tag *a)
         gen_probe_access(s, clean_addr, MMU_DATA_LOAD, MO_8);
         gen_address_with_allocation_tag0(tcg_rt, tcg_rt);
     }
+    /*
+     * PLAN 04 §2.2: "Address-only operations fire one callback with
+     * `size = 0` at the synthesized address"
+     */
+    gen_plugin_address_only(s, addr);
 
     if (a->w) {
         /* pre-index or post-index */
@@ -6061,6 +6571,13 @@ static bool do_STG(DisasContext *s, arg_ldst_tag *a, bool is_zero, bool is_pair)
             gen_helper_stg(tcg_env, addr, tcg_rt);
         }
     }
+    /*
+     * PLAN 04 §2.2: "Address-only operations fire one callback with
+     * `size = 0` at the synthesized address"
+     */
+    if (!is_zero) {
+        gen_plugin_address_only(s, addr);
+    }
 
     if (is_zero) {
         TCGv_i64 clean_addr = clean_data_tbi(s, addr);
@@ -6095,7 +6612,61 @@ TRANS_FEAT(STZG, aa64_mte_insn_reg, do_STG, a, true, false)
 TRANS_FEAT(ST2G, aa64_mte_insn_reg, do_STG, a, false, true)
 TRANS_FEAT(STZ2G, aa64_mte_insn_reg, do_STG, a, true, true)
 
-typedef void SetFn(TCGv_env, TCGv_i32, TCGv_i32);
+/*
+ * PLAN 04 §2.2: "A `REP`/MOPS instruction is translated under a plugin as one
+ * iteration ending in an exit to its own PC"
+ * The helper is told how much one execution may move (0: its whole stage)
+ * and leaves the step it made in env->mops_step, which is cleared before it
+ * is called.  After it the step's accesses are stated from there, a copy's
+ * load and then the store, each at the MMU index its side of the instruction
+ * is made at (@rmemidx is negative for a set, which loads nothing), and
+ * while the stage has more to do the instruction is executed again.
+ * PLAN 02 §1.4: "A zero count is one entry with no access"
+ */
+static TCGv_i32 gen_mops_one(DisasContext *s)
+{
+    if (s->base.plugin_enabled) {
+        TCGv_i32 zero = tcg_constant_i32(0);
+
+        tcg_gen_st_i32(zero, tcg_env, offsetof(CPUARMState, mops_step.bytes));
+        tcg_gen_st_i32(zero, tcg_env, offsetof(CPUARMState, mops_step.more));
+    }
+    return tcg_constant_i32(s->base.plugin_enabled ? QEMU_PLUGIN_VALUE_MAX
+                                                   : 0);
+}
+
+static void gen_mops_iteration(DisasContext *s, int rmemidx, int wmemidx)
+{
+    TCGv_i32 bytes, more;
+    TCGv_i64 addr;
+    TCGLabel *none, *again;
+
+    if (!s->base.plugin_enabled) {
+        return;
+    }
+    bytes = tcg_temp_new_i32();
+    more = tcg_temp_new_i32();
+    addr = tcg_temp_new_i64();
+    none = gen_new_label();
+    again = gen_new_label();
+    tcg_gen_ld_i32(bytes, tcg_env, offsetof(CPUARMState, mops_step.bytes));
+    tcg_gen_brcondi_i32(TCG_COND_EQ, bytes, 0, none);
+    if (rmemidx >= 0) {
+        tcg_gen_ld_i64(addr, tcg_env, offsetof(CPUARMState, mops_step.from));
+        plugin_gen_access(addr, bytes, rmemidx, false, true);
+    }
+    tcg_gen_ld_i64(addr, tcg_env, offsetof(CPUARMState, mops_step.to));
+    plugin_gen_access(addr, bytes, wmemidx, true, true);
+    gen_set_label(none);
+    tcg_gen_ld_i32(more, tcg_env, offsetof(CPUARMState, mops_step.more));
+    reset_btype(s);
+    tcg_gen_brcondi_i32(TCG_COND_NE, more, 0, again);
+    gen_goto_tb(s, 0, 4);
+    gen_set_label(again);
+    gen_goto_tb(s, 1, 0);
+}
+
+typedef void SetFn(TCGv_env, TCGv_i32, TCGv_i32, TCGv_i32);
 
 static bool do_SET(DisasContext *s, arg_set *a, bool is_epilogue,
                    bool is_setg, SetFn fn)
@@ -6146,7 +6717,9 @@ static bool do_SET(DisasContext *s, arg_set *a, bool is_epilogue,
      * the syndrome anyway, we let it extract them from there rather
      * than passing in an extra three integer arguments.
      */
-    fn(tcg_env, tcg_constant_i32(syndrome), tcg_constant_i32(desc));
+    fn(tcg_env, tcg_constant_i32(syndrome), tcg_constant_i32(desc),
+       gen_mops_one(s));
+    gen_mops_iteration(s, -1, memidx);
     return true;
 }
 
@@ -6157,7 +6730,8 @@ TRANS_FEAT(SETGP, aa64_mops, do_SET, a, false, true, gen_helper_setgp)
 TRANS_FEAT(SETGM, aa64_mops, do_SET, a, false, true, gen_helper_setgm)
 TRANS_FEAT(SETGE, aa64_mops, do_SET, a, true, true, gen_helper_setge)
 
-typedef void CpyFn(TCGv_env, TCGv_i32, TCGv_i32, TCGv_i32);
+/* PLAN 02 §1.4: "One body entry per iteration, everywhere: correct path" */
+typedef void CpyFn(TCGv_env, TCGv_i32, TCGv_i32, TCGv_i32, TCGv_i32);
 
 static bool do_CPY(DisasContext *s, arg_cpy *a, bool is_epilogue, CpyFn fn)
 {
@@ -6210,8 +6784,13 @@ static bool do_CPY(DisasContext *s, arg_cpy *a, bool is_epilogue, CpyFn fn)
      * the syndrome anyway, we let it extract them from there rather
      * than passing in an extra three integer arguments.
      */
+    /*
+     * PLAN 02 §1.4: "One body entry per iteration, everywhere: correct path
+     * and wrong path alike"
+     */
     fn(tcg_env, tcg_constant_i32(syndrome), tcg_constant_i32(wdesc),
-       tcg_constant_i32(rdesc));
+       tcg_constant_i32(rdesc), gen_mops_one(s));
+    gen_mops_iteration(s, rmemidx, wmemidx);
     return true;
 }
 
@@ -6812,6 +7391,12 @@ static bool trans_DUP_element_s(DisasContext *s, arg_DUP_element_s *a)
     if (!decode_esz_idx(a->imm, &esz, &idx)) {
         return false;
     }
+    /*
+     * PLAN 02 §1.3: "computed from the active-lane state at this execution
+     * (predicate, mask, `vl`); the opcode kind only says where to read them"
+     * The element the encoding selects is the lane read.
+     */
+    facts_lane_rule(a->rn, false, 1ull << idx, 0);
     if (fp_access_check(s)) {
         /*
          * This instruction just extracts the specified element and
@@ -6835,6 +7420,12 @@ static bool trans_DUP_element_v(DisasContext *s, arg_DUP_element_v *a)
     if (esz == MO_64 && !a->q) {
         return false;
     }
+    /*
+     * PLAN 02 §1.3: "computed from the active-lane state at this execution
+     * (predicate, mask, `vl`); the opcode kind only says where to read them"
+     * The element the encoding selects is the lane read.
+     */
+    facts_lane_rule(a->rn, false, 1ull << idx, 0);
     if (fp_access_check(s)) {
         tcg_gen_gvec_dup_mem(esz, vec_full_reg_offset(s, a->rd),
                              vec_reg_offset(s, a->rn, idx, esz),
@@ -6879,6 +7470,12 @@ static bool do_smov_umov(DisasContext *s, arg_SMOV *a, MemOp is_signed)
             return false;
         }
     }
+    /*
+     * PLAN 02 §1.3: "computed from the active-lane state at this execution
+     * (predicate, mask, `vl`); the opcode kind only says where to read them"
+     * The element the encoding selects is the lane read.
+     */
+    facts_lane_rule(a->rn, false, 1ull << idx, 0);
     if (fp_access_check(s)) {
         TCGv_i64 tcg_rd = cpu_reg(s, a->rd);
         read_vec_element(s, tcg_rd, a->rn, idx, esz | is_signed);
@@ -6900,6 +7497,20 @@ static bool trans_INS_general(DisasContext *s, arg_INS_general *a)
     if (!decode_esz_idx(a->imm, &esz, &idx)) {
         return false;
     }
+    /*
+     * PLAN 02 §1.3: "computed from the active-lane state at this execution
+     * (predicate, mask, `vl`); the opcode kind only says where to read them"
+     * The element the encoding selects is the lane written, and the
+     * register keeps its others, which its old value passes on to it: the
+     * lanes read of that value.
+     * PLAN 02a §1: "A read-modify-write that keeps part of a register (a
+     * merge) names the old value as a read"
+     * format.rst: "an element insert writes one dst lane while reading the
+     * rest as pass-through"
+     */
+    facts_lane_rule(a->rd, false,
+                    facts_first_lanes(16 >> esz) & ~(1ull << idx), 0);
+    facts_lane_rule(a->rd, true, 1ull << idx, 0);
     /*
      * What is kept is of the old value, which no operation reads.
      * PLAN 02a §1: "A read-modify-write that keeps part of a register (a
@@ -6923,14 +7534,28 @@ static bool trans_INS_element(DisasContext *s, arg_INS_element *a)
     }
     sidx = a->si >> esz;
     /*
-     * Where the element changes place the instruction is not the
-     * lane-parallel one its decode rule's row has.
-     * PLAN 02a §1: "the accesses that occur (02 §1.3); whether the operation
-     * is lane-parallel"
+     * PLAN 02 §1.3: "computed from the active-lane state at this execution
+     * (predicate, mask, `vl`); the opcode kind only says where to read them"
+     * One element is read and one written, and the register written
+     * keeps its others.  Where the element keeps its place the instruction
+     * works lane by lane, and the old value passes the lanes kept on: the
+     * lanes read of it.  Where it does not, a lane read is one that feeds
+     * every lane written, and of the old value the lane read alone takes
+     * part, where it is also the register read.
+     * PLAN 02a §1: "A read-modify-write that keeps part of a register (a
+     * merge) names the old value as a read"
+     * format.rst: "an element insert writes one dst lane while reading the
+     * rest as pass-through"
      */
-    if (didx != sidx) {
+    if (didx == sidx) {
+        facts_lane_rule(a->rd, false,
+                        facts_first_lanes(16 >> esz) & ~(1ull << didx), 0);
+    } else {
         facts_crossed();
+        facts_lane_rule(a->rd, false, 0, 0);
     }
+    facts_lane_rule(a->rn, false, 1ull << sidx, 0);
+    facts_lane_rule(a->rd, true, 1ull << didx, 0);
     /*
      * What is kept is of the old value, which no operation reads.
      * PLAN 02a §1: "A read-modify-write that keeps part of a register (a
@@ -12080,6 +12705,12 @@ static void aarch64_tr_insn_start(DisasContextBase *dcbase, CPUState *cpu)
     dc->insn_start_updated = false;
 }
 
+/*
+ * PLAN 04 §2.2: "the instruction whose translation ends the block"
+ * Under a plugin its exit is emitted with it, before the instruction ends.
+ */
+static void aarch64_tr_tb_stop(DisasContextBase *dcbase, CPUState *cpu);
+
 static void aarch64_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
 {
     DisasContext *s = container_of(dcbase, DisasContext, base);
@@ -12187,6 +12818,20 @@ static void aarch64_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
      */
     if (s->btype > 0 && s->base.is_jmp != DISAS_NORETURN) {
         reset_btype(s);
+    }
+
+    /*
+     * PLAN 04 §2.2: "the instruction whose translation ends the block"
+     * An instruction that leaves its exit to the end of the translation (an
+     * indirect branch, an exception return, the exception a step ends in)
+     * has it emitted here, inside the instruction: the delivery made at the
+     * exit is then this instruction's, with where it went, and the one at
+     * its end finds nothing left to deliver.
+     */
+    if (s->base.plugin_enabled && s->base.is_jmp != DISAS_NEXT &&
+        s->base.is_jmp != DISAS_NORETURN) {
+        aarch64_tr_tb_stop(dcbase, cpu);
+        s->base.is_jmp = DISAS_NORETURN;
     }
 }
 

@@ -35,6 +35,8 @@
 #include "qapi/error.h"
 #include "qemu/guest-random.h"
 #include "mte_helper.h"
+/* PLAN 02a §2: "An instruction that raises reports the attempt it made" */
+#include "qemu/plugin.h"
 
 
 static int choose_nonexcluded_tag(int tag, int offset, uint16_t exclude)
@@ -565,6 +567,12 @@ static void mte_sync_check_fail(CPUARMState *env, uint32_t desc,
     env->exception.vaddress = dirty_ptr;
 
     is_write = FIELD_EX32(desc, MTEDESC, WRITE);
+    /*
+     * PLAN 02a §2: "An instruction that raises reports the attempt it made
+     * (the faulting access) and that it did not retire"
+     * The access the tag check stopped, at the address it would be made at.
+     */
+    plugin_attempt(env_cpu(env), useronly_clean_ptr(dirty_ptr), is_write);
     syn = syn_data_abort_no_iss(arm_current_el(env) != 0, 0, 0, 0, 0, is_write,
                                 0x11);
     raise_exception_ra(env, EXCP_DATA_ABORT, syn, exception_target_el(env), ra);

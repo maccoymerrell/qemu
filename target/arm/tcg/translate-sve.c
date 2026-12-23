@@ -2181,6 +2181,16 @@ static bool do_EXT(DisasContext *s, int rd, int rn, int rm, int imm)
     unsigned n = vec_full_reg_offset(s, rn);
     unsigned m = vec_full_reg_offset(s, rm);
 
+    /*
+     * The result takes the first register's bytes from the offset up and
+     * as many of the second's first as the offset.
+     * PLAN 01 §3.4: "the actual mask is computed from the operand/memop
+     * layout"
+     */
+    facts_lane_rule(rn, false,
+                    facts_first_lanes(vsz) & ~facts_first_lanes(n_ofs), 0);
+    facts_lane_rule(rm, false, facts_first_lanes(n_ofs), 0);
+
     /* Use host vector move insns if we have appropriate sizes
      * and no unfortunate overlap.
      */
@@ -2234,14 +2244,23 @@ static bool trans_DUP_x(DisasContext *s, arg_DUP_x *a)
         esz = ctz32(a->imm);
         index = a->imm >> (esz + 1);
 
+        /*
+         * The one element read where the vector holds it; where it does
+         * not the result is zero, of no lane read and none computed.
+         * PLAN 01 §3.4: "the actual mask is computed from the operand/memop
+         * layout"
+         */
         if ((index << esz) < vsz) {
             unsigned nofs = vec_reg_offset(s, a->rn, index, esz);
+            facts_lane_rule(a->rn, false, 1ull << index, 0);
             tcg_gen_gvec_dup_mem(esz, dofs, nofs, vsz, vsz);
         } else {
             /*
              * While dup_mem handles 128-bit elements, dup_imm does not.
              * Thankfully element size doesn't matter for splatting zero.
              */
+            facts_lane_rule(a->rn, false, 0, 0);
+            facts_lane_rule(a->rd, true, 0, 0);
             tcg_gen_gvec_dup_imm(MO_64, dofs, vsz, vsz, 0);
         }
     }
@@ -2260,6 +2279,13 @@ static void do_insr_i64(DisasContext *s, arg_rrr_esz *a, TCGv_i64 val)
     TCGv_ptr t_zd = tcg_temp_new_ptr();
     TCGv_ptr t_zn = tcg_temp_new_ptr();
 
+    /*
+     * Every element moves up one, and the top one nowhere.
+     * PLAN 01 §3.4: "the actual mask is computed from the operand/memop
+     * layout"
+     */
+    facts_lane_rule(a->rn, false,
+                    facts_first_lanes((vsz >> a->esz) - 1), 0);
     tcg_gen_addi_ptr(t_zd, tcg_env, vec_full_reg_offset(s, a->rd));
     tcg_gen_addi_ptr(t_zn, tcg_env, vec_full_reg_offset(s, a->rn));
 
@@ -2410,6 +2436,36 @@ TRANS_FEAT(PUNPKHI, aa64_sve, do_perm_pred2, a, 1, gen_helper_sve_punpk_p)
  *** SVE Permute - Interleaving Group
  */
 
+/*
+ * The quadwords an interleave of vectors of @n takes of each register,
+ * lane @at the one its helper starts from: a zip the lower or the upper of
+ * the two halves of the pairs, a transpose every other lane of the pairs,
+ * and an unzip every other lane through the first register and on through
+ * the second.  An odd quadword is of no pair: a zip and a transpose read
+ * none of it and compute nothing into it.
+ * PLAN 01 §3.4: "the actual mask is computed from the operand/memop layout"
+ */
+static void facts_interleave_q(arg_rrr_esz *a, gen_helper_gvec_3 *fn,
+                               unsigned n, unsigned at)
+{
+    uint64_t all = facts_first_lanes(n), pairs = facts_first_lanes(n & ~1u);
+    uint64_t other = 0x5555555555555555ull;
+    uint64_t rn, rm;
+
+    if (fn == gen_helper_sve2_zip_q) {
+        rn = rm = facts_first_lanes(n / 2) << at;
+    } else if (fn == gen_helper_sve2_trn_q) {
+        rn = rm = pairs & other << at;
+    } else {
+        rn = all & other << at;
+        rm = all & other << ((at + n) & 1);
+        pairs = all;
+    }
+    facts_lane_rule(a->rn, false, rn, 0);
+    facts_lane_rule(a->rm, false, rm, 0);
+    facts_lane_rule(a->rd, true, pairs, 0);
+}
+
 static bool do_interleave_q(DisasContext *s, gen_helper_gvec_3 *fn,
                             arg_rrr_esz *a, int data)
 {
@@ -2418,6 +2474,7 @@ static bool do_interleave_q(DisasContext *s, gen_helper_gvec_3 *fn,
         if (vsz < 32) {
             unallocated_encoding(s);
         } else {
+            facts_interleave_q(a, fn, vsz / 16, data / 16);
             tcg_gen_gvec_3_ool(vec_full_reg_offset(s, a->rd),
                                vec_full_reg_offset(s, a->rn),
                                vec_full_reg_offset(s, a->rm),
@@ -4374,6 +4431,11 @@ void gen_sve_ldr(DisasContext *s, TCGv_ptr base, int vofs,
      * unaligned access is one access"
      */
     insn_facts_own_mem(tcg_ctx->insn_facts, false);
+    /*
+     * PLAN 02a §2: "an access the emulator performs in pieces is reported as
+     * the one access the architecture performs"
+     */
+    gen_plugin_whole_access(s, dirty_addr, len, false);
 }
 
 /* Similarly for stores.  */
@@ -4482,6 +4544,11 @@ void gen_sve_str(DisasContext *s, TCGv_ptr base, int vofs,
      * unaligned access is one access"
      */
     insn_facts_own_mem(tcg_ctx->insn_facts, false);
+    /*
+     * PLAN 02a §2: "an access the emulator performs in pieces is reported as
+     * the one access the architecture performs"
+     */
+    gen_plugin_whole_access(s, dirty_addr, len, true);
 }
 
 static bool trans_LDR_zri(DisasContext *s, arg_rri *a)
@@ -5248,6 +5315,8 @@ static bool trans_LD1R_zpri(DisasContext *s, arg_rpri_load *a)
      * not exhibit"
      */
     facts_vpos(a->rd, true, 1);
+    facts_lane_rule(a->rd, true, facts_first_lanes(vsz >> esz),
+                    ARM_LANES_GOVERNED(esz, a->pg, 0));
     facts_feeds(REG_ROLE_PRED, a->pg);
     facts_load_feeds();
     tcg_gen_qemu_ld_i64(temp, clean_addr, get_mem_index(s), memop);
@@ -5444,6 +5513,7 @@ static void do_mem_zpz(DisasContext *s, int zt, int pg, int zm,
      * inside a helper, invisible to the op-walk"
      */
     facts_zmem(s, zt, 1, pg, 1 << msz, 0, is_write);
+    facts_zindex(s, zm, pg);
     fn(tcg_env, t_zt, t_pg, t_zm, scalar, tcg_constant_i32(desc));
 }
 
@@ -6076,48 +6146,141 @@ static bool trans_STNT1_zprz(DisasContext *s, arg_ST1_zprz *a)
  * TLB maintenance operation by address carry a synthesized effective
  * address"
  */
-static bool trans_PRF(DisasContext *s, arg_PRF *a)
+/*
+ * A contiguous prefetch names the address its first element is at: general
+ * register @rn or the stack pointer, plus @offset.  It is delivered where
+ * predicate @pg governs an element of 1 << @msz bytes, and so prefetches
+ * something.
+ * PLAN 04 §2.2: "Address-only operations fire one callback with `size = 0`
+ * at the synthesized address"
+ */
+static bool do_prf(DisasContext *s, int pg, int msz, int rn, TCGv_i64 offset)
+{
+    int vl = vec_full_reg_size(s);
+
+    facts_address_only(0);
+    if (sve_access_check(s) && s->base.plugin_enabled) {
+        TCGv_i64 any = tcg_temp_new_i64(), word = tcg_temp_new_i64();
+        TCGLabel *none = gen_new_label();
+
+        tcg_gen_movi_i64(any, 0);
+        for (int bit = 0; bit < vl; bit += 64) {
+            tcg_gen_ld_i64(word, tcg_env,
+                           pred_full_reg_offset(s, pg) + bit / 8);
+            tcg_gen_andi_i64(word, word, pred_esz_masks[msz] &
+                             MAKE_64BIT_MASK(0, MIN(vl - bit, 64)));
+            tcg_gen_or_i64(any, any, word);
+        }
+        tcg_gen_brcondi_i64(TCG_COND_EQ, any, 0, none);
+        tcg_gen_add_i64(word, cpu_reg_sp(s, rn), offset);
+        gen_plugin_address_only(s, word);
+        gen_set_label(none);
+    }
+    return true;
+}
+
+/* The immediate counts vectors, whatever the size of an element. */
+static bool do_prf_ri(DisasContext *s, int pg, int msz, int rn, int imm)
 {
     if (!dc_isar_feature(aa64_sve, s)) {
         return false;
     }
-    facts_address_only(0);
-    (void)sve_access_check(s);
-    return true;
+    return do_prf(s, pg, msz, rn,
+                  tcg_constant_i64((int64_t)imm * vec_full_reg_size(s)));
 }
 
-static bool trans_PRF_rr(DisasContext *s, arg_PRF_rr *a)
+static bool do_prf_rr(DisasContext *s, int pg, int msz, int rn, int rm)
 {
-    if (a->rm == 31 || !dc_isar_feature(aa64_sve, s)) {
+    TCGv_i64 offset;
+
+    if (rm == 31 || !dc_isar_feature(aa64_sve, s)) {
         return false;
     }
-    facts_address_only(0);
-    (void)sve_access_check(s);
-    return true;
+    offset = tcg_temp_new_i64();
+    tcg_gen_shli_i64(offset, cpu_reg(s, rm), msz);
+    return do_prf(s, pg, msz, rn, offset);
 }
 
-/* A gather prefetch, of an address to an element of its vector. */
-static bool do_prf_ns(DisasContext *s, int pg)
+TRANS(PRF, do_prf_ri, a->pg, a->msz, a->rn, a->imm)
+TRANS(PRF_rr, do_prf_rr, a->pg, a->msz, a->rn, a->rm)
+
+/*
+ * The addresses a gather prefetch reaches, one to each element of 1 << @esz
+ * bytes that predicate @pg governs: @base plus the element of Z register
+ * @zreg, extended as @xs says (0, 1: its low word, unsigned or signed; 2:
+ * all of it) and shifted left by @shift.
+ * PLAN 02 §1.3: "Each element access is recorded with the register lane it
+ * fills or drains."
+ */
+static void gen_prf_gather(DisasContext *s, int pg, int esz, TCGv_i64 base,
+                           int zreg, int xs, int shift)
+{
+    TCGv_i64 word = tcg_temp_new_i64(), addr = tcg_temp_new_i64();
+
+    for (int e = 0; e < vec_full_reg_size(s) >> esz; e++) {
+        int bit = e << esz, low = e << (esz - 2);
+        TCGLabel *skip = gen_new_label();
+
+        if (bit % 64 == 0) {
+            tcg_gen_ld_i64(word, tcg_env,
+                           pred_full_reg_offset(s, pg) + bit / 8);
+        }
+        tcg_gen_brcondi_i64(TCG_COND_TSTEQ, word, 1ull << (bit % 64), skip);
+        if (xs == 2) {
+            tcg_gen_ld_i64(addr, tcg_env, vec_reg_offset(s, zreg, e, MO_64));
+        } else if (xs) {
+            tcg_gen_ld32s_i64(addr, tcg_env,
+                              vec_reg_offset(s, zreg, low, MO_32));
+        } else {
+            tcg_gen_ld32u_i64(addr, tcg_env,
+                              vec_reg_offset(s, zreg, low, MO_32));
+        }
+        tcg_gen_shli_i64(addr, addr, shift);
+        tcg_gen_add_i64(addr, addr, base);
+        gen_plugin_address_only(s, addr);
+        gen_set_label(skip);
+    }
+}
+
+/*
+ * A gather prefetch, of an address to an element of its vector: the vector's
+ * elements are offsets from general register @rn or the stack pointer, or
+ * (@rn negative) addresses that @imm is added to.
+ * PLAN 04 §2.2: "Address-only operations fire one callback with `size = 0`
+ * at the synthesized address"
+ */
+static bool do_prf_ns(DisasContext *s, int pg, int esz, int rn, int64_t imm,
+                      int zreg, int xs, int shift)
 {
     if (!dc_isar_feature(aa64_sve, s)) {
         return false;
     }
     facts_zmem(s, 0, 0, pg, 0, 0, false);
+    facts_zindex(s, zreg, pg);
     s->is_nonstreaming = true;
-    (void)sve_access_check(s);
+    if (sve_access_check(s) && s->base.plugin_enabled) {
+        gen_prf_gather(s, pg, esz,
+                       rn < 0 ? tcg_constant_i64(imm) : cpu_reg_sp(s, rn),
+                       zreg, xs, shift);
+    }
     return true;
 }
 
-TRANS(PRF_ns, do_prf_ns, a->pg)
+TRANS(PRF_ns, do_prf_ns, a->pg, a->esz, a->rn, 0, a->rm, a->xs, a->msz)
 
-/* Its immediate is the offset in bytes, the field scaled as a gather load's. */
-static bool do_prf_ns_zi(DisasContext *s, int pg, int offset)
+/*
+ * Its immediate is the offset in bytes, the field scaled as a gather load's,
+ * and its vector's elements are whole addresses.
+ * PLAN 03 §P1: "bits index src[], then load positions, then imm"
+ */
+static bool do_prf_ns_zi(DisasContext *s, int pg, int esz, int zreg,
+                         int offset)
 {
     facts_offset(offset);
-    return do_prf_ns(s, pg);
+    return do_prf_ns(s, pg, esz, -1, offset, zreg, esz == MO_64 ? 2 : 0, 0);
 }
 
-TRANS(PRF_ns_zi, do_prf_ns_zi, a->pg, a->imm << a->msz)
+TRANS(PRF_ns_zi, do_prf_ns_zi, a->pg, a->esz, a->rn, a->imm << a->msz)
 
 /*
  * Move Prefix

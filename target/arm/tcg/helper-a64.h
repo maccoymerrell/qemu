@@ -117,19 +117,25 @@ DEF_HELPER_FLAGS_3(stzgm_tags, TCG_CALL_NO_WG, void, env, i64, i64)
 DEF_HELPER_FLAGS_4(unaligned_access, TCG_CALL_NO_WG,
                    noreturn, env, i64, i32, i32)
 
-DEF_HELPER_3(setp, void, env, i32, i32)
-DEF_HELPER_3(setm, void, env, i32, i32)
-DEF_HELPER_3(sete, void, env, i32, i32)
-DEF_HELPER_3(setgp, void, env, i32, i32)
-DEF_HELPER_3(setgm, void, env, i32, i32)
-DEF_HELPER_3(setge, void, env, i32, i32)
+/*
+ * PLAN 04 §2.2: "translated under a plugin as one iteration ending in an
+ * exit to its own PC"
+ * The last argument of each is the most bytes the execution may move, 0
+ * where it is the helper's whole stage.
+ */
+DEF_HELPER_4(setp, void, env, i32, i32, i32)
+DEF_HELPER_4(setm, void, env, i32, i32, i32)
+DEF_HELPER_4(sete, void, env, i32, i32, i32)
+DEF_HELPER_4(setgp, void, env, i32, i32, i32)
+DEF_HELPER_4(setgm, void, env, i32, i32, i32)
+DEF_HELPER_4(setge, void, env, i32, i32, i32)
 
-DEF_HELPER_4(cpyp, void, env, i32, i32, i32)
-DEF_HELPER_4(cpym, void, env, i32, i32, i32)
-DEF_HELPER_4(cpye, void, env, i32, i32, i32)
-DEF_HELPER_4(cpyfp, void, env, i32, i32, i32)
-DEF_HELPER_4(cpyfm, void, env, i32, i32, i32)
-DEF_HELPER_4(cpyfe, void, env, i32, i32, i32)
+DEF_HELPER_5(cpyp, void, env, i32, i32, i32, i32)
+DEF_HELPER_5(cpym, void, env, i32, i32, i32, i32)
+DEF_HELPER_5(cpye, void, env, i32, i32, i32, i32)
+DEF_HELPER_5(cpyfp, void, env, i32, i32, i32, i32)
+DEF_HELPER_5(cpyfm, void, env, i32, i32, i32, i32)
+DEF_HELPER_5(cpyfe, void, env, i32, i32, i32, i32)
 
 DEF_HELPER_FLAGS_1(guarded_page_check, TCG_CALL_NO_WG, void, env)
 DEF_HELPER_FLAGS_2(guarded_page_br, TCG_CALL_NO_RWG, void, env, tl)

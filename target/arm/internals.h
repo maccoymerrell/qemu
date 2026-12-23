@@ -1623,6 +1623,23 @@ FIELD(PREDDESC, ESZ, 6, 2)
 FIELD(PREDDESC, DATA, 8, 24)
 
 /*
+ * Where the lanes of a vector operand that take part in an execution are
+ * read.  The encoding fixes most of them, and the translator states those
+ * itself (plugin_gen_lanes()): the vector length and FPCR.NEP are the
+ * translation's own state.  What an execution adds is a predicate's value,
+ * for the elements a load fills or a store drains, which arm_active_lanes()
+ * reads by this rule:
+ *  - ARM_LANES_GOVERNED: of the lanes the translator stated, of 1 << @log
+ *    bytes each, those predicate @pg governs.  With @seglog the first
+ *    1 << @seglog bytes are loaded so and the rest of the register repeats
+ *    them, governed as they are.
+ * PLAN 02 §1.3: "computed from the active-lane state at this execution
+ * (predicate, mask, `vl`); the opcode kind only says where to read them"
+ */
+#define ARM_LANES_GOVERNED(log, pg, seglog) \
+    (1 << 15 | (seglog) << 8 | (pg) << 4 | (log))
+
+/*
  * The SVE simd_data field, for memory ops, contains either
  * rd (5 bits) or a shift count (2 bits).
  */

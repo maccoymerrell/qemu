@@ -87,6 +87,15 @@ void plugin_gen_access(TCGv_i64 addr, TCGv_i32 bytes, int mmu_idx, bool store,
                        bool held);
 
 /*
+ * plugin_gen_load_of: the load of an instruction whose accesses its
+ * translator states (plugin_gen_store_unless()): of the datum @low, with
+ * @high where the access @oi gives is of 16 bytes (else NULL), at @addr.
+ * PLAN 02a §2: "The value is the datum transferred, read at the access."
+ */
+void plugin_gen_load_of(TCGv_i64 addr, TCGv_i64 low, TCGv_i64 high,
+                        MemOpIdx oi);
+
+/*
  * The decode-statement collector's part of a plugin translation
  * (accel/tcg/insn-facts.c).
  * PLAN 04 §2.1: "`InsnFactsCtx` hangs off `TCGContext` (allocated on first
@@ -152,6 +161,11 @@ static inline void plugin_gen_store_unless(TCGv_i64 failed, TCGv_i64 addr,
 
 static inline void plugin_gen_access(TCGv_i64 addr, TCGv_i32 bytes,
                                      int mmu_idx, bool store, bool held)
+{ }
+
+/* PLAN 02a §2: "The value is the datum transferred, read at the access." */
+static inline void plugin_gen_load_of(TCGv_i64 addr, TCGv_i64 low,
+                                      TCGv_i64 high, MemOpIdx oi)
 { }
 
 #endif /* CONFIG_PLUGIN */

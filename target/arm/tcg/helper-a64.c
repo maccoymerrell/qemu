@@ -1091,6 +1091,55 @@ static uint64_t arm_reg_or_xzr(CPUARMState *env, int reg)
 }
 
 /*
+ * PLAN 04 §2.2: "translated under a plugin as one iteration ending in an
+ * exit to its own PC"
+ * Under a plugin an execution of one of these instructions is one iteration:
+ * the translator passes the most bytes it may move (@one; 0 where the
+ * execution is the helper's whole stage, as upstream's is), states the
+ * iteration's accesses from the step left in env->mops_step, and exits to
+ * the instruction again while more remains.  The registers are left as the
+ * stage's next execution expects them, which is how upstream leaves them for
+ * an interrupt.
+ * PLAN 02 §1.4: "Each iteration carries its own accesses and its own
+ * destination values"
+ */
+static uint64_t mops_most(uint32_t one, uint64_t size)
+{
+    return one ? MIN(size, one) : size;
+}
+
+/*
+ * A step of @bytes was made: stored from @to up and, a copy's, loaded from
+ * @from up; @more says whether the stage has more to do.  Returns whether
+ * the execution is one iteration, which the step has been.
+ */
+static bool mops_iterated(CPUARMState *env, uint32_t one, uint64_t to,
+                          uint64_t from, uint64_t bytes, bool more)
+{
+    if (one) {
+        env->mops_step.to = useronly_clean_ptr(to);
+        env->mops_step.from = useronly_clean_ptr(from);
+        env->mops_step.bytes = bytes;
+        env->mops_step.more = more;
+    }
+    return one;
+}
+
+/*
+ * PLAN 04 §2.2: "else a read-back of the bytes just transferred"
+ * A copy's iteration moves no more than lie between its two host addresses:
+ * what it loaded is then still in memory, not overwritten by its own store,
+ * when the datum is read back.
+ */
+static uint64_t mops_apart(uint32_t one, uint64_t size, void *to, void *from)
+{
+    uintptr_t t = (uintptr_t)to, f = (uintptr_t)from;
+    uint64_t apart = t < f ? f - t : t - f;
+
+    return one && apart ? MIN(size, apart) : size;
+}
+
+/*
  * For the Memory Set operation, our implementation chooses
  * always to use "option A", where we update Xd to the final
  * address in the SETP insn, and set Xn to be -(bytes remaining).
@@ -1104,7 +1153,8 @@ static uint64_t arm_reg_or_xzr(CPUARMState *env, int reg)
  * @is_setg: true if this is the tag-setting SETG variant
  */
 static void do_setp(CPUARMState *env, uint32_t syndrome, uint32_t mtedesc,
-                    StepFn *stepfn, bool is_setg, uintptr_t ra)
+                    StepFn *stepfn, bool is_setg, uint32_t one,
+                    uintptr_t ra)
 {
     /* Prologue: we choose to do up to the next page boundary */
     int rd = mops_destreg(syndrome);
@@ -1135,10 +1185,22 @@ static void do_setp(CPUARMState *env, uint32_t syndrome, uint32_t mtedesc,
     while (stagesetsize) {
         env->xregs[rd] = toaddr;
         env->xregs[rn] = setsize;
-        step = stepfn(env, toaddr, stagesetsize, data, memidx, &mtedesc, ra);
+        /*
+         * PLAN 02 §1.4: "One body entry per iteration, everywhere: correct
+         * path and wrong path alike"
+         * The iteration that ends the stage goes on to end the instruction.
+         */
+        step = stepfn(env, toaddr, mops_most(one, stagesetsize), data, memidx,
+                      &mtedesc, ra);
         toaddr += step;
         setsize -= step;
         stagesetsize -= step;
+        if (mops_iterated(env, one, toaddr - step, 0, step, stagesetsize) &&
+            stagesetsize) {
+            env->xregs[rd] = toaddr;
+            env->xregs[rn] = setsize;
+            return;
+        }
     }
     /* Insn completed, so update registers to the Option A format */
     env->xregs[rd] = toaddr + setsize;
@@ -1152,18 +1214,21 @@ static void do_setp(CPUARMState *env, uint32_t syndrome, uint32_t mtedesc,
     return;
 }
 
-void HELPER(setp)(CPUARMState *env, uint32_t syndrome, uint32_t mtedesc)
+void HELPER(setp)(CPUARMState *env, uint32_t syndrome, uint32_t mtedesc,
+                  uint32_t one)
 {
-    do_setp(env, syndrome, mtedesc, set_step, false, GETPC());
+    do_setp(env, syndrome, mtedesc, set_step, false, one, GETPC());
 }
 
-void HELPER(setgp)(CPUARMState *env, uint32_t syndrome, uint32_t mtedesc)
+void HELPER(setgp)(CPUARMState *env, uint32_t syndrome, uint32_t mtedesc,
+                   uint32_t one)
 {
-    do_setp(env, syndrome, mtedesc, set_step_tags, true, GETPC());
+    do_setp(env, syndrome, mtedesc, set_step_tags, true, one, GETPC());
 }
 
 static void do_setm(CPUARMState *env, uint32_t syndrome, uint32_t mtedesc,
-                    StepFn *stepfn, bool is_setg, uintptr_t ra)
+                    StepFn *stepfn, bool is_setg, uint32_t one,
+                    uintptr_t ra)
 {
     /* Main: we choose to do all the full-page chunks */
     CPUState *cs = env_cpu(env);
@@ -1205,29 +1270,42 @@ static void do_setm(CPUARMState *env, uint32_t syndrome, uint32_t mtedesc,
     /* Do the actual memset: we leave the last partial page to SETE */
     stagesetsize = setsize & TARGET_PAGE_MASK;
     while (stagesetsize > 0) {
-        step = stepfn(env, toaddr, stagesetsize, data, memidx, &mtedesc, ra);
+        /*
+         * PLAN 02 §1.4: "One body entry per iteration, everywhere: correct
+         * path and wrong path alike"
+         * The stage is the whole pages of what is left when it executes.
+         */
+        step = stepfn(env, toaddr, mops_most(one, stagesetsize), data, memidx,
+                      &mtedesc, ra);
         toaddr += step;
         setsize -= step;
         stagesetsize -= step;
         env->xregs[rn] = -setsize;
+        if (mops_iterated(env, one, toaddr - step, 0, step,
+                          setsize & TARGET_PAGE_MASK)) {
+            return;
+        }
         if (stagesetsize > 0 && unlikely(cpu_loop_exit_requested(cs))) {
             cpu_loop_exit_restore(cs, ra);
         }
     }
 }
 
-void HELPER(setm)(CPUARMState *env, uint32_t syndrome, uint32_t mtedesc)
+void HELPER(setm)(CPUARMState *env, uint32_t syndrome, uint32_t mtedesc,
+                  uint32_t one)
 {
-    do_setm(env, syndrome, mtedesc, set_step, false, GETPC());
+    do_setm(env, syndrome, mtedesc, set_step, false, one, GETPC());
 }
 
-void HELPER(setgm)(CPUARMState *env, uint32_t syndrome, uint32_t mtedesc)
+void HELPER(setgm)(CPUARMState *env, uint32_t syndrome, uint32_t mtedesc,
+                   uint32_t one)
 {
-    do_setm(env, syndrome, mtedesc, set_step_tags, true, GETPC());
+    do_setm(env, syndrome, mtedesc, set_step_tags, true, one, GETPC());
 }
 
 static void do_sete(CPUARMState *env, uint32_t syndrome, uint32_t mtedesc,
-                    StepFn *stepfn, bool is_setg, uintptr_t ra)
+                    StepFn *stepfn, bool is_setg, uint32_t one,
+                    uintptr_t ra)
 {
     /* Epilogue: do the last partial page */
     int rd = mops_destreg(syndrome);
@@ -1269,21 +1347,31 @@ static void do_sete(CPUARMState *env, uint32_t syndrome, uint32_t mtedesc,
 
     /* Do the actual memset */
     while (setsize > 0) {
-        step = stepfn(env, toaddr, setsize, data, memidx, &mtedesc, ra);
+        /*
+         * PLAN 02 §1.4: "One body entry per iteration, everywhere: correct
+         * path and wrong path alike"
+         */
+        step = stepfn(env, toaddr, mops_most(one, setsize), data, memidx,
+                      &mtedesc, ra);
         toaddr += step;
         setsize -= step;
         env->xregs[rn] = -setsize;
+        if (mops_iterated(env, one, toaddr - step, 0, step, setsize)) {
+            return;
+        }
     }
 }
 
-void HELPER(sete)(CPUARMState *env, uint32_t syndrome, uint32_t mtedesc)
+void HELPER(sete)(CPUARMState *env, uint32_t syndrome, uint32_t mtedesc,
+                  uint32_t one)
 {
-    do_sete(env, syndrome, mtedesc, set_step, false, GETPC());
+    do_sete(env, syndrome, mtedesc, set_step, false, one, GETPC());
 }
 
-void HELPER(setge)(CPUARMState *env, uint32_t syndrome, uint32_t mtedesc)
+void HELPER(setge)(CPUARMState *env, uint32_t syndrome, uint32_t mtedesc,
+                   uint32_t one)
 {
-    do_sete(env, syndrome, mtedesc, set_step_tags, true, GETPC());
+    do_sete(env, syndrome, mtedesc, set_step_tags, true, one, GETPC());
 }
 
 /*
@@ -1300,7 +1388,8 @@ void HELPER(setge)(CPUARMState *env, uint32_t syndrome, uint32_t mtedesc)
  */
 static uint64_t copy_step(CPUARMState *env, uint64_t toaddr, uint64_t fromaddr,
                           uint64_t copysize, int wmemidx, int rmemidx,
-                          uint32_t *wdesc, uint32_t *rdesc, uintptr_t ra)
+                          uint32_t *wdesc, uint32_t *rdesc, uint32_t one,
+                          uintptr_t ra)
 {
     void *rmem;
     void *wmem;
@@ -1336,6 +1425,8 @@ static uint64_t copy_step(CPUARMState *env, uint64_t toaddr, uint64_t fromaddr,
     /* Trapless lookup of whether we can get a host memory pointer */
     wmem = tlb_vaddr_to_host(env, toaddr, MMU_DATA_STORE, wmemidx);
     rmem = tlb_vaddr_to_host(env, fromaddr, MMU_DATA_LOAD, rmemidx);
+    /* PLAN 04 §2.2: "else a read-back of the bytes just transferred" */
+    copysize = mops_apart(one, copysize, wmem, rmem);
 
 #ifndef CONFIG_USER_ONLY
     /*
@@ -1373,7 +1464,8 @@ static uint64_t copy_step(CPUARMState *env, uint64_t toaddr, uint64_t fromaddr,
 static uint64_t copy_step_rev(CPUARMState *env, uint64_t toaddr,
                               uint64_t fromaddr,
                               uint64_t copysize, int wmemidx, int rmemidx,
-                              uint32_t *wdesc, uint32_t *rdesc, uintptr_t ra)
+                              uint32_t *wdesc, uint32_t *rdesc, uint32_t one,
+                              uintptr_t ra)
 {
     void *rmem;
     void *wmem;
@@ -1410,6 +1502,8 @@ static uint64_t copy_step_rev(CPUARMState *env, uint64_t toaddr,
     /* Trapless lookup of whether we can get a host memory pointer */
     wmem = tlb_vaddr_to_host(env, toaddr, MMU_DATA_STORE, wmemidx);
     rmem = tlb_vaddr_to_host(env, fromaddr, MMU_DATA_LOAD, rmemidx);
+    /* PLAN 04 §2.2: "else a read-back of the bytes just transferred" */
+    copysize = mops_apart(one, copysize, wmem, rmem);
 
 #ifndef CONFIG_USER_ONLY
     /*
@@ -1456,7 +1550,8 @@ static uint64_t copy_step_rev(CPUARMState *env, uint64_t toaddr,
  * @move: true if this is CPY (memmove), false for CPYF (memcpy forwards)
  */
 static void do_cpyp(CPUARMState *env, uint32_t syndrome, uint32_t wdesc,
-                    uint32_t rdesc, uint32_t move, uintptr_t ra)
+                    uint32_t rdesc, uint32_t move, uint32_t one,
+                    uintptr_t ra)
 {
     int rd = mops_destreg(syndrome);
     int rs = mops_srcreg(syndrome);
@@ -1507,12 +1602,26 @@ static void do_cpyp(CPUARMState *env, uint32_t syndrome, uint32_t wdesc,
             env->xregs[rd] = toaddr;
             env->xregs[rs] = fromaddr;
             env->xregs[rn] = copysize;
-            step = copy_step(env, toaddr, fromaddr, stagecopysize,
-                             wmemidx, rmemidx, &wdesc, &rdesc, ra);
+            /*
+             * PLAN 02 §1.4: "One body entry per iteration, everywhere:
+             * correct path and wrong path alike"
+             * The iteration that ends the stage goes on to end the
+             * instruction.
+             */
+            step = copy_step(env, toaddr, fromaddr,
+                             mops_most(one, stagecopysize),
+                             wmemidx, rmemidx, &wdesc, &rdesc, one, ra);
             toaddr += step;
             fromaddr += step;
             copysize -= step;
             stagecopysize -= step;
+            if (mops_iterated(env, one, toaddr - step, fromaddr - step, step,
+                              stagecopysize) && stagecopysize) {
+                env->xregs[rd] = toaddr;
+                env->xregs[rs] = fromaddr;
+                env->xregs[rn] = copysize;
+                return;
+            }
         }
         /* Insn completed, so update registers to the Option A format */
         env->xregs[rd] = toaddr + copysize;
@@ -1530,12 +1639,24 @@ static void do_cpyp(CPUARMState *env, uint32_t syndrome, uint32_t wdesc,
         stagecopysize = MIN(stagecopysize, page_limit_rev(fromaddr));
         while (stagecopysize) {
             env->xregs[rn] = copysize;
-            step = copy_step_rev(env, toaddr, fromaddr, stagecopysize,
-                                 wmemidx, rmemidx, &wdesc, &rdesc, ra);
+            step = copy_step_rev(env, toaddr, fromaddr,
+                                 mops_most(one, stagecopysize),
+                                 wmemidx, rmemidx, &wdesc, &rdesc, one, ra);
             copysize -= step;
             stagecopysize -= step;
             toaddr -= step;
             fromaddr -= step;
+            /*
+             * PLAN 02 §1.4: "One body entry per iteration, everywhere:
+             * correct path and wrong path alike"
+             * The addresses are of the last byte still to copy: the step
+             * lies above them.
+             */
+            if (mops_iterated(env, one, toaddr + 1, fromaddr + 1, step,
+                              stagecopysize) && stagecopysize) {
+                env->xregs[rn] = copysize;
+                return;
+            }
         }
         /*
          * Insn completed, so update registers to the Option A format.
@@ -1553,19 +1674,20 @@ static void do_cpyp(CPUARMState *env, uint32_t syndrome, uint32_t wdesc,
 }
 
 void HELPER(cpyp)(CPUARMState *env, uint32_t syndrome, uint32_t wdesc,
-                  uint32_t rdesc)
+                  uint32_t rdesc, uint32_t one)
 {
-    do_cpyp(env, syndrome, wdesc, rdesc, true, GETPC());
+    do_cpyp(env, syndrome, wdesc, rdesc, true, one, GETPC());
 }
 
 void HELPER(cpyfp)(CPUARMState *env, uint32_t syndrome, uint32_t wdesc,
-                   uint32_t rdesc)
+                   uint32_t rdesc, uint32_t one)
 {
-    do_cpyp(env, syndrome, wdesc, rdesc, false, GETPC());
+    do_cpyp(env, syndrome, wdesc, rdesc, false, one, GETPC());
 }
 
 static void do_cpym(CPUARMState *env, uint32_t syndrome, uint32_t wdesc,
-                    uint32_t rdesc, uint32_t move, uintptr_t ra)
+                    uint32_t rdesc, uint32_t move, uint32_t one,
+                    uintptr_t ra)
 {
     /* Main: we choose to copy until less than a page remaining */
     CPUState *cs = env_cpu(env);
@@ -1613,12 +1735,20 @@ static void do_cpym(CPUARMState *env, uint32_t syndrome, uint32_t wdesc,
     /* Do the actual memmove */
     if (forwards) {
         while (copysize >= TARGET_PAGE_SIZE) {
-            step = copy_step(env, toaddr, fromaddr, copysize,
-                             wmemidx, rmemidx, &wdesc, &rdesc, ra);
+            /*
+             * PLAN 02 §1.4: "One body entry per iteration, everywhere:
+             * correct path and wrong path alike"
+             */
+            step = copy_step(env, toaddr, fromaddr, mops_most(one, copysize),
+                             wmemidx, rmemidx, &wdesc, &rdesc, one, ra);
             toaddr += step;
             fromaddr += step;
             copysize -= step;
             env->xregs[rn] = -copysize;
+            if (mops_iterated(env, one, toaddr - step, fromaddr - step, step,
+                              copysize >= TARGET_PAGE_SIZE)) {
+                return;
+            }
             if (copysize >= TARGET_PAGE_SIZE &&
                 unlikely(cpu_loop_exit_requested(cs))) {
                 cpu_loop_exit_restore(cs, ra);
@@ -1626,12 +1756,17 @@ static void do_cpym(CPUARMState *env, uint32_t syndrome, uint32_t wdesc,
         }
     } else {
         while (copysize >= TARGET_PAGE_SIZE) {
-            step = copy_step_rev(env, toaddr, fromaddr, copysize,
-                                 wmemidx, rmemidx, &wdesc, &rdesc, ra);
+            step = copy_step_rev(env, toaddr, fromaddr,
+                                 mops_most(one, copysize),
+                                 wmemidx, rmemidx, &wdesc, &rdesc, one, ra);
             toaddr -= step;
             fromaddr -= step;
             copysize -= step;
             env->xregs[rn] = copysize;
+            if (mops_iterated(env, one, toaddr + 1, fromaddr + 1, step,
+                              copysize >= TARGET_PAGE_SIZE)) {
+                return;
+            }
             if (copysize >= TARGET_PAGE_SIZE &&
                 unlikely(cpu_loop_exit_requested(cs))) {
                 cpu_loop_exit_restore(cs, ra);
@@ -1641,19 +1776,20 @@ static void do_cpym(CPUARMState *env, uint32_t syndrome, uint32_t wdesc,
 }
 
 void HELPER(cpym)(CPUARMState *env, uint32_t syndrome, uint32_t wdesc,
-                  uint32_t rdesc)
+                  uint32_t rdesc, uint32_t one)
 {
-    do_cpym(env, syndrome, wdesc, rdesc, true, GETPC());
+    do_cpym(env, syndrome, wdesc, rdesc, true, one, GETPC());
 }
 
 void HELPER(cpyfm)(CPUARMState *env, uint32_t syndrome, uint32_t wdesc,
-                   uint32_t rdesc)
+                   uint32_t rdesc, uint32_t one)
 {
-    do_cpym(env, syndrome, wdesc, rdesc, false, GETPC());
+    do_cpym(env, syndrome, wdesc, rdesc, false, one, GETPC());
 }
 
 static void do_cpye(CPUARMState *env, uint32_t syndrome, uint32_t wdesc,
-                    uint32_t rdesc, uint32_t move, uintptr_t ra)
+                    uint32_t rdesc, uint32_t move, uint32_t one,
+                    uintptr_t ra)
 {
     /* Epilogue: do the last partial page */
     int rd = mops_destreg(syndrome);
@@ -1704,35 +1840,48 @@ static void do_cpye(CPUARMState *env, uint32_t syndrome, uint32_t wdesc,
     /* Do the actual memmove */
     if (forwards) {
         while (copysize > 0) {
-            step = copy_step(env, toaddr, fromaddr, copysize,
-                             wmemidx, rmemidx, &wdesc, &rdesc, ra);
+            /*
+             * PLAN 02 §1.4: "One body entry per iteration, everywhere:
+             * correct path and wrong path alike"
+             */
+            step = copy_step(env, toaddr, fromaddr, mops_most(one, copysize),
+                             wmemidx, rmemidx, &wdesc, &rdesc, one, ra);
             toaddr += step;
             fromaddr += step;
             copysize -= step;
             env->xregs[rn] = -copysize;
+            if (mops_iterated(env, one, toaddr - step, fromaddr - step, step,
+                              copysize)) {
+                return;
+            }
         }
     } else {
         while (copysize > 0) {
-            step = copy_step_rev(env, toaddr, fromaddr, copysize,
-                                 wmemidx, rmemidx, &wdesc, &rdesc, ra);
+            step = copy_step_rev(env, toaddr, fromaddr,
+                                 mops_most(one, copysize),
+                                 wmemidx, rmemidx, &wdesc, &rdesc, one, ra);
             toaddr -= step;
             fromaddr -= step;
             copysize -= step;
             env->xregs[rn] = copysize;
+            if (mops_iterated(env, one, toaddr + 1, fromaddr + 1, step,
+                              copysize)) {
+                return;
+            }
         }
     }
 }
 
 void HELPER(cpye)(CPUARMState *env, uint32_t syndrome, uint32_t wdesc,
-                  uint32_t rdesc)
+                  uint32_t rdesc, uint32_t one)
 {
-    do_cpye(env, syndrome, wdesc, rdesc, true, GETPC());
+    do_cpye(env, syndrome, wdesc, rdesc, true, one, GETPC());
 }
 
 void HELPER(cpyfe)(CPUARMState *env, uint32_t syndrome, uint32_t wdesc,
-                   uint32_t rdesc)
+                   uint32_t rdesc, uint32_t one)
 {
-    do_cpye(env, syndrome, wdesc, rdesc, false, GETPC());
+    do_cpye(env, syndrome, wdesc, rdesc, false, one, GETPC());
 }
 
 static bool is_guarded_page(CPUARMState *env, target_ulong addr, uintptr_t ra)

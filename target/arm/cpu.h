@@ -705,6 +705,27 @@ typedef struct CPUArchState {
      */
     uint64_t exclusive_high;
 
+    /*
+     * PLAN 04 §2.2: "translated under a plugin as one iteration ending in an
+     * exit to its own PC"
+     * The step of the one iteration a MOPS helper made for a plugin's
+     * translation (helper-a64.c): the lowest address it stored to and, a
+     * copy, the lowest it loaded from; the bytes it moved (0: no access);
+     * and whether another iteration follows.  The translator's code clears
+     * it before the helper and reads it after.
+     */
+    struct {
+        uint64_t to, from;
+        uint32_t bytes, more;
+    } mops_step;
+    /*
+     * PLAN 02 §1.2: "A software prefetch, a cache operation by address and a
+     * TLB maintenance operation by address carry a synthesized effective
+     * address"
+     * The base of the range the last TLB range operation was by.
+     */
+    uint64_t tlbi_range_base;
+
     /* iwMMXt coprocessor state.  */
     struct {
         uint64_t regs[16];

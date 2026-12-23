@@ -5574,7 +5574,14 @@ bool sve_probe_page(SVEHostPage *info, bool nofault, CPUARMState *env,
 
 #ifdef CONFIG_USER_ONLY
     memset(&info->attrs, 0, sizeof(info->attrs));
-    /* Require both ANON and MTE; see allocation_tag_mem(). */
+    /*
+     * Require both ANON and MTE; see allocation_tag_mem().
+     * PLAN 01 §1: "The tracer models **what a real processor physically does**
+     * on every line it emits."
+     * Both are bits of the page's own flags.  What the probe above returned
+     * holds neither, so no access here through a mistagged pointer was checked.
+     */
+    flags = page_get_flags(addr);
     info->tagged = (flags & PAGE_ANON) && (flags & PAGE_MTE);
 #else
     info->attrs = full->attrs;
@@ -6173,6 +6180,38 @@ static void record_fault(CPUARMState *env, uintptr_t i, uintptr_t oprsz)
 /*
  * Common helper for all contiguous no-fault and first-fault loads.
  */
+/*
+ * The flags of the page at @addr that a first-fault or non-fault load has
+ * probed, as the mapping has them.  Where a plugin's memory callbacks are
+ * on, the probe answers that every page is device memory, so that the load
+ * is made where the callbacks see it; taken for the page's own answer, that
+ * ended every first-fault load after its first element and every non-fault
+ * load before it, and left the guest an FFR it does not have without the
+ * plugin.  Where the probe says device memory the mapping is asked, and
+ * @plugged is set where it says there is none: the load is then to be made
+ * through the callbacks.
+ * PLAN 01 §3.8: "The tracer is an instrument on the vCPU thread, **not part
+ * of the machine**."
+ */
+static int sve_nf_flags(CPUARMState *env, const SVEHostPage *page,
+                        target_ulong addr, bool *plugged)
+{
+    int flags = page->flags;
+
+    if ((flags & (TLB_INVALID_MASK | TLB_MMIO)) != TLB_MMIO) {
+        return flags;
+    }
+#ifdef CONFIG_USER_ONLY
+    /* a user-mode mapping is never a device's */
+    flags &= ~TLB_MMIO;
+#else
+    flags = probe_access_full_mmu(env, addr, 0, MMU_DATA_LOAD,
+                                  arm_env_mmu_index(env), NULL, NULL);
+#endif
+    *plugged |= !(flags & TLB_MMIO);
+    return flags;
+}
+
 static inline QEMU_ALWAYS_INLINE
 void sve_ldnfff1_r(CPUARMState *env, void *vg, const target_ulong addr,
                    uint32_t desc, const uintptr_t retaddr, uint32_t mtedesc,
@@ -6187,6 +6226,7 @@ void sve_ldnfff1_r(CPUARMState *env, void *vg, const target_ulong addr,
     SVEContLdSt info;
     int flags;
     void *host;
+    bool plugged = false;
 
     /* Find the active elements.  */
     if (!sve_cont_ldst_elements(&info, addr, vg, reg_max, esz, 1 << msz)) {
@@ -6205,7 +6245,7 @@ void sve_ldnfff1_r(CPUARMState *env, void *vg, const target_ulong addr,
     }
 
     mem_off = info.mem_off_first[0];
-    flags = info.page[0].flags;
+    flags = sve_nf_flags(env, &info.page[0], addr + mem_off, &plugged);
 
     /*
      * Disable MTE checking if the Tagged bit is not set.  Since TBI must
@@ -6249,7 +6289,12 @@ void sve_ldnfff1_r(CPUARMState *env, void *vg, const target_ulong addr,
         memset(vd, 0, reg_max);
         if (unlikely(mem_off == info.mem_off_split)) {
             /* The first active element crosses a page boundary. */
-            flags |= info.page[1].flags;
+            /*
+             * PLAN 01 §3.8: "The tracer is an instrument on the vCPU thread, **not
+             * part of the machine**."
+             */
+            flags |= sve_nf_flags(env, &info.page[1],
+                                  addr + info.page_split, &plugged);
             if (unlikely(flags & TLB_MMIO)) {
                 /* Some page is MMIO, see below. */
                 goto do_fault;
@@ -6318,7 +6363,15 @@ void sve_ldnfff1_r(CPUARMState *env, void *vg, const target_ulong addr,
                     clear_helper_retaddr();
                     goto do_fault;
                 }
-                host_fn(vd, reg_off, host + mem_off);
+                /*
+                 * PLAN 01 §3.8: "The tracer is an instrument on the vCPU thread, **not
+                 * part of the machine**."
+                 */
+                if (plugged) {
+                    tlb_fn(env, vd, reg_off, addr + mem_off, retaddr);
+                } else {
+                    host_fn(vd, reg_off, host + mem_off);
+                }
             }
             reg_off += 1 << esz;
             mem_off += 1 << msz;
@@ -6945,6 +6998,12 @@ void sve_ldff1_z(CPUARMState *env, void *vd, uint64_t *vg, void *vm,
     SVEHostPage info;
     target_ulong addr, in_page;
     ARMVectorReg scratch;
+    /*
+     * PLAN 01 §3.8: "The tracer is an instrument on the vCPU thread, **not
+     * part of the machine**."
+     */
+    bool plugged = false;
+    int flags;
 
     /* Skip to the first true predicate.  */
     reg_off = find_next_active(vg, 0, reg_max, esz);
@@ -6990,10 +7049,15 @@ void sve_ldff1_z(CPUARMState *env, void *vd, uint64_t *vg, void *vm,
 
                 sve_probe_page(&info, true, env, addr, 0, MMU_DATA_LOAD,
                                mmu_idx, retaddr);
-                if (unlikely(info.flags & (TLB_INVALID_MASK | TLB_MMIO))) {
+                /*
+                 * PLAN 01 §3.8: "The tracer is an instrument on the vCPU thread, **not
+                 * part of the machine**."
+                 */
+                flags = sve_nf_flags(env, &info, addr, &plugged);
+                if (unlikely(flags & (TLB_INVALID_MASK | TLB_MMIO))) {
                     goto fault;
                 }
-                if (unlikely(info.flags & TLB_WATCHPOINT) &&
+                if (unlikely(flags & TLB_WATCHPOINT) &&
                     (cpu_watchpoint_address_matches
                      (env_cpu(env), addr, msize) & BP_MEM_READ)) {
                     goto fault;
@@ -7002,9 +7066,13 @@ void sve_ldff1_z(CPUARMState *env, void *vd, uint64_t *vg, void *vm,
                     goto fault;
                 }
 
-                set_helper_retaddr(retaddr);
-                host_fn(vd, reg_off, info.host);
-                clear_helper_retaddr();
+                if (plugged) {
+                    tlb_fn(env, vd, reg_off, addr, retaddr);
+                } else {
+                    set_helper_retaddr(retaddr);
+                    host_fn(vd, reg_off, info.host);
+                    clear_helper_retaddr();
+                }
             }
             reg_off += esize;
         } while (reg_off & 63);

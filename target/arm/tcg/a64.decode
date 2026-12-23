@@ -569,8 +569,10 @@ LDR             10 111 0 00 10 1 ..... ... . 10 ..... ..... @ldst sign=1 ext=0 s
 LDR             00 111 0 00 11 1 ..... ... . 10 ..... ..... @ldst sign=1 ext=1 sz=0
 LDR             01 111 0 00 11 1 ..... ... . 10 ..... ..... @ldst sign=1 ext=1 sz=1
 
-# PRFM
-PRFM_r          11 111 0 00 10 1 rm:5 -1- - 10 rn:5 -----
+# PRFM: the extension of its index (option<2> and option<0>; option<1> is 1)
+# and whether it is scaled form the address it prefetches, which is delivered
+# to a plugin
+PRFM_r          11 111 0 00 10 1 rm:5 o2:1 1 o0:1 s:1 10 rn:5 -----
 
 STR_v           sz:2 111 1 00 00 1 ..... ... . 10 ..... ..... @ldst sign=0 ext=0
 STR_v           00 111 1 00 10 1 ..... ... . 10 ..... ..... @ldst sign=0 ext=0 sz=4

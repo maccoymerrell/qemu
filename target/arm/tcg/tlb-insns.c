@@ -879,6 +879,14 @@ static void do_rvae_write(CPUARMState *env, uint64_t value,
 
     range = tlbi_aa64_get_range(env, one_idx, value);
     bits = tlbbits_for_regime(env, one_idx, range.base);
+    /*
+     * PLAN 02 §1.2: "A software prefetch, a cache operation by address and a
+     * TLB maintenance operation by address carry a synthesized effective
+     * address"
+     * A range operation's is the base of its range: the translator delivers
+     * it from here (gen_plugin_sys_address).
+     */
+    env->tlbi_range_base = range.base;
 
     if (synced) {
         tlb_flush_range_by_mmuidx_all_cpus_synced(env_cpu(env),

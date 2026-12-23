@@ -2672,12 +2672,77 @@ static const struct SysemuCPUOps arm_sysemu_ops = {
 #endif
 
 #ifdef CONFIG_TCG
+#include "qemu/qemu-plugin.h"
+
+/*
+ * How the instruction in flight left by the exit in exception_index.
+ * PLAN 04 §2.2: "a page fault / TLB refill / alignment / illegal instruction
+ * on the current PC is `REEXEC`; a syscall-type or firing trap is `TRAP`"
+ * SVC, HVC, SMC, BRK and a semihosting call that are taken are their
+ * instruction's own trap; one the configuration traps or leaves undefined
+ * raises another exception and did not retire.  WFI, WFE and YIELD have
+ * completed when they leave the loop.  Every other exit, the emulator's own
+ * that repeat the attempt among them, leaves the instruction to execute
+ * again.
+ */
+static int arm_exception_class(CPUState *cs)
+{
+    switch (cs->exception_index) {
+    case EXCP_SWI:
+    case EXCP_HVC:
+    case EXCP_SMC:
+    case EXCP_BKPT:
+    case EXCP_SEMIHOST:
+        return RAISE_TRAP;
+    case EXCP_HLT:
+    case EXCP_YIELD:
+        return -1;
+    default:
+        return RAISE_REEXEC;
+    }
+}
+
+/*
+ * Of the lanes the encoding gives an operand, those its predicate governs
+ * as the instruction begins (internals.h).  A predicate has a bit to each
+ * byte of a vector, and an element is governed by the bit of its first
+ * byte; where a segment is loaded and repeated, by that of the element it
+ * repeats.
+ * PLAN 04 §2.2: "`TCGCPUOps::active_lanes`: SVE predicate bits, AVX-512
+ * mask, RVV `vl`"
+ */
+static void arm_active_lanes(CPUState *cs, const uint16_t *rule,
+                             unsigned int n, uint64_t *lanes)
+{
+    CPUARMState *env = cpu_env(cs);
+
+    for (unsigned int i = 0; i < n; i++) {
+        const uint64_t *pg = env->vfp.pregs[(rule[i] >> 4) & 0xf].p;
+        unsigned int log = rule[i] & 0xf, seg = (rule[i] >> 8) & 7;
+        uint64_t governed = 0;
+
+        for (uint64_t left = rule[i] ? lanes[i] : 0; left; left &= left - 1) {
+            unsigned int bit = ctz64(left) << log;
+
+            bit = seg ? bit % (1u << seg) : bit;
+            governed |= (pg[bit / 64] >> bit % 64 & 1) << ctz64(left);
+        }
+        lanes[i] = rule[i] ? governed : lanes[i];
+    }
+}
+
 static const TCGCPUOps arm_tcg_ops = {
     .initialize = arm_translate_init,
     .translate_code = arm_translate_code,
     .synchronize_from_tb = arm_cpu_synchronize_from_tb,
     .debug_excp_handler = arm_debug_excp_handler,
     .restore_state_to_opc = arm_restore_state_to_opc,
+    /*
+     * PLAN 04 §2.2: "`exception_class` is per target: a page fault / TLB
+     * refill /"
+     */
+    .exception_class = arm_exception_class,
+    .active_lanes = arm_active_lanes,
 
 #ifdef CONFIG_USER_ONLY
     .record_sigsegv = arm_cpu_record_sigsegv,

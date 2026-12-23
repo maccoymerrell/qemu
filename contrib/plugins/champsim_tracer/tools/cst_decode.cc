@@ -58,7 +58,10 @@ const char *const kUsage =
     "  iprofile    id i memops_cp memops_wp pat_flags_hex lo_cp span_cp lo_wp span_wp\n"
     "  space       index root sig            (root, sig empty on a repeat sighting)\n"
     "  thread      id\n"
-    "  regfile     thread reg width value_hex\n"
+    // PLAN 02 §9.4: "each thread's full register file at its first appearance in a segment
+    // and wherever its registers change with no instruction to show it"
+    "  regfile     thread k reg width value_hex   (k: the register's place in its record,\n"
+    "              from 0)\n"
     "  devio_start id rw bytes block attr owner_thread owner_space (owner empty: unknown)\n"
     "  devio_stop  id\n"
     // PLAN format §4.2a: "The instruction count an entry contributes to the trace is
@@ -264,12 +267,19 @@ public:
 
     void thread(uint64_t id) override { row({"thread", std::to_string(id)}); }
 
+    // A thread has a record for its file and one for each update of it, and a record is
+    // rows with nothing between them: each row carries its register's place in its record,
+    // so the row at place 0 is where a record begins.
+    // PLAN 02 §9.4: "each thread's full register file at its first appearance in a segment
+    // and wherever its registers change with no instruction to show it"
     void regfile(uint64_t thread, const std::vector<cst::RegVal> &regs) override
     {
-        for (const cst::RegVal &r : regs) {
+        for (size_t k = 0; k < regs.size(); k++) {
+            const cst::RegVal &r = regs[k];
             std::vector<uint8_t> be(r.bytes.rbegin(), r.bytes.rend());
-            row({"regfile", std::to_string(thread), h_->maps.must("reg", r.reg),
-                 std::to_string(r.bytes.size()), "0x" + bytes_hex(be, "")});
+            row({"regfile", std::to_string(thread), std::to_string(k),
+                 h_->maps.must("reg", r.reg), std::to_string(r.bytes.size()),
+                 "0x" + bytes_hex(be, "")});
         }
     }
 

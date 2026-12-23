@@ -111,6 +111,14 @@ static bool x86_debug_check_breakpoint(CPUState *cs)
  * address is the instruction fetch is `IFETCH`."
  */
 #include "qemu/plugin.h"
+#ifndef CONFIG_USER_ONLY
+/*
+ * PLAN 04 §2.6: "x86 locks the TSC to the virtual clock once (two oscillators
+ * cannot be frozen together; the ratio is measured at start)"
+ * The tick counter the time-stamp counter is, and the clock it follows.
+ */
+#include "system/cpu-timers.h"
+#endif
 
 /*
  * PLAN 04 §2.2: "a page fault / TLB refill / alignment / illegal instruction
@@ -245,6 +253,20 @@ static bool x86_vaddr_is_kernel(CPUState *cs, vaddr addr)
     }
     return (env->hflags & HF_CPL_MASK) != 3;
 }
+
+/*
+ * PLAN 04 §2.6: "x86 locks the TSC to the virtual clock once (two oscillators
+ * cannot be frozen together; the ratio is measured at start)"
+ * The time-stamp counter is the emulator's tick counter, which keeps the
+ * host's cycle counter where the timers a guest checks it against keep the
+ * virtual clock.  From the first time the clock goes on after standing
+ * still, which is before the guest has run an instruction, the tick counter
+ * is a function of the clock.
+ */
+static void x86_spec_clock_resync(CPUState *cs)
+{
+    cpu_ticks_follow_clock();
+}
 #endif
 
 static const TCGCPUOps x86_tcg_ops = {
@@ -279,6 +301,11 @@ static const TCGCPUOps x86_tcg_ops = {
     .probe_translate = x86_probe_translate,
     .probe_translate_idx = x86_probe_translate_idx,
     .walk_page_tables = x86_walk_page_tables,
+    /*
+     * PLAN 04 §2.6: "`TCGCPUOps::spec_clock_resync(cpu)`, run at every thaw
+     * of either freeze, idempotent"
+     */
+    .spec_clock_resync = x86_spec_clock_resync,
 #endif /* !CONFIG_USER_ONLY */
 };
 

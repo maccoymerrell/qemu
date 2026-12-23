@@ -1123,11 +1123,12 @@ SPIKE_RISCV = [
 # heads the micro-ops of an instruction ends at its disassembly.
 GEM5_LINE = re.compile(r'\s*(\d+): (\S+: A\d+ T\d+) : 0x([0-9a-f]+)(.*\s:\s.*)')
 # A register write, which gem5 prints beside the trace where the flag of the register's class
-# is on (--debug-flags=ExecAll,IntRegs,CCRegs): the tick, the class, the register's number in
-# its class, and the value.
+# is on (--debug-flags=ExecAll,IntRegs,CCRegs): the tick, the class, the register as the
+# instruction names it, its number in its class once the machine's mode has chosen among the
+# registers of that name, and the value.
 # PLAN validation §3: "PIN, Spike and gem5 need their own setup (a reader per source's trace
 # format, the same binary and inputs, the pins of 01 §3.9)"
-GEM5_SET = re.compile(r'\s*(\d+): \S+: Setting (\w+) register \S+ \((\d+)\) to (\w+)\.')
+GEM5_SET = re.compile(r'\s*(\d+): \S+: Setting (\w+) register (\S+) \((\d+)\) to (\w+)\.')
 GEM5_X = ('zero ra sp gp tp t0 t1 t2 s0 s1 a0 a1 a2 a3 a4 a5 a6 a7 s2 s3 s4 s5 s6 s7 s8 s9 s10 '
           's11 t3 t4 t5 t6').split()
 GEM5_F = ('ft0 ft1 ft2 ft3 ft4 ft5 ft6 ft7 fs0 fs1 fa0 fa1 fa2 fa3 fa4 fa5 fa6 fa7 fs2 fs3 fs4 '
@@ -1224,13 +1225,13 @@ GEM5_X86_REPEATED = re.compile(r'(MOVS|STOS|LODS|CMPS|SCAS|INS|OUTS)_[EN]_')
 def gem5_x86_fold(step, texts, written):
     """One line's facts into the step of its instruction: `texts` are its fields behind the
     PC (of a micro-op: the instruction's name, the disassembly, the class, the results) and
-    `written` the registers logged at its tick, as (class, number, value)."""
+    `written` the registers logged at its tick, as (class, name, number, value)."""
     flags, result, address = gem5_stated(step.pc, texts[-1])
     if address is not None and 'IsLoad' in flags:
         step.loads.insert(0 if texts[0].startswith('CMPS') else len(step.loads), (address, None))
     elif address is not None and 'IsStore' in flags and texts[-3].split()[0] != 'cda':
         step.stores.append((address, None, result))
-    for kind, number, value in written:
+    for kind, _, number, value in written:
         name = None
         if kind == 'integer' and number < 16:
             name = X86_GPR.get(number, 'REG_GPR%d' % number)
@@ -1239,6 +1240,75 @@ def gem5_x86_fold(step, texts, written):
         if name:
             step.writes[:] = [w for w in step.writes if w[0] != name] + [(name, value)]
     return set()
+
+
+# AArch64's general registers in the trace's names, by number.
+# PLAN 04 §3.2: "the architected `SP`, `LR`, frame pointer → their singletons"
+A64_GPR = {29: 'REG_FP_REG', 30: 'REG_LR'}
+# gem5 names an AArch64 integer register by a number: x0 to x30 by their own, the stack pointer
+# of EL0 and the one the current exception level selects by two more, and the zero register
+# and its microcode's temporaries by others.
+GEM5_A64_SP = ('integer[38]', 'integer[42]')
+GEM5_A64_X = re.compile(r'integer\[(\d|[12]\d|30)\]')
+# gem5 keeps N and Z in one register of the flags' class, C in the next and V in the third.
+GEM5_A64_NZCV = {0: 30, 1: 29, 2: 28}
+
+
+# PLAN 04 §3.2: "`GPR n → REG_GPR{n}` (RISC-V `x0`, MIPS `$zero`, AArch64 `xzr` → `REG_ZERO`;
+# the architected `SP`, `LR`, frame pointer → their singletons)"
+def gem5_a64_register(name):
+    """The trace's name of an AArch64 integer register as a register line names it; None for
+    one that is the microcode's own."""
+    found = GEM5_A64_X.fullmatch(name)
+    if found:
+        return A64_GPR.get(int(found.group(1)), 'REG_GPR' + found.group(1))
+    return 'REG_SP' if name in GEM5_A64_SP else None
+
+
+# The micro-ops whose store is not a datum of eight bytes or fewer at an address of its own: a
+# pair of X registers is one store of sixteen bytes, of which the line gives the low eight; a
+# 128-bit register is stored by two micro-ops, its low half and then its high half, which are
+# one access at the address of the first.
+GEM5_A64_WIDE = re.compile(r'stp_uop\s+x|strqb')
+GEM5_A64_HIGH = re.compile(r'strqt')
+
+
+# What an AArch64 line states is read by its flags and by the register lines of its tick.  A
+# load's line gives its address, and a store's its address and its datum.  An atomic
+# read-modify-write has one line, which gives the address it loads from and stores to; of a
+# compare-and-swap the line does not say whether it stored, and its stores are left unstated.
+# A store-exclusive has its line whether it stored or not, and the status it wrote, the one
+# integer register of its tick, says which.  A register line is of a general register or the
+# stack pointer, whole as the instruction left it, or of a piece of the flags: an instruction
+# that writes the flags writes all three pieces, and they are put together as NZCV has them.
+# PLAN validation §1: "the referee's workaround table for a Capstone or LLVM defect, in the
+# validator's cell for a PIN, Spike or gem5 normalisation"
+def gem5_a64_fold(step, texts, written):
+    """One line's facts into the step of its instruction: `texts` are its fields behind the
+    PC (the disassembly, the class, the results) and `written` the registers logged at its
+    tick, as (class, name, number, value).  The fields it leaves unstated."""
+    flags, result, address = gem5_stated(step.pc, texts[-1])
+    status = [value for kind, _, _, value in written if kind == 'integer']
+    if 'IsAtomic' in flags:
+        step.loads.append((address, None))
+        step.stores.append((address, None, None))
+    elif 'IsStoreConditional' in flags:
+        step.stores.extend([(address, None, None)] if status == [0] else [])
+    elif 'IsStore' in flags and not GEM5_A64_HIGH.match(texts[0]):
+        step.stores.append((address, None, None if GEM5_A64_WIDE.match(texts[0]) else result))
+    elif 'IsLoad' in flags:
+        step.loads.append((address, None))
+    for kind, name, _, value in written:
+        name = gem5_a64_register(name) if kind == 'integer' else None
+        if name:
+            step.writes[:] = [w for w in step.writes if w[0] != name] + [(name, value)]
+    pieces = {number: value for kind, _, number, value in written if kind == 'condition_code'}
+    if pieces.keys() & GEM5_A64_NZCV.keys():
+        if not pieces.keys() >= GEM5_A64_NZCV.keys():
+            raise Failure('gem5\'s trace writes a part of the flags at 0x%x' % step.pc)
+        nzcv = sum(pieces[number] << at for number, at in GEM5_A64_NZCV.items())
+        step.writes[:] = [w for w in step.writes if w[0] != 'REG_FLAGS'] + [('REG_FLAGS', nzcv)]
+    return {'stores'} if 'IsAtomic' in flags and texts[0].startswith('cas') else set()
 
 
 # gem5's trace of one ISA: how a line's facts are folded into the step of its instruction;
@@ -1250,6 +1320,7 @@ def gem5_x86_fold(step, texts, written):
 Dialect = collections.namedtuple('Dialect', 'fold repeated logged')
 GEM5_OF_RISCV = Dialect(gem5_riscv_fold, None, False)
 GEM5_OF_X86 = Dialect(gem5_x86_fold, GEM5_X86_REPEATED, True)
+GEM5_OF_A64 = Dialect(gem5_a64_fold, None, True)
 
 
 # PLAN 02 §1.4: "One body entry per iteration, everywhere: correct path and wrong path alike"
@@ -1261,8 +1332,8 @@ def read_gem5(dialect, lines):
     for line in lines:
         found = GEM5_SET.match(line)
         if found and dialect.logged:
-            tick, kind, number, value = found.groups()
-            written.append((tick, kind, int(number), int(value, 16)))
+            tick, kind, name, number, value = found.groups()
+            written.append((tick, kind, name, int(number), int(value, 16)))
         found = GEM5_LINE.match(line)
         if not found:
             continue
@@ -1338,6 +1409,20 @@ GEM5_X86 = [
         r'\d+:0x[0-9a-f]+(=0x[0-9a-f]+)?',
         'one access per architectural access (02 §1.2); gem5 moves a 128-bit operand as two '
         'micro-ops of 64 bits, in an order of its own'),
+]
+
+# The recorded differences from gem5's execution trace of an AArch64 program.
+# PLAN validation §3: "A difference not on this list is a defect in the tracer until shown
+# otherwise and recorded here."
+GEM5_A64 = [
+    Row('silent', 'stream', 'GEN_OP_SYSCALL', 'present', NOTHING,
+        'gem5\'s execution trace has no line for an SVC of a program whose system calls it '
+        'emulates; the trace records it as the instruction that retired (02 §3.2)'),
+    Row('choice', 'writes', ANY, 'REG_ZERO=0x0', NOTHING,
+        'the zero register is a real register: a write of it is recorded (02 §1.1)'),
+    Row('silent', 'writes', ANY, r'REG_VEC\d+=0x[0-9a-f]+', NOTHING,
+        'the register lines read are of gem5\'s integer and flag classes, and a vector '
+        'register is of neither'),
 ]
 
 # --- the PIN tool's lines ------------------------------------------------------------------------
@@ -1464,6 +1549,8 @@ def plain_text(args):
 # PLAN 01 §3.4: "two architectural registers share one generic ID **exactly when a consumer
 # ordering one against the other is right, and get separate IDs when it is not**"
 BY_NAME = ('REG_FCSR', 'REG_VCSR', 'REG_FLAGS', 'REG_SYS')
+# AArch64's flags are one register, NZCV, and gem5 gives its value.
+GATHERED = ('REG_FCSR', 'REG_VCSR', 'REG_SYS')
 
 # A source: how its trace is brought to text, whether what it holds is of the body (the trace
 # is then decoded whole), and its reading of each ISA it is read of: the reader of the text,
@@ -1478,7 +1565,8 @@ SOURCES = {
     'spike': Source(plain_text, True, {'riscv64': Reading(read_spike, SPIKE_RISCV, BY_NAME)}),
     'gem5': Source(plain_text, True, {
         'riscv64': Reading(lambda text: read_gem5(GEM5_OF_RISCV, text), GEM5_RISCV, BY_NAME),
-        'x86_64': Reading(lambda text: read_gem5(GEM5_OF_X86, text), GEM5_X86, BY_NAME)}),
+        'x86_64': Reading(lambda text: read_gem5(GEM5_OF_X86, text), GEM5_X86, BY_NAME),
+        'aarch64': Reading(lambda text: read_gem5(GEM5_OF_A64, text), GEM5_A64, GATHERED)}),
     'pin': Source(plain_text, True, {'x86_64': Reading(read_pin, PIN_X86, ())}),
 }
 

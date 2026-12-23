@@ -19,6 +19,13 @@ import collections
 
 MASK = (1 << 64) - 1
 
+# The signals a program takes, numbered alike on every target: the one an access to closed
+# memory raises, and one the program sends itself.
+# PLAN 02 §3.4: "Each is recorded as a register-file update of every register the OS changed,
+# plus the redirect to its target."
+SEGV, ALRM = 11, 14
+FRAMES = 16384                          # the bytes of stack a signal's frame lies within
+
 # One memory access: the address, the size in bytes and the datum moved (None: a datum the
 # model cannot know).
 Access = collections.namedtuple('Access', 'addr size value')
@@ -70,6 +77,37 @@ class Unmodelled(Exception):
     """The program left what the model covers: a defect of the generator, never of a trace."""
 
 
+class Fault(Exception):
+    """An access to memory the program closed: the instruction that makes it does not retire."""
+
+
+# What the system did to a thread between two of its instructions: how many it had retired, a
+# SIGNAL or a RETURN, the PC the thread goes on at, and the registers before and after.  A
+# RETURN is a signal's, or the answer of a call that no instruction makes.
+# PLAN 02 §3.4: "Each is recorded as a register-file update of every register the OS changed,
+# plus the redirect to its target."
+Transfer = collections.namedtuple('Transfer', 'at kind target before after')
+SIGNAL, RETURN = 'SIGNAL', 'RETURN'
+
+
+# Where in the stack a signal's frame lies is the system's to choose; that it lies in the
+# stack, below what the thread had there, is its contract with the program.
+# PLAN 02 §3.4: "Delivery changes the PC, stack pointer and argument registers and starts the
+# handler"
+class Within:
+    """An address in [low, high), a multiple of `align`."""
+
+    def __init__(self, low, high, align=1):
+        self.low, self.high, self.align = low, high, align
+
+    def __eq__(self, other):
+        return (isinstance(other, int) and self.low <= other < self.high and
+                other % self.align == 0)
+
+    def __repr__(self):
+        return 'Within(0x%x, 0x%x, %d)' % (self.low, self.high, self.align)
+
+
 class Thread:
     """One guest thread: its registers by the ISA's own numbering, and what it retired."""
 
@@ -81,6 +119,12 @@ class Thread:
         self.steps = []
         self.done = False
         self.reservation = None         # the address a load-reserved holds
+        # what the system does once the instruction being run has retired, what it did, and
+        # the (PC, registers) each signal being handled interrupted
+        # PLAN 02 §3.4: "`sigreturn` restores the interrupted state. Both are the OS's doing."
+        self.then = None
+        self.transfers = []
+        self.interrupted = []
 
 
 class Machine:
@@ -95,11 +139,19 @@ class Machine:
         self.pid = pid                  # the id of the process; its threads count on from it
         self.threads = []
         self.output = bytearray()       # what the program wrote to its standard output
+        # the ranges the program closed to itself, and for each signal the handler's PC and
+        # what the ISA's system leaves in a thread's registers at it: leaves(thread, signal, PC)
+        # PLAN 02 §3.4: "Delivery changes the PC, stack pointer and argument registers and
+        # starts the handler"
+        self.closed = set()
+        self.handlers = {}
 
     def span(self, addr, size):
         """The bytes at addr (None: an unknown byte); the program's image holds them all."""
         if any(addr + k not in self.mem for k in range(size)):
             raise Unmodelled('the program reaches 0x%x, outside its image' % addr)
+        if any(addr < high and low < addr + size for low, high in self.closed):
+            raise Fault()
         return [self.mem[addr + k] for k in range(size)]
 
     def raw(self, addr, size):
@@ -141,12 +193,45 @@ class Machine:
     # PLAN 02 §0: "Entries are recorded in commit order within each thread"
     # PLAN 02 §2: "The slot is part of the branch's block, recorded in the order [branch,
     # slot] with real PCs."
+    # PLAN 02 §2: "A fault in a slot re-executes the branch: neither retires, and the entry's
+    # range ends before the branch."
     def step(self, thread):
-        did = self.retire(thread, thread.pc)
-        if did.slot:
-            self.retire(thread, thread.next)
+        pc, retired = thread.pc, len(thread.steps)
+        try:
+            did = self.retire(thread, pc)
+            if did.slot:
+                self.retire(thread, thread.next)
+        except Fault:
+            del thread.steps[retired:]
+            thread.pc = pc
+            self.deliver(thread, SEGV)
+            return
         thread.done = did.exits
         thread.pc = did.outcome[1] if did.outcome else thread.next
+        then, thread.then = thread.then, None
+        if then:
+            then()
+
+    # PLAN 02 §3.4: "Delivery changes the PC, stack pointer and argument registers and starts
+    # the handler; `sigreturn` restores the interrupted state."
+    def deliver(self, thread, signal):
+        """The system hands the thread a signal: its handler runs next."""
+        handler, leaves = self.handlers[signal]
+        thread.interrupted.append((thread.pc, dict(thread.regs)))
+        self.replace(thread, SIGNAL, handler, leaves(thread, signal, handler))
+
+    def resume(self, thread):
+        """The system puts back what the signal handled last interrupted."""
+        self.replace(thread, RETURN, *thread.interrupted.pop())
+
+    def replace(self, thread, kind, target, regs):
+        """The system changes the registers `regs` of a thread and sends it to `target`; a
+        value it chooses itself is one the model does not know from there on."""
+        before, after = dict(thread.regs), {**thread.regs, **regs}
+        thread.transfers.append(Transfer(len(thread.steps), kind, target, before, after))
+        thread.regs = {n: None if isinstance(value, Within) else value
+                       for n, value in after.items()}
+        thread.pc = target
 
     def retire(self, thread, pc):
         """Execute the instruction at pc and keep its Step; what it did."""

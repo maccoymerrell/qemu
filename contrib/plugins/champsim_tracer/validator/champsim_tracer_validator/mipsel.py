@@ -13,7 +13,8 @@
 # PLAN 02 §2: "The slot is part of the branch's block, recorded in the order [branch,
 # slot] with real PCs. A not-taken branch-likely annuls its slot: the slot is never recorded."
 
-from .machine import Access, Inst, Unmodelled, effect
+from . import signals
+from .machine import FRAMES, SEGV, Access, Inst, Unmodelled, Within, effect
 
 NAME = 'mipsel'
 TRACE_ISA = 4                           # the header's isa (reference.rst, "ISA identifiers")
@@ -33,6 +34,11 @@ PROLOGUE = '    .set noreorder\n    .set noat\n    .set nomacro\n'
 HAS_FLAGS = False
 # PLAN 02 §1.4: "One body entry per iteration, everywhere: correct path and wrong path alike"
 HAS_SELFLOOP = False                    # no REP string and no MOPS instruction on this ISA
+# PLAN 02 §2: "A fault in a slot re-executes the branch: neither retires, and the entry's range
+# ends before the branch."
+HAS_SLOT = True
+# PLAN 02 §9.4: "wherever its registers change with no instruction to show it"
+HAS_ANSWERED_PAGE = False               # no page the system answers a call into
 
 WIDTH = (1 << 32) - 1                   # a register's bits
 
@@ -364,7 +370,34 @@ def _sys_futex(m, t):
     return None
 
 
-SYSCALLS = {4004: _sys_write, 4238: _sys_futex, 4120: _sys_clone}
+# The o32 system has two frames, each with its return: the one of SA_SIGINFO, which the first
+# handler asks for, and the older one, which the second takes.
+# PLAN 02 §3.4: "Delivery changes the PC, stack pointer and argument registers and starts the
+# handler"
+# PLAN 04 §2.3: "`do_sigreturn`/`do_rt_sigreturn` after the restore"
+def _asks_info(signal):
+    return signal == SEGV
+
+
+def _delivered(t, signal, handler):
+    """The registers a handler starts with: the signal, what the system says of it (in the
+    older frame, nothing), where the frame holds the state interrupted, its own address in
+    $25, and a return to code of the system's own."""
+    sp = _read(t, 29)
+    frame = Within(sp - FRAMES, sp)
+    return {4: signal, 5: frame if _asks_info(signal) else 0, 6: frame, 25: handler,
+            29: Within(sp - FRAMES, sp, 8), 31: Within(1, 1 << 31)}
+
+
+SIGSET = 16                             # the bytes of a signal set
+OLD_RETURN = 'sigreturn'
+SIGNAL_CALLS = {signals.ACTION: 4194, signals.PROTECT: 4125, signals.TELL: 4266,
+                signals.RETURN: 4193, OLD_RETURN: 4119}
+RETURNS = (4193, 4119)                  # the calls that write no result of their own
+
+SYSCALLS = {4004: _sys_write, 4238: _sys_futex, 4120: _sys_clone,
+            **signals.calls(SIGNAL_CALLS, lambda t, k: _read(t, 4 + k), lambda t: _read(t, 2),
+                            4, 4, _delivered)}
 EXITS = (4001, 4246)                    # exit, exit_group
 
 
@@ -378,8 +411,8 @@ def _syscall_run(m, t):
     if call not in SYSCALLS:
         raise Unmodelled('system call %s' % call)
     result = SYSCALLS[call](m, t)
-    return effect(dsts=[_write(t, 2, result), _write(t, 7, None if result is None else 0)],
-                  outcome=(False, t.next))
+    failed = _read(t, 7) if call in RETURNS else None if result is None else 0
+    return effect(dsts=[_write(t, 2, result), _write(t, 7, failed)], outcome=(False, t.next))
 
 
 def _syscall(call):
@@ -388,6 +421,38 @@ def _syscall(call):
 
 def write_call(symbol, length):
     return small(4, 1) + address(5, symbol) + small(6, length) + _syscall(4004)
+
+
+# PLAN 02 §3.2: "the registers it changed (the return value and whatever else it wrote) are
+# recorded as the syscall's destinations"
+def system(name, *args):
+    """A call the program makes for its signals; an argument is a number or a symbol."""
+    out = []
+    for k, arg in enumerate(args):
+        out += address(4 + k, arg) if isinstance(arg, str) else number(4 + k, arg)
+    return out + _syscall(SIGNAL_CALLS[name])
+
+
+def sigaction(signal, handler):
+    """struct sigaction: the flags, SA_SIGINFO or none, the handler, no signal blocked, and
+    the word the system leaves alone."""
+    return ['    .word %d, %s, 0, 0, 0, 0, 0' % (8 if _asks_info(signal) else 0, handler)]
+
+
+# PLAN 02 §3.4: "`sigreturn` restores the interrupted state. Both are the OS's doing."
+def signal_entry():
+    return []                           # no computation of this ISA's uses the stack
+
+
+def signal_return(signal):
+    return _syscall(SIGNAL_CALLS[signals.RETURN if _asks_info(signal) else OLD_RETURN])
+
+
+# PLAN 02 §2: "The slot is part of the branch's block, recorded in the order [branch,
+# slot] with real PCs."
+def jump_loading(label, rd, base):
+    """A jump whose delay slot is a load."""
+    return [jump(label)[0], _load('lw', rd, base, 0)]
 
 
 def exit_process():

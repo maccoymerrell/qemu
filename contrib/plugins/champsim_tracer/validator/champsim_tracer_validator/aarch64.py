@@ -13,7 +13,8 @@
 # memory copy or set divides its bytes among its three instructions and their iterations.
 # PLAN 04 §7: "x86-64, AArch64 and MIPS then each repeat M1–M2 against their own sources"
 
-from .machine import MASK, Access, Inst, Unmodelled, effect
+from . import signals
+from .machine import FRAMES, MASK, Access, Inst, Unmodelled, Within, effect
 
 NAME = 'aarch64'
 TRACE_ISA = 2                           # the header's isa (reference.rst, "ISA identifiers")
@@ -29,6 +30,11 @@ PROLOGUE = ''
 HAS_FLAGS = True
 # PLAN 02 §1.4: "One body entry per iteration, everywhere: correct path and wrong path alike"
 HAS_SELFLOOP = True
+# PLAN 02 §2: "A fault in a slot re-executes the branch: neither retires, and the entry's range
+# ends before the branch."
+HAS_SLOT = False                        # no branch of this ISA has a delay slot
+# PLAN 02 §9.4: "wherever its registers change with no instruction to show it"
+HAS_ANSWERED_PAGE = False               # no page the system answers a call into
 
 # x0 to x30 by their numbers; the stack pointer, the flags and the zero register beside them.
 # In an instruction's encoding register 31 is the stack pointer or the zero register, as the
@@ -995,7 +1001,24 @@ def _sys_futex(m, t):
     return None
 
 
-SYSCALLS = {64: _sys_write, 98: _sys_futex, 220: _sys_clone}
+# PLAN 02 §3.4: "Delivery changes the PC, stack pointer and argument registers and starts the
+# handler"
+def _delivered(t, signal, handler):
+    """The registers a handler starts with: the signal, where the frame holds what the system
+    says of it and the state interrupted, a frame record, and the return the program gave
+    (its handler: this one never returns by it)."""
+    sp = _get(t, SP)
+    frame = Within(sp - FRAMES, sp)
+    return {0: signal, 1: frame, 2: frame, 29: Within(sp - FRAMES, sp, 16), LR: handler,
+            SP: Within(sp - FRAMES, sp, 16)}
+
+
+SIGSET = 8                              # the bytes of a signal set
+SIGNAL_CALLS = {signals.ACTION: 134, signals.PROTECT: 226, signals.TELL: 131,
+                signals.RETURN: 139}
+
+SYSCALLS = {64: _sys_write, 98: _sys_futex, 220: _sys_clone,
+            **signals.calls(SIGNAL_CALLS, _get, lambda t: _get(t, 0), 8, 0, _delivered)}
 EXITS = (93, 94)                        # exit, exit_group
 
 
@@ -1016,6 +1039,35 @@ def _syscall(call):
 
 def write_call(symbol, length):
     return small(0, 1) + address(1, symbol) + small(2, length) + _syscall(64)
+
+
+# PLAN 02 §3.2: "the registers it changed (the return value and whatever else it wrote) are
+# recorded as the syscall's destinations"
+def system(name, *args):
+    """A call the program makes for its signals; an argument is a number or a symbol."""
+    out = []
+    for k, arg in enumerate(args):
+        out += address(k, arg) if isinstance(arg, str) else number(k, arg)
+    return out + _syscall(SIGNAL_CALLS[name])
+
+
+def sigaction(signal, handler):
+    """struct sigaction: the handler, SA_SIGINFO and SA_RESTORER, the code a handler that
+    returns goes to, and no signal blocked."""
+    return ['    .quad %s, 0x04000004, %s, 0' % (handler, handler)]
+
+
+# Where the system puts a frame is not the model's to know, and a computation may push a pair:
+# a handler computes on a stack of the program's own.
+# PLAN 02 §3.4: "No register change the consumer cannot see is ever left out"
+def signal_entry():
+    return offset(POINTER, SP, 0) + stack('cv_side')
+
+
+# PLAN 02 §3.4: "`sigreturn` restores the interrupted state. Both are the OS's doing."
+def signal_return(signal):
+    """The system restores from the frame it left the stack pointer at."""
+    return offset(SP, POINTER, 0) + _syscall(SIGNAL_CALLS[signals.RETURN])
 
 
 def exit_process():

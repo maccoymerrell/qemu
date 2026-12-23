@@ -31,7 +31,13 @@ ISAS = ('riscv64', 'x86_64', 'aarch64', 'mipsel')
 # traced.  The one-thread program is traced twice, by the same command line to the letter.
 # PLAN 04 §4.2: "determinism (two seeded single-vCPU runs byte-identical, wrong path included,
 # 02 §9.5)"
-PROGRAMS = (('solo', False, 2), ('duo', True, 1))
+# A seed's programs: its name, whether it has a second thread, whether it takes signals, and
+# how many times it is traced.  The first two are the binaries the offline sources run as well,
+# so the system does nothing to them that a proxy kernel does not do; the other two are the
+# same two with handlers installed and the regions that take a signal.
+# PLAN validation §3: "PIN (x86), Spike (RISC-V), gem5 (all four) on the same binaries"
+PROGRAMS = (('solo', False, False, 2), ('duo', True, False, 1),
+            ('signalled', False, True, 2), ('signalled-duo', True, True, 1))
 
 
 def config(args):
@@ -83,10 +89,11 @@ def trace_once(cfg, base, which, stages):
                                        '%s.%s.tsv' % (base, which)))
 
 
-def produce(cfg, base, threads, runs):
+def produce(cfg, base, threads, signalled, runs):
     """Generate, build, trace, decode and audit one program; everything is left beside `base`."""
     stages = {'exit': [], 'decode': []}
-    write(base + '.S', program.assembly(program.generate(cfg.isa, cfg.seed, threads)))
+    write(base + '.S',
+          program.assembly(program.generate(cfg.isa, cfg.seed, threads, signalled)))
     build.link(cfg.isa, base + '.S', base + '.elf')
     for which in 'ab'[:runs]:
         trace_once(cfg, base, which, stages)
@@ -94,10 +101,10 @@ def produce(cfg, base, threads, runs):
     write(base + '.stages', json.dumps(stages))
 
 
-def context(cfg, base, threads, runs):
+def context(cfg, base, threads, signalled, runs):
     """What the cells read of one program, from the files beside `base`.  The program's own
     output is read one byte past what the model says it prints: more than that differs."""
-    generated = program.generate(cfg.isa, cfg.seed, threads)
+    generated = program.generate(cfg.isa, cfg.seed, threads, signalled)
     model = program.model(generated, build.symbols(cfg.isa, base + '.elf'),
                           build.image(base + '.elf'))
     with open(base + '.stages') as f:
@@ -110,7 +117,7 @@ def context(cfg, base, threads, runs):
                         for which in 'ab'[:runs]]
     traces = [Trace('%s.%s.tsv' % (base, which)) for which in 'ab'[:runs]]
     members = [run.members(cfg, '%s.%s.cst' % (base, which)) for which in 'ab'[:runs]]
-    return cells.Context(cfg.isa, model, traces, members, stages)
+    return cells.Context(cfg.isa, model, traces, members, stages, signalled)
 
 
 def main():
@@ -128,12 +135,15 @@ def main():
     try:
         cfg = config(args)
         os.makedirs(args.out, exist_ok=True)
-        for name, threads, runs in PROGRAMS:
+        # Each of the seed's programs is generated, traced and judged by every cell.
+        # PLAN 04 §4.2: "the seed-driven generator and checks of the golden's `validator.rst`,
+        # written to 02"
+        for name, threads, signalled, runs in PROGRAMS:
             base = os.path.join(args.out, '%s-%d-%s' % (args.isa, args.seed, name))
             if args.command == 'all':
-                produce(cfg, base, threads, runs)
+                produce(cfg, base, threads, signalled, runs)
             report.program = name
-            cells.run(context(cfg, base, threads, runs), report)
+            cells.run(context(cfg, base, threads, signalled, runs), report)
     except (build.Failure, Unmodelled, OSError) as problem:
         print('[%s] cannot run: %s' % (args.command, problem), file=sys.stderr)
         return 2

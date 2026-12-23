@@ -17,11 +17,15 @@
 # PLAN 04 §4.2: "correct-path attribution, memop counts, branch outcome consistency, REP/MOPS
 # one entry per iteration (02 §1.4), metaflags reconstruction, multi-thread isolation, SMC
 # revisions"
+# Two regions take a signal, one inside a block and one between two.
+# PLAN 02 §3.4: "Delivery changes the PC, stack pointer and argument registers and starts the
+# handler; `sigreturn` restores the interrupted state."
 
 import collections
 import random
 
-from .machine import Machine
+from . import signals
+from .machine import FRAMES, Machine
 
 SLOTS = 64                              # doublewords of a thread's window of the arena
 WINDOW = 8 * SLOTS
@@ -37,8 +41,10 @@ class Builder:
         self.isa, self.rng = isa, rng
         self.insts = []
         self.sections = collections.OrderedDict((name, []) for name in ('main', 'leaf',
-                                                                         'donor', 'patched'))
+                                                                         'handler', 'donor',
+                                                                         'patched'))
         self.current = 'main'
+        self.signalled = False          # whether the program takes signals (generate)
         self.labels = 0
         self.data = []
         self.patches = []               # (the patched label, the numbers of its variants)
@@ -211,25 +217,50 @@ def join(b):
     b.emit(b.isa.join('cv_tid', again))
 
 
+# PLAN 02 §3.4: "Each is recorded as a register-file update of every register the OS changed,
+# plus the redirect to its target. A `sigreturn` to the PC where an entry was cut continues that
+# block."
+def fault(b):
+    signals.faulting(b, straight)
+    signals.faulting_slot(b, straight)
+
+
+def told(b):
+    signals.telling(b, PID)
+    signals.answered(b)
+
+
 REGIONS = (straight, memory, diamond, coincident, loop, call, table_jump, atomic, write,
            patched)
+
+# The regions that take a signal.  A program has them, and its handlers, where it is generated
+# `signalled`, and no other program has: the offline sources run a seed's programs too, and a
+# proxy kernel or a simulator's own system calls deliver no signal.
+# PLAN validation §3: "PIN (x86), Spike (RISC-V), gem5 (all four) on the same binaries"
+SIGNALLED = (fault, told)
 
 
 # A program of one thread is what two runs are held to be the same on, and a program of two
 # what the threads cells read: how two threads' entries interleave is the host's.
 # PLAN 02 §9.5: "The only channels through which the host reaches the trace are the measured
 # time shift (§7.2), the interleaving of parallel vCPUs, and the opt-in wall-clock dead latch"
-def generate(isa, seed, threads):
+def generate(isa, seed, threads, signalled=False):
     """The program of a seed: every kind of region at least once, in a shuffled order; with
-    `threads`, a second thread is started somewhere along the way and waited for at the end."""
+    `threads`, a second thread is started somewhere along the way and waited for at the end;
+    `signalled`, it installs its handlers first and has the regions that take a signal too."""
     rng = random.Random(seed)
     b = Builder(isa, rng)
+    b.signalled = signalled
     b.bind('_start')
     b.emit(isa.stack('cv_top'))
     b.emit(isa.address(isa.BASE, 'cv_arena'))
     for reg in isa.SCRATCH:
         b.emit(isa.small(reg, rng.choice(isa.SMALL)))
-    kinds = REGIONS + ((bulk,) if isa.HAS_SELFLOOP else ())
+    if signalled:
+        # PLAN 02 §3.4: "Delivery changes the PC, stack pointer and argument registers and
+        # starts the handler; `sigreturn` restores the interrupted state."
+        signals.install(b, (straight, memory, loop))
+    kinds = REGIONS + (SIGNALLED if signalled else ()) + ((bulk,) if isa.HAS_SELFLOOP else ())
     order = list(kinds) + [rng.choice(kinds) for _ in kinds]
     rng.shuffle(order)
     starts = rng.randrange(1, len(order))
@@ -250,13 +281,25 @@ def generate(isa, seed, threads):
 def assembly(b):
     """The program's assembly text."""
     lines = [b.isa.PROLOGUE.rstrip('\n'), '    .text', '    .globl _start']
-    for name in ('main', 'leaf', 'donor'):
+    for name in ('main', 'leaf', 'handler', 'donor'):
         lines += b.sections[name]
     lines += ['    .section .cv_patched, "awx", @progbits'] + b.sections['patched']
     lines += ['    .data', '    .balign 8', 'cv_arena:']
     lines += ['    .quad 0x%016x' % b.rng.getrandbits(64) for _ in range(2 * SLOTS)]
+    if not b.signalled:
+        lines += ['cv_tid:', '    .quad 0', '    .zero 4096', 'cv_stack:', '    .quad 0',
+                  '    .zero 4096', 'cv_top:', '    .quad 0'] + b.data
+        return '\n'.join(lines) + '\n'
+    # The page the program closes to itself is one nothing else is on, and the first thread's
+    # stack holds a signal's frame, which saves every register the thread has.
+    # PLAN 02 §3.4: "`sigreturn` restores the interrupted state. Both are the OS's doing."
+    lines += ['    .balign %d' % signals.PAGE, 'cv_page:']
+    lines += ['    .quad 0x%016x' % b.rng.getrandbits(64) for _ in range(8)]
+    lines += ['    .balign %d' % signals.PAGE]
     lines += ['cv_tid:', '    .quad 0', '    .zero 4096', 'cv_stack:', '    .quad 0',
-              '    .zero 4096', 'cv_top:', '    .quad 0'] + b.data
+              '    .zero %d' % FRAMES, 'cv_top:', '    .quad 0', 'cv_time:', '    .quad 0, 0',
+              '    .zero 256', 'cv_side:', '    .quad 0']
+    lines += b.data
     return '\n'.join(lines) + '\n'
 
 

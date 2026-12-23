@@ -13,14 +13,14 @@
 import collections
 import itertools
 
-from .machine import Partial
-from .trace import accesses, outcome, overcounted, rows
+from .machine import RETURN, SIGNAL, Partial, Within
+from .trace import Registers, accesses, outcome, overcounted, rows
 
 # What the cells read of one program: the ISA module, the model machine after its run, the
 # Trace of each run (one run, or two of the same command line), the size and the digest of
 # each run's members, and what the stages recorded (exit statuses, the start of each standard
 # output, the audit's text).
-Context = collections.namedtuple('Context', 'isa model traces members stages')
+Context = collections.namedtuple('Context', 'isa model traces members stages signalled')
 
 SHOWN = 3                               # differences a cell prints before it only counts
 
@@ -217,8 +217,10 @@ def outcomes(ctx, report):
 # with a branch type"
 # PLAN 02 §0: "with a branch type (§2), plus, on MIPS, that branch's delay slot"
 # PLAN 02 §2: "A not-taken branch-likely annuls its slot: the slot is never recorded."
+# PLAN 02 §3.4: "A `sigreturn` to the PC where an entry was cut continues that block."
 def blocks(ctx, report):
     bad, ends, before = collections.Counter(), collections.Counter(), {}
+    places = [Place(modelled.transfers) for modelled in ctx.model.threads]
     for thread, step, x in aligned(ctx):
         # the thread's pair before this one, and the slot of the step before that
         was, y, behind = before.get(thread, (None, None, None))
@@ -229,13 +231,113 @@ def blocks(ctx, report):
         ends[thread] += closes
         # the instruction that decides where control goes ends its block, or the delay
         # slot behind it does; an annulled slot is in the block and does not execute
-        last = (was.outcome is not None and not was.slot) or behind
-        whole = (y.entry.start, y.entry.stop) == (0, y.entry.size - (was.slot is False))
-        bad[thread] += closes != bool(last) or (closes and not whole)
-    for thread in range(len(ctx.model.threads)):
-        report.hold('blocks', ends[thread] and not bad[thread],
+        last = bool((was.outcome is not None and not was.slot) or behind)
+        size = y.entry.size - (was.slot is False)
+        bad[thread] += not places[thread].passed(last, closes, y.entry, size)
+    for thread, place in enumerate(places):
+        report.hold('blocks', ends[thread] and not bad[thread] and not place.cuts,
                     'thread %d: %d entries, each a whole block ending where the program '
-                    'branches; %d are not' % (thread, ends[thread], bad[thread]))
+                    'branches or the part of one on a side of the %d places a signal cut; %d '
+                    'are not' % (thread, ends[thread], place.count, bad[thread]))
+
+
+class Place:
+    """Where in its block a thread is, instruction by instruction, by the model's account: a
+    signal leaves a block at an index, and the return from it goes on at that index."""
+
+    def __init__(self, transfers):
+        self.moves = {move.at: move.kind for move in transfers}
+        self.steps = self.first = self.index = self.count = 0
+        self.cuts = []                  # the index each signal being handled left its block at
+
+    # PLAN 02 §0: "If the block resumes at that PC, the rest is a **continuation entry** of the
+    # same template at the next index"
+    def passed(self, last, closes, entry, size):
+        """The thread goes on from the instruction behind the one it was at: whether the entry
+        that one is of ends there exactly where it has to, and covers what it has to.  `last`:
+        the instruction ends its block; `closes`: the trace ends an entry behind it; `size`:
+        the instructions of the entry's block that execute."""
+        self.steps += 1
+        self.index += 1
+        move, stop = self.moves.get(self.steps), self.index
+        if not last and move is None:
+            return not closes
+        right = closes and (entry.start, entry.stop) == (self.first, stop) and (
+            stop == size if last else stop < size)
+        self.first = 0
+        if move == SIGNAL:
+            self.cuts.append(0 if last else stop)
+            self.count += not last
+        elif move == RETURN and self.cuts:
+            self.first = self.cuts.pop()
+        self.index = self.first
+        return right
+
+
+def differs(old, new):
+    """Whether the system changed a register from old to new; None where the model does not
+    know.  A value it does not know on one side only is one the system chose."""
+    if old is None or new is None or isinstance(new, Within):
+        return old is not new
+    known = [v if isinstance(v, Partial) else Partial(v, -1) for v in (old, new)]
+    both = known[0].known & known[1].known
+    if (known[0].value ^ known[1].value) & both:
+        return True
+    return None if both != -1 & (known[0].known | known[1].known) else False
+
+
+def misstated(isa, move, stated):
+    """The registers a record states otherwise than the system left them: one it changed that
+    is missing or has another value, and one it did not change that is there."""
+    wrong = []
+    for n, new in move.after.items():
+        name = isa.reg_name(n)
+        changed, there = differs(move.before[n], new), name in stated
+        if (changed is not None and changed != there) or \
+                (there and new is not None and not new == stated[name]):
+            wrong.append(name)
+    if stated.get('REG_PC', move.target) != move.target:
+        wrong.append('REG_PC')
+    return wrong
+
+
+# The records behind a thread's file are the system's changes to its registers: one where the
+# model has each, between the same two instructions, and none anywhere else.
+# PLAN 02 §3.4: "Each is recorded as a register-file update of every register the OS changed,
+# plus the redirect to its target."
+# PLAN 02 §3.4: "No register change the consumer cannot see is ever left out"
+def transfers(ctx, report):
+    steps, bad, where = collections.Counter(), collections.Counter(), []
+    due = [collections.deque(modelled.transfers) for modelled in ctx.model.threads]
+    filed, found = set(), collections.Counter()
+    for x in ctx.traces[0].moments():
+        if not isinstance(x, Registers):
+            steps[x.entry.thread] += 1
+            continue
+        if x.thread not in filed:
+            filed.add(x.thread)         # its register file, which `regfiles` holds
+            continue
+        moves = due[x.thread] if x.thread < len(due) else ()
+        if not moves or moves[0].at != steps[x.thread]:
+            bad['extra'] += 1
+            continue
+        move = moves.popleft()
+        wrong = misstated(ctx.isa, move, x.values)
+        found[move.kind] += 1
+        bad[move.kind] += bool(wrong)
+        where += ['%s behind instruction %d: %s' % (move.kind, move.at, wrong[:SHOWN])] \
+            if wrong and len(where) < SHOWN else []
+    for kind in (SIGNAL, RETURN):
+        want = sum(move.kind == kind for t in ctx.model.threads for move in t.transfers)
+        if not ctx.signalled and not want:
+            report.none('transfers', 'the program installs no handler and takes no %s' % kind)
+            continue
+        report.hold('transfers', want and found[kind] == want and not bad[kind],
+                    '%d of the %d %ss are register-file updates where they happen, %d with '
+                    'other registers or values than the system left %s'
+                    % (found[kind], want, kind, bad[kind], where))
+    report.hold('transfers', filed and not bad['extra'],
+                '%d register-file updates where the system changed nothing' % bad['extra'])
 
 
 # PLAN 02 §3.5: "In user mode `exit`/`exit_group` retire and the thread's end is recorded there"
@@ -384,7 +486,8 @@ def determinism(ctx, report):
 
 
 CELLS = (container, audit, guest, threads, attribution, recorded_bytes, memops, counts, values,
-         outcomes, blocks, thread_end, revisions, regfiles, metaflags, selfloop, determinism)
+         outcomes, blocks, thread_end, revisions, regfiles, transfers, metaflags, selfloop,
+         determinism)
 
 
 def run(ctx, report):

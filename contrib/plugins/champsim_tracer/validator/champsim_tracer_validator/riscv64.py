@@ -13,7 +13,8 @@
 # PLAN 04 §7: "M1 and M2 run **one ISA end to end first** — RISC-V, whose decode sites are all
 # decodetree, and for which Spike and gem5 both exist"
 
-from .machine import MASK, Access, Inst, Unmodelled, effect
+from . import signals
+from .machine import FRAMES, MASK, Access, Inst, Unmodelled, Within, effect
 
 NAME = 'riscv64'
 TRACE_ISA = 3                           # the header's isa (reference.rst, "ISA identifiers")
@@ -27,6 +28,11 @@ PROLOGUE = '    .option norvc\n    .option norelax\n'
 HAS_FLAGS = False
 # PLAN 02 §1.4: "One body entry per iteration, everywhere: correct path and wrong path alike"
 HAS_SELFLOOP = False                    # no REP string and no MOPS instruction on this ISA
+# PLAN 02 §2: "A fault in a slot re-executes the branch: neither retires, and the entry's range
+# ends before the branch."
+HAS_SLOT = False                        # no branch of this ISA has a delay slot
+# PLAN 02 §9.4: "wherever its registers change with no instruction to show it"
+HAS_ANSWERED_PAGE = False               # no page the system answers a call into
 
 # The registers a program computes in, its memory base, its loop counter and its pointer; x1
 # and x5 are the link registers of the return-address-stack hint and are no pointer here.
@@ -332,7 +338,24 @@ def _sys_futex(m, t):
     return None
 
 
-SYSCALLS = {64: _sys_write, 98: _sys_futex, 220: _sys_clone}
+# PLAN 02 §3.4: "Delivery changes the PC, stack pointer and argument registers and starts the
+# handler"
+def _delivered(t, signal, handler):
+    """The registers a handler starts with: the signal, where the frame holds what the system
+    says of it and the state interrupted, and a return to code of the system's own."""
+    sp = _read(t, 2)
+    frame = Within(sp - FRAMES, sp)
+    return {1: Within(1, 1 << 63), 2: Within(sp - FRAMES, sp, 16), 10: signal, 11: frame,
+            12: frame}
+
+
+SIGSET = 8                              # the bytes of a signal set
+SIGNAL_CALLS = {signals.ACTION: 134, signals.PROTECT: 226, signals.TELL: 131,
+                signals.RETURN: 139}
+
+SYSCALLS = {64: _sys_write, 98: _sys_futex, 220: _sys_clone,
+            **signals.calls(SIGNAL_CALLS, lambda t, k: _read(t, 10 + k), lambda t: _read(t, 10),
+                            8, 0, _delivered)}
 EXITS = (93, 94)                        # exit, exit_group
 
 
@@ -353,6 +376,30 @@ def _syscall(call):
 
 def write_call(symbol, length):
     return small(10, 1) + address(11, symbol) + small(12, length) + _syscall(64)
+
+
+# PLAN 02 §3.2: "the registers it changed (the return value and whatever else it wrote) are
+# recorded as the syscall's destinations"
+def system(name, *args):
+    """A call the program makes for its signals; an argument is a number or a symbol."""
+    out = []
+    for k, arg in enumerate(args):
+        out += address(10 + k, arg) if isinstance(arg, str) else number(10 + k, arg)
+    return out + _syscall(SIGNAL_CALLS[name])
+
+
+def sigaction(signal, handler):
+    """struct sigaction: the handler, SA_SIGINFO, and no signal blocked."""
+    return ['    .quad %s, 4, 0' % handler]
+
+
+# PLAN 02 §3.4: "`sigreturn` restores the interrupted state. Both are the OS's doing."
+def signal_entry():
+    return []                           # no computation of this ISA's uses the stack
+
+
+def signal_return(signal):
+    return _syscall(SIGNAL_CALLS[signals.RETURN])
 
 
 def exit_process():

@@ -16,7 +16,9 @@
 
 import collections
 
-from .machine import MASK, Access, Inst, Partial, Unmodelled, effect
+from . import signals
+from .machine import (FRAMES, MASK, RETURN, Access, Inst, Partial, Unmodelled, Within,
+                      effect)
 
 NAME = 'x86_64'
 TRACE_ISA = 1                           # the header's isa (reference.rst, "ISA identifiers")
@@ -29,6 +31,12 @@ PROLOGUE = ''
 HAS_FLAGS = True
 # PLAN 02 §1.4: "One body entry per iteration, everywhere: correct path and wrong path alike"
 HAS_SELFLOOP = True
+# PLAN 02 §2: "A fault in a slot re-executes the branch: neither retires, and the entry's range
+# ends before the branch."
+HAS_SLOT = False                        # no branch of this ISA has a delay slot
+# PLAN 02 §9.4: "wherever its registers change with no instruction to show it"
+HAS_ANSWERED_PAGE = True                # Linux's vsyscall page, which holds no code to run
+GETTIMEOFDAY = -0xa00000                # its first entry point
 
 NAMES = {
     8: 'rax rcx rdx rbx rsp rbp rsi rdi r8 r9 r10 r11 r12 r13 r14 r15'.split(),
@@ -711,7 +719,24 @@ def _sys_futex(m, t):
     return None
 
 
-SYSCALLS = {1: _sys_write, 56: _sys_clone, 202: _sys_futex}
+# PLAN 02 §3.4: "Delivery changes the PC, stack pointer and argument registers and starts the
+# handler"
+def _delivered(t, signal, handler):
+    """The registers a handler starts with: the signal, where the frame holds what the system
+    says of it and the state interrupted, and no vector register in a variable argument list.
+    The stack pointer is where a call would have left it: eight below a multiple of 16."""
+    sp = _get(t, RSP)
+    frame = Within(sp - FRAMES, sp)
+    return {RDI: signal, RSI: frame, RDX: frame, RAX: 0, RSP: Within(sp - FRAMES, sp, 8)}
+
+
+SIGSET = 8                              # the bytes of a signal set
+ARGUMENTS = (RDI, RSI, RDX, 10)
+SIGNAL_CALLS = {signals.ACTION: 13, signals.PROTECT: 10, signals.TELL: 234, signals.RETURN: 15}
+
+SYSCALLS = {1: _sys_write, 56: _sys_clone, 202: _sys_futex,
+            **signals.calls(SIGNAL_CALLS, lambda t, k: _get(t, ARGUMENTS[k]),
+                            lambda t: _get(t, RAX), 8, 0, _delivered)}
 EXITS = (60, 231)                       # exit, exit_group
 
 
@@ -734,9 +759,10 @@ def _syscall_insn(m, t):
     if call not in SYSCALLS:
         raise Unmodelled('system call %s' % call)
     flags = t.regs[FLAGS]
-    dsts = [_put(t, RCX, t.next), _put(t, 11, None if ~flags.known & MASK else flags.value),
-            (reg_name(FLAGS), flags), ('REG_SYS', 0), ('REG_SEG0', USER_CS),
-            ('REG_SEG5', USER_SS)]
+    # what is not known of the flags is not known of r11, which nothing here reads back
+    t.regs[11] = Partial(flags.value, flags.known) if ~flags.known & MASK else flags.value
+    dsts = [_put(t, RCX, t.next), (reg_name(11), t.regs[11]), (reg_name(FLAGS), flags),
+            ('REG_SYS', 0), ('REG_SEG0', USER_CS), ('REG_SEG5', USER_SS)]
     return effect(dsts=dsts + [_put(t, RAX, SYSCALLS[call](m, t))], outcome=(False, t.next))
 
 
@@ -746,6 +772,53 @@ def _syscall(call):
 
 def write_call(symbol, length):
     return small(RDI, 1) + address(RSI, symbol) + small(RDX, length) + _syscall(1)
+
+
+# PLAN 02 §3.2: "the registers it changed (the return value and whatever else it wrote) are
+# recorded as the syscall's destinations"
+def system(name, *args):
+    """A call the program makes for its signals; an argument is a number or a symbol."""
+    out = []
+    for reg, arg in zip(ARGUMENTS, args):
+        out += address(reg, arg) if isinstance(arg, str) else number(reg, arg)
+    return out + _syscall(SIGNAL_CALLS[name])
+
+
+def sigaction(signal, handler):
+    """struct sigaction: the handler, SA_SIGINFO and SA_RESTORER, the code a handler that
+    returns goes to, and no signal blocked."""
+    return ['    .quad %s, 0x04000004, %s, 0' % (handler, handler)]
+
+
+# Where the system puts a frame is not the model's to know, and a computation may push: a
+# handler computes on a stack of the program's own.
+# PLAN 02 §3.4: "No register change the consumer cannot see is ever left out"
+def signal_entry():
+    return offset(POINTER, RSP, 0) + stack('cv_side')
+
+
+def signal_return(signal):
+    """A handler's own return would pop the address its frame begins with: the frame lies
+    behind that address for the call."""
+    return offset(RSP, POINTER, 8) + _syscall(SIGNAL_CALLS[signals.RETURN])
+
+
+# PLAN 02 §9.4: "each thread's full register file at its first appearance in a segment and
+# wherever its registers change with no instruction to show it"
+def answered_call(when):
+    """gettimeofday by the vsyscall page, into the sixteen bytes at `when`, which no program
+    reads: the system answers the fetch with the call's result and a return to the caller."""
+    def answer(m, t):
+        sp = _get(t, RSP)
+        m.replace(t, RETURN, m.load(sp, 8), {RAX: 0, RSP: sp + 8})
+
+    call = _call('*%%%s' % NAMES[8][POINTER], lambda m, t: _target(t, POINTER))
+
+    def run(m, t):
+        t.then = lambda: answer(m, t)
+        return call.run(m, t)
+    return (address(RDI, when) + small(RSI, 0) + small(POINTER, GETTIMEOFDAY) +
+            [Inst(call.asm, run)])
 
 
 def exit_process():

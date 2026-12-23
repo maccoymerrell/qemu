@@ -424,9 +424,6 @@ _syscall2(int, ioprio_get, int, which, int, who)
 #if defined(TARGET_NR_ioprio_set) && defined(__NR_ioprio_set)
 _syscall3(int, ioprio_set, int, which, int, who, int, ioprio)
 #endif
-#if defined(TARGET_NR_getrandom) && defined(__NR_getrandom)
-_syscall3(int, getrandom, void *, buf, size_t, buflen, unsigned int, flags)
-#endif
 
 #if defined(TARGET_NR_kcmp) && defined(__NR_kcmp)
 _syscall5(int, kcmp, pid_t, pid1, pid_t, pid2, int, type,
@@ -1670,6 +1667,374 @@ static abi_long do_pipe(CPUArchState *cpu_env, abi_ulong pipedes,
     return get_errno(ret);
 }
 
+/*
+ * The guest's own names for its threads (-pid).
+ * PLAN 04 §2.7: "`-pid` names the thread group and refuses `fork`"
+ * PLAN 02a §9: "`-pid` names the thread group deterministically and refuses a
+ * `fork`"
+ * The host's pid and tids differ run to run and a guest keeps them in its
+ * memory.  Under the option the first thread is the number given and each
+ * further thread takes the next in the order the guest created it; a name is
+ * never given twice.  The guest reads names wherever a system call hands it
+ * an id of one of its own threads, a process that leads its own group and
+ * session, no parent and no child; an id it hands to a system call is a
+ * name, and one it was never given names nothing.  The /proc tree is the
+ * host's, but for the entries made here and for a path the guest opens or
+ * reads a link at by one of its names.  Without the option every function
+ * here is the identity.
+ */
+static pthread_mutex_t vpid_lock = PTHREAD_MUTEX_INITIALIZER;
+static GHashTable *vpid_of_host;        /* host tid -> name */
+static GHashTable *vpid_to_host;        /* name -> host tid */
+static int vpid_first, vpid_next;
+
+/* Name the calling thread, whose host tid is @host; without the option, @host. */
+static abi_long vpid_register(pid_t host)
+{
+    int name;
+
+    if (!vpid_first) {
+        return host;
+    }
+    pthread_mutex_lock(&vpid_lock);
+    name = vpid_next++;
+    g_hash_table_insert(vpid_of_host, GINT_TO_POINTER(host),
+                        GINT_TO_POINTER(name));
+    g_hash_table_insert(vpid_to_host, GINT_TO_POINTER(name),
+                        GINT_TO_POINTER(host));
+    pthread_mutex_unlock(&vpid_lock);
+    return name;
+}
+
+/*
+ * A thread ends: the host may give its tid to another.  The first thread's
+ * is the process's own id for as long as the process lives.
+ */
+static void vpid_forget(pid_t host)
+{
+    gpointer name;
+
+    if (!vpid_first || host == getpid()) {
+        return;
+    }
+    pthread_mutex_lock(&vpid_lock);
+    if (g_hash_table_lookup_extended(vpid_of_host, GINT_TO_POINTER(host), NULL,
+                                     &name)) {
+        g_hash_table_remove(vpid_of_host, GINT_TO_POINTER(host));
+        g_hash_table_remove(vpid_to_host, name);
+    }
+    pthread_mutex_unlock(&vpid_lock);
+}
+
+void vpid_start(int first)
+{
+    vpid_of_host = g_hash_table_new(NULL, NULL);
+    vpid_to_host = g_hash_table_new(NULL, NULL);
+    vpid_first = vpid_next = first;
+    vpid_register(sys_gettid());
+}
+
+/* An id that is none of the guest's threads' is the host's own fact. */
+abi_long vpid_name(pid_t host)
+{
+    gpointer name;
+    bool known;
+
+    if (!vpid_first || host <= 0) {
+        return host;
+    }
+    pthread_mutex_lock(&vpid_lock);
+    known = g_hash_table_lookup_extended(vpid_of_host, GINT_TO_POINTER(host),
+                                         NULL, &name);
+    pthread_mutex_unlock(&vpid_lock);
+    return known ? GPOINTER_TO_INT(name) : host;
+}
+
+/*
+ * The process leads its own group and session: their id is its own name.
+ * Another's (the foreground group of a terminal the guest shares) is the
+ * host's fact.
+ */
+abi_long vpid_group(abi_long host)
+{
+    bool own = host > 0 && (host == getpgrp() || host == getsid(0));
+
+    return vpid_first && own ? vpid_first : host;
+}
+
+abi_long vpid_parent(void)
+{
+    return vpid_first ? 0 : getppid();
+}
+
+/*
+ * An id the guest hands to the host: 0 is the caller, a name is its thread,
+ * and where @group a negative id is a process group, which is the process
+ * itself if it is the guest's own and every process if it is -1.  False for
+ * an id the guest was never given.
+ */
+static bool vpid_arg(abi_long *arg, bool group)
+{
+    abi_long id = *arg;
+    gpointer host;
+    bool known;
+
+    if (!vpid_first || id == 0 || (group && id == -1)) {
+        return true;
+    }
+    if (id < 0) {
+        if (!group || -id != vpid_first) {
+            return false;
+        }
+        *arg = getpid();
+        return true;
+    }
+    pthread_mutex_lock(&vpid_lock);
+    known = g_hash_table_lookup_extended(vpid_to_host, GINT_TO_POINTER(id),
+                                         NULL, &host);
+    pthread_mutex_unlock(&vpid_lock);
+    if (known) {
+        *arg = GPOINTER_TO_INT(host);
+    }
+    return known;
+}
+
+/*
+ * An id the guest wrote into a structure the host reads: its thread for a
+ * name, and the number as it is for none, which the host judges.
+ */
+static pid_t vpid_host(pid_t id)
+{
+    abi_long arg = id;
+
+    return vpid_arg(&arg, false) ? arg : id;
+}
+
+/*
+ * The clock of a process's or a thread's processor time carries the id in
+ * its number: the id's complement above three bits of kind, of which 3 is a
+ * clock that is a descriptor's and carries none.
+ */
+static bool vpid_clock(abi_long *arg)
+{
+    int number = *arg;
+    abi_long id = ~(number >> 3);
+
+    if (number >= 0 || (number & 7) == 3) {
+        return true;
+    }
+    if (!vpid_arg(&id, false)) {
+        return false;
+    }
+    *arg = (int)((uint32_t)~id << 3 | (number & 7));
+    return true;
+}
+
+/*
+ * A path under /proc by one of the guest's names, as the host has it: the
+ * directory of the process or of a thread (/proc/<name>) and a thread's in
+ * a task directory (/proc/.../task/<name>).  NULL where it names none.
+ */
+static char *vpid_proc_path(const char *pathname)
+{
+    const char *rest = pathname;
+    bool named = false;
+    GString *host;
+
+    if (!vpid_first || !g_str_has_prefix(pathname, "/proc/")) {
+        return NULL;
+    }
+    host = g_string_new("/proc/");
+    rest += strlen("/proc/");
+    for (int level = 0; level < 2; level++) {
+        size_t len = strcspn(rest, "/");
+        g_autofree char *part = g_strndup(rest, len);
+        long id;
+
+        if (!qemu_strtol(part, NULL, 10, &id) && id > 0 &&
+            vpid_host(id) != id) {
+            g_string_append_printf(host, "%d", vpid_host(id));
+            named = true;
+        } else {
+            g_string_append(host, part);
+        }
+        rest += len;
+        if (!g_str_has_prefix(rest, "/task/")) {
+            break;
+        }
+        g_string_append(host, "/task/");
+        rest += strlen("/task/");
+    }
+    g_string_append(host, rest);
+    return g_string_free(host, !named);
+}
+
+/*
+ * The system calls that take an id as an argument, one row each: which of
+ * the first two arguments is a pid or a tid (a bit each, argument 1 the
+ * lowest), which of those may be a negative process group, and whether the
+ * first is a clock's number.  A call whose argument is an id only under
+ * another argument is in vpid_args().  The set has to be whole: a call that
+ * is missing hands a name to the host, where it is some other process.
+ */
+static const struct {
+    int num;
+    uint8_t ids, groups;
+    bool clock;
+} vpid_arg_syscalls[] = {
+#ifdef TARGET_NR_kill
+    { TARGET_NR_kill, 1, 1, false },
+#endif
+#ifdef TARGET_NR_tkill
+    { TARGET_NR_tkill, 1, 0, false },
+#endif
+#ifdef TARGET_NR_tgkill
+    { TARGET_NR_tgkill, 3, 0, false },
+#endif
+#ifdef TARGET_NR_rt_sigqueueinfo
+    { TARGET_NR_rt_sigqueueinfo, 1, 0, false },
+#endif
+#ifdef TARGET_NR_rt_tgsigqueueinfo
+    { TARGET_NR_rt_tgsigqueueinfo, 3, 0, false },
+#endif
+#ifdef TARGET_NR_setpgid
+    { TARGET_NR_setpgid, 3, 0, false },
+#endif
+#ifdef TARGET_NR_getpgid
+    { TARGET_NR_getpgid, 1, 0, false },
+#endif
+#ifdef TARGET_NR_getsid
+    { TARGET_NR_getsid, 1, 0, false },
+#endif
+#ifdef TARGET_NR_sched_getaffinity
+    { TARGET_NR_sched_getaffinity, 1, 0, false },
+#endif
+#ifdef TARGET_NR_sched_setaffinity
+    { TARGET_NR_sched_setaffinity, 1, 0, false },
+#endif
+#ifdef TARGET_NR_sched_setparam
+    { TARGET_NR_sched_setparam, 1, 0, false },
+#endif
+#ifdef TARGET_NR_sched_getparam
+    { TARGET_NR_sched_getparam, 1, 0, false },
+#endif
+#ifdef TARGET_NR_sched_setscheduler
+    { TARGET_NR_sched_setscheduler, 1, 0, false },
+#endif
+#ifdef TARGET_NR_sched_getscheduler
+    { TARGET_NR_sched_getscheduler, 1, 0, false },
+#endif
+#ifdef TARGET_NR_sched_getattr
+    { TARGET_NR_sched_getattr, 1, 0, false },
+#endif
+#ifdef TARGET_NR_sched_setattr
+    { TARGET_NR_sched_setattr, 1, 0, false },
+#endif
+#ifdef TARGET_NR_sched_rr_get_interval
+    { TARGET_NR_sched_rr_get_interval, 1, 0, false },
+#endif
+#ifdef TARGET_NR_sched_rr_get_interval_time64
+    { TARGET_NR_sched_rr_get_interval_time64, 1, 0, false },
+#endif
+#ifdef TARGET_NR_prlimit64
+    { TARGET_NR_prlimit64, 1, 0, false },
+#endif
+#ifdef TARGET_NR_kcmp
+    { TARGET_NR_kcmp, 3, 0, false },
+#endif
+#ifdef TARGET_NR_pidfd_open
+    { TARGET_NR_pidfd_open, 1, 0, false },
+#endif
+#ifdef TARGET_NR_clock_gettime
+    { TARGET_NR_clock_gettime, 0, 0, true },
+#endif
+#ifdef TARGET_NR_clock_gettime64
+    { TARGET_NR_clock_gettime64, 0, 0, true },
+#endif
+#ifdef TARGET_NR_clock_getres
+    { TARGET_NR_clock_getres, 0, 0, true },
+#endif
+#ifdef TARGET_NR_clock_getres_time64
+    { TARGET_NR_clock_getres_time64, 0, 0, true },
+#endif
+#ifdef TARGET_NR_clock_nanosleep
+    { TARGET_NR_clock_nanosleep, 0, 0, true },
+#endif
+#ifdef TARGET_NR_clock_nanosleep_time64
+    { TARGET_NR_clock_nanosleep_time64, 0, 0, true },
+#endif
+#ifdef TARGET_NR_clock_settime
+    { TARGET_NR_clock_settime, 0, 0, true },
+#endif
+#ifdef TARGET_NR_clock_settime64
+    { TARGET_NR_clock_settime64, 0, 0, true },
+#endif
+#ifdef TARGET_NR_clock_adjtime
+    { TARGET_NR_clock_adjtime, 0, 0, true },
+#endif
+#ifdef TARGET_NR_clock_adjtime64
+    { TARGET_NR_clock_adjtime64, 0, 0, true },
+#endif
+#ifdef TARGET_NR_timer_create
+    { TARGET_NR_timer_create, 0, 0, true },
+#endif
+};
+
+/*
+ * The ids among a system call's arguments, each made the host's.  An error
+ * where one names nothing: no thread (ESRCH), no clock (EINVAL), and for
+ * every wait no child (ECHILD), the guest having none (do_fork).
+ */
+static abi_long vpid_args(int num, abi_long *arg1, abi_long *arg2)
+{
+    abi_long *arg[] = { arg1, arg2 };
+    bool own = false, group = false, known = true;
+
+    for (size_t i = 0; i < ARRAY_SIZE(vpid_arg_syscalls); i++) {
+        if (vpid_arg_syscalls[i].num != num) {
+            continue;
+        }
+        if (vpid_arg_syscalls[i].clock) {
+            return vpid_clock(arg1) ? 0 : -TARGET_EINVAL;
+        }
+        for (int a = 0; a < 2; a++) {
+            if (vpid_arg_syscalls[i].ids >> a & 1) {
+                known &= vpid_arg(arg[a], vpid_arg_syscalls[i].groups >> a & 1);
+            }
+        }
+        return known ? 0 : -TARGET_ESRCH;
+    }
+    switch (num) {
+    case TARGET_NR_getpriority:
+    case TARGET_NR_setpriority:
+        own = *arg1 == PRIO_PROCESS;
+        group = *arg1 == PRIO_PGRP;
+        break;
+#ifdef TARGET_NR_ioprio_get
+    case TARGET_NR_ioprio_get:
+#endif
+#ifdef TARGET_NR_ioprio_set
+    case TARGET_NR_ioprio_set:
+#endif
+        own = *arg1 == 1;               /* IOPRIO_WHO_PROCESS */
+        group = *arg1 == 2;             /* IOPRIO_WHO_PGRP */
+        break;
+#ifdef TARGET_NR_waitpid
+    case TARGET_NR_waitpid:
+#endif
+#ifdef TARGET_NR_wait4
+    case TARGET_NR_wait4:
+#endif
+    case TARGET_NR_waitid:
+        return -TARGET_ECHILD;
+    }
+    if (own || group) {
+        /* a group by its id is the process, as the one the guest leads */
+        return vpid_arg(arg2, false) ? 0 : -TARGET_ESRCH;
+    }
+    return 0;
+}
+
 static inline abi_long target_to_host_sockaddr(int fd, struct sockaddr *addr,
                                                abi_ulong target_addr,
                                                socklen_t len)
@@ -1713,7 +2078,11 @@ static inline abi_long target_to_host_sockaddr(int fd, struct sockaddr *addr,
         struct sockaddr_nl *nladdr;
 
         nladdr = (struct sockaddr_nl *)addr;
-        nladdr->nl_pid = tswap32(nladdr->nl_pid);
+        /*
+         * PLAN 04 §2.7: "`-pid` names the thread group and refuses `fork`"
+         * A netlink port the guest numbers by its pid is that pid's.
+         */
+        nladdr->nl_pid = vpid_host(tswap32(nladdr->nl_pid));
         nladdr->nl_groups = tswap32(nladdr->nl_groups);
     } else if (sa_family == AF_PACKET) {
 	struct target_sockaddr_ll *lladdr;
@@ -1755,7 +2124,11 @@ static inline abi_long host_to_target_sockaddr(abi_ulong target_addr,
         len >= sizeof(struct target_sockaddr_nl)) {
         struct target_sockaddr_nl *target_nl =
                (struct target_sockaddr_nl *)target_saddr;
-        target_nl->nl_pid = tswap32(target_nl->nl_pid);
+        /*
+         * PLAN 04 §2.7: "`-pid` names the thread group and refuses `fork`"
+         * The kernel numbers a netlink socket's port by the pid.
+         */
+        target_nl->nl_pid = tswap32(vpid_name(target_nl->nl_pid));
         target_nl->nl_groups = tswap32(target_nl->nl_groups);
     } else if (addr->sa_family == AF_PACKET) {
         struct sockaddr_ll *target_ll = (struct sockaddr_ll *)target_saddr;
@@ -1840,6 +2213,11 @@ static inline abi_long target_to_host_cmsg(struct msghdr *msgh,
                 (struct target_ucred *)target_data;
 
             __get_user(cred->pid, &target_cred->pid);
+            /*
+             * PLAN 04 §2.7: "`-pid` names the thread group and refuses `fork`"
+             * The credentials a guest sends are its own by its name.
+             */
+            cred->pid = vpid_host(cred->pid);
             __get_user(cred->uid, &target_cred->uid);
             __get_user(cred->gid, &target_cred->gid);
         } else if (cmsg->cmsg_level == SOL_ALG) {
@@ -1973,7 +2351,10 @@ static inline abi_long host_to_target_cmsg(struct target_msghdr *target_msgh,
                 struct target_ucred *target_cred =
                     (struct target_ucred *)target_data;
 
-                __put_user(cred->pid, &target_cred->pid);
+                /*
+                 * PLAN 04 §2.7: "`-pid` names the thread group and refuses `fork`"
+                 */
+                __put_user(vpid_name(cred->pid), &target_cred->pid);
                 __put_user(cred->uid, &target_cred->uid);
                 __put_user(cred->gid, &target_cred->gid);
                 break;
@@ -2663,7 +3044,8 @@ get_timeout:
             if (!lock_user_struct(VERIFY_WRITE, tcr, optval_addr, 0)) {
                 return -TARGET_EFAULT;
             }
-            __put_user(cr.pid, &tcr->pid);
+            /* PLAN 04 §2.7: "`-pid` names the thread group and refuses `fork`" */
+            __put_user(vpid_name(cr.pid), &tcr->pid);
             __put_user(cr.uid, &tcr->uid);
             __put_user(cr.gid, &tcr->gid);
             unlock_user_struct(tcr, optval_addr, 1);
@@ -4079,6 +4461,13 @@ static inline abi_long do_semctl(int semid, int semnum, int cmd,
 	case GETNCNT:
 	case GETZCNT:
             ret = get_errno(semctl(semid, semnum, cmd, NULL));
+            /*
+             * PLAN 04 §2.7: "`-pid` names the thread group and refuses `fork`"
+             * GETPID answers with the pid of a semaphore's last user.
+             */
+            if (cmd == GETPID && ret > 0) {
+                ret = vpid_name(ret);
+            }
             break;
     }
 
@@ -4195,8 +4584,14 @@ struct target_msqid_ds
     abi_ulong __msg_cbytes;
     abi_ulong msg_qnum;
     abi_ulong msg_qbytes;
-    abi_ulong msg_lspid;
-    abi_ulong msg_lrpid;
+    /*
+     * PLAN 04 §2.7: "`-pid` names the thread group and refuses `fork`"
+     * The two pids are ints in every ABI's msqid64_ds.  As longs, which
+     * upstream has, the last receiver's sits where a 64-bit guest does
+     * not read it.
+     */
+    abi_int msg_lspid;
+    abi_int msg_lrpid;
     abi_ulong __unused4;
     abi_ulong __unused5;
 };
@@ -4216,8 +4611,8 @@ static inline abi_long target_to_host_msqid_ds(struct msqid_ds *host_md,
     host_md->__msg_cbytes = tswapal(target_md->__msg_cbytes);
     host_md->msg_qnum = tswapal(target_md->msg_qnum);
     host_md->msg_qbytes = tswapal(target_md->msg_qbytes);
-    host_md->msg_lspid = tswapal(target_md->msg_lspid);
-    host_md->msg_lrpid = tswapal(target_md->msg_lrpid);
+    host_md->msg_lspid = tswap32(target_md->msg_lspid);
+    host_md->msg_lrpid = tswap32(target_md->msg_lrpid);
     unlock_user_struct(target_md, target_addr, 0);
     return 0;
 }
@@ -4237,8 +4632,9 @@ static inline abi_long host_to_target_msqid_ds(abi_ulong target_addr,
     target_md->__msg_cbytes = tswapal(host_md->__msg_cbytes);
     target_md->msg_qnum = tswapal(host_md->msg_qnum);
     target_md->msg_qbytes = tswapal(host_md->msg_qbytes);
-    target_md->msg_lspid = tswapal(host_md->msg_lspid);
-    target_md->msg_lrpid = tswapal(host_md->msg_lrpid);
+    /* PLAN 04 §2.7: "`-pid` names the thread group and refuses `fork`" */
+    target_md->msg_lspid = tswap32(vpid_name(host_md->msg_lspid));
+    target_md->msg_lrpid = tswap32(vpid_name(host_md->msg_lrpid));
     unlock_user_struct(target_md, target_addr, 1);
     return 0;
 }
@@ -4449,8 +4845,9 @@ static inline abi_long host_to_target_shmid_ds(abi_ulong target_addr,
     __put_user(host_sd->shm_atime, &target_sd->shm_atime);
     __put_user(host_sd->shm_dtime, &target_sd->shm_dtime);
     __put_user(host_sd->shm_ctime, &target_sd->shm_ctime);
-    __put_user(host_sd->shm_cpid, &target_sd->shm_cpid);
-    __put_user(host_sd->shm_lpid, &target_sd->shm_lpid);
+    /* PLAN 04 §2.7: "`-pid` names the thread group and refuses `fork`" */
+    __put_user(vpid_name(host_sd->shm_cpid), &target_sd->shm_cpid);
+    __put_user(vpid_name(host_sd->shm_lpid), &target_sd->shm_lpid);
     __put_user(host_sd->shm_nattch, &target_sd->shm_nattch);
     unlock_user_struct(target_sd, target_addr, 1);
     return 0;
@@ -5451,6 +5848,41 @@ static abi_long do_ioctl_SIOCGSTAMPNS(const IOCTLEntry *ie, uint8_t *buf_temp,
     }
 
     return ret;
+}
+
+/*
+ * PLAN 04 §2.7: "`-pid` names the thread group and refuses `fork`"
+ * An ioctl whose argument is an id: a terminal's foreground group and its
+ * session, the owner of a socket's signals.  The owner is a thread or, as a
+ * negative number, a group, as fcntl's is; a terminal's group is set to the
+ * group the process is in, which the guest knows by its own name.
+ */
+static abi_long do_ioctl_pid(const IOCTLEntry *ie, uint8_t *buf_temp,
+                             int fd, int cmd, abi_long arg)
+{
+    bool terminal = ie->host_cmd == TIOCGPGRP || ie->host_cmd == TIOCSPGRP ||
+                    ie->host_cmd == TIOCGSID;
+    abi_long ret, id;
+    int host;
+
+    if (ie->access == IOC_R) {
+        ret = get_errno(safe_ioctl(fd, ie->host_cmd, &host));
+        if (is_error(ret)) {
+            return ret;
+        }
+        id = terminal ? vpid_group(host) : vpid_name(host);
+        return put_user_s32(id, arg) ? -TARGET_EFAULT : ret;
+    }
+    if (get_user_s32(id, arg)) {
+        return -TARGET_EFAULT;
+    }
+    if (terminal && id == vpid_group(getpgrp())) {
+        id = getpgrp();
+    } else if (!vpid_arg(&id, !terminal)) {
+        return -TARGET_ESRCH;
+    }
+    host = id;
+    return get_errno(safe_ioctl(fd, ie->host_cmd, &host));
 }
 
 #ifdef TIOCGPTPEER
@@ -6714,8 +7146,13 @@ static void *clone_func(void *arg)
     cpu = env_cpu(env);
     thread_cpu = cpu;
     ts = get_task_state(cpu);
-    info->tid = sys_gettid();
+    /*
+     * PLAN 04 §2.7: "`-pid` names the thread group and refuses `fork`"
+     * The thread is named before its parent, which waits for it, returns
+     * to the guest: the names follow the order the guest creates them in.
+     */
     task_settid(ts);
+    info->tid = vpid_register(ts->ts_tid);
     if (info->child_tidptr)
         put_user_u32(info->tid, info->child_tidptr);
     if (info->parent_tidptr)
@@ -6874,6 +7311,16 @@ static int do_fork(CPUArchState *env, unsigned int flags, abi_ulong newsp,
 
         if (block_signals()) {
             return -QEMU_ERESTARTSYS;
+        }
+
+        /*
+         * PLAN 02 §5.3: "under the `-pid` reproducibility pin QEMU refuses the
+         * `fork` instead, naming the option"
+         */
+        if (vpid_first) {
+            error_report("-pid names one thread group, and this guest starts "
+                         "a second process (fork): it cannot run under -pid");
+            exit(EXIT_FAILURE);
         }
 
         fork_start();
@@ -7277,7 +7724,8 @@ static abi_long do_fcntl(int fd, int cmd, abi_ulong arg)
             if (!lock_user_struct(VERIFY_WRITE, target_fox, arg, 0))
                 return -TARGET_EFAULT;
             target_fox->type = tswap32(fox.type);
-            target_fox->pid = tswap32(fox.pid);
+            /* PLAN 04 §2.7: "`-pid` names the thread group and refuses `fork`" */
+            target_fox->pid = tswap32(vpid_name(fox.pid));
             unlock_user_struct(target_fox, arg, 1);
         }
         break;
@@ -7290,6 +7738,15 @@ static abi_long do_fcntl(int fd, int cmd, abi_ulong arg)
         fox.type = tswap32(target_fox->type);
         fox.pid = tswap32(target_fox->pid);
         unlock_user_struct(target_fox, arg, 0);
+        /* PLAN 04 §2.7: "`-pid` names the thread group and refuses `fork`" */
+        {
+            abi_long owner = fox.pid;
+
+            if (!vpid_arg(&owner, false)) {
+                return -TARGET_ESRCH;
+            }
+            fox.pid = owner;
+        }
         ret = get_errno(safe_fcntl(fd, host_cmd, &fox));
         break;
 #endif
@@ -7302,8 +7759,28 @@ static abi_long do_fcntl(int fd, int cmd, abi_ulong arg)
         ret = host_to_target_signal(get_errno(safe_fcntl(fd, host_cmd, arg)));
         break;
 
+    /*
+     * PLAN 04 §2.7: "`-pid` names the thread group and refuses `fork`"
+     * The owner of a descriptor's signals is a pid, or a group as a negative
+     * one.
+     */
     case TARGET_F_SETOWN:
+    {
+        abi_long owner = (abi_long)arg;
+
+        if (!vpid_arg(&owner, true)) {
+            return -TARGET_ESRCH;
+        }
+        ret = get_errno(safe_fcntl(fd, host_cmd, owner));
+        break;
+    }
     case TARGET_F_GETOWN:
+        ret = get_errno(safe_fcntl(fd, host_cmd, arg));
+        if (ret > 0) {
+            ret = vpid_name(ret);
+        }
+        break;
+
     case TARGET_F_SETLEASE:
     case TARGET_F_GETLEASE:
     case TARGET_F_SETPIPE_SZ:
@@ -7764,6 +8241,14 @@ static inline abi_long target_to_host_sigevent(struct sigevent *host_sevp,
         target_to_host_signal(tswap32(target_sevp->sigev_signo));
     host_sevp->sigev_notify = tswap32(target_sevp->sigev_notify);
     host_sevp->sigev_notify_thread_id = tswap32(target_sevp->_sigev_un._tid);
+    /*
+     * PLAN 04 §2.7: "`-pid` names the thread group and refuses `fork`"
+     * The thread a notification is for is one the guest names.
+     */
+    if (host_sevp->sigev_notify & SIGEV_THREAD_ID) {
+        host_sevp->sigev_notify_thread_id =
+            vpid_host(host_sevp->sigev_notify_thread_id);
+    }
 
     unlock_user_struct(target_sevp, target_addr, 1);
     return 0;
@@ -7986,6 +8471,20 @@ static int do_futex(CPUState *cpu, bool time64, target_ulong uaddr,
 #else
     base_op = op;
 #endif
+    /*
+     * PLAN 04 §2.7: "`-pid` names the thread group and refuses `fork`"
+     * The word of a priority-inheritance futex holds its owner's id,
+     * which the kernel reads as a thread of the host's and the guest
+     * writes as a name: under the option the guest's kernel has no such
+     * futex, as one built without them has none.
+     */
+    if (vpid_first &&
+        (base_op == FUTEX_LOCK_PI || base_op == FUTEX_LOCK_PI2 ||
+         base_op == FUTEX_UNLOCK_PI || base_op == FUTEX_TRYLOCK_PI ||
+         base_op == FUTEX_CMP_REQUEUE_PI ||
+         base_op == FUTEX_WAIT_REQUEUE_PI)) {
+        return -TARGET_ENOSYS;
+    }
     switch (base_op) {
     case FUTEX_WAIT:
     case FUTEX_WAIT_BITSET:
@@ -8384,7 +8883,8 @@ static int open_self_stat(CPUArchState *cpu_env, int fd)
     for (i = 0; i < 44; i++) {
         if (i == 0) {
             /* pid */
-            g_string_printf(buf, FMT_pid " ", getpid());
+            /* PLAN 04 §2.7: "`-pid` names the thread group and refuses `fork`" */
+            g_string_printf(buf, FMT_pid " ", (pid_t)vpid_name(getpid()));
         } else if (i == 1) {
             /* app name */
             gchar *bin = g_strrstr(ts->bprm->argv[0], "/");
@@ -8395,7 +8895,7 @@ static int open_self_stat(CPUArchState *cpu_env, int fd)
             g_string_assign(buf, "R "); /* we are running right now */
         } else if (i == 3) {
             /* ppid */
-            g_string_printf(buf, FMT_pid " ", getppid());
+            g_string_printf(buf, FMT_pid " ", (pid_t)vpid_parent());
         } else if (i == 19) {
             /* num_threads */
             int cpus = 0;
@@ -8462,13 +8962,19 @@ static int is_proc_myself(const char *filename, const char *entry)
         if (!strncmp(filename, "self/", strlen("self/"))) {
             filename += strlen("self/");
         } else if (*filename >= '1' && *filename <= '9') {
-            char myself[80];
-            snprintf(myself, sizeof(myself), "%d/", getpid());
-            if (!strncmp(filename, myself, strlen(myself))) {
-                filename += strlen(myself);
-            } else {
+            /*
+             * PLAN 04 §2.7: "`-pid` names the thread group and refuses `fork`"
+             * The guest names itself by its name; a path that was resolved
+             * through /proc/self has the host's pid.
+             */
+            const char *end;
+            long id;
+
+            if (qemu_strtol(filename, &end, 10, &id) || *end != '/' ||
+                (id != getpid() && id != vpid_name(getpid()))) {
                 return 0;
             }
+            filename = end + 1;
         } else {
             return 0;
         }
@@ -8659,10 +9165,16 @@ static int maybe_do_fake_open(CPUArchState *cpu_env, int dirfd,
 int do_guest_openat(CPUArchState *cpu_env, int dirfd, const char *pathname,
                     int flags, mode_t mode, bool safe)
 {
+    /*
+     * PLAN 04 §2.7: "`-pid` names the thread group and refuses `fork`"
+     * What is not made here is the host's, which has none of the names.
+     */
+    g_autofree char *named = vpid_proc_path(pathname);
     int fd = maybe_do_fake_open(cpu_env, dirfd, pathname, flags, mode, 0, safe);
     if (fd > -2) {
         return fd;
     }
+    pathname = named ?: pathname;
 
     if (safe) {
         return safe_openat(dirfd, path(pathname), flags, mode);
@@ -8705,7 +9217,10 @@ static int do_openat2(CPUArchState *cpu_env, abi_long dirfd,
     if (fd > -2) {
         ret = get_errno(fd);
     } else {
-        ret = get_errno(safe_openat2(dirfd, pathname, &how,
+        /* PLAN 04 §2.7: "`-pid` names the thread group and refuses `fork`" */
+        g_autofree char *named = vpid_proc_path(pathname);
+
+        ret = get_errno(safe_openat2(dirfd, named ?: pathname, &how,
                                      sizeof(struct open_how_ver0)));
     }
 
@@ -8738,7 +9253,10 @@ ssize_t do_guest_readlink(const char *pathname, char *buf, size_t bufsiz)
         /* We cannot NUL terminate the string. */
         memcpy(buf, exec_path, ret);
     } else {
-        ret = readlink(path(pathname), buf, bufsiz);
+        /* PLAN 04 §2.7: "`-pid` names the thread group and refuses `fork`" */
+        g_autofree char *named = vpid_proc_path(pathname);
+
+        ret = readlink(path(named ?: pathname), buf, bufsiz);
     }
 
     return ret;
@@ -9369,6 +9887,42 @@ _syscall5(int, sys_move_mount, int, __from_dfd, const char *, __from_pathname,
            int, __to_dfd, const char *, __to_pathname, unsigned int, flag)
 #endif
 
+/*
+ * PLAN 02a §10: "the environment the guest sees is the user's, not the
+ * harness's"
+ * A guest's descriptors are this process's own, and so a plugin's are within
+ * the guest's reach.  A number a plugin holds (qemu_plugin_hold_fd) is none
+ * of the guest's: nothing of the guest's is open there, it cannot put a
+ * descriptor there, and closing a range passes it by.  A call looks and
+ * acts under the lock a plugin takes a number under.
+ */
+static bool plugin_fd(int fd)
+{
+    return fd >= 0 && qemu_plugin_held_fd_from(fd) == (unsigned int)fd;
+}
+
+#if defined(__NR_close_range) && defined(TARGET_NR_close_range)
+static int close_guest_range(unsigned int first, unsigned int last, int flags)
+{
+    int ret = first > last ? sys_close_range(first, last, flags) : 0;
+
+    qemu_plugin_held_fds_lock();
+    while (ret == 0 && first <= last) {
+        unsigned int held = qemu_plugin_held_fd_from(first);
+
+        if (held > first) {
+            ret = sys_close_range(first, held > last ? last : held - 1, flags);
+        }
+        if (held >= last) {
+            break;
+        }
+        first = held + 1;
+    }
+    qemu_plugin_held_fds_unlock();
+    return ret;
+}
+#endif
+
 /* This is an internal helper for do_syscall so that it is easier
  * to have a single return point, so that actions, such as logging
  * of syscall results, can be performed.
@@ -9393,6 +9947,18 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
 #endif
     void *p;
 
+    /*
+     * PLAN 04 §2.7: "`-pid` names the thread group and refuses `fork`"
+     * An id among the arguments is a name the guest was given: the host is
+     * handed the thread it names, and none where it names nothing.
+     */
+    if (vpid_first) {
+        ret = vpid_args(num, &arg1, &arg2);
+        if (ret) {
+            return ret;
+        }
+    }
+
     switch(num) {
     case TARGET_NR_exit:
         /* In old applications this may be used to implement _exit(2).
@@ -9409,6 +9975,12 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
         if (CPU_NEXT(first_cpu)) {
             TaskState *ts = get_task_state(cpu);
 
+            /*
+             * PLAN 04 §2.7: "`-pid` names the thread group and refuses `fork`"
+             * The name is gone before anything waiting for the thread's end
+             * is woken, so that none can still reach the thread by it.
+             */
+            vpid_forget(ts->ts_tid);
             if (ts->child_tidptr) {
                 put_user_u32(0, ts->child_tidptr);
                 do_sys_futex(g2h(cpu, ts->child_tidptr),
@@ -9533,11 +10105,21 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
         return get_errno(pidfd_getfd(arg1, arg2, arg3));
 #endif
     case TARGET_NR_close:
-        fd_trans_unregister(arg1);
-        return get_errno(close(arg1));
+        /*
+         * PLAN 02a §10: "the environment the guest sees is the user's, not the
+         * harness's"
+         */
+        ret = -TARGET_EBADF;
+        qemu_plugin_held_fds_lock();
+        if (!plugin_fd(arg1)) {
+            fd_trans_unregister(arg1);
+            ret = get_errno(close(arg1));
+        }
+        qemu_plugin_held_fds_unlock();
+        return ret;
 #if defined(__NR_close_range) && defined(TARGET_NR_close_range)
     case TARGET_NR_close_range:
-        ret = get_errno(sys_close_range(arg1, arg2, arg3));
+        ret = get_errno(close_guest_range(arg1, arg2, arg3));
         if (ret == 0 && !(arg3 & CLOSE_RANGE_CLOEXEC)) {
             abi_long fd, maxfd;
             maxfd = MIN(arg2, target_fd_max);
@@ -9700,12 +10282,14 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
 #if defined(TARGET_NR_getxpid) && defined(TARGET_ALPHA)
     /* Alpha specific */
     case TARGET_NR_getxpid:
-        cpu_env->ir[IR_A4] = getppid();
-        return get_errno(getpid());
+        /* PLAN 04 §2.7: "`-pid` names the thread group and refuses `fork`" */
+        cpu_env->ir[IR_A4] = vpid_parent();
+        return vpid_name(getpid());
 #endif
 #ifdef TARGET_NR_getpid
+    /* PLAN 04 §2.7: "`-pid` names the thread group and refuses `fork`" */
     case TARGET_NR_getpid:
-        return get_errno(getpid());
+        return vpid_name(getpid());
 #endif
     case TARGET_NR_mount:
         {
@@ -10094,7 +10678,13 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
         return ret;
 #ifdef TARGET_NR_dup2
     case TARGET_NR_dup2:
-        ret = get_errno(dup2(arg1, arg2));
+        /*
+         * PLAN 02a §10: "the environment the guest sees is the user's, not the
+         * harness's"
+         */
+        qemu_plugin_held_fds_lock();
+        ret = plugin_fd(arg2) ? -TARGET_EBADF : get_errno(dup2(arg1, arg2));
+        qemu_plugin_held_fds_unlock();
         if (ret >= 0) {
             fd_trans_dup(arg1, arg2);
         }
@@ -10109,7 +10699,10 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
             return -EINVAL;
         }
         host_flags = target_to_host_bitmask(arg3, fcntl_flags_tbl);
-        ret = get_errno(dup3(arg1, arg2, host_flags));
+        qemu_plugin_held_fds_lock();
+        ret = plugin_fd(arg2) ? -TARGET_EBADF
+                              : get_errno(dup3(arg1, arg2, host_flags));
+        qemu_plugin_held_fds_unlock();
         if (ret >= 0) {
             fd_trans_dup(arg1, arg2);
         }
@@ -10117,15 +10710,20 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
     }
 #endif
 #ifdef TARGET_NR_getppid /* not on alpha */
+    /* PLAN 04 §2.7: "`-pid` names the thread group and refuses `fork`" */
     case TARGET_NR_getppid:
-        return get_errno(getppid());
+        return vpid_parent();
 #endif
 #ifdef TARGET_NR_getpgrp
     case TARGET_NR_getpgrp:
-        return get_errno(getpgrp());
+        return vpid_group(get_errno(getpgrp()));
 #endif
+    /*
+     * PLAN 04 §2.7: "`-pid` names the thread group and refuses `fork`"
+     * A process that leads its session cannot start another.
+     */
     case TARGET_NR_setsid:
-        return get_errno(setsid());
+        return vpid_first ? -TARGET_EPERM : get_errno(setsid());
 #ifdef TARGET_NR_sigaction
     case TARGET_NR_sigaction:
         {
@@ -10747,7 +11345,11 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
                 /* We cannot NUL terminate the string. */
                 memcpy(p2, exec_path, ret);
             } else {
-                ret = get_errno(readlinkat(arg1, path(p), p2, arg4));
+                /* PLAN 04 §2.7: "`-pid` names the thread group and refuses `fork`" */
+                g_autofree char *named = vpid_proc_path(p);
+
+                ret = get_errno(readlinkat(arg1, path(named ?: (char *)p), p2,
+                                           arg4));
             }
             unlock_user(p2, arg3, ret);
             unlock_user(p, arg2, 0);
@@ -11053,9 +11655,14 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
         if (!p) {
             return -TARGET_EFAULT;
         }
-        ret = get_errno(getrandom(p, arg2, arg3));
-        unlock_user(p, arg1, ret);
-        return ret;
+        /*
+         * PLAN 04 §2.7: "`-seed` serves `getrandom` and `AT_RANDOM`"
+         * The bytes are the seeded generator's where there is a seed and the
+         * host's entropy where there is none, as AT_RANDOM's are.
+         */
+        qemu_guest_getrandom_nofail(p, arg2);
+        unlock_user(p, arg1, arg2);
+        return arg2;
 #endif
 #ifdef TARGET_NR_socket
     case TARGET_NR_socket:
@@ -11437,8 +12044,9 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
         }
         return ret;
 #endif
+    /* PLAN 04 §2.7: "`-pid` names the thread group and refuses `fork`" */
     case TARGET_NR_getpgid:
-        return get_errno(getpgid(arg1));
+        return vpid_group(get_errno(getpgid(arg1)));
     case TARGET_NR_fchdir:
         return get_errno(fchdir(arg1));
     case TARGET_NR_personality:
@@ -11545,8 +12153,9 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
         }
         return ret;
 #endif
+    /* PLAN 04 §2.7: "`-pid` names the thread group and refuses `fork`" */
     case TARGET_NR_getsid:
-        return get_errno(getsid(arg1));
+        return vpid_group(get_errno(getsid(arg1)));
 #if defined(TARGET_NR_fdatasync) /* Not on alpha (osf_datasync ?) */
     case TARGET_NR_fdatasync:
         return get_errno(fdatasync(arg1));
@@ -11874,6 +12483,16 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
         }
         header.version = tswap32(target_header->version);
         header.pid = tswap32(target_header->pid);
+        /* PLAN 04 §2.7: "`-pid` names the thread group and refuses `fork`" */
+        {
+            abi_long whose = header.pid;
+
+            if (!vpid_arg(&whose, false)) {
+                unlock_user_struct(target_header, arg1, 0);
+                return -TARGET_ESRCH;
+            }
+            header.pid = whose;
+        }
 
         if (header.version != _LINUX_CAPABILITY_VERSION) {
             /* Version 2 and up takes pointer to two user_data structs */
@@ -12764,8 +13383,9 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
     case TARGET_NR_getpagesize:
         return TARGET_PAGE_SIZE;
 #endif
+    /* PLAN 04 §2.7: "`-pid` names the thread group and refuses `fork`" */
     case TARGET_NR_gettid:
-        return get_errno(sys_gettid());
+        return vpid_name(sys_gettid());
 #ifdef TARGET_NR_readahead
     case TARGET_NR_readahead:
 #if TARGET_ABI_BITS == 32 && !defined(TARGET_ABI_MIPSN32)
@@ -13093,7 +13713,8 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
         TaskState *ts = get_task_state(cpu);
         ts->child_tidptr = arg1;
         /* do not call host set_tid_address() syscall, instead return tid() */
-        return get_errno(sys_gettid());
+        /* PLAN 04 §2.7: "`-pid` names the thread group and refuses `fork`" */
+        return vpid_name(sys_gettid());
     }
 #endif
 

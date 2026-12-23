@@ -4137,10 +4137,11 @@ static void fill_prstatus_note(void *data, CPUState *cpu, int signr)
     struct target_elf_prstatus prstatus = {
         .pr_info.si_signo = signr,
         .pr_cursig = signr,
-        .pr_pid = get_task_state(cpu)->ts_tid,
-        .pr_ppid = getppid(),
-        .pr_pgrp = getpgrp(),
-        .pr_sid = getsid(0),
+        /* PLAN 04 §2.7: "`-pid` names the thread group and refuses `fork`" */
+        .pr_pid = vpid_name(get_task_state(cpu)->ts_tid),
+        .pr_ppid = vpid_parent(),
+        .pr_pgrp = vpid_group(getpgrp()),
+        .pr_sid = vpid_group(getsid(0)),
     };
 
     elf_core_copy_regs(&prstatus.pr_reg, cpu_env(cpu));
@@ -4156,10 +4157,11 @@ static void fill_prpsinfo_note(void *data, const TaskState *ts)
      * memcpy to the destination afterward.
      */
     struct target_elf_prpsinfo psinfo = {
-        .pr_pid = getpid(),
-        .pr_ppid = getppid(),
-        .pr_pgrp = getpgrp(),
-        .pr_sid = getsid(0),
+        /* PLAN 04 §2.7: "`-pid` names the thread group and refuses `fork`" */
+        .pr_pid = vpid_name(getpid()),
+        .pr_ppid = vpid_parent(),
+        .pr_pgrp = vpid_group(getpgrp()),
+        .pr_sid = vpid_group(getsid(0)),
         .pr_uid = getuid(),
         .pr_gid = getgid(),
     };

@@ -25,6 +25,20 @@
 extern char *exec_path;
 void init_task_state(TaskState *ts);
 void task_settid(TaskState *);
+
+/*
+ * The guest's own names for its threads (linux-user/syscall.c).
+ * PLAN 04 §2.7: "`-pid` names the thread group and refuses `fork`"
+ * vpid_start: the option was given; the calling thread is the first.
+ * vpid_name: a host pid or tid as the guest names it.
+ * vpid_group: a host process-group or session id as the guest reads it.
+ * vpid_parent: the parent's pid as the guest reads it.
+ * Without the option each is the host's own value.
+ */
+void vpid_start(int first);
+abi_long vpid_name(pid_t host);
+abi_long vpid_group(abi_long host);
+abi_long vpid_parent(void);
 void stop_all_tasks(void);
 extern const char *qemu_uname_release;
 extern unsigned long mmap_min_addr;

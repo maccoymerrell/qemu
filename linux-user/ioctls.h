@@ -24,9 +24,14 @@
      IOCTL(TIOCEXCL, 0, TYPE_NULL)
      IOCTL(TIOCNXCL, 0, TYPE_NULL)
      IOCTL(TIOCSCTTY, 0, TYPE_INT)
-     IOCTL(TIOCGPGRP, IOC_R, MK_PTR(TYPE_INT))
-     IOCTL(TIOCSPGRP, IOC_W, MK_PTR(TYPE_INT))
-     IOCTL(TIOCGSID, IOC_W, MK_PTR(TYPE_INT))
+     /*
+      * PLAN 04 §2.7: "`-pid` names the thread group and refuses `fork`"
+      * A terminal's session is read, as its group is: upstream marks it
+      * written, and the guest is never handed it.
+      */
+     IOCTL_SPECIAL(TIOCGPGRP, IOC_R, do_ioctl_pid, MK_PTR(TYPE_INT))
+     IOCTL_SPECIAL(TIOCSPGRP, IOC_W, do_ioctl_pid, MK_PTR(TYPE_INT))
+     IOCTL_SPECIAL(TIOCGSID, IOC_R, do_ioctl_pid, MK_PTR(TYPE_INT))
      IOCTL(TIOCOUTQ, IOC_R, MK_PTR(TYPE_INT))
      IOCTL(TIOCSTI, IOC_W, MK_PTR(TYPE_INT))
      IOCTL(TIOCMGET, IOC_R, MK_PTR(TYPE_INT))
@@ -336,8 +341,9 @@
 #endif
 #endif /* CONFIG_USBFS */
 
-  IOCTL(FIOGETOWN, IOC_R, MK_PTR(TYPE_INT))
-  IOCTL(FIOSETOWN, IOC_W, MK_PTR(TYPE_INT))
+  /* PLAN 04 §2.7: "`-pid` names the thread group and refuses `fork`" */
+  IOCTL_SPECIAL(FIOGETOWN, IOC_R, do_ioctl_pid, MK_PTR(TYPE_INT))
+  IOCTL_SPECIAL(FIOSETOWN, IOC_W, do_ioctl_pid, MK_PTR(TYPE_INT))
   IOCTL(SIOCATMARK, IOC_R, MK_PTR(TYPE_INT))
   IOCTL(SIOCGIFNAME, IOC_RW, MK_PTR(MK_STRUCT(STRUCT_int_ifreq)))
   IOCTL(SIOCGIFFLAGS, IOC_W | IOC_R, MK_PTR(MK_STRUCT(STRUCT_short_ifreq)))
@@ -381,8 +387,9 @@
   IOCTL(SIOCSRARP, IOC_W, MK_PTR(MK_STRUCT(STRUCT_arpreq)))
   IOCTL(SIOCGRARP, IOC_R, MK_PTR(MK_STRUCT(STRUCT_arpreq)))
   IOCTL(SIOCGIWNAME, IOC_W | IOC_R, MK_PTR(MK_STRUCT(STRUCT_char_ifreq)))
-  IOCTL(SIOCSPGRP, IOC_W, MK_PTR(TYPE_INT)) /* pid_t */
-  IOCTL(SIOCGPGRP, IOC_R, MK_PTR(TYPE_INT)) /* pid_t */
+  /* PLAN 04 §2.7: "`-pid` names the thread group and refuses `fork`" */
+  IOCTL_SPECIAL(SIOCSPGRP, IOC_W, do_ioctl_pid, MK_PTR(TYPE_INT))
+  IOCTL_SPECIAL(SIOCGPGRP, IOC_R, do_ioctl_pid, MK_PTR(TYPE_INT))
 
   /*
    * We can't use IOCTL_SPECIAL() because it will set

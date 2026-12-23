@@ -289,6 +289,15 @@ static void plugin_desc_free(struct qemu_plugin_desc *desc)
  * Note: the descriptor of each successfully installed plugin is removed
  * from the list given by @head.
  */
+/*
+ * PLAN 04 §2.7: "`tcg_cflags_set_pcrel` withholds `CF_PCREL` while a plugin
+ * is loaded so a block's identity carries its virtual PC"
+ */
+bool qemu_plugin_loaded(void)
+{
+    return !QTAILQ_EMPTY(&plugin.ctxs);
+}
+
 int qemu_plugin_load_list(QemuPluginList *head, Error **errp)
 {
     struct qemu_plugin_desc *desc, *next;

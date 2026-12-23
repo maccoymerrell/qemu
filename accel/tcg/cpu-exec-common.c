@@ -35,6 +35,17 @@ void tcg_cflags_set(CPUState *cpu, uint32_t flags)
     cpu->tcg_cflags |= flags;
 }
 
+/*
+ * PLAN 04 §2.7: "`tcg_cflags_set_pcrel` withholds `CF_PCREL` while a plugin
+ * is loaded so a block's identity carries its virtual PC"
+ */
+void tcg_cflags_set_pcrel(CPUState *cpu)
+{
+    if (!qemu_plugin_loaded()) {
+        tcg_cflags_set(cpu, CF_PCREL);
+    }
+}
+
 uint32_t curr_cflags(CPUState *cpu)
 {
     uint32_t cflags = cpu->tcg_cflags;

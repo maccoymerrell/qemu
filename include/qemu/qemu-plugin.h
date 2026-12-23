@@ -1496,4 +1496,33 @@ void qemu_plugin_register_devio_cb(qemu_plugin_id_t id,
                                    qemu_plugin_devio_complete_cb_t complete_cb,
                                    qemu_plugin_devio_doorbell_cb_t doorbell_cb);
 
+/**
+ * qemu_plugin_hold_fd() - keep a descriptor of the plugin's from the guest
+ * @fd: a descriptor the plugin opened
+ *
+ * In user mode the guest's descriptors are the emulator's own, each the
+ * lowest number free: a descriptor a plugin holds takes a number the guest
+ * is given otherwise, and the guest can close it or put another in its
+ * place.  This moves @fd to the highest number free and makes that number
+ * none of the guest's: the guest finds nothing open there to close and
+ * cannot put a descriptor there.  In system mode there is no such guest and
+ * @fd stays where it is.
+ * PLAN 02a §10: "the environment the guest sees is the user's, not the
+ * harness's"
+ *
+ * Returns: the descriptor's number from here on, or -1 with errno set, the
+ * descriptor closed.
+ */
+QEMU_PLUGIN_API
+int qemu_plugin_hold_fd(int fd);
+
+/**
+ * qemu_plugin_release_fd() - close a descriptor qemu_plugin_hold_fd() gave
+ * @fd: the number it returned
+ *
+ * Returns: what close() returns.
+ */
+QEMU_PLUGIN_API
+int qemu_plugin_release_fd(int fd);
+
 #endif /* QEMU_QEMU_PLUGIN_H */

@@ -157,4 +157,13 @@ static inline uint32_t tb_cflags(const TranslationBlock *tb)
 bool tcg_cflags_has(CPUState *cpu, uint32_t flags);
 void tcg_cflags_set(CPUState *cpu, uint32_t flags);
 
+/*
+ * A target's request for CF_PCREL.  Under the flag one translated block
+ * serves every virtual mapping of its code, and what a plugin recorded of
+ * its instructions at translation names the addresses of one of them only.
+ * PLAN 04 §2.7: "`tcg_cflags_set_pcrel` withholds `CF_PCREL` while a plugin
+ * is loaded so a block's identity carries its virtual PC"
+ */
+void tcg_cflags_set_pcrel(CPUState *cpu);
+
 #endif /* EXEC_TRANSLATION_BLOCK_H */

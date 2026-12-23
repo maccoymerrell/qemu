@@ -909,31 +909,34 @@ static abi_long target_mmap__locked(abi_ulong start, abi_ulong len,
     int host_prot;
 
     /*
-     * For reserved_va, we are in full control of the allocation.
-     * Find a suitable hole and convert to MAP_FIXED.
+     * PLAN 04 §2.7: "every non-fixed guest `mmap` is placed by
+     * `mmap_find_vma` (guest-driven placement)"
+     * A mapping the guest does not place is placed here, from the guest's
+     * own sequence of maps, and made as a fixed one: left to the host it
+     * would land where the host's own layout had room.  For reserved_va,
+     * we are in full control of the allocation, and a range the guest asks
+     * not to replace is validated here as well.
      */
-    if (reserved_va) {
-        if (flags & MAP_FIXED_NOREPLACE) {
-            /* Validate that the chosen range is empty. */
-            if (!page_check_range_empty(start, start + len - 1)) {
-                errno = EEXIST;
-                return -1;
-            }
-            flags = (flags & ~MAP_FIXED_NOREPLACE) | MAP_FIXED;
-        } else if (!(flags & MAP_FIXED)) {
-            abi_ulong real_start = start & -host_page_size;
-            off_t host_offset = offset & -host_page_size;
-            size_t real_len = len + offset - host_offset;
-            abi_ulong align = MAX(host_page_size, TARGET_PAGE_SIZE);
-
-            start = mmap_find_vma(real_start, real_len, align);
-            if (start == (abi_ulong)-1) {
-                errno = ENOMEM;
-                return -1;
-            }
-            start += offset - host_offset;
-            flags |= MAP_FIXED;
+    if (reserved_va && (flags & MAP_FIXED_NOREPLACE)) {
+        /* Validate that the chosen range is empty. */
+        if (!page_check_range_empty(start, start + len - 1)) {
+            errno = EEXIST;
+            return -1;
         }
+        flags = (flags & ~MAP_FIXED_NOREPLACE) | MAP_FIXED;
+    } else if (!(flags & (MAP_FIXED | MAP_FIXED_NOREPLACE))) {
+        abi_ulong real_start = start & -host_page_size;
+        off_t host_offset = offset & -host_page_size;
+        size_t real_len = len + offset - host_offset;
+        abi_ulong align = MAX(host_page_size, TARGET_PAGE_SIZE);
+
+        start = mmap_find_vma(real_start, real_len, align);
+        if (start == (abi_ulong)-1) {
+            errno = ENOMEM;
+            return -1;
+        }
+        start += offset - host_offset;
+        flags |= MAP_FIXED;
     }
 
     host_prot = target_to_host_prot(target_prot);

@@ -265,6 +265,13 @@ void qemu_plugin_vcpu_mem_cb(CPUState *cpu, uint64_t vaddr,
 void qemu_plugin_flush_cb(void);
 
 /*
+ * PLAN 04 §2.7: "`tcg_cflags_set_pcrel` withholds `CF_PCREL` while a plugin
+ * is loaded so a block's identity carries its virtual PC"
+ * Whether a plugin is loaded: they are loaded before the first CPU exists.
+ */
+bool qemu_plugin_loaded(void);
+
+/*
  * PLAN 04 §2.2: "lands in `cpu_exec`'s `sigsetjmp` frame. There,
  * `plugin_deliver_raise(cpu)`: if"
  * plugin_attempt() records the access a faulting instruction was making,
@@ -347,6 +354,20 @@ void qemu_plugin_user_prefork_lock(void);
  */
 void qemu_plugin_user_postfork(bool is_child);
 
+/*
+ * PLAN 02a §10: "the environment the guest sees is the user's, not the
+ * harness's"
+ * The descriptor numbers the plugins hold in user mode (plugins/user.c),
+ * which are none of the guest's.
+ * qemu_plugin_held_fds_lock(): until the unlock no plugin takes a number or
+ * gives one back, and no fork is under way.
+ * qemu_plugin_held_fd_from(): the lowest held number at or above @fd,
+ * UINT_MAX where there is none.
+ */
+void qemu_plugin_held_fds_lock(void);
+void qemu_plugin_held_fds_unlock(void);
+unsigned int qemu_plugin_held_fd_from(unsigned int fd);
+
 #else /* !CONFIG_PLUGIN */
 
 static inline void qemu_plugin_add_opts(void)
@@ -401,6 +422,15 @@ static inline void qemu_plugin_flush_cb(void)
 { }
 
 /*
+ * PLAN 04 §2.7: "`tcg_cflags_set_pcrel` withholds `CF_PCREL` while a plugin
+ * is loaded so a block's identity carries its virtual PC"
+ */
+static inline bool qemu_plugin_loaded(void)
+{
+    return false;
+}
+
+/*
  * PLAN 04 §2.1: "called by the translators; each a no-op when
  * `plugin_enabled` is off"
  * Without plugins no instruction has an `after` to deliver.
@@ -442,6 +472,21 @@ static inline void qemu_plugin_user_prefork_lock(void)
 
 static inline void qemu_plugin_user_postfork(bool is_child)
 { }
+
+/*
+ * PLAN 02a §10: "the environment the guest sees is the user's, not the
+ * harness's"
+ */
+static inline void qemu_plugin_held_fds_lock(void)
+{ }
+
+static inline void qemu_plugin_held_fds_unlock(void)
+{ }
+
+static inline unsigned int qemu_plugin_held_fd_from(unsigned int fd)
+{
+    return UINT_MAX;
+}
 
 /*
  * PLAN 04 §2.2: "on the current PC is `REEXEC`; a syscall-type or firing trap

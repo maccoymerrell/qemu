@@ -703,6 +703,12 @@ void qemu_plugin_user_exit(void)
 void qemu_plugin_user_prefork_lock(void)
 {
     qemu_rec_mutex_lock(&plugin.lock);
+    /*
+     * PLAN 02a §10: "the environment the guest sees is the user's, not the
+     * harness's"
+     * The held descriptors' lock behind it: qemu_plugin_held_fds_lock().
+     */
+    qemu_rec_mutex_lock(&plugin.held_lock);
 }
 
 void qemu_plugin_user_postfork(bool is_child)
@@ -710,9 +716,31 @@ void qemu_plugin_user_postfork(bool is_child)
     if (is_child) {
         /* should we just reset via plugin_init? */
         qemu_rec_mutex_init(&plugin.lock);
+        qemu_rec_mutex_init(&plugin.held_lock);
     } else {
+        qemu_rec_mutex_unlock(&plugin.held_lock);
         qemu_rec_mutex_unlock(&plugin.lock);
     }
+}
+
+/*
+ * PLAN 02a §10: "the environment the guest sees is the user's, not the
+ * harness's"
+ * The lock under which a user-mode plugin's descriptor numbers are taken,
+ * given back and looked at (plugins/user.c): a lock of their own, which a
+ * fork waits for and leaves sane in the child as it does the plugin lock.
+ * It is not the plugin lock, which is held while a plugin's reset or
+ * uninstall callback runs: a thread of the plugin's that the callback waits
+ * for gives descriptors back.
+ */
+void qemu_plugin_held_fds_lock(void)
+{
+    qemu_rec_mutex_lock(&plugin.held_lock);
+}
+
+void qemu_plugin_held_fds_unlock(void)
+{
+    qemu_rec_mutex_unlock(&plugin.held_lock);
 }
 
 static bool plugin_dyn_cb_arr_cmp(const void *ap, const void *bp)
@@ -728,6 +756,7 @@ static void __attribute__((__constructor__)) plugin_init(void)
         QLIST_INIT(&plugin.cb_lists[i]);
     }
     qemu_rec_mutex_init(&plugin.lock);
+    qemu_rec_mutex_init(&plugin.held_lock);
     plugin.id_ht = g_hash_table_new(g_int64_hash, g_int64_equal);
     plugin.cpu_ht = g_hash_table_new(g_int_hash, g_int_equal);
     QLIST_INIT(&plugin.scoreboards);

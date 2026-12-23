@@ -1973,8 +1973,12 @@ static void arm_cpu_realizefn(DeviceState *dev, Error **errp)
     Error *local_err = NULL;
 
 #if defined(CONFIG_TCG) && !defined(CONFIG_USER_ONLY)
-    /* Use pc-relative instructions in system-mode */
-    tcg_cflags_set(cs, CF_PCREL);
+    /*
+     * Use pc-relative instructions in system-mode
+     * PLAN 04 §2.7: "`tcg_cflags_set_pcrel` withholds `CF_PCREL` while a
+     * plugin is loaded so a block's identity carries its virtual PC"
+     */
+    tcg_cflags_set_pcrel(cs);
 #endif
 
     /* If we needed to query the host kernel for the CPU features

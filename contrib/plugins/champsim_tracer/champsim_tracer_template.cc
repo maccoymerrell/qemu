@@ -21,12 +21,6 @@ namespace champsim_tracer {
 
 namespace {
 
-// PLAN 03 §T2: "MIPS branches and jumps have one; traps, syscalls and exception returns do not"
-bool slot_follows(const Tracer &state, uint8_t kind)
-{
-    return state.target_name == "mipsel" && (kind == KIND_DIRECT || kind == KIND_INDIRECT);
-}
-
 // The registers of one direction, each under its generic id.
 // PLAN 03 §T2: "generic register id (01 §3.4); width and extent as decoded"
 std::vector<RegRef> generic_regs(const RegMap &regs, const ::RegRef *stated, size_t n)
@@ -63,8 +57,7 @@ Dep copied_dep(const InsnFacts &facts)
 // One instruction as the plugin keeps it: the facts of 03 P1, the word as its opcode (T1), the
 // registers under their generic ids.
 // PLAN 03 §T2: "Append `f` as an `Insn` (`opcode = Vocab[f.word]`) to the template"
-Insn decoded_insn(const Tracer &state, const RegMap &regs, const InsnFacts &facts,
-                  const char *symbol)
+Insn decoded_insn(const RegMap &regs, const InsnFacts &facts, const char *symbol)
 {
     Insn insn;
 
@@ -78,7 +71,9 @@ Insn decoded_insn(const Tracer &state, const RegMap &regs, const InsnFacts &fact
     insn.has_static_target = facts.has_static_target;
     insn.static_target = facts.static_target;
     insn.delay_slot = facts.delay_slot;
-    insn.slot_follows = slot_follows(state, facts.kind);
+    // Which branches have a delay slot is the decode statement's: the compact forms have none.
+    // PLAN 03 §T2: "MIPS branches and jumps have one; traps, syscalls and exception returns"
+    insn.slot_follows = facts.slot_follows;
     insn.src = generic_regs(regs, facts.src, facts.n_src);
     insn.dst = generic_regs(regs, facts.dst, facts.n_dst);
     insn.has_imm = facts.has_imm;
@@ -354,7 +349,8 @@ void translate(qemu_plugin_id_t, struct qemu_plugin_tb *tb)
     for (size_t i = 0; i < qemu_plugin_tb_n_insns(tb); i++) {
         struct qemu_plugin_insn *insn = qemu_plugin_tb_get_insn(tb, i);
 
-        const Insn *logged = state.decoded.put(decoded_insn(state, reg_map(),
+        // PLAN 03 §T2: "Append `f` as an `Insn` (`opcode = Vocab[f.word]`) to the template"
+        const Insn *logged = state.decoded.put(decoded_insn(reg_map(),
                                                             *qemu_plugin_insn_facts(insn),
                                                             qemu_plugin_insn_symbol(insn)));
 
@@ -379,7 +375,7 @@ void decoded_at(const InsnFacts *facts, size_t n)
 
     for (size_t i = 0; i < n; i++) {
         decoded.push_back(
-            tracer().decoded.put(decoded_insn(tracer(), reg_map(), facts[i], nullptr)));
+            tracer().decoded.put(decoded_insn(reg_map(), facts[i], nullptr)));
     }
     place(decoded);
 }

@@ -25,15 +25,18 @@ Access = collections.namedtuple('Access', 'addr size value')
 
 # What one execution of an instruction did, as its ISA module states it: the registers written
 # as (the trace's name of the register, the value after; None: a value the model cannot know),
-# the loads and the stores in order, where control went for an instruction that ends a block
-# as (taken, target), and whether the thread ends here.
-Effect = collections.namedtuple('Effect', 'dsts loads stores outcome exits')
+# the loads and the stores in order, where control went for an instruction that decides it as
+# (taken, target), whether the thread ends here, and the delay slot behind it: None where
+# there is none, True where the slot executes before control goes there, False where it is
+# annulled.
+# PLAN 02 §2: "A not-taken branch-likely annuls its slot: the slot is never recorded."
+Effect = collections.namedtuple('Effect', 'dsts loads stores outcome exits slot')
 
 # One retired instruction of a thread: the Effect, at its PC, with the bytes the instruction
 # had when it ran.
 # PLAN 02 §1.7: "bytes that return to an earlier form are that earlier revision again; a record
 # names the bytes that executed"
-Step =collections.namedtuple('Step', 'pc raw dsts loads stores outcome exits')
+Step = collections.namedtuple('Step', 'pc raw dsts loads stores outcome exits slot')
 
 # One instruction of a program: its assembly text and what it does: run(machine, thread)
 # returns its Effect.  Where it lies and how long it is are the linked program's to say.
@@ -59,8 +62,8 @@ class Partial:
         return 'Partial(0x%x of 0x%x)' % (self.value, self.known)
 
 
-def effect(dsts=(), loads=(), stores=(), outcome=None, exits=False):
-    return Effect(list(dsts), list(loads), list(stores), outcome, exits)
+def effect(dsts=(), loads=(), stores=(), outcome=None, exits=False, slot=None):
+    return Effect(list(dsts), list(loads), list(stores), outcome, exits, slot)
 
 
 class Unmodelled(Exception):
@@ -136,17 +139,25 @@ class Machine:
         return thread
 
     # PLAN 02 §0: "Entries are recorded in commit order within each thread"
+    # PLAN 02 §2: "The slot is part of the branch's block, recorded in the order [branch,
+    # slot] with real PCs."
     def step(self, thread):
-        if thread.pc not in self.code:
-            raise Unmodelled('the program reaches 0x%x, which holds no instruction of it'
-                             % thread.pc)
-        run, size = self.code[thread.pc]
-        pc, raw = thread.pc, self.raw(thread.pc, size)
-        thread.next = pc + size
-        did = run(self, thread)
-        thread.steps.append(Step(pc, raw, *did))
+        did = self.retire(thread, thread.pc)
+        if did.slot:
+            self.retire(thread, thread.next)
         thread.done = did.exits
         thread.pc = did.outcome[1] if did.outcome else thread.next
+
+    def retire(self, thread, pc):
+        """Execute the instruction at pc and keep its Step; what it did."""
+        if pc not in self.code:
+            raise Unmodelled('the program reaches 0x%x, which holds no instruction of it' % pc)
+        run, size = self.code[pc]
+        raw = self.raw(pc, size)
+        thread.pc, thread.next = pc, pc + size
+        did = run(self, thread)
+        thread.steps.append(Step(pc, raw, *did))
+        return did
 
     # A thread is run to its exit before the next one starts: the generator gives each thread
     # memory of its own, so the order the threads really ran in changes nothing a thread sees.

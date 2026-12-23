@@ -38,8 +38,7 @@ endif
 if get_option('plugins') and host_os != 'windows'
   add_languages('cpp', native: false)
   qemu_headers = meson.project_source_root() / 'include' / 'qemu'
-  # The gates, for the targets whose tables have landed: the decode-site gate for riscv64
-  # and x86_64, the vocabulary gate for riscv64.
+  # The gates, for the targets whose tables have landed: riscv64 and x86_64.
   # PLAN 04 §3.2: "a word with no row **fails the build**: the build step runs
   # `tools/vocab_check.py` (new), which diffs every target's `insn-facts-words.tsv` against
   # the table and exits non-zero on a missing row"
@@ -68,9 +67,10 @@ if get_option('plugins') and host_os != 'windows'
                      output: 'champsim_tracer-vocab-check.stamp',
                      command: [python, cst_gates / 'vocab_check.py',
                                '--source-root', meson.project_source_root(),
-                               '--target', 'riscv64', '--vocab', cst_vocab],
+                               '--target', 'riscv64', '--target', 'x86_64',
+                               '--vocab', cst_vocab],
                      capture: true,
-                     depend_files: cst_tables + cst_vocab +
+                     depend_files: cst_tables + cst_x86_tables + cst_vocab +
                                    files(cst_gates / 'vocab_check.py'),
                      build_by_default: true)
   t += shared_module('champsim_tracer',

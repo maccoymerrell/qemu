@@ -44,8 +44,14 @@ def check_target(root, target, known):
     rows = read_table(root, rel)
     if not rows:
         raise Failure(f'{rel}: no row')
-    return [f'{rel}: word `{fields[0]}` of site {site} has no row in the vocabulary'
-            for site, fields in sorted(rows.items()) if fields[0] not in known]
+    # PLAN 04 §3.2: "diffs every target's `insn-facts-words.tsv` against the table and exits
+    # non-zero on a missing row"
+    # A site whose word depends on the encoding gives a list of words, each with its
+    # tests behind a `?`: every one of them is a stated word.
+    return [f'{rel}: word `{word}` of site {site} has no row in the vocabulary'
+            for site, fields in sorted(rows.items())
+            for word in sorted({cell.split('?')[0].strip() for cell in fields[0].split(',')})
+            if word not in known]
 
 
 def main():

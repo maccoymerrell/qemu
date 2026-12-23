@@ -56,17 +56,31 @@ struct Row {
 //
 // The reserved fallback opcodes (GEN_OP_INT_ALU_SHORT .. GEN_OP_VEC_ALU_LONG) have no word: no
 // decode rule of this tracer emits them.
+// x86 states the LOCKed forms of sub, inc, dec, neg, not and of the bit tests as
+// `atomic.sub` .. `atomic.test`, each under its operation's opcode.
+// PLAN 02 §1.5: "an atomic read-modify-write is its arithmetic operation, an exchange or
+// compare-and-swap is an exchange"
+// `fp.cmov` is the x87 conditional move, a conditional move; `fp.elementary` is the x87
+// elementary functions (fsin, fptan, fyl2x, f2xm1, ...), which the opcode set has no
+// class for beyond the long-latency floating-point one, the divide's.
+// PLAN 04 §2.1: "fixed by T1's table; a word is stated with the same rule on every ISA"
 // The rows are sorted by strcmp, for the bisection in find().
 const Row rows[] = {
     { "atomic.add", GEN_OP_INT_ADD },
     { "atomic.and", GEN_OP_AND },
     { "atomic.cas", GEN_OP_XCHG },
+    { "atomic.dec", GEN_OP_DEC },
+    { "atomic.inc", GEN_OP_INC },
     { "atomic.load", GEN_OP_LOAD },
     { "atomic.max", GEN_OP_XCHG },
     { "atomic.min", GEN_OP_XCHG },
+    { "atomic.neg", GEN_OP_NEG },
+    { "atomic.not", GEN_OP_NOT },
     { "atomic.or", GEN_OP_OR },
     { "atomic.store", GEN_OP_STORE },
+    { "atomic.sub", GEN_OP_INT_SUB },
     { "atomic.swap", GEN_OP_XCHG },
+    { "atomic.test", GEN_OP_TEST },
     { "atomic.xor", GEN_OP_XOR },
     { "branch", GEN_OP_BRANCH },
     { "cache.clean", GEN_OP_CACHE_FLUSH },
@@ -75,9 +89,11 @@ const Row rows[] = {
     { "fence", GEN_OP_FENCE },
     { "fp.add", GEN_OP_FP_ADD },
     { "fp.class", GEN_OP_FP_CMP },
+    { "fp.cmov", GEN_OP_CMOV },
     { "fp.cmp", GEN_OP_FP_CMP },
     { "fp.cvt", GEN_OP_FP_CVT },
     { "fp.div", GEN_OP_FP_DIV },
+    { "fp.elementary", GEN_OP_FP_DIV },
     { "fp.madd", GEN_OP_FP_MADD },
     { "fp.max", GEN_OP_FP_CMP },
     { "fp.min", GEN_OP_FP_CMP },
@@ -264,9 +280,33 @@ RegMap::RegMap(const char *target_name)
         { 0x008, REG_VSTART }, { 0x009, REG_VCSR }, { 0x00a, REG_VCSR },
         { 0x00f, REG_VCSR },   { 0x100, REG_FLAGS }, { 0x300, REG_FLAGS },
     };
+    // x86_64.  GPR n is the register of that number: 4 the stack pointer, 5 the frame
+    // pointer (rbp); no zero register and no link register.  FPR n is the x87 register of
+    // that physical number, which the MMX register n shares; VEC n is xmm/ymm<n>.  FPCTRL
+    // is what FP arithmetic rounds by, MXCSR and the x87 control word.  A SYS register's
+    // number is the translator's (X86SysReg in target/i386/tcg/translate.c): 0..5 the
+    // segments in the emulator's order (es cs ss ds fs gs), 0x10 + n the control registers,
+    // 0x20 + n the debug registers, 0x30 + n the bound registers; every other one (the
+    // direction flag, XCR0, PKRU, the descriptor-table registers, the model-specific
+    // registers, the x87 status and tag words, which every x87 instruction moves and which
+    // are therefore no FP control) is REG_SYS.
+    // The segment ids are reference.rst's: cs, ds, es, fs, gs, ss from REG_SEG0.
+    // PLAN 04 §3.2: "x86 segments → `REG_SEG{n}`, MIPS `HI/LO n → REG_ACCHI{n}/REG_ACC{n}`"
+    constexpr auto seg = [](int n) { return static_cast<GenericRegId>(REG_SEG0 + n); };
+    constexpr auto bound = [](int n) { return static_cast<GenericRegId>(REG_BOUND0 + n); };
+    static const SysRow x86_64_sys[] = {
+        { 0x00, seg(2) }, { 0x01, seg(0) }, { 0x02, seg(5) }, { 0x03, seg(1) },
+        { 0x04, seg(3) }, { 0x05, seg(4) },
+        { 0x10, REG_CTRL }, { 0x11, REG_CTRL }, { 0x12, REG_CTRL }, { 0x13, REG_CTRL },
+        { 0x14, REG_CTRL }, { 0x18, REG_CTRL },
+        { 0x20, REG_DEBUG }, { 0x21, REG_DEBUG }, { 0x22, REG_DEBUG }, { 0x23, REG_DEBUG },
+        { 0x24, REG_DEBUG }, { 0x25, REG_DEBUG }, { 0x26, REG_DEBUG }, { 0x27, REG_DEBUG },
+        { 0x30, bound(0) }, { 0x31, bound(1) }, { 0x32, bound(2) }, { 0x33, bound(3) },
+    };
     static const Isa known[] = {
         { "riscv64", 32, 32, 32, 0, 0, 2, 1, 8, -1, riscv64_sys, std::size(riscv64_sys),
           static_cast<GenericRegId>(REG_GPR0 + 4) },
+        { "x86_64", 16, 8, 16, 0, -1, 4, -1, 5, -1, x86_64_sys, std::size(x86_64_sys), seg(3) },
     };
 
     for (const Isa &isa : known) {
@@ -275,7 +315,8 @@ RegMap::RegMap(const char *target_name)
             return;
         }
     }
-    refuse("unknown target `%s`: the register map has rows for riscv64 only", target_name);
+    refuse("unknown target `%s`: the register map has rows for riscv64 and x86_64 only",
+           target_name);
 }
 
 GenericRegId RegMap::thread_pointer() const

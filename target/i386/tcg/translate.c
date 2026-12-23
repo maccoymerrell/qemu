@@ -2543,9 +2543,15 @@ static uint64_t advance_pc(CPUX86State *env, DisasContext *s, int num_bytes)
 {
     uint64_t pc = s->pc;
 
-    /* This is a subsequent insn that crosses a page boundary.  */
+    /*
+     * This is a subsequent insn that crosses a page boundary, unless
+     * PLAN 04 §2.7: "checks whether the block's final bytes are a proper
+     * prefix of a pattern and continues through it": the block continues
+     * through a never-split sequence, and the insn lies within it.
+     */
     if (s->base.num_insns > 1 &&
-        !translator_is_same_page(&s->base, s->pc + num_bytes - 1)) {
+        !translator_is_same_page(&s->base, s->pc + num_bytes - 1) &&
+        s->pc + num_bytes - 1 > s->base.nosplit_end) {
         siglongjmp(s->jmpbuf, 2);
     }
 
@@ -6942,6 +6948,17 @@ static void i386_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
              * chance to happen.
              */
             dc->base.is_jmp = DISAS_EOB_NEXT;
+            /*
+             * PLAN 03 §P7: "a translation block never ends inside a
+             * registered byte pattern": the end after the instruction in
+             * the interrupt shadow is a clean one, which the block
+             * continues from through a sequence that instruction opens.
+             * Where the block does end, with no direct jump allowed it,
+             * it clears the flag and leaves for the main loop as before.
+             */
+            if (!(dc->flags & HF_TF_MASK)) {
+                dc->base.is_jmp = DISAS_TOO_MANY;
+            }
         } else if (!translator_is_same_page(&dc->base, dc->base.pc_next)) {
             dc->base.is_jmp = DISAS_TOO_MANY;
         }

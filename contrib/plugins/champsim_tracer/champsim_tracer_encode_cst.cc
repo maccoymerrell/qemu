@@ -677,8 +677,9 @@ void trailer(Out &out, const std::vector<const Template *> &written)
     }
 }
 
-// The body's records and the mappings member are not written yet.  Nothing calls for one
-// before the entry path lands, and a call that did would otherwise lose a fact without a word.
+// The body's records and the mappings member are not written yet: the body opens and ends
+// with nothing between.  Nothing calls for a record before the entry path lands, and a call
+// that did would otherwise lose a fact without a word.
 // PLAN 02 §8.6: "a trace that lost bytes never presents as complete"
 [[noreturn]] void not_written(const char *record)
 {
@@ -699,11 +700,14 @@ struct CstEncoder::Impl {
     std::vector<const Template *> written;
 };
 
-// The templates member opens on its magic; the templates follow as they are handed over.
+// The body and the templates members open on their magics; the records and the templates
+// follow as they are handed over.
 // PLAN 04 §3.10: "Each member is handed to the writer as a stream."
+// PLAN format §Step5: "The body member is bracketed by two ``CST_MAGIC`` markers; the"
 CstEncoder::CstEncoder(Writer &writer, const Options &options, const std::string &target_name)
     : impl_(new Impl{ writer, options, isa_of(target_name), Head(), {} })
 {
+    writer.write(Member::BODY, magic());
     writer.write(Member::TEMPLATES, magic());
 }
 
@@ -810,9 +814,18 @@ void CstEncoder::mappings(const Mappings &)
     not_written("the mappings member");
 }
 
-void CstEncoder::end(uint64_t)
+// The body closes on its END record and its second magic, the mark a reader tells a whole
+// body from a truncated one by.
+// PLAN format §1: "``num_entries`` must match the number of ``BODY_TAG_ENTRY`` records seen."
+// PLAN format §Step7: "After Step 6 finishes (BODY_TAG_END was consumed), read 4 more"
+void CstEncoder::end(uint64_t entries)
 {
-    not_written("the end of the body");
+    Out out;
+
+    out.u8(BODY_TAG_END);
+    out.uleb(entries);
+    out.fixed(CST_MAGIC, 4);
+    impl_->writer.write(Member::BODY, std::move(out.bytes));
 }
 
 } // namespace champsim_tracer

@@ -33,6 +33,11 @@
 #include "accel/accel-cpu-target.h"
 #include "accel/tcg/cpu-ops.h"
 #include "tcg/tcg.h"
+/*
+ * PLAN 04 §2.1: "called once at target init for every architectural register
+ * the target keeps in `env`"
+ */
+#include "exec/insn-facts.h"
 #ifndef CONFIG_USER_ONLY
 #include "hw/boards.h"
 #endif
@@ -1051,10 +1056,38 @@ static bool riscv_cpu_is_generic(Object *cpu_obj)
  *   -> cpu_exec_realizefn()
  *      -> tcg_cpu_realize() (via accel_cpu_common_realize())
  */
+/*
+ * The vector registers: register i is vlenb bytes at vreg + i * vlenb, and
+ * vlenb is this CPU's, fixed by its properties before it realizes; realize runs
+ * before the CPU translates anything, and a repeated declaration of the same
+ * register is one.  A hart with no vector extension has none of them.
+ * PLAN 04 §2.1: "called once at target init for every architectural register
+ * the target keeps in `env`, so the op-walk can name a register from an `env`
+ * offset and give it its role"
+ */
+static uint16_t riscv_insn_facts_vreg_bytes(CPURISCVState *env,
+                                            uint16_t arch_id)
+{
+    return riscv_cpu_cfg(env)->ext_zve32x ? INSN_FACTS_REG_WHOLE : 0;
+}
+
+static void riscv_insn_facts_vregs(RISCVCPU *cpu)
+{
+    for (int i = 0; i < 32; i++) {
+        insn_facts_regfile_role(offsetof(CPURISCVState, vreg) +
+                                i * cpu->cfg.vlenb,
+                                REG_ROLE_VEC, i, cpu->cfg.vlenb);
+        insn_facts_regfile_model(REG_ROLE_VEC, i,
+                                 riscv_insn_facts_vreg_bytes);
+    }
+}
+
 static bool riscv_tcg_cpu_realize(CPUState *cs, Error **errp)
 {
     RISCVCPU *cpu = RISCV_CPU(cs);
     RISCVCPUClass *mcc = RISCV_CPU_GET_CLASS(cpu);
+
+    riscv_insn_facts_vregs(cpu);
 
     if (!riscv_cpu_tcg_compatible(cpu)) {
         g_autofree char *name = riscv_cpu_get_name(cpu);

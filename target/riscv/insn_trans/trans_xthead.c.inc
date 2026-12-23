@@ -108,7 +108,8 @@ static TCGv get_th_address_indexed(DisasContext *ctx, int rs1, int rs2,
 /*
  * th.addsl is similar to sh[123]add (from Zba), but not an
  * alternative encoding: while sh[123] applies the shift to rs1,
- * th.addsl shifts rs2.
+ * th.addsl shifts rs2, by a number of which 0 is one.
+ * PLAN 03 §P1: "bits index src[], then load positions, then imm"
  */
 
 #define GEN_TH_ADDSL(SHAMT)                                     \
@@ -119,18 +120,25 @@ static void gen_th_addsl##SHAMT(TCGv ret, TCGv arg1, TCGv arg2) \
     tcg_gen_add_tl(ret, t, arg1);                               \
 }
 
+GEN_TH_ADDSL(0)
 GEN_TH_ADDSL(1)
 GEN_TH_ADDSL(2)
 GEN_TH_ADDSL(3)
 
+/*
+ * The shift amount is the number the encoding holds.
+ * PLAN 03 §P1: "bits index src[], then load positions, then imm"
+ */
 #define GEN_TRANS_TH_ADDSL(SHAMT)                                       \
 static bool trans_th_addsl##SHAMT(DisasContext *ctx,                    \
                                   arg_th_addsl##SHAMT * a)              \
 {                                                                       \
     REQUIRE_XTHEADBA(ctx);                                              \
+    facts_imm(SHAMT, a->rd, false);                                     \
     return gen_arith(ctx, a, EXT_NONE, gen_th_addsl##SHAMT, NULL);      \
 }
 
+GEN_TRANS_TH_ADDSL(0)
 GEN_TRANS_TH_ADDSL(1)
 GEN_TRANS_TH_ADDSL(2)
 GEN_TRANS_TH_ADDSL(3)
@@ -161,6 +169,12 @@ static bool gen_th_bfextract(DisasContext *ctx, arg_th_bfext *a,
     TCGv dest = dest_gpr(ctx, a->rd);
     TCGv source = get_gpr(ctx, a->rs1, EXT_ZERO);
 
+    /*
+     * The first of the field's two bounds, where the wire has one immediate.
+     * It feeds rd, which is written only where the bounds are in order.
+     * PLAN 03 §P1: "bits index src[], then load positions, then imm"
+     */
+    facts_imm(a->msb, a->lsb <= a->msb ? a->rd : -1, false);
     if (a->lsb <= a->msb) {
         f(dest, source, a->lsb, a->msb - a->lsb + 1);
         gen_set_gpr(ctx, a->rd, dest);
@@ -283,25 +297,55 @@ static bool trans_ ## insn(DisasContext *ctx, arg_ ## insn * a) \
     return true;                                                \
 }
 
+/*
+ * The register of a cache operation, which the emulator, doing nothing,
+ * never reads: rs1 holds a virtual address (@by_va: the operation's one
+ * address-only position), a physical address, or a set and way.
+ * PLAN 02 §1.2: "A software prefetch, a cache operation by address and a TLB
+ * maintenance operation by address carry a synthesized effective address"
+ * PLAN 02 §1.2: "An operation with no address (by ASID, by set,
+ * whole-structure) carries none."
+ */
+static void facts_th_cache(int rs1, bool by_va)
+{
+    InsnFactsMask addr = {};
+
+    facts_reg(REG_ROLE_GPR, rs1, false);
+    facts_src(&addr, REG_ROLE_GPR, rs1);
+    if (by_va) {
+        insn_facts_helper_access(tcg_ctx->insn_facts, ACCESS_LOAD, 0, &addr,
+                                 NULL, 0);
+    }
+}
+
+#define NOP_PRIVCHECK_RS1(insn, extcheck, privcheck, by_va)     \
+static bool trans_ ## insn(DisasContext *ctx, arg_ ## insn * a) \
+{                                                               \
+    extcheck(ctx);                                              \
+    privcheck(ctx);                                             \
+    facts_th_cache(a->rs1, by_va);                              \
+    return true;                                                \
+}
+
 NOP_PRIVCHECK(th_dcache_call, REQUIRE_XTHEADCMO, REQUIRE_PRIV_MS)
 NOP_PRIVCHECK(th_dcache_ciall, REQUIRE_XTHEADCMO, REQUIRE_PRIV_MS)
 NOP_PRIVCHECK(th_dcache_iall, REQUIRE_XTHEADCMO, REQUIRE_PRIV_MS)
-NOP_PRIVCHECK(th_dcache_cpa, REQUIRE_XTHEADCMO, REQUIRE_PRIV_MS)
-NOP_PRIVCHECK(th_dcache_cipa, REQUIRE_XTHEADCMO, REQUIRE_PRIV_MS)
-NOP_PRIVCHECK(th_dcache_ipa, REQUIRE_XTHEADCMO, REQUIRE_PRIV_MS)
-NOP_PRIVCHECK(th_dcache_cva, REQUIRE_XTHEADCMO, REQUIRE_PRIV_MSU)
-NOP_PRIVCHECK(th_dcache_civa, REQUIRE_XTHEADCMO, REQUIRE_PRIV_MSU)
-NOP_PRIVCHECK(th_dcache_iva, REQUIRE_XTHEADCMO, REQUIRE_PRIV_MSU)
-NOP_PRIVCHECK(th_dcache_csw, REQUIRE_XTHEADCMO, REQUIRE_PRIV_MS)
-NOP_PRIVCHECK(th_dcache_cisw, REQUIRE_XTHEADCMO, REQUIRE_PRIV_MS)
-NOP_PRIVCHECK(th_dcache_isw, REQUIRE_XTHEADCMO, REQUIRE_PRIV_MS)
-NOP_PRIVCHECK(th_dcache_cpal1, REQUIRE_XTHEADCMO, REQUIRE_PRIV_MS)
-NOP_PRIVCHECK(th_dcache_cval1, REQUIRE_XTHEADCMO, REQUIRE_PRIV_MSU)
+NOP_PRIVCHECK_RS1(th_dcache_cpa, REQUIRE_XTHEADCMO, REQUIRE_PRIV_MS, false)
+NOP_PRIVCHECK_RS1(th_dcache_cipa, REQUIRE_XTHEADCMO, REQUIRE_PRIV_MS, false)
+NOP_PRIVCHECK_RS1(th_dcache_ipa, REQUIRE_XTHEADCMO, REQUIRE_PRIV_MS, false)
+NOP_PRIVCHECK_RS1(th_dcache_cva, REQUIRE_XTHEADCMO, REQUIRE_PRIV_MSU, true)
+NOP_PRIVCHECK_RS1(th_dcache_civa, REQUIRE_XTHEADCMO, REQUIRE_PRIV_MSU, true)
+NOP_PRIVCHECK_RS1(th_dcache_iva, REQUIRE_XTHEADCMO, REQUIRE_PRIV_MSU, true)
+NOP_PRIVCHECK_RS1(th_dcache_csw, REQUIRE_XTHEADCMO, REQUIRE_PRIV_MS, false)
+NOP_PRIVCHECK_RS1(th_dcache_cisw, REQUIRE_XTHEADCMO, REQUIRE_PRIV_MS, false)
+NOP_PRIVCHECK_RS1(th_dcache_isw, REQUIRE_XTHEADCMO, REQUIRE_PRIV_MS, false)
+NOP_PRIVCHECK_RS1(th_dcache_cpal1, REQUIRE_XTHEADCMO, REQUIRE_PRIV_MS, false)
+NOP_PRIVCHECK_RS1(th_dcache_cval1, REQUIRE_XTHEADCMO, REQUIRE_PRIV_MSU, true)
 
 NOP_PRIVCHECK(th_icache_iall, REQUIRE_XTHEADCMO, REQUIRE_PRIV_MS)
 NOP_PRIVCHECK(th_icache_ialls, REQUIRE_XTHEADCMO, REQUIRE_PRIV_MS)
-NOP_PRIVCHECK(th_icache_ipa, REQUIRE_XTHEADCMO, REQUIRE_PRIV_MS)
-NOP_PRIVCHECK(th_icache_iva, REQUIRE_XTHEADCMO, REQUIRE_PRIV_MSU)
+NOP_PRIVCHECK_RS1(th_icache_ipa, REQUIRE_XTHEADCMO, REQUIRE_PRIV_MS, false)
+NOP_PRIVCHECK_RS1(th_icache_iva, REQUIRE_XTHEADCMO, REQUIRE_PRIV_MSU, true)
 
 NOP_PRIVCHECK(th_l2cache_call, REQUIRE_XTHEADCMO, REQUIRE_PRIV_MS)
 NOP_PRIVCHECK(th_l2cache_ciall, REQUIRE_XTHEADCMO, REQUIRE_PRIV_MS)
@@ -349,6 +393,12 @@ static bool gen_fload_idx(DisasContext *ctx, arg_th_memidx *a, MemOp memop,
     TCGv_i64 rd = cpu_fpr[a->rd];
     TCGv addr = get_th_address_indexed(ctx, a->rs1, a->rs2, a->imm2, zext_offs);
 
+    /*
+     * The FP register is used through its global, with no accessor.
+     * PLAN 04 §2.1: "the register fields of the encoding (decodetree arguments
+     * on AArch64, RISC-V and MIPS; the ModRM/REX/VEX fields on x86)"
+     */
+    facts_fpr(ctx, a->rd, false, true);
     tcg_gen_qemu_ld_i64(rd, addr, ctx->mem_idx, memop);
     if ((memop & MO_SIZE) == MO_32) {
         gen_nanbox_s(rd, rd);
@@ -369,6 +419,12 @@ static bool gen_fstore_idx(DisasContext *ctx, arg_th_memidx *a, MemOp memop,
     TCGv_i64 rd = cpu_fpr[a->rd];
     TCGv addr = get_th_address_indexed(ctx, a->rs1, a->rs2, a->imm2, zext_offs);
 
+    /*
+     * The FP register is used through its global, with no accessor.
+     * PLAN 04 §2.1: "the register fields of the encoding (decodetree arguments
+     * on AArch64, RISC-V and MIPS; the ModRM/REX/VEX fields on x86)"
+     */
+    facts_fpr(ctx, a->rd, false, false);
     tcg_gen_qemu_st_i64(rd, addr, ctx->mem_idx, memop);
 
     return true;
@@ -450,6 +506,13 @@ static bool trans_th_fmv_hw_x(DisasContext *ctx, arg_th_fmv_hw_x *a)
     TCGv src1 = get_gpr(ctx, a->rs1, EXT_ZERO);
     TCGv_i64 t1 = tcg_temp_new_i64();
 
+    /*
+     * th.fmv.hw.x writes the high half of fd and keeps the low half.
+     * PLAN 02a §1: "A read-modify-write that keeps part of a register (a
+     * merge) names the old value as a read"
+     */
+    facts_fpr(ctx, a->rd, false, false);
+    facts_fpr(ctx, a->rd, false, true);
     tcg_gen_extu_tl_i64(t1, src1);
     tcg_gen_deposit_i64(cpu_fpr[a->rd], cpu_fpr[a->rd], t1, 32, 32);
     mark_fs_dirty(ctx);
@@ -468,6 +531,12 @@ static bool trans_th_fmv_x_hw(DisasContext *ctx, arg_th_fmv_x_hw *a)
     dst = dest_gpr(ctx, a->rd);
     t1 = tcg_temp_new_i64();
 
+    /*
+     * The FP register is used through its global, with no accessor.
+     * PLAN 04 §2.1: "the register fields of the encoding (decodetree arguments
+     * on AArch64, RISC-V and MIPS; the ModRM/REX/VEX fields on x86)"
+     */
+    facts_fpr(ctx, a->rs1, false, false);
     tcg_gen_extract_i64(t1, cpu_fpr[a->rs1], 32, 32);
     tcg_gen_trunc_i64_tl(dst, t1);
     gen_set_gpr(ctx, a->rd, dst);
@@ -568,6 +637,12 @@ static bool gen_load_inc(DisasContext *ctx, arg_th_meminc *a, MemOp memop,
     TCGv rd = dest_gpr(ctx, a->rd);
     TCGv rs1 = get_gpr(ctx, a->rs1, EXT_NONE);
 
+    /*
+     * The increment: the base written back is the base plus it, and the
+     * address is formed with it where it is added before the access.
+     * PLAN 03 §P1: "bits index src[], then load positions, then imm"
+     */
+    facts_imm(imm, a->rs1, preinc);
     tcg_gen_qemu_ld_tl(rd, addr, ctx->mem_idx, memop);
     tcg_gen_addi_tl(rs1, rs1, imm);
     gen_set_gpr(ctx, a->rd, rd);
@@ -588,6 +663,12 @@ static bool gen_store_inc(DisasContext *ctx, arg_th_meminc *a, MemOp memop,
     TCGv data = get_gpr(ctx, a->rd, EXT_NONE);
     TCGv rs1 = get_gpr(ctx, a->rs1, EXT_NONE);
 
+    /*
+     * The increment: the base written back is the base plus it, and the
+     * address is formed with it where it is added before the access.
+     * PLAN 03 §P1: "bits index src[], then load positions, then imm"
+     */
+    facts_imm(imm, a->rs1, preinc);
     tcg_gen_qemu_st_tl(data, addr, ctx->mem_idx, memop);
     tcg_gen_addi_tl(rs1, rs1, imm);
     gen_set_gpr(ctx, a->rs1, rs1);
@@ -917,6 +998,11 @@ static bool gen_loadpair_tl(DisasContext *ctx, arg_th_pair *a, MemOp memop,
     TCGv addr2 = tcg_temp_new();
     int imm = a->sh2 << shamt;
 
+    /*
+     * The offset both addresses are formed with.
+     * PLAN 03 §P1: "bits index src[], then load positions, then imm"
+     */
+    facts_imm(imm, -1, true);
     addr1 = get_address(ctx, a->rs, imm);
     addr2 = get_address(ctx, a->rs, memop_size(memop) + imm);
 
@@ -955,6 +1041,11 @@ static bool gen_storepair_tl(DisasContext *ctx, arg_th_pair *a, MemOp memop,
     TCGv addr2 = tcg_temp_new();
     int imm = a->sh2 << shamt;
 
+    /*
+     * The offset both addresses are formed with.
+     * PLAN 03 §P1: "bits index src[], then load positions, then imm"
+     */
+    facts_imm(imm, -1, true);
     addr1 = get_address(ctx, a->rs, imm);
     addr2 = get_address(ctx, a->rs, memop_size(memop) + imm);
 
@@ -985,6 +1076,12 @@ static bool trans_th_sfence_vmas(DisasContext *ctx, arg_th_sfence_vmas *a)
 
 #ifndef CONFIG_USER_ONLY
     REQUIRE_PRIV_MS(ctx);
+    /*
+     * PLAN 02 §1.2: "A software prefetch, a cache operation by address and a
+     * TLB maintenance operation by address carry a synthesized effective
+     * address"
+     */
+    facts_tlb(a->rs1, a->rs2, true);
     gen_helper_tlb_flush_all(tcg_env);
     return true;
 #else

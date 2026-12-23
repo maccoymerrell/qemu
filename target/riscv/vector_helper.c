@@ -645,16 +645,22 @@ vext_ldff(void *vd, void *v0, target_ulong base, CPURISCVState *env,
         elems = env->vl - env->vstart;
     }
 
-    /* Check page permission/pmp/watchpoint/etc. */
-    flags = probe_access_flags(env, adjust_addr(env, addr), elems * msize,
-                               MMU_DATA_LOAD, mmu_index, true, &host, ra);
-
-    /* If we are crossing a page check also the second page. */
-    if (env->vl > elems) {
-        addr_probe = addr + (elems << log2_esz);
+    /*
+     * Check page permission/pmp/watchpoint/etc. of the bytes the load takes
+     * from the first page and, if it crosses into it, of those it takes from
+     * the second: an element may be of both.
+     * PLAN 02a §2: "**Each memory access as it happens**: address, size,
+     * direction, and the value moved"
+     */
+    remain = (env->vl - env->vstart) * msize;
+    flags = probe_access_flags(env, adjust_addr(env, addr),
+                               MIN(remain, page_split), MMU_DATA_LOAD,
+                               mmu_index, true, &host, ra);
+    if (remain > page_split) {
+        addr_probe = addr + page_split;
         flags |= probe_access_flags(env, adjust_addr(env, addr_probe),
-                                    elems * msize, MMU_DATA_LOAD, mmu_index,
-                                    true, &host, ra);
+                                    remain - page_split, MMU_DATA_LOAD,
+                                    mmu_index, true, &host, ra);
     }
 
     if (flags & ~TLB_WATCHPOINT) {

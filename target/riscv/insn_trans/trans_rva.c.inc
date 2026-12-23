@@ -71,8 +71,14 @@ static bool gen_sc(DisasContext *ctx, arg_atomic *a, MemOp mop)
      */
     dest = dest_gpr(ctx, a->rd);
     src2 = get_gpr(ctx, a->rs2, EXT_NONE);
+    /*
+     * PLAN 02a §2: "Nothing an instruction's implementation does beyond the
+     * architecture is reported: no merge reads, no temporaries"
+     */
+    insn_facts_own_mem(tcg_ctx->insn_facts, true);
     tcg_gen_atomic_cmpxchg_tl(dest, load_res, load_val, src2,
                               ctx->mem_idx, mop);
+    insn_facts_own_mem(tcg_ctx->insn_facts, false);
     tcg_gen_setcond_tl(TCG_COND_NE, dest, dest, load_val);
     gen_set_gpr(ctx, a->rd, dest);
     tcg_gen_br(l2);
@@ -93,6 +99,7 @@ static bool gen_sc(DisasContext *ctx, arg_atomic *a, MemOp mop)
      */
     tcg_gen_movi_tl(load_res, -1);
 
+    facts_sc(a->rd, a->rs1, a->rs2, memop_size(mop));
     return true;
 }
 

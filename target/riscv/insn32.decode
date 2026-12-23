@@ -31,6 +31,7 @@
 
 # immediates:
 %imm_i    20:s12
+%imm_pref 25:s7                    !function=ex_shift_5
 %imm_s    25:s7 7:5
 %imm_b    31:s1 7:1 25:6 8:4     !function=ex_shift_1
 %imm_j    31:s1 12:8 20:1 21:10  !function=ex_shift_1
@@ -99,6 +100,8 @@
 @sfence_vma ....... ..... .....   ... ..... ....... %rs2 %rs1
 @sfence_vm  ....... ..... .....   ... ..... ....... %rs1
 
+@pref    ....... ..... ..... ... ..... ....... &i imm=%imm_pref %rs1 rd=0
+
 @k_aes   .. ..... ..... .....  ... ..... ....... &k_aes  shamt=%imm_bs   %rs2 %rs1 %rd
 @i_aes   .. ..... ..... .....  ... ..... ....... &i      imm=%imm_rnum        %rs1 %rd
 
@@ -150,8 +153,16 @@ addi     ............     ..... 000 ..... 0010011 @i
 slti     ............     ..... 010 ..... 0010011 @i
 sltiu    ............     ..... 011 ..... 0010011 @i
 xori     ............     ..... 100 ..... 0010011 @i
-# cbo.prefetch_{i,r,m} instructions are ori with rd=x0 and not decoded.
-ori      ............     ..... 110 ..... 0010011 @i
+{
+  # *** RV32 Zicbop Standard Extension ***
+  # prefetch.{i,r,w} are ori with rd=x0; a hart without Zicbop decodes ori.
+  [
+    prefetch_i ....... 00000 ..... 110 00000 0010011 @pref
+    prefetch_r ....... 00001 ..... 110 00000 0010011 @pref
+    prefetch_w ....... 00011 ..... 110 00000 0010011 @pref
+  ]
+  ori    ............     ..... 110 ..... 0010011 @i
+}
 andi     ............     ..... 111 ..... 0010011 @i
 slli     00000. ......    ..... 001 ..... 0010011 @sh
 srli     00000. ......    ..... 101 ..... 0010011 @sh

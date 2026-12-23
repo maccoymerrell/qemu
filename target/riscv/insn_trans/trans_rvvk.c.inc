@@ -182,6 +182,8 @@ GEN_OPIVX_GVEC_TRANS_CHECK(vandn_vx, andcs, zvkb_vx_check)
 
 static bool zvbb_opiv_check(DisasContext *s, arg_rmr *a)
 {
+    /* PLAN 04 §2.1: "every register the instruction may read and may write" */
+    facts_vshape("ss", a->rd, a->rs2, -1);
     return s->cfg_ptr->ext_zvbb == true &&
            require_rvv(s) &&
            vext_check_isa_ill(s) &&
@@ -190,6 +192,8 @@ static bool zvbb_opiv_check(DisasContext *s, arg_rmr *a)
 
 static bool zvkb_opiv_check(DisasContext *s, arg_rmr *a)
 {
+    /* PLAN 04 §2.1: "every register the instruction may read and may write" */
+    facts_vshape("ss", a->rd, a->rs2, -1);
     return (s->cfg_ptr->ext_zvbb == true || s->cfg_ptr->ext_zvkb == true) &&
            require_rvv(s) &&
            vext_check_isa_ill(s) &&
@@ -274,6 +278,10 @@ GEN_OPIVI_WIDEN_TRANS(vwsll_vi, IMM_ZX, vwsll_vx, vwsll_vx_check)
 
 static bool vaes_check_vv(DisasContext *s, arg_rmr *a)
 {
+    /* PLAN 04 §2.1: "every register the instruction may read and may write" */
+    facts_vshape("ss", a->rd, a->rs2, -1);
+    facts_vdst_read();
+    facts_vegroup(4, 1 << MO_32, NULL);
     int egw_bytes = ZVKNED_EGS << s->sew;
     return s->cfg_ptr->ext_zvkned == true &&
            require_rvv(s) &&
@@ -292,6 +300,11 @@ static bool vaes_check_overlap(DisasContext *s, int vd, int vs2)
 
 static bool vaes_check_vs(DisasContext *s, arg_rmr *a)
 {
+    /* PLAN 04 §2.1: "every register the instruction may read and may write" */
+    facts_vgroup(a->rd, 0, true);
+    facts_vwhole(a->rs2, MAX(16 / s->cfg_ptr->vlenb, 1), false);
+    facts_vdst_read();
+    facts_vegroup(4, 1 << MO_32, NULL);
     int egw_bytes = ZVKNED_EGS << s->sew;
     return vaes_check_overlap(s, a->rd, a->rs2) &&
            MAXSZ(s) >= egw_bytes &&
@@ -336,6 +349,7 @@ GEN_V_UNMASKED_TRANS(vaesem_vs, vaes_check_vs, ZVKNED_EGS)
             rd_v = tcg_temp_new_ptr();                                        \
             rs2_v = tcg_temp_new_ptr();                                       \
             uimm_v = tcg_constant_i32(a->rs1);                                \
+            facts_vimm(a->rs1);                                               \
             desc = tcg_constant_i32(                                          \
                 simd_desc(s->cfg_ptr->vlenb, s->cfg_ptr->vlenb, data));       \
             tcg_gen_addi_ptr(rd_v, tcg_env, vreg_ofs(s, a->rd));              \
@@ -349,6 +363,9 @@ GEN_V_UNMASKED_TRANS(vaesem_vs, vaes_check_vs, ZVKNED_EGS)
 
 static bool vaeskf1_check(DisasContext *s, arg_vaeskf1_vi *a)
 {
+    /* PLAN 04 §2.1: "every register the instruction may read and may write" */
+    facts_vshape("ss", a->rd, a->rs2, -1);
+    facts_vegroup(4, 1 << MO_32, NULL);
     int egw_bytes = ZVKNED_EGS << s->sew;
     return s->cfg_ptr->ext_zvkned == true &&
            require_rvv(s) &&
@@ -361,6 +378,10 @@ static bool vaeskf1_check(DisasContext *s, arg_vaeskf1_vi *a)
 
 static bool vaeskf2_check(DisasContext *s, arg_vaeskf2_vi *a)
 {
+    /* PLAN 04 §2.1: "every register the instruction may read and may write" */
+    facts_vshape("ss", a->rd, a->rs2, -1);
+    facts_vdst_read();
+    facts_vegroup(4, 1 << MO_32, NULL);
     int egw_bytes = ZVKNED_EGS << s->sew;
     return s->cfg_ptr->ext_zvkned == true &&
            require_rvv(s) &&
@@ -418,8 +439,25 @@ static bool vsha_check_sew(DisasContext *s)
             (s->sew == MO_32 || s->sew == MO_64));
 }
 
-static bool vsha_check(DisasContext *s, arg_rmrr *a)
+/*
+ * What each element of a SHA-2 result takes of the old destination, of vs2
+ * and of vs1 (facts_vegroup).  The message schedule holds W[3:0] in vd,
+ * {W11, W10, W9, W4} in vs2 and {W15, W14, -, W12} in vs1 and makes
+ * W[19:16]; two rounds hold {c, d, g, h} in vd and {a, b, e, f} in vs2 and
+ * take the low or the high two of the words in vs1.
+ * PLAN 01 §3.4: "a false dependency edge costs a consumer as much as a
+ * missing one"
+ */
+static const uint16_t vsha2ms_takes[] = { 0xef63, 0x5a42, 0x9484 };
+static const uint16_t vsha2cl_takes[] = { 0xfbf7, 0xff33, 0x3131 };
+static const uint16_t vsha2ch_takes[] = { 0xfbf7, 0xff33, 0xc4c4 };
+
+static bool vsha_check(DisasContext *s, arg_rmrr *a, const uint16_t *takes)
 {
+    /* PLAN 04 §2.1: "every register the instruction may read and may write" */
+    facts_vdst_read();
+    facts_vegroup(4, s->cfg_ptr->ext_zvknhb ? 1 << MO_32 | 1 << MO_64
+                                            : 1 << MO_32, takes);
     int egw_bytes = ZVKNH_EGS << s->sew;
     int mult = 1 << MAX(s->lmul, 0);
     return opivv_check(s, a) &&
@@ -430,11 +468,16 @@ static bool vsha_check(DisasContext *s, arg_rmrr *a)
            s->lmul >= 0;
 }
 
-GEN_VV_UNMASKED_TRANS(vsha2ms_vv, vsha_check, ZVKNH_EGS)
+static bool vsha2ms_check(DisasContext *s, arg_rmrr *a)
+{
+    return vsha_check(s, a, vsha2ms_takes);
+}
+
+GEN_VV_UNMASKED_TRANS(vsha2ms_vv, vsha2ms_check, ZVKNH_EGS)
 
 static bool trans_vsha2cl_vv(DisasContext *s, arg_rmrr *a)
 {
-    if (vsha_check(s, a)) {
+    if (vsha_check(s, a, vsha2cl_takes)) {
         uint32_t data = 0;
         TCGv_i32 egs;
 
@@ -465,7 +508,7 @@ static bool trans_vsha2cl_vv(DisasContext *s, arg_rmrr *a)
 
 static bool trans_vsha2ch_vv(DisasContext *s, arg_rmrr *a)
 {
-    if (vsha_check(s, a)) {
+    if (vsha_check(s, a, vsha2ch_takes)) {
         uint32_t data = 0;
         TCGv_i32 egs;
 
@@ -514,11 +557,18 @@ static inline bool vsm3_check(DisasContext *s, arg_rmrr *a)
 
 static inline bool vsm3me_check(DisasContext *s, arg_rmrr *a)
 {
+    /* PLAN 04 §2.1: "every register the instruction may read and may write" */
+    facts_vshape("sss", a->rd, a->rs2, a->rs1);
+    facts_vegroup(8, 1 << MO_32, NULL);
     return vsm3_check(s, a) && vext_check_sss(s, a->rd, a->rs1, a->rs2, a->vm);
 }
 
 static inline bool vsm3c_check(DisasContext *s, arg_rmrr *a)
 {
+    /* PLAN 04 §2.1: "every register the instruction may read and may write" */
+    facts_vshape("ss", a->rd, a->rs2, -1);
+    facts_vdst_read();
+    facts_vegroup(8, 1 << MO_32, NULL);
     return vsm3_check(s, a) && vext_check_ss(s, a->rd, a->rs2, a->vm);
 }
 
@@ -533,6 +583,10 @@ GEN_VI_UNMASKED_TRANS(vsm3c_vi, vsm3c_check, ZVKSH_EGS)
 
 static bool vgmul_check(DisasContext *s, arg_rmr *a)
 {
+    /* PLAN 04 §2.1: "every register the instruction may read and may write" */
+    facts_vshape("ss", a->rd, a->rs2, -1);
+    facts_vdst_read();
+    facts_vegroup(4, 1 << MO_32, NULL);
     int egw_bytes = ZVKG_EGS << s->sew;
     return s->cfg_ptr->ext_zvkg == true &&
            vext_check_isa_ill(s) &&
@@ -546,6 +600,9 @@ GEN_V_UNMASKED_TRANS(vgmul_vv, vgmul_check, ZVKG_EGS)
 
 static bool vghsh_check(DisasContext *s, arg_rmrr *a)
 {
+    /* PLAN 04 §2.1: "every register the instruction may read and may write" */
+    facts_vdst_read();
+    facts_vegroup(4, 1 << MO_32, NULL);
     int egw_bytes = ZVKG_EGS << s->sew;
     return s->cfg_ptr->ext_zvkg == true &&
            opivv_check(s, a) &&
@@ -573,6 +630,9 @@ static bool zvksed_check(DisasContext *s)
 
 static bool vsm4k_vi_check(DisasContext *s, arg_rmrr *a)
 {
+    /* PLAN 04 §2.1: "every register the instruction may read and may write" */
+    facts_vshape("ss", a->rd, a->rs2, -1);
+    facts_vegroup(4, 1 << MO_32, NULL);
     return zvksed_check(s) &&
            require_align(a->rd, s->lmul) &&
            require_align(a->rs2, s->lmul);
@@ -582,6 +642,10 @@ GEN_VI_UNMASKED_TRANS(vsm4k_vi, vsm4k_vi_check, ZVKSED_EGS)
 
 static bool vsm4r_vv_check(DisasContext *s, arg_rmr *a)
 {
+    /* PLAN 04 §2.1: "every register the instruction may read and may write" */
+    facts_vshape("ss", a->rd, a->rs2, -1);
+    facts_vdst_read();
+    facts_vegroup(4, 1 << MO_32, NULL);
     return zvksed_check(s) &&
            require_align(a->rd, s->lmul) &&
            require_align(a->rs2, s->lmul);
@@ -591,6 +655,11 @@ GEN_V_UNMASKED_TRANS(vsm4r_vv, vsm4r_vv_check, ZVKSED_EGS)
 
 static bool vsm4r_vs_check(DisasContext *s, arg_rmr *a)
 {
+    /* PLAN 04 §2.1: "every register the instruction may read and may write" */
+    facts_vgroup(a->rd, 0, true);
+    facts_vwhole(a->rs2, MAX(16 / s->cfg_ptr->vlenb, 1), false);
+    facts_vdst_read();
+    facts_vegroup(4, 1 << MO_32, NULL);
     return zvksed_check(s) &&
            !is_overlapped(a->rd, 1 << MAX(s->lmul, 0), a->rs2, 1) &&
            require_align(a->rd, s->lmul);

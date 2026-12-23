@@ -120,6 +120,10 @@ static bool trans_vfwmaccbf16_vv(DisasContext *ctx, arg_vfwmaccbf16_vv *a)
     REQUIRE_ZVFBFWMA(ctx);
 
     uint8_t sew = ctx->sew;
+
+    /* PLAN 04 §2.1: "every register the instruction may read and may write" */
+    facts_vshape("dss", a->rd, a->rs2, a->rs1);
+    facts_vdst_read();
     if (require_rvv(ctx) && vext_check_isa_ill(ctx) && (ctx->sew == MO_16) &&
         vext_check_dss(ctx, a->rd, a->rs1, a->rs2, a->vm) &&
         vext_check_input_eew(ctx, a->rd, sew + 1, a->rs1, sew, a->vm) &&
@@ -150,6 +154,10 @@ static bool trans_vfwmaccbf16_vf(DisasContext *ctx, arg_vfwmaccbf16_vf *a)
     REQUIRE_ZVFBFWMA(ctx);
 
     uint8_t sew = ctx->sew;
+
+    /* PLAN 04 §2.1: "every register the instruction may read and may write" */
+    facts_vshape("ds", a->rd, a->rs2, -1);
+    facts_vdst_read();
     if (require_rvv(ctx) && (ctx->sew == MO_16) && vext_check_isa_ill(ctx) &&
         vext_check_ds(ctx, a->rd, a->rs2, a->vm) &&
         vext_check_input_eew(ctx, a->rd, sew + 1, a->rs2, sew, a->vm)) {

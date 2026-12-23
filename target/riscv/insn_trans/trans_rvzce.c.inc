@@ -183,6 +183,23 @@ static bool gen_pop(DisasContext *ctx, arg_cmpp *a, bool ret, bool ret_val)
     TCGv addr = tcg_temp_new();
     int i;
 
+    /*
+     * The stack pointer is read through its destination global.
+     * PLAN 04 §2.1: "the register fields of the encoding (decodetree
+     * arguments on AArch64, RISC-V and MIPS"
+     * PLAN 03 §P1: "a return is `INDIRECT|RETURN` by the architected hint"
+     */
+    facts_reg(REG_ROLE_GPR, xSP, false);
+    if (ret) {
+        insn_facts_branch(tcg_ctx->insn_facts, KIND_INDIRECT, FLAG_RETURN,
+                          0, false);
+    }
+    /*
+     * The stack adjustment: the new stack pointer is the old one plus it,
+     * and every load's address is formed with it.
+     * PLAN 03 §P1: "bits index src[], then load positions, then imm"
+     */
+    facts_imm(stack_adj, xSP, true);
     tcg_gen_addi_tl(addr, sp, stack_adj - reg_size);
 
     for (i = X_Sn + 11; i >= 0; i--) {
@@ -236,6 +253,18 @@ static bool trans_cm_push(DisasContext *ctx, arg_cm_push *a)
     TCGv addr = tcg_temp_new();
     int i;
 
+    /*
+     * The stack pointer is read through its destination global.
+     * PLAN 04 §2.1: "the register fields of the encoding (decodetree
+     * arguments on AArch64, RISC-V and MIPS"
+     */
+    facts_reg(REG_ROLE_GPR, xSP, false);
+    /*
+     * The stack adjustment, which the new stack pointer is the old one
+     * less; the stores lie below the old one whatever it is.
+     * PLAN 03 §P1: "bits index src[], then load positions, then imm"
+     */
+    facts_imm(-(target_long)stack_adj, xSP, false);
     tcg_gen_subi_tl(addr, sp, reg_size);
 
     for (i = X_Sn + 11; i >= 0; i--) {
@@ -304,6 +333,16 @@ static bool trans_cm_jalt(DisasContext *ctx, arg_cm_jalt *a)
     TCGv addr = tcg_temp_new();
 
     /*
+     * A table jump is an indirect jump; cm.jalt links ra and is the call,
+     * cm.jt does not.  The index is the immediate.
+     * PLAN 03 §P1: "a call is `DIRECT|CALL` or `INDIRECT|CALL`; a return is
+     * `INDIRECT|RETURN` by the architected hint"
+     */
+    insn_facts_branch(tcg_ctx->insn_facts, KIND_INDIRECT,
+                      a->index >= 32 ? FLAG_CALL : 0, 0, false);
+    facts_imm(a->index, -1, false);
+
+    /*
      * Update pc to current for the non-unwinding exception
      * that might come from cpu_ld*_code() in the helper.
      */
@@ -313,8 +352,10 @@ static bool trans_cm_jalt(DisasContext *ctx, arg_cm_jalt *a)
     /* c.jt vs c.jalt depends on the index. */
     if (a->index >= 32) {
         TCGv succ_pc = dest_gpr(ctx, xRA);
+
         gen_pc_plus_diff(succ_pc, ctx, ctx->cur_insn_len);
         gen_set_gpr(ctx, xRA, succ_pc);
+        facts_link_pc(xRA);
     }
 
 #ifndef CONFIG_USER_ONLY

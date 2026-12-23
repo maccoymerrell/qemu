@@ -94,6 +94,10 @@ struct Segment {
     // PLAN 02 §9.6: "The page mappings in force when the segment opens are recorded as a
     // separate member of the trace container"
     bool mapped = false;
+    // Its place among the run's segments, from 1: a thread's register file is owed to the
+    // segments opened since it was last written.
+    // PLAN 02 §9.4: "each thread's full register file at its first appearance in a segment"
+    uint64_t ordinal = 0;
 };
 
 // One region of a SimPoint schedule.
@@ -232,6 +236,9 @@ struct Tracer {
     // PLAN 03 §T7: "overlapping regions are open at once, each receiving every entry and
     // excursion independently"
     std::vector<std::unique_ptr<Segment>> segments;
+    // The segments opened so far.  It changes under the lock and is read at every tick without
+    // it.
+    std::atomic<uint64_t> opened{ 0 };
 };
 
 // The one Tracer of the run, defined in champsim_tracer.cc.
@@ -251,8 +258,11 @@ Tracer &tracer();
 // For the second, tick records BUDGET in the segment's `close`; the close itself waits for the
 // block's terminator.
 // Before all of these, a vCPU whose gate a latch change made stale has it refreshed at the first
-// tick that is a block's entry.
+// tick that is a block's entry, and a gated context's thread has its register file written to
+// the segments that lack it: the block's first instruction has not run, so it is the state the
+// block begins with, at the block's start.  It is registered reading the registers.
 // PLAN 04 §3.5: "at the vCPU's next `tick` when its `refresh_owed` flag is set"
+// PLAN 02 §9.4: "each thread's full register file at its first appearance in a segment"
 void tick(unsigned int vcpu, void *udata);
 
 // Fill the Tracer's START and END sequences for the target and register them with the

@@ -319,7 +319,7 @@ void traced(std::unique_lock<std::mutex> &hold, unsigned int vcpu, const Insn *i
     // destinations"
     if (exec->n_changed != 0 && regdata) {
         emit::regfile(*self.ctx.thread,
-                      register_rows(exec->changed, exec->changed_values, exec->n_changed));
+                      register_rows(exec->changed, exec->changed_values, exec->n_changed), 0);
     }
     // PLAN 02 §8.5: "END closes on the whole block it fired in"
     if (closes) {

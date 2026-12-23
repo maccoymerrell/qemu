@@ -400,11 +400,12 @@ void translate(qemu_plugin_id_t, struct qemu_plugin_tb *tb)
     place(decoded);
     // PLAN 04 §3.7: "the `vcpu_tb_exec` callback registered per translation block with `udata =
     // n_insns`"
+    // It reads the registers: a thread's register file is read there, at the block's start.
     const BlockHead &head =
         *state.heads.insert(BlockHead{ qemu_plugin_tb_vaddr(tb), qemu_plugin_tb_n_insns(tb) })
              .first;
 
-    qemu_plugin_register_vcpu_tb_exec_cb(tb, tick, QEMU_PLUGIN_CB_NO_REGS,
+    qemu_plugin_register_vcpu_tb_exec_cb(tb, tick, QEMU_PLUGIN_CB_R_REGS,
                                          const_cast<BlockHead *>(&head));
 }
 

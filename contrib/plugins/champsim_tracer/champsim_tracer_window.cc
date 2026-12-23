@@ -68,6 +68,7 @@ Segment *open_segment(const Window &window)
     auto segment = std::make_unique<Segment>();
 
     segment->window = window;
+    segment->ordinal = ++state.opened;
     segment->writer = std::make_unique<Writer>(state.options.outfile, state.options.compress);
     segment->encoder = std::make_unique<CstEncoder>(*segment->writer, state.options,
                                                     state.target_name);
@@ -348,6 +349,11 @@ void tick(unsigned int vcpu, void *udata)
     Vcpu &self = vcpu_of(vcpu);
     const BlockHead &head = *static_cast<const BlockHead *>(udata);
 
+    // A translation block runs in one state from before its first instruction, and the halves
+    // of a split lie apart, so the side of its first PC is the side of all of it.
+    // PLAN 04 §2.4: "`vaddr_is_kernel(cpu, vaddr)`: the target's own kernel/user split of the
+    // virtual address space"
+    self.build.tb_system = qemu_plugin_vaddr_is_kernel(vcpu, head.pc);
     // A window begins with a whole block, and this translation block may go on one that began
     // before the latch changed: the refresh owed is made at the first that begins a block.
     // PLAN 02 §0: "A window opens at the block entry at which the position (§8.2) crosses its
@@ -355,6 +361,11 @@ void tick(unsigned int vcpu, void *udata)
     if (self.refresh_owed && begins_block(self, head.pc)) {
         self.refresh_owed = false;
         refresh(vcpu);
+    }
+    // PLAN 02 §9.4: "each thread's full register file at its first appearance in a segment"
+    if (self.ctx.gated && self.ctx.thread != nullptr &&
+        self.ctx.thread->stated != tracer().opened) {
+        state_regfile(vcpu, head.pc);
     }
 }
 

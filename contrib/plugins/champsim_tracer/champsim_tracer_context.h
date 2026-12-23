@@ -49,6 +49,12 @@ struct Thread {
     // PLAN 03 §T4: "entry_sp present while the thread is inside the kernel"
     std::optional<uint64_t> entry_sp;
     uint32_t depth = 0;                     // exception-nesting depth (02 §3.3)
+    // How many segments had opened when the thread's full register file was last written: a
+    // segment opened after that holds none for it.  0 once the thread has run untraced, since
+    // then every open segment's file for it is stale.
+    // PLAN 02 §9.4: "each thread's full register file at its first appearance in a segment and
+    // wherever its registers change with no instruction to show it"
+    uint64_t stated = 0;
 };
 
 // The key of ThreadTable.by_entry: an address space and a user stack pointer.
@@ -185,11 +191,20 @@ void return_to_user(unsigned int vcpu, uint64_t sp, uint64_t target_pc);
 RegFile register_rows(const ::RegRef *regs, const uint8_t (*values)[QEMU_PLUGIN_VALUE_MAX],
                       unsigned int n);
 
-// A new thread in `space`, with its full register file sent to T9 ahead of its first entry.
-// The registers are those of the calling vCPU, as they stand; it takes the Tracer's lock.
+// A new thread in `space`, with its full register file sent to T9 ahead of its first entry,
+// in every segment open then.  The registers are those of the calling vCPU, as they stand; it
+// takes the Tracer's lock.  A segment that opens later is given the file by state_regfile.
 // PLAN 03 §T4: "A thread's full register file is emitted when the thread is minted, so no flag
 // records it."
 Thread *mint_thread(unsigned int vcpu, uint32_t space);
+
+// The full register file of the calling vCPU's thread, to every open segment that has opened
+// since the thread's file was last written.  The caller is at the entry of the block that
+// starts at `pc`, before its first instruction, so the registers are the state the thread's
+// execution there begins with, and `pc` is its program counter.  It takes the Tracer's lock.
+// PLAN 04 §3.5: "`qemu_plugin_get_registers` / `qemu_plugin_read_register` over the declared
+// regfile → `emit::regfile(thread, full)`."
+void state_regfile(unsigned int vcpu, uint64_t pc);
 
 } // namespace champsim_tracer
 

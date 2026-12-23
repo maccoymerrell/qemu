@@ -163,11 +163,14 @@ void push(Segment &segment, const Entry &entry)
 // through."
 // PLAN 03 §T7: "overlapping regions are open at once, each receiving every entry and excursion
 // independently"
-void regfile(const Thread &thread, const RegFile &regs)
+void regfile(const Thread &thread, const RegFile &regs, uint64_t after)
 {
     for (const std::unique_ptr<Segment> &segment : tracer().segments) {
         auto held = segment->emit.waiting.find(thread.id);
 
+        if (segment->ordinal <= after) {
+            continue;
+        }
         if (held != segment->emit.waiting.end()) {
             held->second.push_back(Waiting{ &thread, std::nullopt, regs });
         } else {

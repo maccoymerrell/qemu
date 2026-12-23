@@ -10,8 +10,9 @@
  */
 
 // What is written of T4: the list of address spaces, the minting of a thread with its
-// register file, the content gate, and the events of user mode.  The system-mode events and
-// the return to user land with the system-mode arms.
+// register file, the file again for a segment that opens later, the content gate, and the
+// events of user mode.  The system-mode events and the return to user land with the
+// system-mode arms.
 
 #include "champsim_tracer_context.h"
 
@@ -70,6 +71,22 @@ RegFile register_file()
     }
     g_byte_array_free(bytes, TRUE);
     g_array_free(declared, TRUE);
+    return regs;
+}
+
+// The registers of the calling vCPU where a block begins at `pc`, which the caller names: the
+// emulator's own copy of the program counter is written by translated code only where it needs
+// it, and a block entered from another by a direct jump finds it behind.
+// PLAN 02 §9.4: "each thread's full register file at its first appearance in a segment"
+RegFile register_file_at(uint64_t pc)
+{
+    RegFile regs = register_file();
+
+    for (RegValue &row : regs) {
+        if (row.reg.id == REG_PC) {
+            std::memcpy(row.value.bytes, &pc, std::min<size_t>(row.value.len, sizeof(pc)));
+        }
+    }
     return regs;
 }
 
@@ -167,6 +184,13 @@ void refresh(unsigned int vcpu)
     Context &ctx = vcpu_of(vcpu).ctx;
 
     ctx.gated = !marker_window(state.options) || content_gate();
+    // What the thread runs ungated changes its registers where no traced instruction shows it,
+    // so every open segment is owed its file again once it is gated.
+    // PLAN 02 §9.4: "wherever its registers change with no instruction to show it"
+    if (!ctx.gated && ctx.thread != nullptr) {
+        std::lock_guard<std::mutex> hold(state.lock);
+        ctx.thread->stated = 0;
+    }
 }
 
 // PLAN 04 §3.5: "the per-type arms of 03 T4.apply, in that order, each one block of code"
@@ -196,7 +220,7 @@ void apply(unsigned int vcpu, const Event *e)
         // `after` at `target_pc` is a continuation if `cuts` has it, else a block start"
         seal(vcpu, SealHow::CUT);
         emit::regfile(*self.ctx.thread,
-                      register_rows(e->changed, e->changed_values, e->n_changed));
+                      register_rows(e->changed, e->changed_values, e->n_changed), 0);
         break;
     default:
         break;
@@ -216,8 +240,23 @@ Thread *mint_thread(unsigned int, uint32_t space)
 
     thread.id = state.threads.next_id++;
     thread.space = space;
-    emit::regfile(thread, regs);
+    emit::regfile(thread, regs, 0);
+    thread.stated = state.opened;
     return &thread;
+}
+
+// The registers are the calling vCPU's own and are read before the lock is taken; the file
+// then enters the segments that lack it under one hold.
+// PLAN 02 §9.4: "each thread's full register file at its first appearance in a segment"
+void state_regfile(unsigned int vcpu, uint64_t pc)
+{
+    Tracer &state = tracer();
+    const RegFile regs = register_file_at(pc);
+    std::lock_guard<std::mutex> hold(state.lock);
+    Thread &thread = *vcpu_of(vcpu).ctx.thread;
+
+    emit::regfile(thread, regs, thread.stated);
+    thread.stated = state.opened;
 }
 
 } // namespace champsim_tracer

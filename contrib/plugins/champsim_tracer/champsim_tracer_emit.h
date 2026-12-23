@@ -97,9 +97,10 @@ void push(Segment &segment, const Entry &entry);
 
 // PLAN 04 §3.9: "`regfile(thread, regs)`, `devio_start(req, owner?)`, `devio_stop(id)`: straight
 // through."
-// These are no segment's own: every open segment takes them.  A register file keeps its place
-// among its thread's records, so in a segment where they wait it waits with them.
-void regfile(const Thread &thread, const RegFile &regs);
+// These are no segment's own: every open segment takes them, a register file every segment
+// opened after the `after`-th of the run (0: every one).  A register file keeps its place among
+// its thread's records, so in a segment where they wait it waits with them.
+void regfile(const Thread &thread, const RegFile &regs, uint64_t after);
 void devio_start(const DevioRequest &req, const Thread *owner);
 void devio_stop(uint64_t id);
 

@@ -25,6 +25,27 @@ void plugin_gen_insn_end(void);
 
 void plugin_gen_disable_mem_helpers(void);
 
+/*
+ * The decode-statement collector's part of a plugin translation
+ * (accel/tcg/insn-facts.c).
+ * PLAN 04 §2.1: "`InsnFactsCtx` hangs off `TCGContext` (allocated on first
+ * translation, reused, never a thread-local)"
+ * PLAN 04 §2.1: "runs at each `insn_start` boundary over the ops of the
+ * instruction just translated"
+ * PLAN 04 §2.1: "runs the same translator in decode-only mode
+ * (`CF_NO_GOTO_TB`, no code generation retained, no execution)"
+ *
+ * insn_facts_tb_start: a translation begins; @translating says a plugin
+ * translates it.  Returns true when it is a decode-only translation, which
+ * collects statements whether or not a plugin translates.
+ * insn_facts_tb_end: the instructions are in; returns whether the plugin's
+ * translation callback runs (it does not for a decode-only translation).
+ * insn_facts_tb_done: the translation's facts are no longer served.
+ */
+bool insn_facts_tb_start(const struct DisasContextBase *db, bool translating);
+bool insn_facts_tb_end(size_t num_insns);
+void insn_facts_tb_done(void);
+
 #else /* !CONFIG_PLUGIN */
 
 static inline

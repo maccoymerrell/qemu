@@ -10,6 +10,10 @@ tcg_specific_ss.add(files(
   'tb-maint.c',
   'translate-all.c',
   'translator.c',
+  # PLAN 04 §1.2: "new: the decode-statement collector — per-translation
+  # scratch, the op-walk that derives register sets and the dependency map,
+  # the statement entry points the translators call"
+  'insn-facts.c',
 ))
 tcg_specific_ss.add(when: 'CONFIG_USER_ONLY', if_true: files('user-exec.c'))
 tcg_specific_ss.add(when: 'CONFIG_SYSTEM_ONLY', if_false: files('user-exec-stub.c'))

@@ -18,8 +18,21 @@
  * Flags, RegRef, RegRole, AccessDir, InsnFacts) are the public interface's,
  * declared in qemu/qemu-plugin.h.
  *
- * SKELETON: declarations only.  Part P1 writes accel/tcg/insn-facts.c
- * behind them and adds nothing to this header.
+ * The entry points are 04 §2.1's, and beside them those that carry what its
+ * steps need and no entry point of its list delivers, and those that state
+ * nothing and serve the sites that state by index or state late.  Of the
+ * first, insn_facts_site() names the decode site for the refusals that must
+ * name it, insn_facts_imm() states the immediate that step 4 fills and
+ * insn_facts_imm_feeds() and insn_facts_imm_feeds_all() the further
+ * destinations it feeds, and
+ * insn_facts_own_mem() marks the memory operations that are the emulator's
+ * own and open no position, and insn_facts_own_deposit() the ops that are
+ * its way to write part of a register; of the second, insn_facts_index()
+ * gives a stated
+ * register's index, insn_facts_count() the number of operands stated so far,
+ * and insn_facts_scratch() a place to keep what a site collects of the
+ * instruction before it can state it.  Each says where it is declared what
+ * it is for, as every entry point a later part adds does.
  */
 
 #ifndef EXEC_INSN_FACTS_H
@@ -72,6 +85,51 @@ void insn_facts_operands(InsnFactsCtx *ctx,
                          const RegRef dst[], unsigned int n_dst);
 
 /*
+ * The index of a stated register in src[] (@write false) or dst[]: what
+ * insn_facts_dep() and insn_facts_helper_access() name an operand by.  The
+ * register must have been stated; naming one that was not is a translator
+ * bug and aborts.
+ *
+ * PLAN 03 §P1: "bits index src[], then load positions, then imm"
+ */
+unsigned int insn_facts_index(InsnFactsCtx *ctx, bool write, RegRole role,
+                              uint16_t arch_id);
+
+/*
+ * The number of sources (@write false) or destinations stated so far: the
+ * index the next one stated will have, and the number of entries the
+ * geometry of insn_facts_vec() has for that direction.
+ *
+ * PLAN 04 §2.1: "Fill `InsnFacts` (`pc`, `len`, `bytes`, `word`, `kind`,
+ * `flags`, `static_target`, `delay_slot`, `src`, `dst` in statement order,"
+ */
+unsigned int insn_facts_count(InsnFactsCtx *ctx, bool write);
+
+/*
+ * Operand @i of the sources (@write false) or of the destinations stated so
+ * far, as the collector holds it: its width the declared register's, its
+ * extent the widest stated.  NULL past the last.  A target whose decode rule
+ * names its vector operands reads them back to state their geometry.
+ *
+ * PLAN 02a §1: "the element width and lane count of each
+ * vector operand"
+ */
+const RegRef *insn_facts_operand(InsnFactsCtx *ctx, bool write, unsigned int i);
+
+/*
+ * @size bytes a decode site keeps of the instruction it is translating until
+ * it can state it: operands whose statement waits for one another (the
+ * registers of a vector group, which depend on every group the instruction
+ * names).  The bytes are zero when a decode attempt begins, so what a
+ * declined attempt collected is gone with what it stated.  NULL when no
+ * statement is being collected.
+ *
+ * PLAN 04 §2.1: "A decode site is the unit that states facts; the set of
+ * sites per target is closed and enumerable from the base's own sources"
+ */
+void *insn_facts_scratch(InsnFactsCtx *ctx, size_t size);
+
+/*
  * A set of indices, as a statement names its sources, its load positions
  * or its places in the dependency map.  Index i is bit (i % 64) of
  * limb[i / 64].
@@ -90,12 +148,29 @@ typedef struct InsnFactsMask {
     uint64_t limb[INSN_FACTS_MASK_LIMBS];
 } InsnFactsMask;
 
+static inline void insn_facts_mask_set(InsnFactsMask *m, unsigned int i)
+{
+    m->limb[i / 64] |= 1ull << (i % 64);
+}
+
+static inline bool insn_facts_mask_test(const InsnFactsMask *m, unsigned int i)
+{
+    return (m->limb[i / 64] >> (i % 64)) & 1;
+}
+
 /*
  * PLAN 04 §2.1: "an architectural dependency the implementation does not
  * exhibit"
  *
  * The untaken source of a conditional move, an operand the translator
  * folded.  insn_facts_finish() ORs these into dep.dst_dep.
+ *
+ * With both sets empty the statement says the destination is no function of
+ * the instruction's operands (a mark set, a constant written), and it holds:
+ * the destination depends on nothing, whatever the ops or another statement
+ * show for it.
+ * PLAN 01 §3.4: "a false dependency edge costs a consumer as much as a
+ * missing one"
  *
  * @dst_index: index into the stated dst[]
  * @src_mask: index i names the stated src[i]; NULL names none
@@ -151,6 +226,15 @@ typedef enum InsnFactsEaExt {
 } InsnFactsEaExt;
 
 /*
+ * Where the load positions begin in the @data_terms of
+ * insn_facts_helper_access(): past every index a source can have, so the set
+ * reads the same whatever is stated before or after it.
+ *
+ * PLAN 04 §2.1: "for a store, the registers and loads its data depends on"
+ */
+#define INSN_FACTS_DATA_LOADS 256
+
+/*
  * PLAN 04 §2.1: "one load or store position the instruction performs
  * inside a helper, invisible to the op-walk"
  *
@@ -164,15 +248,53 @@ typedef enum InsnFactsEaExt {
  * @dir: ACCESS_LOAD or ACCESS_STORE
  * @width: bytes the access moves; 0 for an address-only operation
  * @src_terms: the registers the address depends on; index i names src[i]
- * @data_terms: a store's data dependencies, indexed as the dependency
- *              map; NULL for a load and for an address-only operation
+ * @data_terms: a store's data dependencies: an index i below
+ *              INSN_FACTS_DATA_LOADS names src[i], and the index
+ *              INSN_FACTS_DATA_LOADS + l names load position l, and an empty
+ *              set is a constant; NULL for a load, for an address-only
+ *              operation, and for a store whose data insn_facts_rest() says
  * @ea_ext: a combination of InsnFactsEaExt bits
  */
+
 void insn_facts_helper_access(InsnFactsCtx *ctx, AccessDir dir,
                               unsigned int width,
                               const InsnFactsMask *src_terms,
                               const InsnFactsMask *data_terms,
                               unsigned int ea_ext);
+
+/*
+ * The memory operations the translator emits between a call with @begin
+ * true and the next with @begin false are the emulator's own: how it
+ * implements an access the architecture defines otherwise (the load,
+ * compare and store behind a store-exclusive, which is one store and may be
+ * none).  The op-walk opens no position for them and what they load carries
+ * no term; the decode site states the architectural access with
+ * insn_facts_helper_access().
+ *
+ * PLAN 02a §2: "Nothing an instruction's implementation does beyond the
+ * architecture is reported: no merge reads, no temporaries"
+ * PLAN 02 §1.5: "a load- or store-exclusive is a load or a store, each
+ * flagged atomic"
+ */
+void insn_facts_own_mem(InsnFactsCtx *ctx, bool begin);
+
+/*
+ * The ops emitted since @after deposit the bits [@ofs, @ofs + @len) of
+ * @field into @into, which keeps the rest of its value: how a translator
+ * writes part of a register.  Where @into is a register the instruction
+ * writes and the field covers the extent it writes of it, the op-walk takes
+ * the ops as one write of the value deposited, and the old value they read
+ * is the emulator's merge; any other deposit is the arithmetic its ops show.
+ * Stated by the TCG front end (tcg_gen_deposit_i32, tcg_gen_deposit_i64),
+ * for every translator.
+ *
+ * PLAN 02 §1.1: "A narrow write (`AL`, a `W` register, one lane) is the
+ * same register as the wide one, with the extent written recorded; the
+ * consumer applies its own merge."
+ */
+void insn_facts_own_deposit(InsnFactsCtx *ctx, const struct TCGOp *after,
+                            struct TCGTemp *into, struct TCGTemp *field,
+                            unsigned int ofs, unsigned int len);
 
 /*
  * The vector geometry of the instruction (03 P1 `vec`).
@@ -204,6 +326,72 @@ void insn_facts_vec(InsnFactsCtx *ctx, uint8_t elem_width,
                     const uint16_t pos_operand[], bool lane_parallel);
 
 /*
+ * The decoded immediate of the instruction and what it feeds: the
+ * destination @feeds_dst (one of the stated dst[], NULL for none), the
+ * address of every memory position (@feeds_address) and the data of every
+ * store position (@feeds_store_data).  One per instruction; a second call
+ * is a translator bug and aborts, as a second word does.
+ *
+ * PLAN 04 §2.1: "Fill `InsnFacts` (`pc`, `len`, `bytes`, `word`, `kind`,
+ * `flags`, `static_target`, `delay_slot`, `src`, `dst` in statement order,
+ * `imm`, `n_loads`, `n_stores`, `dep`, `vec`)."
+ * PLAN 03 §P1: "bits index src[], then load positions, then imm"
+ */
+void insn_facts_imm(InsnFactsCtx *ctx, int64_t imm, const RegRef *feeds_dst,
+                    bool feeds_address, bool feeds_store_data);
+
+/*
+ * A further destination the immediate feeds, by its index into the stated
+ * dst[]: insn_facts_imm() names one register, and a destination operand
+ * that is a group of registers is several.  Stated once the immediate and
+ * the destination are; otherwise a translator bug, and it aborts.
+ *
+ * PLAN 03 §P1: "bits index src[], then load positions, then imm"
+ */
+void insn_facts_imm_feeds(InsnFactsCtx *ctx, unsigned int dst_index);
+
+/*
+ * The immediate feeds every destination stated so far that no statement has
+ * made a constant: the results of an operation the immediate is an operand
+ * of.  Stated once the immediate and those destinations are; otherwise a
+ * translator bug, and it aborts.
+ *
+ * PLAN 03 §P1: "bits index src[], then load positions, then imm"
+ */
+void insn_facts_imm_feeds_all(InsnFactsCtx *ctx);
+
+/*
+ * The decode site about to state the instruction's facts: called once per
+ * decode attempt, before the attempt states anything.  The statements of an
+ * earlier attempt at the same instruction, which declined the encoding, are
+ * not the instruction's and are dropped.
+ *
+ * PLAN 04 §2.1: "A decode site is the unit that states facts; the set of
+ * sites per target is closed and enumerable from the base's own sources"
+ * PLAN 04 §2.1: "is a **statement gap**: the translation aborts naming the
+ * decode site, the register and the PC"
+ *
+ * @site: the site's name as the per-target tables spell it; a string that
+ *        outlives the translation
+ */
+void insn_facts_site(InsnFactsCtx *ctx, const char *site);
+
+/*
+ * insn_facts_undefined() - the site finds the encoding undefined
+ *
+ * The decode site accepted the encoding's pattern and then found that the
+ * machine has no instruction of it (a system register it has not): the
+ * instruction is the undefined encoding it would be had every site declined
+ * it, with no word and no operand, whatever the attempt states.  The site
+ * raises the exception as it did; one that raises none is a translator bug
+ * and aborts.
+ *
+ * PLAN 02a §1: "whether the bytes decode at all (an undefined
+ * encoding is stated as such, with its length, never dropped: 02 §1.6)"
+ */
+void insn_facts_undefined(InsnFactsCtx *ctx);
+
+/*
  * The declared register file.
  *
  * PLAN 04 §2.1: "called once at target init for every architectural
@@ -223,6 +411,53 @@ void insn_facts_vec(InsnFactsCtx *ctx, uint8_t elem_width,
  */
 void insn_facts_regfile_role(intptr_t env_offset, RegRole role,
                              uint16_t arch_id, uint16_t width);
+
+/*
+ * A register of the declared file the architecture hardwires to zero, each
+ * that it has.  An instruction that states it as a source takes it
+ * wherever it takes an operand, and the emulator's operations, given a
+ * constant, show none of it: every row of that instruction's dependency
+ * map names it, but that of a destination stated to depend on nothing.
+ * Naming it is always right: no value waits on a register that has no
+ * writer, so which rows it feeds is not told apart.  One that states it as
+ * a destination drops what it wrote there: that destination depends on
+ * nothing.
+ *
+ * PLAN 02 §1.1: "the zero register (`x0`, `$zero`, `xzr`) is a real register
+ * the architecture names, so a read or write of it is recorded"
+ * PLAN 04 §2.1: "an architectural dependency the implementation does not
+ * exhibit (the untaken source of a conditional move, an operand the
+ * translator folded)"
+ */
+void insn_facts_regfile_zero(RegRole role, uint16_t arch_id);
+
+/*
+ * A register of the declared file, declared before this, that not every CPU
+ * has as it is declared: @bytes says how many of its bytes, from the low
+ * one, the CPU whose state @env is has now, INSN_FACTS_REG_WHOLE for all it
+ * is declared with, and 0 where that CPU has no such register.  The
+ * declaration is the target's and serves every model and every vector
+ * length; a register a CPU lacks is no register of that CPU's file, and one
+ * it has narrower is the narrower register wherever its value goes.
+ * PLAN 02 §5.2: "shared by a `clone` without a new TLS, absent on MIPS
+ * without `UserLocal`"
+ * PLAN 02a §10: "Report a value it did not observe as if it had (01
+ * §4.7): an absent value is reported absent."
+ */
+#define INSN_FACTS_REG_WHOLE    UINT16_MAX
+typedef uint16_t InsnFactsRegBytes(CPUArchState *env, uint16_t arch_id);
+void insn_facts_regfile_model(RegRole role, uint16_t arch_id,
+                              InsnFactsRegBytes *bytes);
+
+/*
+ * Whether @role's register @arch_id is among the sources (@write false) or
+ * the destinations stated so far: what a site reads of the statement the
+ * decode rule's implicit row made before it, such as the mask register of
+ * a masked vector form.
+ * PLAN 04 §2.1: "plus the class's implicit operands from a per-target table"
+ */
+bool insn_facts_stated(InsnFactsCtx *ctx, bool write, RegRole role,
+                       uint16_t arch_id);
 
 /*
  * The op-walk.

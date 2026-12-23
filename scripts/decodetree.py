@@ -45,6 +45,10 @@ output_fd = None
 output_null = False
 insntype = 'uint32_t'
 decode_function = 'decode'
+# PLAN 04 §2.1: "The table is the source of the `insn_facts_word` strings
+# and of T1's build gate (§3.2)."
+# The decode statements, when --insn-facts-words is given (class InsnFacts).
+insn_facts = None
 
 # An identifier for C.
 re_C_ident = '[a-zA-Z][a-zA-Z0-9_]*'
@@ -592,8 +596,13 @@ class Pattern(General):
             # pattern fields last
             self.output_fields(ind, lambda n: 'u.f_' + arg + '.' + n)
 
-        output(ind, 'if (', translate_prefix, '_', self.name,
-               '(ctx, &u.f_', arg, ')) return true;\n')
+        if insn_facts is None:
+            output(ind, 'if (', translate_prefix, '_', self.name,
+                   '(ctx, &u.f_', arg, ')) return true;\n')
+        else:
+            # PLAN 04 §2.1: "The table is the source of the
+            # `insn_facts_word` strings and of T1's build gate (§3.2)."
+            insn_facts.output_call(ind, self, arg)
 
     # Normal patterns do not have children.
     def build_tree(self):
@@ -1493,6 +1502,343 @@ def prop_size(tree):
 # end prop_size
 
 
+#
+# PLAN 04 §2.1: "the rows a site needs live in two tables per target:
+# `insn-facts-words.tsv` (site → word) and `insn-facts-implicit.tsv` (site →
+# implicit reads, implicit writes, and for each system register the
+# writability decision with its reason; a site with none says `none`
+# explicitly)."
+# The text --help prints for the decode statements.
+INSN_FACTS_HELP = '''\
+The decode statements of a ChampSim Tracer target (--insn-facts-words,
+--insn-facts-implicit, --insn-facts-scope).
+
+A site is the trans_* function of a pattern.  Each table row is one line
+of tab-separated fields; a blank line or one starting with '#' is no row:
+
+  insn-facts-words.tsv:     SITE <tab> WORD
+  insn-facts-implicit.tsv:  SITE <tab> READS <tab> WRITES <tab> DECISIONS
+
+READS and WRITES are 'none' or a comma-separated list of cells:
+
+  ROLE:NAME[/BYTES][=const][?FIELD==VALUE[&FIELD==VALUE]... | ?STATE]
+
+  ROLE   one of GPR FPR VEC PRED FLAGS FPCTRL VECCTRL THREADPTR SP PC LR
+         SYS (the RegRole of qemu-plugin.h without its REG_ROLE_ prefix)
+  NAME   the register; it becomes the C expression INSN_FACTS_REG_NAME,
+         which the target defines, so a name the target does not define
+         fails the build when the decoder is compiled
+  BYTES  the extent of the access in bytes; absent, the whole register
+  =const the value written is no function of the instruction's operands
+         (a state marked dirty): the destination is stated to depend on
+         none of them, by insn_facts_dep() with empty sets; WRITES only
+  FIELD  a field of the pattern's argument set; the cell holds only when
+         the decoded field equals the integer VALUE, and where several
+         tests are joined by '&', only when every one of them holds
+  STATE  a state of the CPU being translated for, which no field decides;
+         the cell holds only when the C expression INSN_FACTS_HAS_STATE,
+         which the target defines over the decoder's context, is true, and
+         a state the target does not define fails the build when the
+         decoder is compiled
+
+DECISIONS is the writability decision of each system register of the row,
+in one of three forms:
+
+  none
+  as SITE         the decisions of SITE's row, which must have entries
+  ENTRY[;ENTRY]   each NAME=source: REASON or NAME=fixed: REASON
+
+  NAME    the target's own C constant for the register's arch id, used
+          verbatim; a constant the target does not define fails the build
+          when the decoder is compiled
+  REASON  why, as free text without ';'; it must not be empty
+
+A register decided both ways anywhere in the table is an error.  A decoder
+whose rows carry entries gets, once, before its decode function,
+  static int G_GNUC_UNUSED insn_facts_sys_decision(uint32_t arch_id)
+returning 1 for a source register, 0 for a fixed one and -1 for a register
+the table does not decide.
+
+With the tables given, the row's implicit operands are stated before each
+trans_* function is called, so the translator's own statements see every
+operand; the word is stated when the function accepts the encoding, and
+when it declines, the next attempt's site drops what this one stated.
+Generation fails for a pattern with no row in either table, for a row that
+names no pattern of the scope (the input files, and every file
+--insn-facts-scope adds), and for a malformed cell.  Without the tables the
+output is unchanged.
+'''
+
+INSN_FACTS_ROLES = ('GPR', 'FPR', 'VEC', 'PRED', 'FLAGS', 'FPCTRL',
+                    'VECCTRL', 'THREADPTR', 'SP', 'PC', 'LR', 'SYS')
+INSN_FACTS_TEST = r'[A-Za-z_]\w*==-?\d+'
+INSN_FACTS_CELL = re.compile(r'(?P<role>[A-Z]+):(?P<name>[A-Za-z_]\w*)'
+                             r'(?:/(?P<bytes>\d+))?'
+                             r'(?P<const>=const)?'
+                             r'(?:\?(?:(?P<tests>' + INSN_FACTS_TEST +
+                             r'(?:&' + INSN_FACTS_TEST + r')*)'
+                             r'|(?P<state>[A-Za-z_]\w*)))?$')
+INSN_FACTS_DECISION = re.compile(r'(?P<name>[A-Za-z_]\w*)='
+                                 r'(?P<kind>source|fixed):(?P<reason>.*)$')
+
+
+def insn_facts_tests(cell):
+    """The (field, value) pairs a cell is conditional on, every one."""
+    tests = cell.group('tests')
+    return [t.split('==') for t in tests.split('&')] if tests else []
+
+
+def insn_facts_rows(path, width, most=None):
+    """The rows of the table at `path`: site to its other fields, `width`
+    with the site, or as many as `most` where the last are optional."""
+    most = most or width
+    rows = {}
+    try:
+        with open(path, 'rt', encoding='utf-8') as f:
+            lines = f.read().split('\n')
+    except OSError as err:
+        error_with_file(path, 0, 'cannot read:', err.strerror)
+    for number, line in enumerate(lines, 1):
+        if not line.strip() or line.startswith('#'):
+            continue
+        fields = line.split('\t')
+        if not width <= len(fields) <= most or \
+           not all(x.strip() for x in fields):
+            count = f'{width}' if most == width else f'{width} to {most}'
+            error_with_file(path, number,
+                            f'a row is {count} filled, tab-separated fields')
+        if fields[0] in rows:
+            error_with_file(path, number, f'a second row for {fields[0]}')
+        rows[fields[0]] = (number, [x.strip() for x in fields[1:]])
+    return rows
+
+
+def insn_facts_scope_sites(paths):
+    """The trans_* site of every pattern line of the decode files `paths`."""
+    sites = set()
+    for path in paths:
+        try:
+            with open(path, 'rt', encoding='utf-8') as f:
+                text = f.read().replace('\\\n', ' ')
+        except OSError as err:
+            error_with_file(path, 0, 'cannot read:', err.strerror)
+        for line in text.split('\n'):
+            line = line.split('#', 1)[0].strip()
+            if line and line[0] not in '%&@{}[]':
+                sites.add(translate_prefix + '_' + line.split()[0])
+    return sites
+
+
+class InsnFacts:
+    """The two tables of a target and the statements they make."""
+
+    def __init__(self, words, implicit, scope):
+        self.words_path = words
+        self.implicit_path = implicit
+        self.words = insn_facts_rows(words, 2)
+        self.implicit = insn_facts_rows(implicit, 4)
+        self.scope = scope
+        self.decisions = self.read_decisions()
+
+    def decision_entries(self, number, text):
+        """The NAME to 'source'/'fixed' entries of one DECISIONS cell."""
+        entries = {}
+        for entry in text.split(';'):
+            m = INSN_FACTS_DECISION.match(entry.strip())
+            if not m:
+                error_with_file(self.implicit_path, number,
+                                f'malformed decision "{entry.strip()}"')
+            if not m.group('reason').strip():
+                error_with_file(self.implicit_path, number,
+                                f'the decision on {m.group("name")} '
+                                'gives no reason')
+            entries[m.group('name')] = m.group('kind')
+        return entries
+
+    def read_decisions(self):
+        """Each site's decisions; the table's register to decision map.
+
+        PLAN 04 §2.1: "a system register only when the architecture lets
+        software write it at any time (the implicit table records that
+        decision per register, with its reason)"
+        """
+        own = {}
+        for site, (number, fields) in self.implicit.items():
+            text = fields[2]
+            if text != 'none' and not text.startswith('as '):
+                own[site] = self.decision_entries(number, text)
+        self.own_decisions = own
+        self.site_decisions = dict(own)
+        for site, (number, fields) in self.implicit.items():
+            if fields[2].startswith('as '):
+                other = fields[2][3:].strip()
+                if not own.get(other):
+                    error_with_file(self.implicit_path, number,
+                                    f'"as {other}" names no row with '
+                                    'decisions')
+                self.site_decisions[site] = own[other]
+        table = {}
+        where = {}
+        for site, entries in own.items():
+            for name, kind in entries.items():
+                if table.get(name, kind) != kind:
+                    error_with_file(self.implicit_path,
+                                    self.implicit[site][0],
+                                    f'{name} is decided both {kind} and '
+                                    f'{table[name]} (also line '
+                                    f'{where[name]})')
+                table[name] = kind
+                where.setdefault(name, self.implicit[site][0])
+        return table
+
+    def output_decision(self):
+        """insn_facts_sys_decision(), in the decoder whose rows hold entries.
+
+        A row that says `as SITE` uses SITE's entries and emits nothing, so
+        a target whose decoders share one translation unit has the function
+        once, in the decoder of the row that carries the list.
+        PLAN 04 §2.1: "the implicit table records that decision per
+        register, with its reason"
+        """
+        sites = [translate_prefix + '_' + p.name for p in allpatterns]
+        if not any(self.own_decisions.get(s) for s in sites):
+            return
+        output('static int G_GNUC_UNUSED '
+               'insn_facts_sys_decision(uint32_t arch_id)\n{\n')
+        output('    switch (arch_id) {\n')
+        for name in sorted(self.decisions):
+            value = '1' if self.decisions[name] == 'source' else '0'
+            output('    case ', name, ':\n        return ', value, ';\n')
+        output('    default:\n        return -1;\n    }\n}\n\n')
+
+    def check(self, inputs):
+        """Every pattern has its rows; every row names a pattern."""
+        for p in allpatterns:
+            site = translate_prefix + '_' + p.name
+            for path, rows in ((self.words_path, self.words),
+                               (self.implicit_path, self.implicit)):
+                if site not in rows:
+                    error_with_file(p.file, p.lineno,
+                                    f'{site} has no row in {path}')
+            self.cells(p, 0)
+            self.cells(p, 1)
+        sites = insn_facts_scope_sites(inputs + self.scope)
+        for path, rows in ((self.words_path, self.words),
+                           (self.implicit_path, self.implicit)):
+            for site, (number, _) in rows.items():
+                if site not in sites:
+                    error_with_file(path, number,
+                                    f'{site} names no pattern')
+
+    def cells(self, pat, column):
+        """The parsed cells of `pat`'s implicit reads (0) or writes (1)."""
+        site = translate_prefix + '_' + pat.name
+        number, fields = self.implicit[site]
+        if fields[column] == 'none':
+            return []
+        out = []
+        for text in fields[column].split(','):
+            m = INSN_FACTS_CELL.match(text.strip())
+            if not m or m.group('role') not in INSN_FACTS_ROLES:
+                error_with_file(self.implicit_path, number,
+                                f'malformed cell "{text.strip()}"')
+            for field, _ in insn_facts_tests(m):
+                if field not in pat.base.base.fields:
+                    error_with_file(self.implicit_path, number,
+                                    f'{field} is not a field of {pat.name}')
+            # PLAN 04 §2.1: "an architectural dependency the implementation
+            # does not exhibit"
+            if m.group('const') and column == 0:
+                error_with_file(self.implicit_path, number,
+                                f'a read is no constant: "{text.strip()}"')
+            out.append(m)
+        return out
+
+    def output_decl(self, ind, var, cells):
+        """The RegRef array `var` for `cells`, and its count n_`var`."""
+        output(ind, 'unsigned int n_', var, ' = 0;\n')
+        output(ind, 'RegRef ', var, '[', str(max(len(cells), 1)),
+               '] = { };\n')
+
+    def output_where(self, ind, m, arg, statement):
+        """`statement`, under the condition the cell `m` holds on.
+
+        PLAN 04 §2.1: "one row per decode site naming the registers the
+        class reads or writes implicitly"
+        """
+        tests = insn_facts_tests(m)
+        if tests:
+            cond = ' && '.join(f'u.f_{arg}.{field} == {value}'
+                               for field, value in tests)
+        elif m.group('state'):
+            cond = 'INSN_FACTS_HAS_' + m.group('state')
+        else:
+            output(ind, statement)
+            return
+        output(ind, 'if (', cond, ') {\n')
+        output(ind, '    ', statement)
+        output(ind, '}\n')
+
+    def output_regs(self, ind, var, cells, arg):
+        """Fill the RegRef array `var` with `cells`; its count in n_`var`."""
+        for m in cells:
+            extent = m.group('bytes') or '0'
+            fill = (f'{var}[n_{var}++] = (RegRef) {{ .arch_id = '
+                    f'INSN_FACTS_REG_{m.group("name")}, .role = '
+                    f'REG_ROLE_{m.group("role")}, .extent = {extent} }};\n')
+            self.output_where(ind, m, arg, fill)
+
+    def output_const(self, ind, cells, arg):
+        """State each `=const` write of `cells` to depend on no operand.
+
+        PLAN 04 §2.1: "an architectural dependency the implementation does
+        not exhibit"
+        """
+        for m in cells:
+            if m.group('const'):
+                index = ('insn_facts_index(tcg_ctx->insn_facts, true, '
+                         f'REG_ROLE_{m.group("role")}, '
+                         f'INSN_FACTS_REG_{m.group("name")})')
+                self.output_where(ind, m, arg,
+                                  'insn_facts_dep(tcg_ctx->insn_facts, '
+                                  f'{index}, NULL, NULL);\n')
+
+    def output_call(self, ind, pat, arg):
+        """The call to `pat`'s trans_* function, with its statements."""
+        site = translate_prefix + '_' + pat.name
+        word = self.words[site][1][0]
+        if '"' in word or '\\' in word:
+            error_with_file(self.words_path, self.words[site][0],
+                            f'word "{word}" cannot be a C string')
+        reads, writes = self.cells(pat, 0), self.cells(pat, 1)
+        i4 = str_indent(4)
+        # The row's implicit operands are stated before the call, so the
+        # translator's own statements (the vector geometry among them) see
+        # every operand of the instruction.  The site is named first: it starts
+        # the attempt, dropping what a declined one stated.
+        # PLAN 04 §2.1: "A decode site is the unit that states facts"
+        output(ind, 'insn_facts_site(tcg_ctx->insn_facts, "', site, '");\n')
+        # PLAN 04 §2.1: "plus the class's implicit operands from a per-target
+        # table (`target/<isa>/insn-facts-implicit.tsv`"
+        if reads or writes:
+            output(ind, '{\n')
+            self.output_decl(ind + i4, 'if_src', reads)
+            self.output_decl(ind + i4, 'if_dst', writes)
+            output('\n')
+            self.output_regs(ind + i4, 'if_src', reads, arg)
+            self.output_regs(ind + i4, 'if_dst', writes, arg)
+            output(ind, i4, 'insn_facts_operands(tcg_ctx->insn_facts, ',
+                   'if_src, n_if_src, if_dst, n_if_dst);\n')
+            self.output_const(ind + i4, writes, arg)
+            output(ind, '}\n')
+        output(ind, 'if (', site, '(ctx, &u.f_', arg, ')) {\n')
+        output(ind, i4, 'insn_facts_word(tcg_ctx->insn_facts, "', word,
+               '");\n')
+        output(ind, i4, 'return true;\n')
+        output(ind, '}\n')
+# end InsnFacts
+
+
 def main():
     global arguments
     global formats
@@ -1511,12 +1857,17 @@ def main():
     global variablewidth
     global anyextern
     global testforerror
+    # PLAN 04 §2.1: "the rows a site needs live in two tables per target"
+    global insn_facts
 
     decode_scope = 'static '
+    facts_words = facts_implicit = None
+    facts_scope = []
 
     long_opts = ['decode=', 'translate=', 'output=', 'insnwidth=',
                  'static-decode=', 'varinsnwidth=', 'test-for-error',
-                 'output-null']
+                 'output-null', 'insn-facts-words=', 'insn-facts-implicit=',
+                 'insn-facts-scope=', 'help']
     try:
         (opts, args) = getopt.gnu_getopt(sys.argv[1:], 'o:vw:', long_opts)
     except getopt.GetoptError as err:
@@ -1549,6 +1900,15 @@ def main():
             testforerror = True
         elif o == '--output-null':
             output_null = True
+        elif o == '--insn-facts-words':
+            facts_words = a
+        elif o == '--insn-facts-implicit':
+            facts_implicit = a
+        elif o == '--insn-facts-scope':
+            facts_scope.append(a)
+        elif o == '--help':
+            print(INSN_FACTS_HELP, end='')
+            exit(0)
         else:
             assert False, 'unhandled option'
 
@@ -1572,6 +1932,15 @@ def main():
     toppat.build_tree()
     toppat.prop_format()
 
+    # PLAN 04 §2.1: "fails the build when a site has no row in either table,
+    # or a row names a site that does not exist"
+    if facts_words or facts_implicit or facts_scope:
+        if not (facts_words and facts_implicit):
+            error(0, '--insn-facts-words and --insn-facts-implicit go '
+                     'together')
+        insn_facts = InsnFacts(facts_words, facts_implicit, facts_scope)
+        insn_facts.check(args)
+
     if variablewidth:
         for i in toppat.pats:
             i.prop_width()
@@ -1588,6 +1957,9 @@ def main():
                                      errors="ignore")
 
     output_autogen()
+    if insn_facts is not None:
+        # PLAN 04 §2.1: "the statement entry points the translators call"
+        output('#include "exec/insn-facts.h"\n\n')
     for n in sorted(arguments.keys()):
         f = arguments[n]
         f.output_def()
@@ -1623,6 +1995,11 @@ def main():
     for n in sorted(formats.keys()):
         f = formats[n]
         f.output_extract()
+
+    # PLAN 04 §2.1: "the implicit table records that decision per register,
+    # with its reason"
+    if insn_facts is not None:
+        insn_facts.output_decision()
 
     output(decode_scope, 'bool ', decode_function,
            '(DisasContext *ctx, ', insntype, ' insn)\n{\n')

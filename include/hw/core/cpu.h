@@ -539,6 +539,14 @@ struct CPUState {
 
 #ifdef CONFIG_PLUGIN
     CPUPluginState *plugin_state;
+    /*
+     * PLAN 04 §2.1: "returns the facts up to and including the first
+     * `kind != NONE` instruction and, on MIPS, its slot."
+     * The facts the last decode asked on this vCPU returned, which stay as
+     * they are until its next.  They are the vCPU's and not its TCGContext's,
+     * which every thread of a user-mode process shares.
+     */
+    GPtrArray *plugin_decoded;
 #endif
 
     /* TODO Move common fields from CPUArchState here. */

@@ -413,6 +413,14 @@ struct TCGContext {
     struct qemu_plugin_insn *plugin_insn;
 #endif
 
+    /*
+     * The decode-statement scratch of this context; NULL until the first
+     * translation that collects statements.
+     * PLAN 04 §2.1: "`InsnFactsCtx` hangs off `TCGContext` (allocated on
+     * first translation, reused, never a thread-local)"
+     */
+    struct InsnFactsCtx *insn_facts;
+
     /* For host-specific values. */
 #ifdef __riscv
     MemOp riscv_cur_vsew;

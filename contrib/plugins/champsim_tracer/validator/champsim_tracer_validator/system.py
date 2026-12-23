@@ -97,6 +97,11 @@ def x86_64_privileged(pc):
     return pc >> 63 == 1
 
 
+def mipsel_privileged(pc):
+    """kseg0 and above: every address useg does not hold."""
+    return pc >= 0x80000000
+
+
 TARGETS = {
     'riscv64': Target('qemu-system-riscv64', ['-M', 'virt', '-m', '512M', '-smp', '1'],
                       'ttyS0', '', 'riscv64-linux-gnu-', 't1', 'handle_riscv_irq', 14,
@@ -108,6 +113,12 @@ TARGETS = {
     'x86_64': Target('qemu-system-x86_64', ['-M', 'pc', '-cpu', 'max', '-m', '512M', '-smp', '1'],
                      'ttyS0', 'nokaslr nopti', 'x86_64-linux-gnu-', 'rax',
                      'sysvec_apic_timer_interrupt', 14, x86_64_privileged, False),
+    # The P5600 has the hardware page walker; its FPU keeps the 2008 NaN encoding alone, so the
+    # kernel is told to run the root's programs, built for the legacy one.
+    'mipsel': Target('qemu-system-mipsel',
+                     ['-M', 'malta', '-cpu', 'P5600', '-m', '256M', '-smp', '1'], 'ttyS0',
+                     'ieee754=relaxed', 'mipsel-linux-gnu-', '$8', 'plat_irq_dispatch', 13,
+                     mipsel_privileged, False),
 }
 
 # A program's call of the system, by its bytes, and what the architecture makes of the registers

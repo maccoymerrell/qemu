@@ -234,6 +234,9 @@ static bool trans_hfence_vvma(DisasContext *ctx, arg_sfence_vma *a)
     facts_tlb(a->rs1, a->rs2, true);
     decode_save_opc(ctx, 0);
     gen_helper_hyp_tlb_flush(tcg_env);
+    if (a->rs1 != 0) {
+        facts_address_only(ctx, a->rs1, 0);
+    }
     return true;
 #endif
     return false;

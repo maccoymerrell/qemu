@@ -38,6 +38,8 @@
 
 #include "tcg/tcg-cpu.h"
 #include "exec/insn-facts.h"
+/* PLAN 04 §2.2: "Address-only operations fire one callback with `size = 0`" */
+#include "exec/plugin-gen.h"
 
 /*
  * The decode statements.
@@ -888,6 +890,67 @@ static TCGv get_address(DisasContext *ctx, int rs1, int imm)
     return addr;
 }
 
+/*
+ * The one callback of an operation by address, at the address it names: rs1
+ * plus @imm.  The ops that compute it are emitted for a plugin only.
+ * PLAN 04 §2.2: "Address-only operations fire one callback with `size = 0`
+ * at the synthesized address"
+ */
+static G_GNUC_UNUSED void facts_address_only(DisasContext *ctx, int rs1,
+                                             int imm)
+{
+    if (ctx->base.plugin_enabled) {
+        TCGv_i64 addr = tcg_temp_new_i64();
+
+        tcg_gen_extu_tl_i64(addr, get_address(ctx, rs1, imm));
+        plugin_gen_address_only(addr, ctx->mem_idx, false);
+    }
+}
+
+/*
+ * The block a cbo.zero has zeroed, the one of @bytes that holds @addr: its
+ * helper zeroes it through a host pointer, which reports nothing, or a
+ * byte at a time, each byte a store to a plugin, and it is stated whole
+ * once the helper has.  The ops are emitted for a plugin only.
+ * PLAN 02 §1.2: "A block zero (DC ZVA, CBO.ZERO) is one block-sized store."
+ */
+static G_GNUC_UNUSED void facts_block_store(DisasContext *ctx, TCGv addr,
+                                            unsigned int bytes)
+{
+    if (ctx->base.plugin_enabled) {
+        TCGv_i64 block = tcg_temp_new_i64();
+
+        tcg_gen_extu_tl_i64(block, addr);
+        tcg_gen_andi_i64(block, block, -(int64_t)bytes);
+        plugin_gen_access(block, tcg_constant_i32(bytes), ctx->mem_idx, true,
+                          true);
+    }
+}
+
+/*
+ * The store a store-conditional made, of @val at @addr, unless @failed.  The
+ * compare-and-swap that carries the instruction out is the emulator's: it
+ * reads the word, and where the swap fails one translation writes the word
+ * back and the other reports a store it did not make.  The ops are emitted
+ * for a plugin only.
+ * PLAN 02 §1.5: "A store-exclusive that fails writes its status and performs
+ * no store."
+ */
+static void facts_store_unless(DisasContext *ctx, TCGv failed, TCGv addr,
+                               TCGv val, MemOp mop)
+{
+    if (ctx->base.plugin_enabled) {
+        TCGv_i64 f = tcg_temp_new_i64();
+        TCGv_i64 a = tcg_temp_new_i64();
+        TCGv_i64 v = tcg_temp_new_i64();
+
+        tcg_gen_extu_tl_i64(f, failed);
+        tcg_gen_extu_tl_i64(a, addr);
+        tcg_gen_extu_tl_i64(v, val);
+        plugin_gen_store_unless(f, a, v, make_memop_idx(mop, ctx->mem_idx));
+    }
+}
+
 /* Compute a canonical address from a register plus reg offset. */
 static TCGv get_address_indexed(DisasContext *ctx, int rs1, TCGv offs)
 {
@@ -1018,7 +1081,7 @@ typedef struct FactsVec {
     uint8_t sews;       /* and the element widths it is defined for */
     const uint16_t *takes;  /* and those of each operand an element takes */
     uint8_t dst_kind;   /* op[0] is written within a bound (facts_vbound): */
-    uint8_t dst_bound;  /* how, and what bounds it */
+    uint8_t dst_bound;  /* how, and what bounds it as the lane rule says it */
     uint8_t dst_kept;   /* the registers of it that keep elements, at most */
     uint8_t dst_spared; /* and those that keep every one under any vtype */
     uint8_t src_kind;   /* op[1] is permuted (facts_vsource): how, */
@@ -2059,6 +2122,180 @@ static void facts_vstate_geometry(DisasContext *ctx, const FactsVec *v,
 }
 
 /*
+ * The rule of operand @i as it is read, or as it is written: its kind, its
+ * element width and its fields.  The group a slide, a gather or a compress
+ * permutes is vs2, the operand collected second, and the site stated the
+ * kind and what holds the offset, the index or the selector.  Where a
+ * vector's data says which of its elements are read every one may be, and
+ * v0, which selects destinations, selects none of them; elsewhere the
+ * elements read are those the destinations v0 leaves active take, or the
+ * selector selects.  A merge reads vs2 where v0 does not
+ * select the other operand.  A destination written within a bound has the
+ * kind and the bound its site stated.
+ * PLAN 02 §1.3: "Each element access is recorded with the register lane it
+ * fills or drains."
+ */
+static uint32_t facts_vrule(const FactsVec *v, int i, bool write)
+{
+    static const uint8_t kind[] = {
+        [FACTS_V_GROUP] = VLANE_GROUP, [FACTS_V_EEW] = VLANE_EEW,
+        [FACTS_V_MASK] = VLANE_MASK, [FACTS_V_ELEM] = VLANE_ELEM,
+        [FACTS_V_WHOLE] = VLANE_WHOLE,
+    };
+    const FactsVOp *op = &v->op[i];
+    uint32_t rule = FIELD_DP32(0, VLANE, KIND, kind[op->kind]);
+
+    if (!write && i == 1 && v->src_kind) {
+        /* read where the elements v0 leaves active take their values from */
+        rule = FIELD_DP32(0, VLANE, KIND, v->src_kind);
+        rule = FIELD_DP32(rule, VLANE, BOUND, v->src_bound);
+        return FIELD_DP32(rule, VLANE, MASKED, v->v0 && !v->select);
+    }
+    if (!write && i == 1 && v->merge && op->kind == FACTS_V_GROUP) {
+        return FIELD_DP32(0, VLANE, KIND, VLANE_ELSE);
+    }
+    if (write && i == 0 && v->dst_kind) {
+        rule = FIELD_DP32(0, VLANE, KIND, v->dst_kind);
+        rule = FIELD_DP32(rule, VLANE, BOUND, v->dst_bound);
+    } else {
+        /* a mask a load or a store moves is read and written as bytes */
+        rule = FIELD_DP32(rule, VLANE, PARAM,
+                          op->kind == FACTS_V_GROUP ? op->rel + 3 :
+                          op->kind == FACTS_V_ELEM ? op->always :
+                          op->kind == FACTS_V_MASK ? v->memory : op->eew);
+        rule = FIELD_DP32(rule, VLANE, NF, MAX(op->nf, 1) - 1);
+    }
+    /* a merge's vs1 is read where v0 selects it, and every element written */
+    return FIELD_DP32(rule, VLANE, MASKED,
+                      v->v0 && (!v->select || (v->merge && !write)));
+}
+
+static bool facts_vrule_grouped(uint32_t rule)
+{
+    VLaneKind kind = FIELD_EX32(rule, VLANE, KIND);
+
+    return kind == VLANE_GROUP || kind == VLANE_EEW || kind == VLANE_ANY ||
+           kind >= VLANE_COUNT;
+}
+
+/* Whether a rule reads its register a bit to a lane, as a mask is read. */
+static bool facts_vrule_bits(uint32_t rule)
+{
+    VLaneKind kind = FIELD_EX32(rule, VLANE, KIND);
+
+    return kind == VLANE_MASK || kind == VLANE_MASK_KEEP;
+}
+
+/*
+ * Give a source its rule: where the register is a source in more than one
+ * way, the rule of all that is read of it.  A written mask register keeps
+ * the bits it is not given, and that is a read of them; where it is read as
+ * a mask as well, every bit of it is read.  A register read a bit to a lane
+ * (a mask, a carry, a selector) and as elements has no one lane to count
+ * in, and every bit of it is recorded: RVV reserves a register that provides
+ * operands of two element widths, QEMU raises for it where it asks
+ * vext_check_input_eew(), and it executes a reduction, a compare, a carry,
+ * a store or a compress that names one.  A register whose element 0 a
+ * reduction starts from and which is one the group it reduces could hold has
+ * the group's rule, marked for that element.  A merge whose two operands
+ * are one register reads it wherever it writes.  A register two groups
+ * could each hold under some vtype has the rule of the group it is the lower
+ * member of: groups are aligned to their size, which leaves it in the other
+ * only where the two are one.
+ * PLAN 02a §1: "A read-modify-write that keeps part of a register (a merge)
+ * names the old value as a read"
+ */
+static void facts_vrule_read(uint16_t *at, uint32_t rule, bool keeps)
+{
+    VLaneKind was = FIELD_EX32(*at, VLANE, KIND);
+    bool grouped = facts_vrule_grouped(*at) && facts_vrule_grouped(rule);
+    unsigned int had = FIELD_EX32(*at, VLANE, MEMBER);
+    unsigned int member = FIELD_EX32(rule, VLANE, MEMBER);
+
+    if (was == VLANE_MASK_ALL) {
+        return;
+    }
+    if (keeps) {
+        rule = FIELD_DP32(rule, VLANE, KIND, VLANE_MASK_KEEP);
+    }
+    if (*at && (keeps || was == VLANE_MASK_KEEP ||
+                facts_vrule_bits(*at) != facts_vrule_bits(rule))) {
+        rule = FIELD_DP32(0, VLANE, KIND, VLANE_MASK_ALL);
+    } else if (was == VLANE_ELEM && facts_vrule_grouped(rule)) {
+        rule = FIELD_DP32(rule, VLANE, FIRST, 1);
+    } else if (facts_vrule_grouped(*at) &&
+               FIELD_EX32(rule, VLANE, KIND) == VLANE_ELEM) {
+        rule = FIELD_DP32(*at, VLANE, FIRST, 1);
+    } else if (grouped && was == VLANE_ELSE && had == member) {
+        rule = FIELD_DP32(rule, VLANE, MASKED, 0);
+    } else if (grouped && had <= member) {
+        return;
+    }
+    *at = rule;
+}
+
+/*
+ * Where the lanes of each operand are read when the instruction executes: a
+ * rule to an operand, for the hook that reads them (riscv_active_lanes).  v0
+ * as the decode rule's implicit row states it is read as a mask, a bit to an
+ * element, and masks the others unless the form makes it an operand.  The
+ * bits a written mask register keeps are lanes of its old value only where
+ * the operation is lane-parallel, and no lane written takes one of them:
+ * elsewhere every source lane feeds the lanes written, which a kept bit
+ * does not, nor an element a slide up keeps.  No lane is the encoding's to
+ * fix: vl, vstart and v0 decide every one as the instruction executes.  A
+ * register of a group stated once more as memory moves it (facts_vrestated)
+ * has the group's rule as a group of one field, of which it is the register
+ * its place among its field's says, the last of them the first: none of its
+ * lanes takes part where the field has fewer.
+ * PLAN 02 §1.3: "computed from the active-lane state at this execution
+ * (predicate, mask, `vl`); the opcode kind only says where to read them"
+ * PLAN 02 §1.1: "with the extent written recorded; the consumer applies its
+ * own merge"
+ */
+static void facts_vstate_lanes(const FactsVec *v)
+{
+    unsigned int n_src = insn_facts_count(tcg_ctx->insn_facts, false);
+    unsigned int n_dst = insn_facts_count(tcg_ctx->insn_facts, true);
+    unsigned int again = facts_vrestated(v);
+    bool parallel = facts_vparallel(v), load = v->op[0].write;
+    uint64_t fixed[2 * 255 + 8] = {};
+    uint16_t rule[2 * 255 + 8] = {};
+
+    if (v->v0) {
+        rule[insn_facts_index(tcg_ctx->insn_facts, false, REG_ROLE_VEC,
+                              INSN_FACTS_REG_v0)] =
+            FIELD_DP32(0, VLANE, KIND, VLANE_MASK);
+    }
+    for (int i = 0; i < v->n; i++) {
+        const FactsVOp *op = &v->op[i];
+        uint32_t read = facts_vrule(v, i, false);
+        uint32_t written = FIELD_DP32(facts_vrule(v, i, true), VLANE, WRITE, 1);
+        bool keeps = !op->read && !v->dst_read;
+
+        for (unsigned int m = 0; m < op->members; m++) {
+            if (facts_vreads(v, op, m) && (parallel || !keeps)) {
+                facts_vrule_read(&rule[facts_vindex(op, m, false)],
+                                 FIELD_DP32(read, VLANE, MEMBER, m), keeps);
+            }
+            if (op->write) {
+                rule[n_src + facts_vindex(op, m, true)] =
+                    FIELD_DP32(written, VLANE, MEMBER, m);
+            }
+        }
+    }
+    for (unsigned int r = 0; r < again; r++) {
+        unsigned int field = again / v->op[0].nf;
+        uint32_t moved = FIELD_DP32(facts_vrule(v, 0, load), VLANE, NF, 0);
+
+        moved = FIELD_DP32(moved, VLANE, WRITE, load);
+        rule[n_src + n_dst + r] = FIELD_DP32(moved, VLANE, MEMBER,
+                                             field - 1 - r % field);
+    }
+    plugin_gen_lanes(fixed, rule, n_src + n_dst + again);
+}
+
+/*
  * State the vector operands the checks collected, with their dependencies,
  * their memory positions and their geometry.  Called where QEMU finishes a
  * vector instruction, when its scalar operands are stated; a site that
@@ -2108,6 +2345,7 @@ static void facts_vstate(DisasContext *ctx)
         insn_facts_imm_feeds_all(tcg_ctx->insn_facts);
     }
     facts_vstate_geometry(ctx, v, pos);
+    facts_vstate_lanes(v);
 }
 
 static void finalize_rvv_inst(DisasContext *ctx)

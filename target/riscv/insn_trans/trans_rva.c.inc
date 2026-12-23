@@ -80,6 +80,11 @@ static bool gen_sc(DisasContext *ctx, arg_atomic *a, MemOp mop)
                               ctx->mem_idx, mop);
     insn_facts_own_mem(tcg_ctx->insn_facts, false);
     tcg_gen_setcond_tl(TCG_COND_NE, dest, dest, load_val);
+    /*
+     * PLAN 02 §1.5: "A store-exclusive that fails writes its status and
+     * performs no store."
+     */
+    facts_store_unless(ctx, dest, src1, src2, mop);
     gen_set_gpr(ctx, a->rd, dest);
     tcg_gen_br(l2);
 

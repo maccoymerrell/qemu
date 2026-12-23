@@ -72,10 +72,32 @@ FIELD(VDATA, NF, 7, 4)
 FIELD(VDATA, WD, 7, 1)
 
 /*
- * Which elements of one vector operand an instruction may read or write, as
- * its decode site states them.
- * PLAN 02a §1: "Static facts list what MAY occur (registers, dependencies)"
+ * Where the lanes of one vector operand are read when the instruction
+ * executes: the rule the translator states for the operand
+ * (plugin_gen_lanes()) and the active-lanes hook reads.
+ * PLAN 04 §2.2: "`TCGCPUOps::active_lanes`: SVE predicate bits, AVX-512
+ * mask, RVV `vl`"
+ * PLAN 02 §1.3: "computed from the active-lane state at this execution
+ * (predicate, mask, `vl`); the opcode kind only says where to read them"
  */
+FIELD(VLANE, KIND, 0, 4)        /* a VLaneKind */
+FIELD(VLANE, MEMBER, 4, 3)      /* which of the registers its group may have */
+FIELD(VLANE, MASKED, 7, 1)      /* v0 decides which elements take part */
+FIELD(VLANE, WRITE, 8, 1)       /* the operand is a destination */
+/* six of the seven bits left are the kind's own */
+FIELD(VLANE, PARAM, 9, 3)       /* GROUP: 3 + log2 of EMUL over LMUL; */
+                                /* EEW, WHOLE: log2 of an element's bytes; */
+                                /* ELEM: 1 where it is read whatever vl is; */
+                                /* MASK, MASK_KEEP: 1 where an access moves */
+                                /* it, a byte to a lane */
+FIELD(VLANE, NF, 12, 3)         /* GROUP, EEW: the fields, a group each, */
+                                /* less one */
+FIELD(VLANE, BOUND, 9, 6)       /* FROM, ABOVE, BELOW, AT: the GPR that holds */
+                                /* the offset or index, or 32 + it; */
+                                /* COUNT: the selector's register */
+FIELD(VLANE, FIRST, 15, 1)      /* a group's register whose element 0 is an */
+                                /* operand of its own as well */
+
 typedef enum VLaneKind {
     VLANE_NONE,         /* not a vector operand: no lanes */
     VLANE_GROUP,        /* a group whose element width follows SEW */

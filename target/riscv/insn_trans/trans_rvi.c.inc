@@ -348,6 +348,11 @@ static bool gen_branch(DisasContext *ctx, arg_b *a, TCGCond cond)
     ctx->pc_save = orig_pc_save;
 
     gen_set_label(l); /* branch taken */
+    /*
+     * PLAN 02 §2: "a branch whose target is its own fall-through still has a
+     * direction"
+     */
+    plugin_gen_taken_side();
 
     if (!riscv_cpu_allow_16bit_insn(ctx->cfg_ptr,
                                     ctx->priv_ver,

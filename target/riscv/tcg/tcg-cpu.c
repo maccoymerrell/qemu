@@ -32,6 +32,11 @@
 #include "qemu/log.h"
 #include "accel/accel-cpu-target.h"
 #include "accel/tcg/cpu-ops.h"
+/*
+ * PLAN 04 §2.2: "a syscall-type or firing trap is `TRAP`; a fault whose
+ * address is the instruction fetch is `IFETCH`."
+ */
+#include "qemu/plugin.h"
 #include "tcg/tcg.h"
 /*
  * PLAN 04 §2.1: "called once at target init for every architectural register
@@ -138,11 +143,279 @@ static void riscv_restore_state_to_opc(CPUState *cs,
     env->excp_uw2 = data[2];
 }
 
+/*
+ * How the instruction in flight left by the exit in exception_index.
+ * PLAN 04 §2.2: "a page fault / TLB refill / alignment / illegal instruction
+ * on the current PC is `REEXEC`; a syscall-type or firing trap is `TRAP`"
+ * An environment call and a breakpoint are the instruction's own trap; the
+ * same exception of a debug trigger is taken before the instruction it
+ * matches, which executes again; a halt (wfi) has completed; every other
+ * exit, the emulator's own that repeat the attempt among them, leaves the
+ * instruction to execute again.
+ */
+static int riscv_exception_class(CPUState *cs)
+{
+    switch (cs->exception_index) {
+    case RISCV_EXCP_U_ECALL:
+    case RISCV_EXCP_S_ECALL:
+    case RISCV_EXCP_VS_ECALL:
+    case RISCV_EXCP_M_ECALL:
+    case RISCV_EXCP_SEMIHOST:
+        return RAISE_TRAP;
+    case RISCV_EXCP_BREAKPOINT:
+        return plugin_trap_owed(cs) ? RAISE_TRAP : RAISE_REEXEC;
+    case EXCP_HLT:
+        return -1;
+    default:
+        return RAISE_REEXEC;
+    }
+}
+
+/*
+ * The lanes of one register that take part: of the @count elements it holds
+ * from element @first on, those within [@lo, @hi) that @v0, where there is
+ * one, leaves active.
+ */
+static uint64_t lanes_active(uint64_t first, unsigned int count, uint64_t lo,
+                             uint64_t hi, const uint64_t *v0)
+{
+    uint64_t lanes = 0;
+
+    for (unsigned int l = 0; l < MIN(count, 64); l++) {
+        uint64_t i = first + l;
+
+        if (i >= lo && i < hi &&
+            (!v0 || ((v0[i / 64] >> (i % 64)) & 1))) {
+            lanes |= 1ull << l;
+        }
+    }
+    return lanes;
+}
+
+/*
+ * The element a slide up writes first: its offset, which the rule names as
+ * the GPR that holds it or, from 32 up, as the encoding's own.  The
+ * instruction writes no GPR, so the register holds the offset still.
+ */
+static uint64_t lanes_offset(CPURISCVState *env, unsigned int bound)
+{
+    return bound < 32 ? env->gpr[bound] : bound - 32;
+}
+
+/*
+ * The selector of a compress, the mask register @reg: it reads the elements
+ * whose bits are set below vl.  The destination cannot overlap it.
+ * PLAN 02 §1.3: "Each element access is recorded with the register lane it
+ * fills or drains."
+ */
+static const uint64_t *lanes_selector(CPURISCVState *env, unsigned int reg)
+{
+    return (const uint64_t *)((const char *)env->vreg +
+                              reg * env_archcpu(env)->cfg.vlenb);
+}
+
+/* And how many elements the compress writes: as many as it reads. */
+static uint64_t lanes_selected(CPURISCVState *env, unsigned int reg)
+{
+    const uint64_t *selector = lanes_selector(env, reg);
+    uint64_t n = 0;
+
+    for (uint64_t i = 0; i < env->vl; i++) {
+        n += (selector[i / 64] >> (i % 64)) & 1;
+    }
+    return n;
+}
+
+static uint64_t lanes_all(unsigned int count)
+{
+    return count >= 64 ? UINT64_MAX : (1ull << count) - 1;
+}
+
+/* Whether any element within [@lo, @hi) is one @v0 leaves active. */
+static bool lanes_any(uint64_t lo, uint64_t hi, const uint64_t *v0)
+{
+    for (uint64_t i = lo; i < hi; i++) {
+        if (!v0 || ((v0[i / 64] >> (i % 64)) & 1)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/*
+ * The lanes of one register of the group a slide or a gather by a scalar
+ * index permutes that are read: of the @count elements it holds from element
+ * @first on, each one an element written takes its value from.  The elements
+ * written are those within [@lo, @hi) that @v0, where there is one, leaves
+ * active.  A slide down reads the element @off above each and a slide up the
+ * one @off below; a slide down by one element gives its last a scalar; the
+ * gather reads element @off where any element is written.
+ * PLAN 02 §1.3: "Each element access is recorded with the register lane it
+ * fills or drains."
+ */
+static uint64_t lanes_read(VLaneKind kind, uint64_t first, unsigned int count,
+                           uint64_t lo, uint64_t hi, uint64_t off,
+                           const uint64_t *v0)
+{
+    uint64_t lanes = 0;
+
+    count = MIN(count, 64);
+    if (kind == VLANE_AT) {
+        return off >= first && off - first < count && lanes_any(lo, hi, v0)
+               ? 1ull << (off - first) : 0;
+    }
+    if (kind == VLANE_NEXT) {
+        off = 1;
+        hi -= hi > 0;
+    }
+    for (unsigned int l = 0; l < count; l++) {
+        uint64_t s = first + l;
+        /* the element written that reads element s, where there is one */
+        uint64_t i = kind == VLANE_BELOW ? s + off : s - off;
+
+        if ((kind == VLANE_BELOW ? off < hi : s >= off) && i >= lo && i < hi &&
+            (!v0 || ((v0[i / 64] >> (i % 64)) & 1))) {
+            lanes |= 1ull << l;
+        }
+    }
+    return lanes;
+}
+
+/*
+ * PLAN 04 §2.2: "`TCGCPUOps::active_lanes`: SVE predicate bits, AVX-512
+ * mask, RVV `vl`"
+ * A group's register holds the elements its place in the group gives it
+ * under this vtype, or none where the group is smaller than the most it can
+ * be.  Where the register a reduction starts from is one the group it
+ * reduces could hold, its element 0 is read with the group's, and alone
+ * where the group leaves the register out.  The group a merge takes where
+ * v0 does not select the other operand is read where its bit is clear.  The
+ * group a gather by a vector's elements permutes is read at elements its
+ * data names, anywhere in it: all of it takes part.  The group a slide or a
+ * gather by a scalar index permutes is read where the offset or the index
+ * says (lanes_read), and the one a compress does where its selector's bits
+ * are set.  A slide up writes from the element its offset names and a
+ * compress as many elements as its selector has bits set; the elements
+ * outside keep what they held.
+ * PLAN 02 §1.1: "the wide one, with the extent written recorded; the consumer
+ * applies its own merge."
+ */
+static uint64_t riscv_group_lanes(CPURISCVState *env, uint32_t rule)
+{
+    unsigned int vlenb = env_archcpu(env)->cfg.vlenb;
+    int sew = FIELD_EX64(env->vtype, VTYPE, VSEW);
+    int lmul = sextract32(FIELD_EX64(env->vtype, VTYPE, VLMUL), 0, 3);
+    VLaneKind kind = FIELD_EX32(rule, VLANE, KIND);
+    /* but for a GROUP or an EEW: EMUL = LMUL, elements SEW wide, one field */
+    bool plain = kind != VLANE_GROUP && kind != VLANE_EEW;
+    int param = plain ? 3 : FIELD_EX32(rule, VLANE, PARAM);
+    unsigned int nf = plain ? 1 : FIELD_EX32(rule, VLANE, NF) + 1;
+    unsigned int member = FIELD_EX32(rule, VLANE, MEMBER);
+    unsigned int bound = FIELD_EX32(rule, VLANE, BOUND);
+    const uint64_t *v0 = FIELD_EX32(rule, VLANE, MASKED) ? env->vreg : NULL;
+    uint64_t lo = env->vstart, hi = env->vl, first;
+    /* element 0, an operand of its own too, where vl leaves an element */
+    uint64_t own = FIELD_EX32(rule, VLANE, FIRST) && lo < hi;
+    int ew = kind == VLANE_EEW ? param : sew + param - 3;
+    int emul = kind == VLANE_EEW ? lmul + param - sew : lmul + param - 3;
+    unsigned int count;
+
+    emul = MAX(emul, 0);
+    if (ew < 0 || ew > 3 || member >= nf << emul) {
+        return own;
+    }
+    count = vlenb >> ew;
+    first = (uint64_t)(member & ((1 << emul) - 1)) * count;
+    switch (kind) {
+    case VLANE_ANY:
+        return lanes_all(count);
+    case VLANE_ELSE:
+        return lanes_active(first, count, lo, hi, NULL) &
+               ~lanes_active(first, count, lo, hi, env->vreg);
+    case VLANE_ABOVE:
+    case VLANE_BELOW:
+    case VLANE_NEXT:
+    case VLANE_AT:
+        return lanes_read(kind, first, count, lo, hi,
+                          lanes_offset(env, bound), v0);
+    case VLANE_FROM:
+        lo = MAX(lo, lanes_offset(env, bound));
+        break;
+    case VLANE_COUNT:
+        if (!FIELD_EX32(rule, VLANE, WRITE)) {
+            return lanes_active(first, count, lo, hi,
+                                lanes_selector(env, bound));
+        }
+        hi = lanes_selected(env, bound);
+        break;
+    default:
+        break;
+    }
+    return lanes_active(first, count, lo, hi, v0) | own;
+}
+
+/*
+ * PLAN 02 §1.3: "computed from the active-lane state at this execution
+ * (predicate, mask, `vl`); the opcode kind only says where to read them"
+ * A mask register's lanes are its bits: read, up to vl; written, the active
+ * ones, and the rest are kept, which reads them; all of them where it is
+ * read in another way as well.  A load or a store moves it a byte at a
+ * time, and its lanes there are its bytes, up to the one bit vl - 1 is in.
+ * Element 0 is written where vl leaves an element and, as the value a
+ * reduction starts from, read there; a move of it to a scalar reads it
+ * whatever vl is.  A group's are its elements.
+ */
+static uint64_t riscv_operand_lanes(CPURISCVState *env, uint32_t rule)
+{
+    unsigned int vlenb = env_archcpu(env)->cfg.vlenb;
+    VLaneKind kind = FIELD_EX32(rule, VLANE, KIND);
+    int param = FIELD_EX32(rule, VLANE, PARAM);
+    const uint64_t *v0 = FIELD_EX32(rule, VLANE, MASKED) ? env->vreg : NULL;
+    bool write = FIELD_EX32(rule, VLANE, WRITE);
+    bool bytes = param && (kind == VLANE_MASK || kind == VLANE_MASK_KEEP);
+    unsigned int bits = MIN(bytes ? vlenb : vlenb * 8, 64);
+    uint64_t lo = env->vstart, hi = bytes ? DIV_ROUND_UP(env->vl, 8) : env->vl;
+
+    switch (kind) {
+    case VLANE_NONE:
+        return 0;
+    case VLANE_MASK:
+        return lanes_active(0, bits, lo, hi, write ? v0 : NULL);
+    case VLANE_MASK_KEEP:
+        return lanes_all(bits) & ~lanes_active(0, bits, lo, hi, v0);
+    case VLANE_MASK_ALL:
+        return lanes_all(bits);
+    case VLANE_ELEM:
+        return param || lo < hi;
+    case VLANE_WHOLE:
+        return lanes_all(vlenb >> param);
+    default:
+        return riscv_group_lanes(env, rule);
+    }
+}
+
+/* Under an illegal vtype the instruction raises and no lane takes part. */
+static void riscv_active_lanes(CPUState *cs, const uint16_t *rule,
+                               unsigned int n, uint64_t *lanes)
+{
+    CPURISCVState *env = cpu_env(cs);
+
+    for (unsigned int i = 0; i < n; i++) {
+        lanes[i] = env->vill ? 0 : riscv_operand_lanes(env, rule[i]);
+    }
+}
+
 static const TCGCPUOps riscv_tcg_ops = {
     .initialize = riscv_translate_init,
     .translate_code = riscv_translate_code,
     .synchronize_from_tb = riscv_cpu_synchronize_from_tb,
     .restore_state_to_opc = riscv_restore_state_to_opc,
+    /*
+     * PLAN 04 §2.2: "`TCGCPUOps::active_lanes`: SVE predicate bits, AVX-512
+     * mask, RVV `vl`"
+     */
+    .exception_class = riscv_exception_class,
+    .active_lanes = riscv_active_lanes,
 
 #ifndef CONFIG_USER_ONLY
     .tlb_fill = riscv_cpu_tlb_fill,

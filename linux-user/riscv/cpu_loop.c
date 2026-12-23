@@ -25,6 +25,8 @@
 #include "signal-common.h"
 #include "elf.h"
 #include "semihosting/common-semi.h"
+/* PLAN 03 §P2: "In user mode a `SYSCALL`'s `after` fires once the" */
+#include "qemu/plugin.h"
 
 void cpu_loop(CPURISCVState *env)
 {
@@ -90,6 +92,14 @@ void cpu_loop(CPURISCVState *env)
             exit(EXIT_FAILURE);
         }
 
+        /*
+         * PLAN 04 §2.2: "calls `plugin_syscall_completed(cpu)` after
+         * `do_syscall` returns and the result registers are written"
+         * The environment call, its result in a0, and the breakpoint the host
+         * answers with a signal have been serviced; the signal is delivered
+         * after the instruction is.
+         */
+        plugin_syscall_completed(cs);
         process_pending_signals(env);
     }
 }

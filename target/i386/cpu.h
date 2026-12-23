@@ -2563,6 +2563,12 @@ void x86_stq_phys(CPUState *cs, hwaddr addr, uint64_t val);
 /* will be suppressed */
 void cpu_x86_update_cr0(CPUX86State *env, uint32_t new_cr0);
 void cpu_x86_update_cr3(CPUX86State *env, target_ulong new_cr3);
+/*
+ * PLAN 02 §5.4: "An address space is a set of page tables. The ASID tags its
+ * TLB entries"
+ * x86_cr3_root(): the base of the page tables CR3 names.
+ */
+uint64_t x86_cr3_root(CPUX86State *env);
 void cpu_x86_update_cr4(CPUX86State *env, uint32_t new_cr4);
 void cpu_x86_update_dr7(CPUX86State *env, uint32_t new_dr7);
 

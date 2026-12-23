@@ -191,6 +191,47 @@ static void x86_active_lanes(CPUState *cs, const uint16_t *rule,
     }
 }
 
+#ifndef CONFIG_USER_ONLY
+/*
+ * PLAN 04 §2.4: "`plugin_state(cpu, &priv, &root, &programmed, &paging)`:"
+ * PLAN 02 §5.4: "An address space is a set of page tables. The ASID tags its
+ * TLB entries"
+ * A PRIV counts up from user and the privilege level down to it.  Every
+ * processor has the register.  The root is the base of the tables
+ * (x86_cr3_root()): the PCID is the number that tags their TLB entries,
+ * which an OS numbers per CPU and reassigns, and is no part of the root.
+ */
+static const char *x86_plugin_state(CPUState *cs, unsigned int *priv,
+                                    uint64_t *root, bool *programmed,
+                                    bool *paging)
+{
+    CPUX86State *env = cpu_env(cs);
+
+    *priv = 3 - (env->hflags & HF_CPL_MASK);
+    *root = x86_cr3_root(env);
+    *programmed = true;
+    *paging = env->cr[0] & CR0_PG_MASK;
+    return NULL;
+}
+
+/*
+ * PLAN 04 §2.4: "`vaddr_is_kernel(cpu, vaddr)`: the target's own kernel/user
+ * split of the virtual address space"
+ * In long mode the split is the canonical halves.  Outside it the
+ * architecture splits nothing, and an address is the kernel's when the code
+ * that runs is not user code.
+ */
+static bool x86_vaddr_is_kernel(CPUState *cs, vaddr addr)
+{
+    CPUX86State *env = cpu_env(cs);
+
+    if (env->hflags & HF_LMA_MASK) {
+        return addr >> 63;
+    }
+    return (env->hflags & HF_CPL_MASK) != 3;
+}
+#endif
+
 static const TCGCPUOps x86_tcg_ops = {
     .initialize = tcg_x86_init,
     .translate_code = x86_translate_code,
@@ -213,6 +254,15 @@ static const TCGCPUOps x86_tcg_ops = {
     .debug_excp_handler = breakpoint_handler,
     .debug_check_breakpoint = x86_debug_check_breakpoint,
     .need_replay_interrupt = x86_need_replay_interrupt,
+    /*
+     * PLAN 04 §2.4: "One `TCGCPUOps` hook per fact; `plugins/api.c` wraps
+     * each into the `qemu_plugin_*` function of 03"
+     */
+    .plugin_state = x86_plugin_state,
+    .vaddr_is_kernel = x86_vaddr_is_kernel,
+    .probe_translate = x86_probe_translate,
+    .probe_translate_idx = x86_probe_translate_idx,
+    .walk_page_tables = x86_walk_page_tables,
 #endif /* !CONFIG_USER_ONLY */
 };
 

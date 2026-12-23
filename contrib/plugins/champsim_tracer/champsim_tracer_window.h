@@ -25,8 +25,7 @@
 // SKELETON: open_segment, close_segment and finalize are written; the clock's tick, the
 // markers, the schedule and segment_name are declarations only.  What another part brings to
 // a segment's open and close lands with that part: the page mappings at the open (P4), the
-// cuts of a close with no boundary coming (T3), the count of entries the body ends with (T9's
-// emitter), the sidecar (T10).
+// cuts of a close with no boundary coming (T3), the sidecar (T10).
 
 #ifndef CHAMPSIM_TRACER_WINDOW_H
 #define CHAMPSIM_TRACER_WINDOW_H
@@ -44,6 +43,7 @@
 
 #include "champsim_tracer_common.h"
 #include "champsim_tracer_context.h"
+#include "champsim_tracer_emit.h"
 #include "champsim_tracer_encode.h"
 #include "champsim_tracer_entry.h"
 #include "champsim_tracer_stats.h"
@@ -81,6 +81,10 @@ struct Segment {
     std::unique_ptr<Encoder> encoder;
     std::unique_ptr<Writer> writer;
     Counters counters;
+    // What the emitter remembers of the segment's stream, the count its body ends with
+    // among it.
+    // PLAN 03 §T9: "segment finalize | `END` with the entry count"
+    EmitState emit;
     std::optional<Close> close;             // the reason, once the segment is to close
 };
 

@@ -330,6 +330,17 @@ struct TCGCPUOps {
      */
     void (*active_lanes)(CPUState *cpu, const uint16_t *rule, unsigned int n,
                          uint64_t *lanes);
+#ifndef CONFIG_USER_ONLY
+    /**
+     * @spec_clock_resync: What a target owes its guest's clocks where the
+     * virtual clock goes on after standing still.  It is called on the
+     * vCPU's thread each time, and a call that finds nothing to do does
+     * nothing; a target with nothing owed has none.
+     * PLAN 04 §2.6: "`TCGCPUOps::spec_clock_resync(cpu)`, run at every thaw
+     * of either freeze, idempotent"
+     */
+    void (*spec_clock_resync)(CPUState *cpu);
+#endif
 };
 
 #if defined(CONFIG_USER_ONLY)

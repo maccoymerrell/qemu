@@ -39,10 +39,52 @@
 
 /* clock and ticks */
 
+/*
+ * PLAN 04 §2.6: "Composes with `vm_stop`; never re-enables a clock the run
+ * state owns."
+ * The clock and the tick counter run while the run state wants them and no
+ * plugin callback dispatch holds them still.
+ */
+static bool timers_run(void)
+{
+    return timers_state.cpu_ticks_enabled && !timers_state.plugin_freezes;
+}
+
+/*
+ * The clock and the tick counter go on (@run) or stop.  Stopped, each offset
+ * is the value; running, the value less the host's source.  The two sources
+ * are read in one order either way, so what a stretch stood still takes out
+ * of the one it takes out of the other.  The caller holds the write side.
+ * PLAN 04 §2.6: "the instrumentation's wall time never reaches the guest
+ * clock"
+ */
+static void timers_turn(bool run)
+{
+    int64_t ticks = cpu_get_host_ticks();
+    int64_t clock = get_clock();
+
+    timers_state.cpu_ticks_offset += run ? -ticks : ticks;
+    timers_state.cpu_clock_offset += run ? -clock : clock;
+}
+
 static int64_t cpu_get_ticks_locked(void)
 {
     int64_t ticks = timers_state.cpu_ticks_offset;
-    if (timers_state.cpu_ticks_enabled) {
+    uint64_t low, high;
+
+    /*
+     * PLAN 04 §2.6: "x86 locks the TSC to the virtual clock once (two
+     * oscillators cannot be frozen together; the ratio is measured at start)"
+     * A function of the clock goes back no more than the clock does, which
+     * never does.
+     */
+    if (timers_state.ticks_per_ns) {
+        mulu64(&low, &high,
+               cpu_get_clock_locked() - timers_state.clock_locked,
+               timers_state.ticks_per_ns);
+        return timers_state.ticks_locked + (int64_t)(high << 32 | low >> 32);
+    }
+    if (timers_run()) {
         ticks += cpu_get_host_ticks();
     }
 
@@ -75,7 +117,7 @@ int64_t cpu_get_clock_locked(void)
     int64_t time;
 
     time = timers_state.cpu_clock_offset;
-    if (timers_state.cpu_ticks_enabled) {
+    if (timers_run()) {
         time += get_clock();
     }
 
@@ -107,9 +149,16 @@ void cpu_enable_ticks(void)
 {
     seqlock_write_lock(&timers_state.vm_clock_seqlock,
                        &timers_state.vm_clock_lock);
+    /*
+     * PLAN 04 §2.6: "Composes with `vm_stop`; never re-enables a clock the
+     * run state owns."
+     * The run state's wish is kept either way; the clock goes on with it
+     * only where no plugin work holds the clock still.
+     */
     if (!timers_state.cpu_ticks_enabled) {
-        timers_state.cpu_ticks_offset -= cpu_get_host_ticks();
-        timers_state.cpu_clock_offset -= get_clock();
+        if (!timers_state.plugin_freezes) {
+            timers_turn(true);
+        }
         timers_state.cpu_ticks_enabled = 1;
     }
     seqlock_write_unlock(&timers_state.vm_clock_seqlock,
@@ -125,10 +174,76 @@ void cpu_disable_ticks(void)
 {
     seqlock_write_lock(&timers_state.vm_clock_seqlock,
                        &timers_state.vm_clock_lock);
+    /*
+     * PLAN 04 §2.6: "Composes with `vm_stop`; never re-enables a clock the
+     * run state owns."
+     * A clock plugin work already holds still is stopped already.
+     */
     if (timers_state.cpu_ticks_enabled) {
-        timers_state.cpu_ticks_offset += cpu_get_host_ticks();
-        timers_state.cpu_clock_offset = cpu_get_clock_locked();
+        if (!timers_state.plugin_freezes) {
+            timers_turn(false);
+        }
         timers_state.cpu_ticks_enabled = 0;
+    }
+    seqlock_write_unlock(&timers_state.vm_clock_seqlock,
+                         &timers_state.vm_clock_lock);
+}
+
+/*
+ * PLAN 04 §2.6: "the virtual clock's *value* stands still around every plugin
+ * callback dispatch (translation, `after`, memory, event drain) and across a
+ * session"
+ * One more dispatch holds the clock still, or one fewer.  The count is over
+ * every vCPU, since the clock is the machine's, and the write side of the
+ * clock's own lock orders these with the run state's turns: neither needs
+ * the BQL.
+ */
+void cpu_ticks_plugin_freeze(void)
+{
+    seqlock_write_lock(&timers_state.vm_clock_seqlock,
+                       &timers_state.vm_clock_lock);
+    if (!timers_state.plugin_freezes++ && timers_state.cpu_ticks_enabled) {
+        timers_turn(false);
+    }
+    seqlock_write_unlock(&timers_state.vm_clock_seqlock,
+                         &timers_state.vm_clock_lock);
+}
+
+void cpu_ticks_plugin_thaw(void)
+{
+    seqlock_write_lock(&timers_state.vm_clock_seqlock,
+                       &timers_state.vm_clock_lock);
+    if (!--timers_state.plugin_freezes && timers_state.cpu_ticks_enabled) {
+        timers_turn(true);
+    }
+    seqlock_write_unlock(&timers_state.vm_clock_seqlock,
+                         &timers_state.vm_clock_lock);
+}
+
+/*
+ * PLAN 04 §2.6: "x86 locks the TSC to the virtual clock once (two oscillators
+ * cannot be frozen together; the ratio is measured at start)"
+ * From here the tick counter is a function of the clock: it goes on from the
+ * value it has now, at the rate the host's counter has kept against the
+ * host's clock since the emulator started, so a guest sees neither a step
+ * nor, once it runs, a change of rate.  A second call changes nothing.
+ */
+void cpu_ticks_follow_clock(void)
+{
+    int64_t ticks, clock;
+
+    if (qatomic_read(&timers_state.ticks_per_ns)) {
+        return;
+    }
+    seqlock_write_lock(&timers_state.vm_clock_seqlock,
+                       &timers_state.vm_clock_lock);
+    ticks = cpu_get_host_ticks() - timers_state.host_ticks_began;
+    clock = get_clock() - timers_state.host_clock_began;
+    if (!timers_state.ticks_per_ns && ticks > 0 && clock > 0) {
+        timers_state.ticks_locked = cpu_get_ticks_locked();
+        timers_state.clock_locked = cpu_get_clock_locked();
+        qatomic_set(&timers_state.ticks_per_ns,
+                    (uint64_t)((double)ticks / clock * 4294967296.0));
     }
     seqlock_write_unlock(&timers_state.vm_clock_seqlock,
                          &timers_state.vm_clock_lock);
@@ -238,6 +353,17 @@ static void do_nothing(CPUState *cpu, run_on_cpu_data unused)
 
 void qemu_timer_notify_cb(void *opaque, QEMUClockType type)
 {
+    /*
+     * PLAN 04 §2.6: "while a plugin is loaded the vCPU evaluates
+     * virtual-clock deadlines at its own instruction-slice boundaries and
+     * the iothread does not"
+     * A vCPU reads the deadline afresh at the end of its slice, so a timer
+     * armed while one runs wakes nobody; the park that leaves none running
+     * wakes the main loop itself.
+     */
+    if (type == QEMU_CLOCK_VIRTUAL && qemu_clock_vcpus_evaluate()) {
+        return;
+    }
     if (!icount_enabled() || type != QEMU_CLOCK_VIRTUAL) {
         qemu_notify_event();
         return;
@@ -270,5 +396,11 @@ void cpu_timers_init(void)
 {
     seqlock_init(&timers_state.vm_clock_seqlock);
     qemu_spin_init(&timers_state.vm_clock_lock);
+    /*
+     * PLAN 04 §2.6: "x86 locks the TSC to the virtual clock once (two
+     * oscillators cannot be frozen together; the ratio is measured at start)"
+     */
+    timers_state.host_ticks_began = cpu_get_host_ticks();
+    timers_state.host_clock_began = get_clock();
     vmstate_register(NULL, 0, &vmstate_timers, &timers_state);
 }

@@ -317,6 +317,19 @@ void plugin_syscall_completed(CPUState *cpu);
 void plugin_trap_entered(CPUState *cpu);
 
 /*
+ * PLAN 04 §2.6: "the virtual clock's *value* stands still around every plugin
+ * callback dispatch (translation, `after`, memory, event drain) and across a
+ * session"
+ * The pair goes round a dispatch on @cpu's thread, and round one made inside
+ * another.  In user mode there is no such clock, and each does nothing.
+ * plugin_block_left(): @cpu has left the block that held the clock, if one
+ * did, by an exit out of the translated code.
+ */
+void cpu_plugin_vclock_pause(CPUState *cpu);
+void cpu_plugin_vclock_resume(CPUState *cpu);
+void plugin_block_left(CPUState *cpu);
+
+/*
  * PLAN 04 §2.2: "every declared register whose value differs from a snapshot
  * taken before `do_syscall` (taken only when a plugin `after` is armed)"
  * plugin_syscall_begins() takes the snapshot, where the host, or the
@@ -564,6 +577,9 @@ static inline void plugin_attempt(CPUState *cpu, uint64_t addr, bool store)
 { }
 
 static inline void plugin_deliver_raise(CPUState *cpu)
+{ }
+
+static inline void plugin_block_left(CPUState *cpu)
 { }
 
 static inline void plugin_syscall_completed(CPUState *cpu)

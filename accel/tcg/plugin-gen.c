@@ -552,12 +552,56 @@ static void inject_mem_cb(struct qemu_plugin_dyn_cb *cb,
     }
 }
 
+/* Whether a callback of @cbs is dispatched: an inline operation is none. */
+static bool cbs_dispatch(const GArray *cbs)
+{
+    for (unsigned int i = 0; cbs && i < cbs->len; i++) {
+        switch (g_array_index(cbs, struct qemu_plugin_dyn_cb, i).type) {
+        case PLUGIN_CB_INLINE_ADD_U64:
+        case PLUGIN_CB_INLINE_STORE_U64:
+            break;
+        default:
+            return true;
+        }
+    }
+    return false;
+}
+
+/*
+ * PLAN 04 §2.6: "the virtual clock's *value* stands still around every plugin
+ * callback dispatch (translation, `after`, memory, event drain) and across a
+ * session"
+ * A block that dispatches a callback has the clock stand still from where it
+ * is entered to where it is left, so each of its dispatches is within, and
+ * the clock is asked once for the block and not once for each: what a pair
+ * leaves of itself on the clock is of the order of a callback, and a block
+ * makes several an instruction.  In user mode there is no such clock.
+ * PLAN 04 §2.6: "the instrumentation's wall time never reaches the guest
+ * clock"
+ */
+static bool block_holds_clock(const struct qemu_plugin_tb *ptb)
+{
+    bool any = cbs_dispatch(ptb->cbs);
+
+    for (unsigned int i = 0; i < ptb->n && !any; i++) {
+        const struct qemu_plugin_insn *insn = g_ptr_array_index(ptb->insns, i);
+
+        any = insn->after || cbs_dispatch(insn->insn_cbs) ||
+              cbs_dispatch(insn->mem_cbs);
+    }
+#ifdef CONFIG_USER_ONLY
+    any = false;
+#endif
+    return any;
+}
+
 static void plugin_gen_inject(struct qemu_plugin_tb *plugin_tb)
 {
     TCGOp *op, *next;
     int insn_idx = -1;
     /* PLAN 02a §2: "a coincident edge reports its real direction (02 §2)." */
     bool taken_side = false;
+    bool holds_clock = block_holds_clock(plugin_tb);
 
     if (unlikely(qemu_loglevel_mask(LOG_TB_OP_PLUGIN)
                  && qemu_log_in_addr_range(tcg_ctx->plugin_db->pc_first))) {
@@ -613,6 +657,16 @@ static void plugin_gen_inject(struct qemu_plugin_tb *plugin_tb)
                 if (insn && insn->after) {
                     gen_after_at_exit(op, insn->vaddr, taken_side);
                 }
+                /*
+                 * PLAN 04 §2.6: "the instrumentation's wall time never
+                 * reaches the guest clock"
+                 * The block is left here, its last delivery made.  The exit
+                 * a block takes before it is entered left no clock held, and
+                 * the call does nothing there.
+                 */
+                if (holds_clock) {
+                    gen_helper_plugin_block_leave(tcg_env);
+                }
                 break;
 
             case PLUGIN_GEN_TAKEN_SIDE:
@@ -632,6 +686,9 @@ static void plugin_gen_inject(struct qemu_plugin_tb *plugin_tb)
             case PLUGIN_GEN_FROM_TB:
                 assert(insn == NULL);
 
+                if (holds_clock) {
+                    gen_helper_plugin_block_enter(tcg_env);
+                }
                 cbs = plugin_tb->cbs;
                 for (i = 0, n = (cbs ? cbs->len : 0); i < n; i++) {
                     inject_cb(

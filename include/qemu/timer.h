@@ -176,6 +176,20 @@ bool qemu_clock_expired(QEMUClockType type);
  */
 bool qemu_clock_use_for_deadline(QEMUClockType type);
 
+/*
+ * PLAN 02a §6: "Exactly one agent evaluates the guest's virtual-time
+ * deadlines, at instruction boundaries the vCPU owns"
+ * qemu_clock_vcpus_take_virtual() gives the virtual clock's deadlines to the
+ * vCPUs, for good; qemu_clock_vcpu_runs() tells of a vCPU thread that runs
+ * (true) or parks, under the BQL, and returns how many run.
+ * qemu_clock_vcpus_evaluate() is whether the vCPUs evaluate now: they have
+ * taken the clock and one of their threads runs.
+ */
+void qemu_clock_vcpus_take_virtual(void);
+bool qemu_clock_vcpus_took_virtual(void);
+unsigned int qemu_clock_vcpu_runs(bool runs);
+bool qemu_clock_vcpus_evaluate(void);
+
 /**
  * qemu_clock_deadline_ns_all:
  * @type: the clock type

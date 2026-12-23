@@ -136,6 +136,15 @@ void plugin_scoreboard_free(struct qemu_plugin_scoreboard *score);
 void qemu_plugin_fillin_mode_info(qemu_info_t *info);
 
 /*
+ * PLAN 04 §2.6: "while a plugin is loaded the vCPU evaluates virtual-clock
+ * deadlines at its own instruction-slice boundaries and the iothread does
+ * not"
+ * plugin_installed(): a plugin's install has succeeded.  In user mode there
+ * is no such clock, and it does nothing.
+ */
+void plugin_installed(void);
+
+/*
  * The vCPU a state-view query names, which is the one asking.
  * PLAN 02a §4: "On request, for the executing vCPU: the privilege level;
  * the address-space root (and that it is"

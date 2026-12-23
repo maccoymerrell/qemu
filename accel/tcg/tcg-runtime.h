@@ -41,6 +41,13 @@ DEF_HELPER_FLAGS_1(plugin_after, TCG_CALL_NO_WG, void, env)
 DEF_HELPER_FLAGS_2(plugin_after_exit, TCG_CALL_NO_WG, void, env, i32)
 DEF_HELPER_FLAGS_3(plugin_after_jump, TCG_CALL_NO_WG, void, env, i64, i32)
 DEF_HELPER_FLAGS_2(plugin_arm_lanes, TCG_CALL_NO_WG, void, env, ptr)
+/*
+ * PLAN 04 §2.6: "the virtual clock's *value* stands still around every plugin
+ * callback dispatch (translation, `after`, memory, event drain) and across a
+ * session"
+ */
+DEF_HELPER_FLAGS_1(plugin_block_enter, TCG_CALL_NO_RWG, void, env)
+DEF_HELPER_FLAGS_1(plugin_block_leave, TCG_CALL_NO_RWG, void, env)
 #endif
 
 #ifndef IN_HELPER_PROTO

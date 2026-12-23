@@ -241,7 +241,14 @@ void plugin_exc_departs(CPUState *cpu)
     const struct qemu_plugin_after *rec = cpu->plugin_after;
 
     cpu->plugin_takes_event = rec && rec->kind != KIND_SYSCALL;
+    /*
+     * PLAN 02 §7.2: "The tracer's own cost, instrumentation and excursions
+     * alike, shifts guest-visible time as little as possible"
+     * The walk of the register file is the instrument's work, made between
+     * two blocks: the clock stands still through it, as through a dispatch.
+     */
     if (cpu->plugin_events_on) {
+        cpu_plugin_vclock_pause(cpu);
         plugin_context_now(cpu, &cpu->plugin_departing);
         plugin_departure_check(cpu, cpu->plugin_departing.pc);
         cpu->plugin_departing.trap = rec && rec->kind == KIND_SYSCALL;
@@ -249,6 +256,7 @@ void plugin_exc_departs(CPUState *cpu)
             g_byte_array_free(cpu->plugin_departing_regs, true);
         }
         cpu->plugin_departing_regs = plugin_regfile_snapshot(cpu);
+        cpu_plugin_vclock_resume(cpu);
     }
 }
 
@@ -292,6 +300,11 @@ void plugin_exc_entered(CPUState *cpu, bool async)
     if (!cpu->plugin_events_on) {
         return;
     }
+    /*
+     * PLAN 02 §7.2: "The tracer's own cost, instrumentation and excursions
+     * alike, shifts guest-visible time as little as possible"
+     */
+    cpu_plugin_vclock_pause(cpu);
     if (was->priv == PRIV_USER) {
         event.has_user_sp = true;
         event.user_sp = was->sp;
@@ -316,6 +329,7 @@ void plugin_exc_entered(CPUState *cpu, bool async)
     }
     plugin_departure_regs(cpu, &event);
     cpu_plugin_event_follow(cpu, event);
+    cpu_plugin_vclock_resume(cpu);
 }
 
 /*
@@ -330,6 +344,11 @@ void plugin_exc_return(CPUState *cpu, uint64_t target_pc)
     if (!cpu->plugin_events_on) {
         return;
     }
+    /*
+     * PLAN 02 §7.2: "The tracer's own cost, instrumentation and excursions
+     * alike, shifts guest-visible time as little as possible"
+     */
+    cpu_plugin_vclock_pause(cpu);
     plugin_context_now(cpu, &now);
     if (now.priv == PRIV_USER) {
         event.has_user_sp = true;
@@ -337,6 +356,7 @@ void plugin_exc_return(CPUState *cpu, uint64_t target_pc)
     }
     plugin_event_regfile(cpu, &event, NULL, target_pc);
     cpu_plugin_event_follow(cpu, event);
+    cpu_plugin_vclock_resume(cpu);
 }
 
 /*

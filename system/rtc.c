@@ -44,6 +44,27 @@ static int rtc_realtime_clock_offset; /* used only with QEMU_CLOCK_REALTIME */
 static int rtc_host_datetime_offset = -1; /* valid & used only with
                                              RTC_BASE_DATETIME */
 QEMUClockType rtc_clock;
+
+/*
+ * PLAN 04 §2.6: "the instrumentation's wall time never reaches the guest
+ * clock"
+ * A guest's RTC keeps the host's clock unless the user names another, and
+ * the host's clock runs on through a plugin's work, where the virtual clock
+ * stands still.  A guest that sets one of its clocks by the other (the MIPS
+ * Malta kernel measures its counter's rate over a second of the RTC's) then
+ * keeps the host's time in both.  So where a plugin is loaded and the user
+ * named no clock, the RTC keeps the virtual clock; plugins are loaded before
+ * the board makes its RTC.
+ * PLAN 04 §2.6: "two oscillators cannot be frozen together"
+ */
+static bool rtc_clock_named;
+
+void rtc_follow_virtual_clock(void)
+{
+    if (!rtc_clock_named) {
+        rtc_clock = QEMU_CLOCK_VIRTUAL;
+    }
+}
 /***********************************************************/
 /* RTC reference time/date access */
 static time_t qemu_ref_timedate(QEMUClockType clock)
@@ -159,6 +180,12 @@ void configure_rtc(QemuOpts *opts)
         }
     }
     value = qemu_opt_get(opts, "clock");
+    /*
+     * PLAN 04 §2.6: "the instrumentation's wall time never reaches the guest
+     * clock"
+     * A clock the user names is the RTC's, plugin or none.
+     */
+    rtc_clock_named = value != NULL;
     if (value) {
         if (!strcmp(value, "host")) {
             rtc_clock = QEMU_CLOCK_HOST;

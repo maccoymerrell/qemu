@@ -43,6 +43,12 @@
 #include "system/replay.h"
 #include "system/runstate.h"
 #include "system/cpu-timers.h"
+/*
+ * PLAN 04 §2.6: "`vclock_agency_*` (`accel/tcg/cpu-exec.c`, `system/cpus.c`;
+ * system mode, host-derived clock)"
+ * Whether the accelerator is TCG, whose vCPUs have boundaries of their own.
+ */
+#include "system/tcg.h"
 #include "system/whpx.h"
 #include "hw/boards.h"
 #include "hw/hw.h"
@@ -451,6 +457,44 @@ void qemu_wait_io_event_common(CPUState *cpu)
     process_queued_cpu_work(cpu);
 }
 
+/*
+ * PLAN 04 §2.6: "while a plugin is loaded the vCPU evaluates virtual-clock
+ * deadlines at its own instruction-slice boundaries and the iothread does
+ * not"
+ * vclock_agency_arm() is the loading of a plugin.  The vCPUs take the
+ * virtual clock where they have boundaries of their own to evaluate it at:
+ * under TCG, on the host-derived clock (under `-icount` it is theirs
+ * already).  It is called before any vCPU thread starts.
+ */
+void vclock_agency_arm(void)
+{
+    if (tcg_enabled() && !icount_enabled()) {
+        qemu_clock_vcpus_take_virtual();
+    }
+}
+
+/*
+ * PLAN 04 §2.6: "(`qemu_clock_use_for_deadline(VIRTUAL)` reads false; the
+ * halt rule lifts the exclusion when every vCPU is parked)"
+ * A vCPU thread runs from where it starts executing (vclock_agency_unpark())
+ * and is parked through its idle wait and at its end (vclock_agency_park()),
+ * each under the BQL.  The park that leaves none running wakes the main
+ * loop, whose wait was reckoned without the virtual clock.
+ */
+void vclock_agency_unpark(void)
+{
+    if (qemu_clock_vcpus_took_virtual()) {
+        qemu_clock_vcpu_runs(true);
+    }
+}
+
+void vclock_agency_park(void)
+{
+    if (qemu_clock_vcpus_took_virtual() && !qemu_clock_vcpu_runs(false)) {
+        qemu_notify_event();
+    }
+}
+
 void qemu_wait_io_event(CPUState *cpu)
 {
     bool slept = false;
@@ -459,10 +503,12 @@ void qemu_wait_io_event(CPUState *cpu)
         if (!slept) {
             slept = true;
             qemu_plugin_vcpu_idle_cb(cpu);
+            vclock_agency_park();
         }
         qemu_cond_wait(cpu->halt_cond, &bql);
     }
     if (slept) {
+        vclock_agency_unpark();
         qemu_plugin_vcpu_resume_cb(cpu);
     }
 

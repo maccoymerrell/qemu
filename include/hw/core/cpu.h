@@ -619,6 +619,15 @@ struct CPUState {
      */
     GArray *plugin_raise_held;
     /*
+     * PLAN 04 §2.6: "the virtual clock's *value* stands still around every
+     * plugin callback dispatch (translation, `after`, memory, event drain)
+     * and across a session"
+     * How many dispatches this vCPU is inside, one within another, and
+     * whether the block it runs holds the clock still for those it makes.
+     */
+    unsigned int plugin_vclock_depth;
+    bool plugin_vclock_block;
+    /*
      * PLAN 04 §2.1: "returns the facts up to and including the first
      * `kind != NONE` instruction and, on MIPS, its slot."
      * The facts the last decode asked on this vCPU returned, which stay as

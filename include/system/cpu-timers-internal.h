@@ -41,6 +41,27 @@ typedef struct TimersState {
 
     int16_t cpu_ticks_enabled;
 
+    /*
+     * PLAN 04 §2.6: "the virtual clock's *value* stands still around every
+     * plugin callback dispatch (translation, `after`, memory, event drain)
+     * and across a session"
+     * @plugin_freezes is how many dispatches hold the clock still, over
+     * every vCPU; the clock and the tick counter run while the run state
+     * wants them (@cpu_ticks_enabled) and it is zero.
+     * PLAN 04 §2.6: "x86 locks the TSC to the virtual clock once (two
+     * oscillators cannot be frozen together; the ratio is measured at start)"
+     * @host_ticks_began and @host_clock_began are the host's two sources as
+     * the emulator started.  Once @ticks_per_ns is set (ticks to a
+     * nanosecond, 32 fraction bits) the tick counter is @ticks_locked and as
+     * many ticks as the clock has gone on since @clock_locked.
+     */
+    int32_t plugin_freezes;
+    int64_t host_ticks_began;
+    int64_t host_clock_began;
+    uint64_t ticks_per_ns;
+    int64_t ticks_locked;
+    int64_t clock_locked;
+
     /* Conversion factor from emulated instructions to virtual clock ticks.  */
     int16_t icount_time_shift;
     /* Icount delta used for shift auto adjust. */

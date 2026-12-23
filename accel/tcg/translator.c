@@ -8,6 +8,13 @@
  */
 
 #include "qemu/osdep.h"
+/*
+ * PLAN 04 §2.6: "while a plugin is loaded the vCPU evaluates virtual-clock
+ * deadlines at its own instruction-slice boundaries and the iothread does
+ * not"
+ * Whether the vCPUs have the clock, for the count of a slice.
+ */
+#include "qemu/timer.h"
 #include "qemu/log.h"
 #include "qemu/error-report.h"
 #include "exec/exec-all.h"
@@ -46,10 +53,33 @@ bool translator_io_start(DisasContextBase *db)
     return true;
 }
 
+/*
+ * PLAN 04 §2.6: "while a plugin is loaded the vCPU evaluates virtual-clock
+ * deadlines at its own instruction-slice boundaries and the iothread does
+ * not"
+ * Whether a block counts its instructions off a slice.  A slice is counted
+ * as `-icount` counts its budget: a block takes its instructions off the
+ * count as it is entered, and one the count is too short for leaves by the
+ * check every block makes, before it runs (cpu_loop_exec_tb() is where the
+ * slice ends).  The vCPUs take the clock before anything is translated, so
+ * every block counts or none does; a block that makes no check counts
+ * nothing.  A user-mode emulator has no virtual clock, and no slice.
+ */
+static bool tb_counts_slice(uint32_t cflags)
+{
+#ifdef CONFIG_USER_ONLY
+    return false;
+#else
+    return qemu_clock_vcpus_took_virtual() &&
+           !(cflags & (CF_USE_ICOUNT | CF_NOIRQ));
+#endif
+}
+
 static TCGOp *gen_tb_start(DisasContextBase *db, uint32_t cflags)
 {
     TCGv_i32 count = NULL;
     TCGOp *icount_start_insn = NULL;
+    bool slice = tb_counts_slice(cflags);
 
     if ((cflags & CF_USE_ICOUNT) || !(cflags & CF_NOIRQ)) {
         count = tcg_temp_new_i32();
@@ -58,7 +88,7 @@ static TCGOp *gen_tb_start(DisasContextBase *db, uint32_t cflags)
                        - offsetof(ArchCPU, env));
     }
 
-    if (cflags & CF_USE_ICOUNT) {
+    if ((cflags & CF_USE_ICOUNT) || slice) {
         /*
          * We emit a sub with a dummy immediate argument. Keep the insn index
          * of the sub so that we later (when we know the actual insn count)
@@ -82,7 +112,7 @@ static TCGOp *gen_tb_start(DisasContextBase *db, uint32_t cflags)
         tcg_gen_brcondi_i32(TCG_COND_LT, count, 0, tcg_ctx->exitreq_label);
     }
 
-    if (cflags & CF_USE_ICOUNT) {
+    if ((cflags & CF_USE_ICOUNT) || slice) {
         tcg_gen_st16_i32(count, tcg_env,
                          offsetof(ArchCPU, parent_obj.neg.icount_decr.u16.low)
                          - offsetof(ArchCPU, env));
@@ -94,7 +124,13 @@ static TCGOp *gen_tb_start(DisasContextBase *db, uint32_t cflags)
 static void gen_tb_end(const TranslationBlock *tb, uint32_t cflags,
                        TCGOp *icount_start_insn, int num_insns)
 {
-    if (cflags & CF_USE_ICOUNT) {
+    /*
+     * PLAN 04 §2.6: "the vCPU evaluates virtual-clock deadlines at its own
+     * instruction-slice boundaries"
+     * A block that counts, off `-icount`'s budget or off a slice, is given
+     * its count here.
+     */
+    if (icount_start_insn) {
         /*
          * Update the num_insn immediate parameter now that we know
          * the actual insn count.

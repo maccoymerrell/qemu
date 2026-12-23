@@ -245,6 +245,14 @@ static int plugin_load(struct qemu_plugin_desc *desc, const qemu_info_t *info, E
     ctx->installing = true;
     rc = install(ctx->id, info, desc->argc, desc->argv);
     ctx->installing = false;
+    /*
+     * PLAN 04 §2.6: "while a plugin is loaded the vCPU evaluates
+     * virtual-clock deadlines at its own instruction-slice boundaries and
+     * the iothread does not"
+     */
+    if (!rc) {
+        plugin_installed();
+    }
     if (rc) {
         error_setg(errp, "Could not load plugin %s: qemu_plugin_install returned error code %d",
                    desc->path, rc);

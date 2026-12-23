@@ -475,11 +475,18 @@ void qemu_plugin_tb_trans_cb(CPUState *cpu, struct qemu_plugin_tb *tb)
 
     /* no plugin_state->event_mask check here; caller should have checked */
 
+    /*
+     * PLAN 04 §2.6: "the virtual clock's *value* stands still around every
+     * plugin callback dispatch (translation, `after`, memory, event drain)
+     * and across a session"
+     */
+    cpu_plugin_vclock_pause(cpu);
     QLIST_FOREACH_SAFE_RCU(cb, &plugin.cb_lists[ev], entry, next) {
         qemu_plugin_vcpu_tb_trans_cb_t func = cb->f.vcpu_tb_trans;
 
         func(cb->ctx->id, tb);
     }
+    cpu_plugin_vclock_resume(cpu);
 }
 
 /*

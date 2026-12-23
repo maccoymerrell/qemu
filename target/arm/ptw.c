@@ -16,6 +16,11 @@
 #include "internals.h"
 #include "cpu-features.h"
 #include "idau.h"
+/*
+ * PLAN 04 §2.4: "One `TCGCPUOps` hook per fact; `plugins/api.c` wraps each
+ * into the `qemu_plugin_*` function of 03"
+ */
+#include "qemu/qemu-plugin.h"
 
 typedef struct S1Translate {
     /*
@@ -57,6 +62,16 @@ typedef struct S1Translate {
      */
     bool in_debug;
     /*
+     * in_query: with in_debug, the walk answers what an access would meet.
+     * It is checked as the access is, the access flag included, where a
+     * debugger's look is stopped by no permission and by no access flag.
+     * Like the look it writes no descriptor, changes no TLB and reads no
+     * table through a device.
+     * PLAN 04 §2.4: "forbids accessed/dirty writeback and TLB install (the
+     * `in_debug`-style flag each already has or"
+     */
+    bool in_query;
+    /*
      * If this is stage 2 of a stage 1+2 page table walk, then this must
      * be true if stage 1 is an EL0 access; otherwise this is ignored.
      * Stage 2 is indicated by in_mmu_idx set to ARMMMUIdx_Stage2{,_S}.
@@ -68,7 +83,25 @@ typedef struct S1Translate {
     hwaddr out_virt;
     hwaddr out_phys;
     void *out_host;
+    /*
+     * out_level: where a walk of this stage's tables faulted, the level it
+     * had reached, whichever stage the fault is of.
+     * PLAN 04 §2.4: "`walk_page_tables(cpu, root, cb)`: per target, a leaf
+     * walk of the tables at `root` (x86 4/5"
+     */
+    int out_level;
 } S1Translate;
+
+/*
+ * Whether the walk is held to what the guest may do with the page: the
+ * processor's own access and a query are, a debugger's look is not.
+ * PLAN 02a §4: "through the live context as a debugger reads them,
+ * unaffected by the guest's own access"
+ */
+static bool ptw_is_checked(const S1Translate *ptw)
+{
+    return !ptw->in_debug || ptw->in_query;
+}
 
 static bool get_phys_addr_nogpc(CPUARMState *env, S1Translate *ptw,
                                 vaddr address,
@@ -299,8 +332,35 @@ static bool regime_translation_disabled(CPUARMState *env, ARMMMUIdx mmu_idx,
     return (regime_sctlr(env, mmu_idx) & SCTLR_M) == 0;
 }
 
+/*
+ * One entry of the granule protection table, at @at.  A walk that only
+ * looks (@look: a debug access, a query) reads it where it is RAM, as it
+ * reads a translation table, and never through a device, which would see
+ * an access the machine did not make.
+ * PLAN 04 §2.4: "`probe_translate(cpu, vaddr, access ∈ {FETCH, DATA},
+ * priv, &paddr, &prot)`: one side-effect-free"
+ */
+static bool gpt_entry(CPUARMState *env, bool look, hwaddr at,
+                      MemTxAttrs attrs, uint64_t *entry)
+{
+    CPUState *cs = env_cpu(env);
+    MemTxResult result = MEMTX_OK;
+
+    if (look) {
+        void *host = cpu_ram_ptr(cs, at, attrs, sizeof(*entry), NULL);
+
+        if (host) {
+            *entry = ldq_le_p(host);
+        }
+        return host != NULL;
+    }
+    *entry = address_space_ldq_le(arm_addressspace(cs, attrs), at, attrs,
+                                  &result);
+    return result == MEMTX_OK;
+}
+
 static bool granule_protection_check(CPUARMState *env, uint64_t paddress,
-                                     ARMSecuritySpace pspace,
+                                     ARMSecuritySpace pspace, bool look,
                                      ARMMMUFaultInfo *fi)
 {
     MemTxAttrs attrs = {
@@ -311,8 +371,6 @@ static bool granule_protection_check(CPUARMState *env, uint64_t paddress,
     uint64_t gpccr = env->cp15.gpccr_el3;
     unsigned pps, pgs, l0gptsz, level = 0;
     uint64_t tableaddr, pps_mask, align, entry, index;
-    AddressSpace *as;
-    MemTxResult result;
     int gpi;
 
     if (!FIELD_EX64(gpccr, GPCCR, GPC)) {
@@ -395,13 +453,15 @@ static bool granule_protection_check(CPUARMState *env, uint64_t paddress,
     align = MAKE_64BIT_MASK(0, align);
     tableaddr &= ~align;
 
-    as = arm_addressspace(env_cpu(env), attrs);
-
-    /* Level 0 lookup. */
+    /*
+     * Level 0 lookup.  An entry a look cannot read without an access is
+     * one it could not read.
+     * PLAN 04 §2.4: "`qemu_plugin_phys_page` = the DATA walk at the
+     * current privilege succeeds and lands in RAM"
+     */
     index = extract64(paddress, l0gptsz, pps - l0gptsz);
     tableaddr += index * 8;
-    entry = address_space_ldq_le(as, tableaddr, attrs, &result);
-    if (result != MEMTX_OK) {
+    if (!gpt_entry(env, look, tableaddr, attrs, &entry)) {
         goto fault_eabt;
     }
 
@@ -428,8 +488,7 @@ static bool granule_protection_check(CPUARMState *env, uint64_t paddress,
     level = 1;
     index = extract64(paddress, pgs + 4, l0gptsz - pgs - 4);
     tableaddr += index * 8;
-    entry = address_space_ldq_le(as, tableaddr, attrs, &result);
-    if (result != MEMTX_OK) {
+    if (!gpt_entry(env, look, tableaddr, attrs, &entry)) {
         goto fault_eabt;
     }
 
@@ -579,6 +638,12 @@ static bool S1_ptw_translate(CPUARMState *env, S1Translate *ptw,
             .in_ptw_idx = ptw_idx_for_stage_2(env, s2_mmu_idx),
             .in_space = s2_space,
             .in_debug = true,
+            /*
+             * PLAN 04 §2.4: "walk of the real page tables at the `mmu_idx`
+             * of `priv` — each target's own translate function"
+             * A table's address is translated by a walk of the same kind.
+             */
+            .in_query = ptw->in_query,
         };
         GetPhysAddrResult s2 = { };
 
@@ -588,7 +653,19 @@ static bool S1_ptw_translate(CPUARMState *env, S1Translate *ptw,
 
         ptw->out_phys = s2.f.phys_addr;
         pte_attrs = s2.cacheattrs.attrs;
-        ptw->out_host = NULL;
+        /*
+         * PLAN 04 §2.4: "`probe_translate(cpu, vaddr, access ∈ {FETCH, DATA},
+         * priv, &paddr, &prot)`: one side-effect-free"
+         * A table is read where it is RAM, in the address space its
+         * translation names, and never through a device, which would see an
+         * access the machine did not make.
+         */
+        ptw->out_host = cpu_ram_ptr(env_cpu(env), s2.f.phys_addr, s2.f.attrs,
+                                    1, NULL);
+        if (!ptw->out_host) {
+            fi->type = ARMFault_SyncExternalOnWalk;
+            goto fail;
+        }
         ptw->out_rw = false;
         ptw->out_space = s2.f.attrs.space;
     } else {
@@ -1920,7 +1997,13 @@ static bool get_phys_addr_lpae(CPUARMState *env, S1Translate *ptw,
     descaddr &= ~(hwaddr)(page_size - 1);
     descaddr |= (address & (page_size - 1));
 
-    if (likely(!ptw->in_debug)) {
+    /*
+     * PLAN 04 §2.4: "forbids accessed/dirty writeback and TLB install (the
+     * `in_debug`-style flag each already has or"
+     * A query meets the access flag as the access would, and prepares the
+     * descriptor the access would write; it does not write it.
+     */
+    if (likely(ptw_is_checked(ptw))) {
         /*
          * Access flag.
          * If HA is enabled, prepare to update the descriptor below.
@@ -2121,13 +2204,20 @@ static bool get_phys_addr_lpae(CPUARMState *env, S1Translate *ptw,
         result->f.tlb_fill_flags = 0;
     }
 
-    if (!(result->f.prot & (1 << access_type))) {
+    /*
+     * PLAN 04 §2.4: "PAN/PAN3/EPAN clauses when `ptw->in_debug` (02 §5.1: the
+     * tracer's read, never the guest's)."
+     * A debugger's look is stopped by no permission: PAN is one of the
+     * guest's restrictions of its own accesses, and so are a page's user
+     * and execute-only settings.
+     */
+    if (ptw_is_checked(ptw) && !(result->f.prot & (1 << access_type))) {
         fi->type = ARMFault_Permission;
         goto do_fault;
     }
 
     /* If FEAT_HAFDBS has made changes, update the PTE. */
-    if (new_descriptor != descriptor) {
+    if (new_descriptor != descriptor && !ptw->in_debug) {
         new_descriptor = arm_casq_ptw(env, descriptor, new_descriptor, ptw, fi);
         if (fi->type != ARMFault_None) {
             goto do_fault;
@@ -2166,6 +2256,12 @@ static bool get_phys_addr_lpae(CPUARMState *env, S1Translate *ptw,
  do_translation_fault:
     fi->type = ARMFault_Translation;
  do_fault:
+    /*
+     * PLAN 04 §2.4: "`walk_page_tables(cpu, root, cb)`: per target, a leaf
+     * walk of the tables at `root` (x86 4/5"
+     * The leaf walk steps over what an entry of this level spans.
+     */
+    ptw->out_level = level;
     if (fi->s1ptw) {
         /* Retain the existing stage 2 fi->level */
         assert(fi->stage2);
@@ -3527,8 +3623,14 @@ static bool get_phys_addr_gpc(CPUARMState *env, S1Translate *ptw,
                             memop, result, fi)) {
         return true;
     }
+    /*
+     * A walk that only looks reads the protection table as it reads the
+     * translation's own (gpt_entry).
+     * PLAN 04 §2.4: "`probe_translate(cpu, vaddr, access ∈ {FETCH, DATA},
+     * priv, &paddr, &prot)`: one side-effect-free"
+     */
     if (!granule_protection_check(env, result->f.phys_addr,
-                                  result->f.attrs.space, fi)) {
+                                  result->f.attrs.space, ptw->in_debug, fi)) {
         fi->type = ARMFault_GPCFOnOutput;
         return true;
     }
@@ -3549,12 +3651,22 @@ bool get_phys_addr_with_space_nogpc(CPUARMState *env, vaddr address,
                                memop, result, fi);
 }
 
-bool get_phys_addr(CPUARMState *env, vaddr address,
-                   MMUAccessType access_type, MemOp memop, ARMMMUIdx mmu_idx,
-                   GetPhysAddrResult *result, ARMMMUFaultInfo *fi)
+/*
+ * PLAN 04 §2.4: "(`get_physical_address` on x86/RISC-V/MIPS, `get_phys_addr`
+ * on Arm) called with a flag that"
+ * get_phys_addr() with the flag: the processor's own access, or a query of
+ * what the access would meet (S1Translate.in_query).
+ */
+static bool get_phys_addr_flagged(CPUARMState *env, vaddr address,
+                                  MMUAccessType access_type, MemOp memop,
+                                  ARMMMUIdx mmu_idx, bool query,
+                                  GetPhysAddrResult *result,
+                                  ARMMMUFaultInfo *fi)
 {
     S1Translate ptw = {
         .in_mmu_idx = mmu_idx,
+        .in_debug = query,
+        .in_query = query,
     };
     ARMSecuritySpace ss;
 
@@ -3621,6 +3733,18 @@ bool get_phys_addr(CPUARMState *env, vaddr address,
                              memop, result, fi);
 }
 
+bool get_phys_addr(CPUARMState *env, vaddr address,
+                   MMUAccessType access_type, MemOp memop, ARMMMUIdx mmu_idx,
+                   GetPhysAddrResult *result, ARMMMUFaultInfo *fi)
+{
+    /*
+     * PLAN 04 §2.4: "(`get_physical_address` on x86/RISC-V/MIPS,
+     * `get_phys_addr` on Arm) called with a flag that"
+     */
+    return get_phys_addr_flagged(env, address, access_type, memop, mmu_idx,
+                                 false, result, fi);
+}
+
 hwaddr arm_cpu_get_phys_page_attrs_debug(CPUState *cs, vaddr addr,
                                          MemTxAttrs *attrs)
 {
@@ -3644,4 +3768,280 @@ hwaddr arm_cpu_get_phys_page_attrs_debug(CPUState *cs, vaddr addr,
         return -1;
     }
     return res.f.phys_addr;
+}
+
+/*
+ * PLAN 04 §2.4: "masked), always programmed, `CR0.PG`; Arm current EL,
+ * `TTBR0_EL1` (the root of the regime in"
+ * PLAN 04 §2.4: "force), programmed, `SCTLR_EL1.M`; RISC-V `priv`,
+ * `satp.PPN << 12`, programmed = `satp.MODE != 0`"
+ * PLAN 02 §5.4: "An address space is a set of page tables. The ASID tags its
+ * TLB entries"
+ * An exception level is a PRIV as it stands.  The root is the base address
+ * of TTBR0 of the regime that translates for the level in force (BADDR, bits
+ * 47:1): the ASID field tags the tables' TLB entries and the CnP bit shares
+ * them, and neither is part of the root.  Translation is on where that
+ * regime's stage 1 is.
+ */
+const char *arm_plugin_state(CPUState *cs, unsigned int *priv, uint64_t *root,
+                             bool *programmed, bool *paging)
+{
+    CPUARMState *env = cpu_env(cs);
+    ARMMMUIdx s1 = arm_stage1_mmu_idx(env);
+
+    *priv = arm_current_el(env);
+    *root = env->cp15.ttbr0_el[regime_el(env, s1)] & MAKE_64BIT_MASK(1, 47);
+    *programmed = true;
+    *paging = !regime_translation_disabled(env, s1, arm_security_space(env));
+    return NULL;
+}
+
+/*
+ * PLAN 04 §2.4: "`vaddr_is_kernel(cpu, vaddr)`: the target's own kernel/user
+ * split of the virtual address space"
+ * A regime with two ranges gives the kernel the upper one, which TTBR1
+ * translates and bit 55 of an address selects.  A regime with one range, or
+ * with translation off, has no split, and an address is the kernel's when
+ * the code that runs is not EL0's.
+ */
+bool arm_vaddr_is_kernel(CPUState *cs, vaddr addr)
+{
+    CPUARMState *env = cpu_env(cs);
+    ARMMMUIdx s1 = arm_stage1_mmu_idx(env);
+
+    if (regime_has_2_ranges(s1) &&
+        !regime_translation_disabled(env, s1, arm_security_space(env))) {
+        return extract64(addr, 55, 1);
+    }
+    return arm_current_el(env) != 0;
+}
+
+/*
+ * PLAN 04 §2.4: "`probe_translate(cpu, vaddr, access ∈ {FETCH, DATA}, priv,
+ * &paddr, &prot)`: one side-effect-free"
+ * PLAN 04 §2.4: "walk of the real page tables at the `mmu_idx` of `priv` —
+ * each target's own translate function"
+ *
+ * The translation arm_cpu_tlb_fill_align() makes, both stages and the
+ * granule protection check, made as a query.  The MMU index is the one the
+ * level's accesses are made at, so PSTATE.PAN counts as it does for the
+ * access asked about.  A level the processor does not have, or has not
+ * enabled, makes no access.  The attributes name the security space the
+ * address is one of.
+ */
+static bool arm_probe_walk(CPUARMState *env, vaddr addr, MMUAccessType access,
+                           ARMMMUIdx mmu_idx, hwaddr *paddr, int *prot,
+                           MemTxAttrs *attrs)
+{
+    GetPhysAddrResult res = {};
+    ARMMMUFaultInfo fi = {};
+
+    if (get_phys_addr_flagged(env, addr, access, 0, mmu_idx, true, &res,
+                              &fi)) {
+        return false;
+    }
+    *paddr = res.f.phys_addr;
+    *prot = res.f.prot;
+    *attrs = res.f.attrs;
+    return true;
+}
+
+bool arm_probe_translate(CPUState *cs, vaddr addr, MMUAccessType access,
+                         unsigned int priv, hwaddr *paddr, int *prot,
+                         MemTxAttrs *attrs)
+{
+    CPUARMState *env = cpu_env(cs);
+
+    if (priv > 3 || (priv == 3 && !arm_feature(env, ARM_FEATURE_EL3)) ||
+        (priv == 2 && !arm_is_el2_enabled(env))) {
+        return false;
+    }
+    return arm_probe_walk(env, addr, access, arm_mmu_idx_el(env, priv),
+                          paddr, prot, attrs);
+}
+
+/*
+ * The same walk at the MMU index an access was made at: an unprivileged
+ * load or store (LDTR, STTR, a copy's unprivileged side) is made as EL0's
+ * from a level that PSTATE.PAN keeps off EL0's pages.
+ * PLAN 02 §1: "in system mode with
+ * `physaddr=1` the physical page it touched"
+ */
+bool arm_probe_translate_idx(CPUState *cs, vaddr addr, MMUAccessType access,
+                             int mmu_idx, hwaddr *paddr, int *prot,
+                             MemTxAttrs *attrs)
+{
+    CPUARMState *env = cpu_env(cs);
+
+    return arm_probe_walk(env, addr, access, core_to_arm_mmu_idx(env, mmu_idx),
+                          paddr, prot, attrs);
+}
+
+/*
+ * PLAN 04 §2.4: "`walk_page_tables(cpu, root, cb)`: per target, a leaf walk
+ * of the tables at `root` (x86 4/5"
+ * PLAN 04 §2.4: "level, Arm stage-1 of the regime, RISC-V Sv39/48/57 by
+ * `satp.MODE`, MIPS the walker's tables)"
+ *
+ * The stage-1 tables of the regime in force, where it is an AArch64 regime.
+ * No descriptor is read here: each address is asked of the walk itself,
+ * stage 1 alone, and where the walk faults it says at which level, which
+ * is what the entry it stopped at spans.  A leaf is an entry a debugger's
+ * look ends at, unless its access flag is clear where nothing but a handler
+ * sets one: an access there faults whatever it is, and no page is mapped.
+ * PLAN 02 §9.6: "(an absent page faults, and that fault is a real
+ * event the trace records)"
+ * Under a second stage a leaf's frame is the guest's, and is not given as a
+ * physical one.
+ */
+typedef struct ARMLeafWalk {
+    CPUARMState *env;
+    ARMSecuritySpace space;
+    ARMMMUIdx priv;             /* the regime's privileged index, PAN aside */
+    ARMMMUIdx user;             /* its EL0 index; @priv where it has no EL0 */
+    bool staged;                /* a second stage follows */
+    void (*leaf)(uint64_t vaddr, uint64_t size,
+                 unsigned int perms, bool has_ppage,
+                 uint64_t ppage, void *opaque);
+    void *opaque;
+} ARMLeafWalk;
+
+/*
+ * Stage 1 of @addr at @idx: a query of @access, or a debugger's look.
+ * Returns the fault it ends in, ARMFault_None where it ends at a page.
+ */
+static ARMFaultType arm_leaf_s1(const ARMLeafWalk *w, ARMMMUIdx idx,
+                                uint64_t addr, MMUAccessType access,
+                                bool query, GetPhysAddrResult *res,
+                                int *level)
+{
+    S1Translate ptw = {
+        .in_mmu_idx = idx,
+        .in_space = w->space,
+        .in_debug = true,
+        .in_query = query,
+    };
+    ARMMMUFaultInfo fi = {};
+
+    *res = (GetPhysAddrResult){};
+    if (!get_phys_addr_nogpc(w->env, &ptw, addr, access, 0, res, &fi)) {
+        return ARMFault_None;
+    }
+    *level = ptw.out_level;
+    return fi.type;
+}
+
+/*
+ * The leaf at @addr, reported; returns what to step over, the leaf or the
+ * entry the walk stopped at.  The permissions are EL0's where EL0 has any
+ * (a debugger's look tells them, which none of them stops), and the
+ * privileged level's otherwise.  A page whose dirty state the hardware
+ * manages is written through a descriptor that says read-only until the
+ * first store: what a store there would meet says whether it is writable,
+ * and it meets the access flag before any permission.
+ */
+static uint64_t arm_leaf_at(const ARMLeafWalk *w, uint64_t addr, int stride)
+{
+    GetPhysAddrResult at, as;
+    unsigned int perms = 0;
+    int level = 0, prot, user = 0;
+    uint64_t size;
+
+    if (arm_leaf_s1(w, w->priv, addr, MMU_DATA_LOAD, false, &at, &level)) {
+        return 1ULL << MIN(63, stride * (4 - level) + 3);
+    }
+    size = 1ULL << at.f.lg_page_size;
+    prot = at.f.prot;
+    if (w->user != w->priv &&
+        !arm_leaf_s1(w, w->user, addr, MMU_DATA_LOAD, false, &as, &level)) {
+        user = as.f.prot;
+    }
+    if (user) {
+        prot = user;
+    }
+    switch (arm_leaf_s1(w, user ? w->user : w->priv, addr, MMU_DATA_STORE,
+                        true, &as, &level)) {
+    case ARMFault_None:
+        prot = as.f.prot;
+        break;
+    case ARMFault_Permission:
+        break;
+    default:
+        return size;            /* no access ends at it */
+    }
+    perms |= prot & PAGE_READ ? QEMU_PLUGIN_PERM_R : 0;
+    perms |= prot & PAGE_WRITE ? QEMU_PLUGIN_PERM_W : 0;
+    perms |= prot & PAGE_EXEC ? QEMU_PLUGIN_PERM_X : 0;
+    perms |= user ? QEMU_PLUGIN_PERM_U : 0;
+    w->leaf(addr & ~(size - 1), size, perms, !w->staged,
+            at.f.phys_addr & ~(size - 1), w->opaque);
+    return size;
+}
+
+/* One range of the regime: the lower from 0, or the upper to the top. */
+static void arm_leaf_range(const ARMLeafWalk *w, bool upper)
+{
+    ARMVAParameters p = aa64_va_parameters(w->env, upper ? UINT64_MAX : 0,
+                                           w->priv, true,
+                                           !arm_el_is_aa64(w->env, 1));
+    int stride = arm_granule_bits(p.gran) - 3;
+    uint64_t addr, last, end;
+
+    if (p.tsz_oob || p.epd) {
+        return;                 /* every address of the range faults */
+    }
+    addr = upper ? -(1ULL << (64 - p.tsz)) : 0;
+    last = addr + (1ULL << (64 - p.tsz)) - 1;
+    for (;;) {
+        end = addr | (arm_leaf_at(w, addr, stride) - 1);
+        if (end >= last) {
+            return;
+        }
+        addr = end + 1;
+    }
+}
+
+void arm_walk_page_tables(CPUState *cs, uint64_t root,
+                          void (*leaf)(uint64_t vaddr, uint64_t size,
+                                       unsigned int perms, bool has_ppage,
+                                       uint64_t ppage, void *opaque),
+                          void *opaque)
+{
+    CPUARMState *env = cpu_env(cs);
+    ARMLeafWalk w = {
+        .env = env, .space = arm_security_space(env),
+        .leaf = leaf, .opaque = opaque,
+    };
+
+    switch (arm_stage1_mmu_idx(env)) {
+    case ARMMMUIdx_Stage1_E0:
+    case ARMMMUIdx_Stage1_E1:
+    case ARMMMUIdx_Stage1_E1_PAN:
+        w.user = ARMMMUIdx_Stage1_E0;
+        w.priv = ARMMMUIdx_Stage1_E1;
+        /* as get_phys_addr_nogpc() decides it */
+        w.staged = arm_feature(env, ARM_FEATURE_EL2) &&
+                   !regime_translation_disabled(env, ARMMMUIdx_Stage2,
+                                                w.space);
+        break;
+    case ARMMMUIdx_E20_0:
+    case ARMMMUIdx_E20_2:
+    case ARMMMUIdx_E20_2_PAN:
+        w.user = ARMMMUIdx_E20_0;
+        w.priv = ARMMMUIdx_E20_2;
+        break;
+    case ARMMMUIdx_E2:
+    case ARMMMUIdx_E3:
+        w.user = w.priv = arm_stage1_mmu_idx(env);
+        break;
+    default:
+        return;                 /* no index of an AArch64 regime */
+    }
+    if (!arm_el_is_aa64(env, regime_el(env, w.priv))) {
+        return;
+    }
+    arm_leaf_range(&w, false);
+    if (regime_has_2_ranges(w.priv)) {
+        arm_leaf_range(&w, true);
+    }
 }

@@ -2749,6 +2749,15 @@ static const TCGCPUOps arm_tcg_ops = {
     .record_sigbus = arm_cpu_record_sigbus,
 #else
     .tlb_fill_align = arm_cpu_tlb_fill_align,
+    /*
+     * PLAN 04 §2.4: "One `TCGCPUOps` hook per fact; `plugins/api.c` wraps
+     * each into the `qemu_plugin_*` function of 03"
+     */
+    .plugin_state = arm_plugin_state,
+    .vaddr_is_kernel = arm_vaddr_is_kernel,
+    .probe_translate = arm_probe_translate,
+    .probe_translate_idx = arm_probe_translate_idx,
+    .walk_page_tables = arm_walk_page_tables,
     .cpu_exec_interrupt = arm_cpu_exec_interrupt,
     .cpu_exec_halt = arm_cpu_exec_halt,
     .do_interrupt = arm_cpu_do_interrupt,

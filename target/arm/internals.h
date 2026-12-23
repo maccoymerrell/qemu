@@ -1582,6 +1582,27 @@ bool get_phys_addr(CPUARMState *env, vaddr address,
                    GetPhysAddrResult *result, ARMMMUFaultInfo *fi)
     __attribute__((nonnull));
 
+/*
+ * The state view's hooks, which read the translation regime in force and
+ * ask its walk (ptw.c).
+ * PLAN 04 §2.4: "One `TCGCPUOps` hook per fact; `plugins/api.c` wraps each
+ * into the `qemu_plugin_*` function of 03"
+ */
+const char *arm_plugin_state(CPUState *cs, unsigned int *priv, uint64_t *root,
+                             bool *programmed, bool *paging);
+bool arm_vaddr_is_kernel(CPUState *cs, vaddr addr);
+bool arm_probe_translate(CPUState *cs, vaddr addr, MMUAccessType access,
+                         unsigned int priv, hwaddr *paddr, int *prot,
+                         MemTxAttrs *attrs);
+bool arm_probe_translate_idx(CPUState *cs, vaddr addr, MMUAccessType access,
+                             int mmu_idx, hwaddr *paddr, int *prot,
+                             MemTxAttrs *attrs);
+void arm_walk_page_tables(CPUState *cs, uint64_t root,
+                          void (*leaf)(uint64_t vaddr, uint64_t size,
+                                       unsigned int perms, bool has_ppage,
+                                       uint64_t ppage, void *opaque),
+                          void *opaque);
+
 /**
  * get_phys_addr_with_space_nogpc: get the physical address for a virtual
  *                                 address

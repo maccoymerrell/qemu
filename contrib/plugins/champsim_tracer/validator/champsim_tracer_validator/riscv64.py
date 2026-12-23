@@ -21,7 +21,6 @@ TOOL = 'riscv64-linux-gnu-'
 CC_FLAGS = ['-march=rv64g', '-mabi=lp64']
 # No compressed encodings and no linker relaxation: the program is the instructions written.
 PROLOGUE = '    .option norvc\n    .option norelax\n'
-INSN_SIZE = 4
 
 # PLAN 02 §9.3: "integer flags register, x86 (EFLAGS) and AArch64 (NZCV); RISC-V and MIPS have
 # none, so no byte."
@@ -107,12 +106,12 @@ def _binary(f, rd, ra, value_of_b):
 
 def small(rd, value):
     """rd = a constant of SMALL: one instruction, which a program may write over another."""
-    return [Inst('addi x%d, x0, %d' % (rd, value), 4,
+    return [Inst('addi x%d, x0, %d' % (rd, value),
                  _binary(ALU['add'], rd, 0, lambda t: value & MASK))]
 
 
 def offset(rd, base, off):
-    return [Inst('addi x%d, x%d, %d' % (rd, base, off), 4,
+    return [Inst('addi x%d, x%d, %d' % (rd, base, off),
                  _binary(ALU['add'], rd, base, lambda t: off & MASK))]
 
 
@@ -128,31 +127,40 @@ def _lower(rd, value_of):
     return run
 
 
+# An instruction says its text and what it does; where it lies and how long it is are the
+# linked program's to say.
+# PLAN 02 §1.7: "bytes that return to an earlier form are that earlier revision again; a record
+# names the bytes that executed"
 def number(rd, value):
     """rd = a constant of thirty-two bits."""
-    return [Inst('lui x%d, %d' % (rd, (value + 0x800) >> 12 & 0xfffff), 4,
+    return [Inst('lui x%d, %d' % (rd, (value + 0x800) >> 12 & 0xfffff),
                  _upper(rd, lambda m: value)),
-            Inst('addi x%d, x%d, %d' % (rd, rd, sext(value, 12)), 4, _lower(rd, lambda m: value))]
+            Inst('addi x%d, x%d, %d' % (rd, rd, sext(value, 12)), _lower(rd, lambda m: value))]
 
 
 def address(rd, symbol, off=0):
     """rd = the address of a symbol of the program, as the linker resolves it."""
     where = '%s+%d' % (symbol, off)
-    return [Inst('lui x%d, %%hi(%s)' % (rd, where), 4,
+    return [Inst('lui x%d, %%hi(%s)' % (rd, where),
                  _upper(rd, lambda m: m.symbols[symbol] + off)),
-            Inst('addi x%d, x%d, %%lo(%s)' % (rd, rd, where), 4,
+            Inst('addi x%d, x%d, %%lo(%s)' % (rd, rd, where),
                  _lower(rd, lambda m: m.symbols[symbol] + off))]
+
+
+def stack(symbol):
+    """Stand the thread on the stack that ends at a symbol."""
+    return address(2, symbol)
 
 
 def compute(rng, rd, ra, rb):
     """One arithmetic or logic instruction, of two registers or of a register and a constant."""
     if rng.random() < 0.5:
         op = rng.choice(sorted(ALU))
-        return [Inst('%s x%d, x%d, x%d' % (op, rd, ra, rb), 4,
+        return [Inst('%s x%d, x%d, x%d' % (op, rd, ra, rb),
                      _binary(ALU[op], rd, ra, lambda t: _read(t, rb)))]
     op = rng.choice(sorted(IMMEDIATE))
     imm = rng.randrange(64) if op in SHIFTS else rng.randrange(-2048, 2048)
-    return [Inst('%s x%d, x%d, %d' % (op, rd, ra, imm), 4,
+    return [Inst('%s x%d, x%d, %d' % (op, rd, ra, imm),
                  _binary(ALU[IMMEDIATE[op]], rd, ra, lambda t: imm & MASK))]
 
 
@@ -165,7 +173,7 @@ def _load(kind, rd, base, off):
         datum = m.load(addr, size)
         value = sext(datum, 8 * size) if signed and datum is not None else datum
         return effect(dsts=[_write(t, rd, value)], loads=[Access(addr, size, datum)])
-    return Inst('%s x%d, %d(x%d)' % (kind, rd, off, base), 4, run)
+    return Inst('%s x%d, %d(x%d)' % (kind, rd, off, base), run)
 
 
 def _store(kind, rs, base, off):
@@ -176,7 +184,7 @@ def _store(kind, rs, base, off):
         datum = None if value is None else value & ((1 << 8 * size) - 1)
         m.store(addr, size, datum)
         return effect(stores=[Access(addr, size, datum)])
-    return Inst('%s x%d, %d(x%d)' % (kind, rs, off, base), 4, run)
+    return Inst('%s x%d, %d(x%d)' % (kind, rs, off, base), run)
 
 
 def load(rng, rd, base, slot):
@@ -202,8 +210,8 @@ def _branch(cond, ra, rb, label):
         a, b = _read(t, ra), _read(t, rb)
         _known(a, b)
         taken = CONDS[cond](a, b)
-        return effect(outcome=(taken, m.symbols[label] if taken else t.pc + 4))
-    return Inst('%s x%d, x%d, %s' % (cond, ra, rb, label), 4, run)
+        return effect(outcome=(taken, m.symbols[label] if taken else t.next))
+    return Inst('%s x%d, x%d, %s' % (cond, ra, rb, label), run)
 
 
 def branch(rng, ra, rb, label):
@@ -217,16 +225,16 @@ def count_down(reg, label):
 
 def _jal(rd, label):
     def run(m, t):
-        return effect(dsts=[_write(t, rd, t.pc + 4)], outcome=(True, m.symbols[label]))
-    return Inst('jal x%d, %s' % (rd, label), 4, run)
+        return effect(dsts=[_write(t, rd, t.next)], outcome=(True, m.symbols[label]))
+    return Inst('jal x%d, %s' % (rd, label), run)
 
 
 def _jalr(rd, rs):
     def run(m, t):
         target = _read(t, rs)
         _known(target)
-        return effect(dsts=[_write(t, rd, t.pc + 4)], outcome=(True, target & ~1 & MASK))
-    return Inst('jalr x%d, x%d, 0' % (rd, rs), 4, run)
+        return effect(dsts=[_write(t, rd, t.next)], outcome=(True, target & ~1 & MASK))
+    return Inst('jalr x%d, x%d, 0' % (rd, rs), run)
 
 
 def jump(label):
@@ -257,7 +265,7 @@ def _lr(rd, ra, size):
         t.reservation = addr
         return effect(dsts=[_write(t, rd, sext(datum, 8 * size))],
                       loads=[Access(addr, size, datum)])
-    return Inst('lr.%s x%d, (x%d)' % ('wd'[size == 8], rd, ra), 4, run)
+    return Inst('lr.%s x%d, (x%d)' % ('wd'[size == 8], rd, ra), run)
 
 
 # PLAN 02 §1.5: "A store-exclusive that fails writes its status and performs no store."
@@ -270,7 +278,7 @@ def _sc(rd, rs, ra, size):
         datum = _read(t, rs) & ((1 << 8 * size) - 1)
         m.store(addr, size, datum)
         return effect(dsts=[_write(t, rd, 0)], stores=[Access(addr, size, datum)])
-    return Inst('sc.%s x%d, x%d, (x%d)' % ('wd'[size == 8], rd, rs, ra), 4, run)
+    return Inst('sc.%s x%d, x%d, (x%d)' % ('wd'[size == 8], rd, rs, ra), run)
 
 
 # PLAN 02 §1.5: "an atomic read-modify-write is its arithmetic operation"
@@ -282,7 +290,7 @@ def _amo(op, rd, rs, ra, size):
         m.store(addr, size, new)
         return effect(dsts=[_write(t, rd, sext(old, 8 * size))],
                       loads=[Access(addr, size, old)], stores=[Access(addr, size, new)])
-    return Inst('%s.%s x%d, x%d, (x%d)' % (op, 'wd'[size == 8], rd, rs, ra), 4, run)
+    return Inst('%s.%s x%d, x%d, (x%d)' % (op, 'wd'[size == 8], rd, rs, ra), run)
 
 
 def atomics(rng, addr, regs):
@@ -297,7 +305,7 @@ def atomics(rng, addr, regs):
 def patch(site, donor, scratch):
     """Copy the instruction at the address in `donor` over the one at the address in `site`."""
     return [_load('lw', scratch, donor, 0), _store('sw', scratch, site, 0),
-            Inst('fence.i', 4, lambda m, t: effect())]
+            Inst('fence.i', lambda m, t: effect())]
 
 
 def _sys_write(m, t):
@@ -310,7 +318,7 @@ def _sys_write(m, t):
 def _sys_clone(m, t):
     child = dict(t.regs)
     child[10], child[2] = 0, _read(t, 11)
-    m.spawn(t.pc + 4, child)
+    m.spawn(t.next, child)
     tid = m.pid + len(m.threads) - 1    # -pid names the threads in the order they are made
     m.store(_read(t, 12), 4, tid)
     return tid
@@ -336,11 +344,11 @@ def _ecall(m, t):
         return effect(exits=True)
     if call not in SYSCALLS:
         raise Unmodelled('system call %s' % call)
-    return effect(dsts=[_write(t, 10, SYSCALLS[call](m, t))], outcome=(False, t.pc + 4))
+    return effect(dsts=[_write(t, 10, SYSCALLS[call](m, t))], outcome=(False, t.next))
 
 
 def _syscall(call):
-    return small(17, call) + [Inst('ecall', 4, _ecall)]
+    return small(17, call) + [Inst('ecall', _ecall)]
 
 
 def write_call(symbol, length):

@@ -28,6 +28,11 @@
 #include "qemu/host-utils.h"
 #include "exec/helper-proto.h"
 #include "exec/cputlb.h"
+/*
+ * PLAN 04 §2.3: "MIPS `PWBase` write while the walker is on and `PWCtl.PWEn`
+ * rising"
+ */
+#include "qemu/plugin.h"
 
 
 /* SMP helpers.  */
@@ -1158,8 +1163,48 @@ void helper_mtc0_pwctl(CPUMIPSState *env, target_ulong arg1)
     /* PWEn = 0. Hardware page table walking is not implemented. */
     env->CP0_PWCtl = (env->CP0_PWCtl & 0x000000C0) | (arg1 & 0x5C00003F);
 #else
+    /*
+     * PLAN 04 §2.3: "MIPS `PWBase` write while the walker is on and
+     * `PWCtl.PWEn` rising"
+     * PLAN 02a §3: "A transient write that does not change what governs
+     * execution is not an event."
+     * The walker turned on again on the root it was turned off on changes no
+     * root: a kernel turns it off around each of its own TLB writes.
+     */
+    bool was = extract32(env->CP0_PWCtl, CP0PC_PWEN, 1);
+    bool now;
+
     env->CP0_PWCtl = (arg1 & 0x800000FF);
+    now = extract32(env->CP0_PWCtl, CP0PC_PWEN, 1);
+    if (was && !now) {
+        env->CP0_PWBase_off = env->CP0_PWBase;
+    } else if (!was && now && env->CP0_PWBase != env->CP0_PWBase_off) {
+        plugin_as_change(env_cpu(env));
+    }
 #endif
+}
+
+/*
+ * PLAN 04 §2.3: "MIPS `PWBase` write while the walker is on and `PWCtl.PWEn`
+ * rising"
+ * The translator calls it after a write of PWBase, with the value it held: a
+ * write of the root in force is no change of it.
+ */
+void helper_plugin_pwbase_written(CPUMIPSState *env, target_ulong was)
+{
+    if (extract32(env->CP0_PWCtl, CP0PC_PWEN, 1) && env->CP0_PWBase != was) {
+        plugin_as_change(env_cpu(env));
+    }
+}
+
+/*
+ * PLAN 04 §2.3: "MIPS `mtc0 UserLocal`. Pushed only when the new value
+ * differs"
+ * The translator calls it before a write of UserLocal above user mode.
+ */
+void helper_plugin_userlocal_write(CPUMIPSState *env, target_ulong now)
+{
+    plugin_tp_write(env_cpu(env), env->active_tc.CP0_UserLocal, now);
 }
 
 void helper_mtc0_srsconf0(CPUMIPSState *env, target_ulong arg1)

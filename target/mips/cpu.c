@@ -629,6 +629,22 @@ static bool mips_vaddr_is_kernel(CPUState *cs, vaddr addr)
                                 MMU_DATA_LOAD, MMU_USER_IDX) ==
            TLBRET_BADADDR;
 }
+
+/*
+ * PLAN 04 §2.3: "MIPS `mtc0 UserLocal`. Pushed only when the new value
+ * differs"
+ * The thread pointer is UserLocal and the stack pointer $29.  A context that
+ * departs from a delay slot resumes at its branch, where EPC names it.
+ */
+static void mips_plugin_context(CPUState *cs, uint64_t *pc, uint64_t *tp,
+                                uint64_t *sp)
+{
+    CPUMIPSState *env = cpu_env(cs);
+
+    *pc = exception_resume_pc(env) & ~(target_ulong)1;
+    *tp = env->active_tc.CP0_UserLocal;
+    *sp = env->active_tc.gpr[29];
+}
 #endif /* !CONFIG_USER_ONLY */
 
 /*
@@ -681,6 +697,7 @@ static const TCGCPUOps mips_tcg_ops = {
      */
     .plugin_state = mips_plugin_state,
     .vaddr_is_kernel = mips_vaddr_is_kernel,
+    .plugin_context = mips_plugin_context,
     .probe_translate = mips_probe_translate,
     .probe_translate_idx = mips_probe_translate_idx,
     .walk_page_tables = mips_walk_page_tables,

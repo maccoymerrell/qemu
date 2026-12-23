@@ -707,6 +707,13 @@ typedef struct CPUArchState {
 #define CP0PC_DPH       7
 #define CP0PC_HUGEPG    6
 #define CP0PC_PSN       0     /*  5..0  */
+    /*
+     * PLAN 02a §3: "A transient write that does not change what governs
+     * execution is not an event."
+     * The root the hardware walker was turned off on: PWBase as PWCtl.PWEn
+     * fell.  A core out of reset has its walker off on root 0.
+     */
+    target_ulong CP0_PWBase_off;
     int32_t CP0_SRSConf0_rw_bitmask;
     int32_t CP0_SRSConf0;
 #define CP0SRSC0_M      31

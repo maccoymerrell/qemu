@@ -1241,6 +1241,37 @@ static inline void set_badinstr_registers(CPUMIPSState *env)
     }
 }
 
+/*
+ * PLAN 02 §3.3: "a level is entered where one is saved and left at the
+ * return that consumes it."
+ * Whether the delivery of @excp saves the context it leaves, for a return to
+ * consume: in DEPC as debug mode is entered, in ErrorEPC at a soft reset and
+ * at an NMI, and in EPC unless Status.EXL is set.  An exception taken while
+ * it is set leaves EPC as it was, and the handler's ERET returns to the
+ * context saved before; the hart's reset saves none, and a semihosting call
+ * the emulator serves itself enters no handler.  Such a delivery enters no
+ * level.
+ */
+static bool mips_delivery_saves(CPUMIPSState *env, int excp)
+{
+    switch (excp) {
+    case EXCP_SEMIHOST:
+    case EXCP_RESET:
+        return false;
+    case EXCP_DSS:
+    case EXCP_DINT:
+    case EXCP_DIB:
+    case EXCP_DBp:
+    case EXCP_DDBS:
+    case EXCP_DDBL:
+    case EXCP_SRESET:
+    case EXCP_NMI:
+        return true;
+    default:
+        return !(env->CP0_Status & (1 << CP0St_EXL));
+    }
+}
+
 void mips_cpu_do_interrupt(CPUState *cs)
 {
     MIPSCPU *cpu = MIPS_CPU(cs);
@@ -1248,6 +1279,7 @@ void mips_cpu_do_interrupt(CPUState *cs)
     bool update_badinstr = 0;
     target_ulong offset;
     int cause = -1;
+    bool saves;
 
     if (qemu_loglevel_mask(CPU_LOG_INT)
         && cs->exception_index != EXCP_EXT_INTERRUPT) {
@@ -1259,6 +1291,15 @@ void mips_cpu_do_interrupt(CPUState *cs)
     if (cs->exception_index == EXCP_EXT_INTERRUPT &&
         (env->hflags & MIPS_HFLAG_DM)) {
         cs->exception_index = EXCP_DINT;
+    }
+    /*
+     * PLAN 04 §2.3: "RISC-V `riscv_cpu_do_interrupt` non-interrupt causes,
+     * MIPS `mips_cpu_do_interrupt` non-interrupt codes)"
+     * The event is the entry of a level: of a delivery that saves a context.
+     */
+    saves = mips_delivery_saves(env, cs->exception_index);
+    if (saves) {
+        plugin_exc_departs(cs);
     }
     offset = 0x180;
     switch (cs->exception_index) {
@@ -1549,6 +1590,17 @@ void mips_cpu_do_interrupt(CPUState *cs)
                  __func__, env->active_tc.PC, env->CP0_EPC, cause,
                  env->CP0_Status, env->CP0_Cause, env->CP0_BadVAddr,
                  env->CP0_DEPC);
+    }
+    /*
+     * PLAN 04 §2.3: "the same delivery functions for asynchronous classes; the
+     * vCPU records `{departure_pc, root, thread pointer}`"
+     * The asynchronous codes are the interrupt, the NMI and the debug
+     * interrupt.
+     */
+    if (saves) {
+        plugin_exc_entered(cs, cs->exception_index == EXCP_EXT_INTERRUPT ||
+                               cs->exception_index == EXCP_NMI ||
+                               cs->exception_index == EXCP_DINT);
     }
     cs->exception_index = EXCP_NONE;
 }

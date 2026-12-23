@@ -99,6 +99,12 @@ DEF_HELPER_2(mtc0_srsconf3, void, env, tl)
 DEF_HELPER_2(mtc0_srsconf4, void, env, tl)
 DEF_HELPER_2(mtc0_hwrena, void, env, tl)
 DEF_HELPER_2(mtc0_pwctl, void, env, tl)
+/*
+ * PLAN 04 §2.3: "MIPS `PWBase` write while the walker is on and `PWCtl.PWEn`
+ * rising"
+ */
+DEF_HELPER_FLAGS_2(plugin_pwbase_written, TCG_CALL_NO_WG, void, env, tl)
+DEF_HELPER_FLAGS_2(plugin_userlocal_write, TCG_CALL_NO_WG, void, env, tl)
 DEF_HELPER_2(mtc0_count, void, env, tl)
 DEF_HELPER_2(mtc0_entryhi, void, env, tl)
 DEF_HELPER_2(mttc0_entryhi, void, env, tl)

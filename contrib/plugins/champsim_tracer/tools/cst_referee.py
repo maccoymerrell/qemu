@@ -819,7 +819,587 @@ RISCV = Isa(
     variants=RISCV_VARIANTS)
 
 
-RULES = {'riscv64': RISCV}
+# --- x86_64: registers ---------------------------------------------------------------------------
+
+# An x86 register is named by the register it is part of: every sub-register of a general
+# register is that register, rsp the stack pointer and rbp the frame pointer; an x87 register
+# and the MMX register of its number are one; XMM and YMM of a number are one.
+# PLAN 02 §1.1: "A narrow write (`AL`, a `W` register, one lane) is the same register as the
+# wide one, with the extent written recorded"
+# PLAN 04 §3.2: "x86 segments → `REG_SEG{n}`, MIPS `HI/LO n → REG_ACCHI{n}/REG_ACC{n}`"
+X86_G64 = 'rax rcx rdx rbx rsp rbp rsi rdi'.split() + ['r%d' % n for n in range(8, 16)]
+X86_G32 = 'eax ecx edx ebx esp ebp esi edi'.split() + ['r%dd' % n for n in range(8, 16)]
+X86_G16 = 'ax cx dx bx sp bp si di'.split() + ['r%dw' % n for n in range(8, 16)]
+X86_G8 = 'al cl dl bl spl bpl sil dil'.split() + ['r%db' % n for n in range(8, 16)]
+X86_G8H = 'ah ch dh bh'.split()
+X86_GPR = {name: n for names in (X86_G64, X86_G32, X86_G16, X86_G8, X86_G8H)
+           for n, name in enumerate(names)}
+X86_SEG = 'cs ds es fs gs ss'.split()            # reference.rst: REG_SEG0 .. REG_SEG5
+# The direction flag, the x87 status word and the shadow-stack pointer are system registers:
+# the first is written by CLD and STD alone and the second by every x87 instruction, so neither
+# is the flags.  MXCSR and the x87 control word are what FP arithmetic rounds by.
+# PLAN 04 §3.2: "`FPCTRL → REG_FCSR`, `VECCTRL → REG_VCTRL`, `THREADPTR → REG_TLS`"
+X86_NAMED = {
+    'rip': 'REG_PC', 'eip': 'REG_PC', 'ip': 'REG_PC', 'rflags': 'REG_FLAGS',
+    'eflags': 'REG_FLAGS', 'df': 'REG_SYS',
+    'fpsw': 'REG_SYS', 'ssp': 'REG_SYS', 'fpcw': 'REG_FCSR', 'mxcsr': 'REG_FCSR',
+}
+X86_BANKS = [(re.compile(pattern), bank) for pattern, bank in [
+    (r'[xy]mm(\d+)', 'REG_VEC'), (r'st\((\d)\)', 'REG_FPR'), (r'mm(\d)', 'REG_FPR'),
+    (r'bnd(\d)', 'REG_BOUND')]]
+
+
+def x86_generic(name):
+    """The generic register of an architectural name such as eax, r9b, xmm3, st(1) or fs."""
+    if name in X86_GPR:
+        return {4: 'REG_SP', 5: 'REG_FP_REG'}.get(X86_GPR[name], 'REG_GPR%d' % X86_GPR[name])
+    if name in X86_SEG:
+        return 'REG_SEG%d' % X86_SEG.index(name)
+    if name in X86_NAMED:
+        return X86_NAMED[name]
+    if re.fullmatch(r'[cd]r\d+', name):         # each family is one generic register
+        return 'REG_CTRL' if name[0] == 'c' else 'REG_DEBUG'
+    for pattern, bank in X86_BANKS:
+        m = pattern.fullmatch(name)
+        if m:
+            return bank + m.group(1)
+    raise Failure('the referee has no generic register for `%s`' % name)
+
+
+def x86_witnesses():
+    """[(register name, an encoding whose first register operand it is)].  LLVM numbers every
+    sub-register apart, so each is witnessed: `inc` of a general register at each width,
+    `movaps` and `vmovaps` of a vector register with itself, `fadd st(i)`, `movq` of an MMX
+    register with itself, a move to a segment, a control or a debug register, a jump through
+    [rip]."""
+    out = []
+    for n in range(16):
+        b, low = n >> 3, n & 7
+        modrm = 0xc0 | low << 3 | low
+        rex8 = [0x41] if b else ([0x40] if low >= 4 else [])
+        out += [(X86_G64[n], [0x48 | b, 0xff, 0xc0 | low]),
+                (X86_G32[n], [0x41] * b + [0xff, 0xc0 | low]),
+                (X86_G16[n], [0x66] + [0x41] * b + [0xff, 0xc0 | low]),
+                (X86_G8[n], rex8 + [0xfe, 0xc0 | low]),
+                ('xmm%d' % n, [0x45] * b + [0x0f, 0x28, modrm]),
+                ('ymm%d' % n, ([0xc4, 0x41, 0x7c] if b else [0xc5, 0xfc]) + [0x28, modrm])]
+    for n in range(8):
+        out += [('st(%d)' % n, [0xd8, 0xc0 | n]), ('mm%d' % n, [0x0f, 0x6f, 0xc0 | n << 3 | n])]
+    out += [(X86_G8H[n], [0xfe, 0xc4 | n]) for n in range(4)]
+    out += [(name, [0x8e, 0xc0 | n << 3]) for n, name in enumerate('es cs ss ds fs gs'.split())]
+    out += [('rip', [0xff, 0x25, 0, 0, 0, 0]), ('cr8', [0x44, 0x0f, 0x22, 0xc0])]
+    out += [('cr%d' % n, [0x0f, 0x22, 0xc0 | n << 3]) for n in (0, 2, 3, 4)]
+    out += [('dr%d' % n, [0x0f, 0x23, 0xc0 | n << 3]) for n in range(8)]
+    return [(name, bytes(code).hex()) for name, code in out]
+
+
+# The registers no operand names: the flags, the direction flag, the x87 status and control
+# words, MXCSR and the shadow-stack pointer.
+X86_IMPLICIT = [('CLC', 'defs', ['eflags']), ('CLD', 'defs', ['df']),
+                ('FLDCW16m', 'defs', ['fpsw', 'fpcw']), ('LDMXCSR', 'defs', ['mxcsr']),
+                ('CALL64pcrel32', 'uses', ['ssp'])]
+
+
+# --- x86_64: mnemonics, classes, kinds -----------------------------------------------------------
+
+# The legacy prefixes LLVM decodes as an MCInst of their own, before the instruction's.
+# PLAN validation §1: "instruction descriptions, implicit uses and defs, `mayLoad`/`mayStore`,
+# operand classes"
+X86_PREFIXES = ('LOCK_PREFIX', 'REP_PREFIX', 'REPNE_PREFIX', 'DATA16_PREFIX', 'REX64_PREFIX',
+                'CS_PREFIX', 'DS_PREFIX', 'ES_PREFIX', 'FS_PREFIX', 'GS_PREFIX', 'SS_PREFIX',
+                'XACQUIRE_PREFIX', 'XRELEASE_PREFIX')
+# The words a decoder prints for a prefix.  `lock` is part of what any instruction is and a
+# repeat of what a string instruction is; a repeat before another instruction and every other
+# prefix change nothing the referee scores (`rep ret`, `bnd jmp`, a segment override the
+# decoder also shows in the operand).
+# PLAN validation §1: "instruction descriptions, implicit uses and defs, `mayLoad`/`mayStore`,
+# operand classes"
+X86_REPEATS = {'rep': 'rep', 'repe': 'rep', 'repz': 'rep', 'repne': 'repne', 'repnz': 'repne'}
+X86_PREFIX_WORDS = ('lock', 'notrack', 'bnd', 'data16', 'addr32', 'rex64', 'cs', 'ds', 'es',
+                    'fs', 'gs', 'ss', 'xacquire', 'xrelease') + tuple(X86_REPEATS)
+X86_STRINGS = r'(movs|cmps|scas|lods|stos|ins|outs)[bwdq]'
+
+
+# PLAN validation §1: "`regs_read`/`regs_write`, operand access, memory operands, branch
+# classification; a second decoder beside LLVM"
+def x86_mnemonic(who, name, text):
+    """A mnemonic as the rows below are written, from the text a decoder prints: `lock`, then
+    `rep` or `repne` before a string instruction, then the instruction's own word."""
+    words = text.split()
+    own = next((word for word in words if word not in X86_PREFIX_WORDS), None)
+    if own is None:
+        raise Failure('no mnemonic in `%s`' % text)
+    before = words[:words.index(own)]
+    lock = ['lock'] if 'lock' in before else []
+    repeats = [X86_REPEATS[word] for word in before if word in X86_REPEATS]
+    return ' '.join(lock + (repeats[:1] if re.fullmatch(X86_STRINGS, own) else []) + [own])
+
+
+def x86_base(name):
+    """The instruction's own word, without `lock` or a repeat."""
+    return name.split()[-1]
+
+
+X86_CC = r'(n?[aceglopszb]|n?[abgl]e|p[eo])'
+X86_JUMPS = r'j' + X86_CC + r'|j[er]?cxz|loop(n?e)?'
+X86_FMA = r'vfn?m%s(132|213|231)'
+# reference.rst (Generic opcodes), by the mnemonic an x86 instruction is written with; a
+# mnemonic the reference gives no class by name or by plain definition has none here.
+# PLAN 04 §4.2: "scoring opcode class, register sets and access rows against the trace (01
+# §3.11)"
+X86_CLASSES = [(re.compile(pattern), opcode) for pattern, opcode in [
+    (r'add|adc|adcx|adox|xadd', 'GEN_OP_INT_ADD'), (r'sub|sbb', 'GEN_OP_INT_SUB'),
+    (r'i?mul|mulx', 'GEN_OP_INT_MUL'), (r'i?div', 'GEN_OP_INT_DIV'),
+    (r'andn?', 'GEN_OP_AND'), (r'or', 'GEN_OP_OR'), (r'xor', 'GEN_OP_XOR'),
+    (r'not', 'GEN_OP_NOT'), (r'neg', 'GEN_OP_NEG'), (r'inc', 'GEN_OP_INC'),
+    (r'dec', 'GEN_OP_DEC'), (r'shl|sal|shld|shlx', 'GEN_OP_SHL'),
+    (r'shr|sar|shrd|shrx|sarx', 'GEN_OP_SHR'), (r'rol|rcl', 'GEN_OP_ROL'),
+    (r'ror|rcr|rorx', 'GEN_OP_ROR'),
+    (r'bextr|blsi|blsmsk|blsr|bzhi|pdep|pext|popcnt|lzcnt|tzcnt|bsf|bsr', 'GEN_OP_BITMANIP'),
+    (r'mov|movabs|movsreg', 'GEN_OP_MOV'), (r'movsxd?', 'GEN_OP_MOVSX'),
+    (r'movzx', 'GEN_OP_MOVZX'),
+    (r'lea', 'GEN_OP_LEA'), (r'push\w*|enter', 'GEN_OP_PUSH'), (r'pop\w*|leave', 'GEN_OP_POP'),
+    (r'xchg|cmpxchg(8b|16b)?', 'GEN_OP_XCHG'), (r'cmp|bndc[lu]', 'GEN_OP_CMP'),
+    (r'test|bt[crs]?', 'GEN_OP_TEST'), (r'jmp|call|' + X86_JUMPS, 'GEN_OP_BRANCH'),
+    (r'ret[fq]?|iret[dq]?', 'GEN_OP_RET'),
+    (r'syscall|sysenter|int[13]?|ud[012]|vmcall', 'GEN_OP_SYSCALL'),
+    (r'[mls]fence|invd|wbinvd|serialize', 'GEN_OP_FENCE'),
+    (r'cmov' + X86_CC, 'GEN_OP_CMOV'), (r'set' + X86_CC, 'GEN_OP_SETCC'),
+    (r'lods[bwdq]|stos[bwdq]|ins[bwd]|outs[bwd]', 'GEN_OP_INT_ADD'),
+    (r'fldcw|fldenv|f?xrstor\w*|lgdt|lidt|lldt|ltr|bndldx', 'GEN_OP_LOAD'),
+    (r'fxsave\w*|xsave\w*|fn?stcw|fn?stenv|s[gi]dt|stmxcsr|clrssbsy|clzero|bndstx|maskmov\w+',
+     'GEN_OP_STORE'),
+    (r'vp?gather\w+', 'GEN_OP_VEC_LOAD'), (r'vp?scatter\w+', 'GEN_OP_VEC_STORE'),
+    (r'prefetch\w*', 'GEN_OP_PREFETCH'), (r'clflush(opt)?|clwb|cldemote', 'GEN_OP_CACHE_FLUSH'),
+    (r'invlpga?', 'GEN_OP_TLB_FLUSH'), (r'nop', 'GEN_OP_NOP'),
+    (r'v?(pinsr[bwdq]|pextr[bwdq]|insertps|extractps)', 'GEN_OP_VEC_SHUF'),
+    (r'v?adds[sd]|fi?addp?', 'GEN_OP_FP_ADD'), (r'v?subs[sd]|fi?subr?p?', 'GEN_OP_FP_SUB'),
+    (r'v?muls[sd]|fi?mulp?', 'GEN_OP_FP_MUL'), (r'v?divs[sd]|fi?divr?p?', 'GEN_OP_FP_DIV'),
+    (r'v?sqrts[sd]|fsqrt', 'GEN_OP_FP_SQRT'),
+    (r'v?u?comis[sd]|fu?comi?p?p?', 'GEN_OP_FP_CMP'),
+    (r'v?cvtt?s[sd]2(si|s[sd])|v?cvtsi2s[sd]', 'GEN_OP_FP_CVT'),
+    (X86_FMA % 'add' + r's[sd]', 'GEN_OP_FP_MADD'), (X86_FMA % 'sub' + r's[sd]', 'GEN_OP_FP_MSUB'),
+    (X86_FMA % 'add' + r'p[sd]', 'GEN_OP_VEC_MADD'),
+    (X86_FMA % 'sub' + r'p[sd]', 'GEN_OP_VEC_MSUB'),
+    (r'v?(addp[sd]|padd[bwdq])', 'GEN_OP_VEC_ADD'), (r'v?(subp[sd]|psub[bwdq])', 'GEN_OP_VEC_SUB'),
+    (r'v?(mulp[sd]|pmul[a-z]+)', 'GEN_OP_VEC_MUL'), (r'v?(divp[sd]|rcpps)', 'GEN_OP_VEC_DIV'),
+    (r'v?(sqrtp[sd]|rsqrtps)', 'GEN_OP_VEC_SQRT'),
+    (r'v?mov(ap[sd]|up[sd]|dqa|dqu)', 'GEN_OP_VEC_MOV'),
+    (r'v?(p(and|andn|or|xor)|(and|andn|or|xor)p[sd])', 'GEN_OP_VEC_LOGIC'),
+]]
+
+
+def x86_opcode(name):
+    for pattern, opcode in X86_CLASSES:
+        if pattern.fullmatch(x86_base(name)):
+            return opcode
+    return None
+
+
+# reference.rst: "x86 ``xadd``) classifies as the arithmetic op with ``MF_ATOMIC``".
+# PLAN 02 §1.5: "an atomic read-modify-write is its arithmetic operation, an exchange or
+# compare-and-swap is an exchange"
+def x86_atomic(name):
+    return name.startswith('lock ') or x86_base(name) == 'xadd'
+
+
+# PLAN 04 §2.1: "`SYSCALL`, `SYSENTER`, `INT n`, `INT3`, `UD2`, `VMCALL` (`HLT` is NONE, 02
+# §1.8)"
+def x86_kind(what):
+    """(branch type, flags) of 02 §2 for what a decoder says the instruction is."""
+    words = what.name.split()
+    base = words[-1]
+    if {'rep', 'repne'} & set(words[:-1]) and re.fullmatch(X86_STRINGS, base):
+        return 'BRANCH_REP', set()
+    if re.fullmatch(X86_JUMPS, base):
+        return 'BRANCH_DIRECT', {'CST_INSN_FLAG_BRANCH_COND'}
+    if base in ('jmp', 'call', 'ljmp', 'lcall'):
+        flags = {'CST_INSN_FLAG_CALL'} if base.endswith('call') else set()
+        return ('BRANCH_INDIRECT' if what.regs or what.load else 'BRANCH_DIRECT'), flags
+    if re.fullmatch(r'ret(fq?|q)?', base):
+        return 'BRANCH_INDIRECT', {'CST_INSN_FLAG_RETURN'}
+    if re.fullmatch(r'iret[dq]?|sysretq?|sysexitq?', base):
+        return 'BRANCH_ERET', set()
+    if re.fullmatch(r'syscall|sysenter|int[13]?|ud[012]|vmcall', base):
+        return 'BRANCH_SYSCALL', set()
+    return 'BRANCH_NONE', set()
+
+
+# --- x86_64: what the architecture adds to a decoder's statement ---------------------------------
+
+X86_OVERRIDES = {0x26: 'es', 0x2e: 'cs', 0x36: 'ss', 0x3e: 'ds'}
+X86_LEGACY = (0x66, 0x67, 0xf0, 0xf2, 0xf3, 0x64, 0x65) + tuple(X86_OVERRIDES)
+
+
+def x86_encoding(raw):
+    """(the legacy prefixes, the REX prefix or 0, the bytes from the opcode on) of an
+    instruction with no VEX prefix.  A REX prefix counts only where the opcode follows it."""
+    code = bytes.fromhex(raw)
+    at = rex = 0
+    while at < len(code) and (code[at] in X86_LEGACY or code[at] & 0xf0 == 0x40):
+        rex = code[at] if code[at] & 0xf0 == 0x40 else 0
+        at += 1
+    return [byte for byte in code[:at] if byte in X86_LEGACY], rex, code[at:]
+
+
+# AH, CH, DH and BH are the second byte of their registers: the extent one is written with
+# holds the byte below it too, which the instruction keeps.
+# PLAN 02a §1: "A read-modify-write that keeps part of a register (a merge) names the old
+# value as a read"
+def x86_second_byte(rex, code):
+    """The registers of which LAHF, MOV or SETcc writes the second byte alone."""
+    byte = 0
+    if not rex and code[0] == 0x9f:                                         # LAHF
+        byte = 4
+    elif not rex and code[0] & 0xf8 == 0xb0:                                # MOV r8, imm8
+        byte = code[0] & 7
+    elif not rex and code[0] == 0x8a:                                       # MOV r8, r/m8
+        byte = code[1] >> 3 & 7
+    elif not rex and code[0] in (0x88, 0xc6) and code[1] >= 0xc0:           # MOV r/m8
+        byte = code[1] & 7
+    elif not rex and code[0] == 0x0f and code[1] & 0xf0 == 0x90 and code[2] >= 0xc0:    # SETcc
+        byte = code[2] & 7
+    return {'REG_GPR%d' % (byte & 3)} if byte >= 4 else set()
+
+
+# The flags a shift leaves depend on its count: by CL it may be zero and the flags stay, so
+# they are read; an immediate that masks to zero moves nothing and writes none.  In 64-bit mode
+# an ES, CS, SS or DS override names no segment.  An instruction with an MMX register, which is
+# an x87 one, leaves the x87 stack top at zero and every tag valid, and keeps the rest of the
+# status word.
+# PLAN 02 §1.1: "every register it may read and every register it may write, whether or not"
+# The number of a relative branch is its offset from the next instruction; Capstone gives the
+# target, of the instruction at address zero.
+def x86_stated(raw, what):
+    if re.fullmatch(r'jmp|call|' + X86_JUMPS, x86_base(what.name)):
+        what = counted(what, lambda n: n - len(raw) // 2)
+    prefixes, rex, code = x86_encoding(raw)
+    ignored = {x86_generic(X86_OVERRIDES[p]) for p in prefixes if p in X86_OVERRIDES}
+    reads = set(what.reads) - ignored | x86_second_byte(rex, code)
+    writes = set(what.writes)
+    if 0xf3 in prefixes and code[:2] == b'\x0f\x7e' and X86_FPRS & reads:
+        what = what._replace(name='rep movq')       # LLVM's: the row on it says what it is
+    if what.name == 'mov' and code[0] == 0x8e:
+        what = what._replace(name='movsreg')        # to a segment register: the rows on it
+    if what.name[0] != 'f' and X86_FPRS & (reads | writes):
+        reads.add('REG_SYS')
+        writes.add('REG_SYS')
+    if re.fullmatch(r'sh[lr]d?|sa[lr]', x86_base(what.name)):
+        by_cl = code[0] in (0xd2, 0xd3) or code[:2] in (b'\x0f\xa5', b'\x0f\xad')
+        by_imm = code[0] in (0xc0, 0xc1) or code[:2] in (b'\x0f\xa4', b'\x0f\xac')
+        if by_cl:
+            reads.add('REG_FLAGS')
+        if by_imm and code[-1] & (0x3f if rex & 8 else 0x1f) == 0:
+            writes.discard('REG_FLAGS')
+    if x86_base(what.name) in ('extrq', 'insertq') and len(what.numbers) == 2:
+        # the length and the index are the two bytes of one number
+        what = what._replace(numbers=(int.from_bytes(code[-2:], 'little'),))
+    return what._replace(reads=frozenset(reads), writes=frozenset(writes))
+
+
+# --- x86_64: the two tables ----------------------------------------------------------------------
+
+X86_GPRS = frozenset(x86_generic(name) for name in X86_G64)
+X86_FPRS = frozenset('REG_FPR%d' % n for n in range(8))
+X86_VECS = frozenset('REG_VEC%d' % n for n in range(16))
+X86_SEGS = frozenset('REG_SEG%d' % n for n in range(6))
+X87 = r'f(?!xsave|xrstor|emms)\w+'
+X86_KEEPS = (r'(lock )?(inc|dec|bt[crs]?|ro[lr]|rc[lr]|cmpxchg(8|16)b)|sahf|popfq?|clc|stc|cmc|'
+             r'cli|sti|clac|stac')
+X86_BOUNDS = frozenset('REG_BOUND%d' % n for n in range(4))
+X86_STATE = X86_FPRS | X86_VECS | X86_BOUNDS | only('REG_FCSR', 'REG_SYS')
+X86_STORES = (r'v?mov(up[sd]|ap[sd]|dqa|dqu|ntdq|nti|ntp[sd]|q|d|s[sd]|[lh]p[sd])|fi?stt?p?|'
+              r'fn?stcw|v?stmxcsr|vcvtps2ph|v?p?maskmov\w+|v?pextr[bwdq]|v?extractps|'
+              r'vextract[fi]128|set' + X86_CC)
+X86_ROTATES = r'ro[lr]|rc[lr]'
+X86_PREFIX = r'(?:26|2e|36|3e|6[4-7]|f[023]|4[0-9a-f])*'    # any prefixes, of an encoding's bytes
+X86_UNMODELLED_LOAD = (r'f?emms|fxsave\w*|[lms]fence|pause|(rd|wr)[fg]sbase|rdssp[dq]|'
+                       r'v?p?maskmov\w+')
+X86_UNMODELLED_STORE = (r'clflush\w*|clwb|f?emms|fxrstor\w*|v?ldmxcsr|[lms]fence|pause|'
+                        r'prefetch\w*|(rd|wr)[fg]sbase|rdssp[dq]|xrstor\w*')
+
+X86_CHOICES = [
+    Row('*', 'decode', r'GEN_OP_FP_(MOV|CMP) ' + X86_PREFIX + r'(d9d[89a-f]|dcd\w|ddc[89a-f]|'
+        r'ded[0-7]|df(c[89a-f]|d\w))', only('decoded'), only('undecoded'),
+        'second encodings of FCOM, FCOMP, FXCH and FSTP, which Intel reserves and every '
+        'processor executes'),
+    Row('llvm', 'immediate', r'(set|cmov)' + X86_CC + r'|cmp' + X86_CC + r'xadd', only('none'),
+        only('a number'), 'the condition is part of the opcode, and no immediate'),
+    Row('llvm', 'opcode', r'movsxd', only('GEN_OP_MOV'), only('GEN_OP_MOVSX'),
+        'MOVSXD without REX.W moves 32 bits and extends none (SDM, MOVSX/MOVSXD)'),
+    Row('*', 'reads', r'l[sfg]s|movsreg', only('REG_SYS'), only(),
+        'a load of a segment register takes its descriptor from the table whose address GDTR '
+        'or LDTR holds'),
+    Row('*', 'load', r'movsreg', only(True), only(False),
+        'the descriptor a load of a segment register takes is read from memory'),
+    Row('*', 'store', r'l[sfg]s|movsreg', only(True), only(False),
+        'a load of a segment register sets the accessed bit of its descriptor'),
+    # PLAN 02 §1.1: "every register it may read and every register it may write, whether or not"
+    Row('*', 'writes', r'cli|sti', only('REG_FLAGS'), only(),
+        'the interrupt flag CLI and STI change is a bit of the flags'),
+    Row('*', 'reads', r'swapgs|wr[fg]sbase', only('REG_SEG3', 'REG_SEG4', 'REG_SYS'), only(),
+        'these change the base of FS or GS and keep its selector and limits (02a §1: a write '
+        'that keeps part names the old value as a read); SWAPGS takes the base from an MSR'),
+    Row('*', 'writes', r'swapgs|wr[fg]sbase', only('REG_SEG3', 'REG_SEG4', 'REG_SYS'), only(),
+        'the same for the segment register they write, and the MSR that takes the old base'),
+    Row('*', 'reads', r'rdpkru|wrpkru|rdtscp', X86_GPRS | only('REG_SYS'), only(),
+        'RDPKRU and WRPKRU check ecx, and WRPKRU edx, for zero; PKRU and the processor number '
+        'RDTSCP reads are registers no field names'),
+    Row('*', 'writes', r'rdpkru|wrpkru', X86_GPRS | only('REG_SYS'), only(),
+        'RDPKRU writes eax and edx, and WRPKRU the register PKRU'),
+    Row('*', 'reads', r'sysretq?|iret[dq]?', X86_SEGS | only('REG_SYS'), only(),
+        'SYSRET takes its selectors from an MSR, and IRET its descriptors from the table; a '
+        'return to a lower privilege keeps the data segments that privilege may use'),
+    Row('*', 'writes', r'sysretq?|iret[dq]?', X86_SEGS | only('REG_SYS'), only(),
+        'a return loads CS and SS and the flags, the direction flag among them, and clears '
+        'the data segments the lower privilege may not use'),
+    Row('*', 'load', r'iret[dq]?', only(True), only(False),
+        'an interrupt return takes its frame from the stack'),
+    Row('*', 'reads', r'lahf', only('REG_GPR0'), only(),
+        'LAHF writes AH and keeps the rest of rax (02a §1: a write that keeps part names the '
+        'old value as a read)'),
+    Row('*', 'reads', r'wait', only('REG_SYS'), only(),
+        'WAIT raises the x87 exception the status word holds as pending'),
+    Row('capstone', 'immediate', r'sh[lr]|sa[lr]|ro[lr]|rc[lr]', only('none'), only('a number'),
+        'the opcode of a shift by one implies the count: its encoding holds no number'),
+    Row('capstone', 'immediate', r'v?cmp[a-z_]+[sp][sd]', only('a number'), only('none'),
+        'Capstone writes the predicate, a byte of the encoding, into the mnemonic'),
+    Row('*', 'reads', r'call|jmp|' + X86_JUMPS + r'|syscall', only('REG_PC'), only(),
+        'a relative branch computes its target from its own address, a call pushes it and '
+        'SYSCALL saves it in rcx; the decoders name encoded operands only'),
+    Row('*', 'reads', X86_KEEPS + r'|syscall', only('REG_FLAGS'), only(),
+        'an instruction that writes some flags and keeps the others depends on the old flags '
+        '(02a §1: a write that keeps part names the old value as a read); SYSCALL saves them'),
+    Row('*', 'reads', r'syscall', only('REG_SYS'), only(),
+        'SYSCALL saves the flags in r11, the direction flag among them, and keeps of that '
+        'flag what IA32_FMASK does not clear (02a §1: a write that keeps part names the old '
+        'value as a read)'),
+    Row('*', 'writes', r'syscall',
+        X86_GPRS | only('REG_FLAGS', 'REG_SYS', 'REG_SEG0', 'REG_SEG5'), only(),
+        'SYSCALL writes rcx and r11, masks the flags and the direction flag and loads CS and '
+        'SS; in user mode the register the OS changed is a destination (02 §3.2)'),
+    # PLAN 02 §3.2: "the registers it changed (the return value and whatever else it wrote)
+    # are recorded as the syscall's destinations"
+    Row('*', 'writes', r'int', only('REG_GPR0'), only(),
+        'in user mode the register the OS answers a call made through INT n in is the '
+        'instruction\'s destination; the decoders name encoded operands only'),
+    Row('*', 'reads', X87, X86_FPRS | only('REG_FCSR', 'REG_SYS'), only(),
+        'an x87 operand is st(i) from a stack top known only at execution: every x87 '
+        'instruction states all eight registers, of which an execution\'s lane masks say the '
+        'ones it read, and the status word that holds the top; and the control word masks the '
+        'exceptions it can raise'),
+    Row('*', 'writes', X87, X86_FPRS | only('REG_SYS'), only(),
+        'the same for the registers an x87 instruction writes, and the status word wherever '
+        'the architecture defines its effect on the stack top, a tag or a condition code'),
+    Row('*', 'reads', r'f?emms', only('REG_SYS'), only(),
+        'EMMS tags every x87 register empty, leaves the stack top at zero and keeps the '
+        'condition codes (02a §1: a write that keeps part names the old value as a read)'),
+    Row('*', 'writes', r'fldcw|fn?stcw|fn?stenv|fn?stsw|fcmov\w+|wait', only(), only('REG_SYS'),
+        'LLVM lists the status word as defined where the condition codes are only left '
+        'undefined: an undefined result is a write exactly where the emulated machine writes'),
+    Row('*', 'writes', r'i?div', only(), only('REG_FLAGS'),
+        'the flags are undefined after a division and the emulated machine leaves them'),
+    Row('*', 'writes', r'f?emms', only('REG_SYS'), only(),
+        'EMMS writes the stack top and the tags; the decoders name encoded operands only'),
+    Row('capstone', 'reads', r'((rep|repne) )?' + X86_STRINGS + r'|pushfq?', only('REG_SYS'),
+        only('REG_FLAGS'), 'the direction flag is a register of its own, written by CLD and '
+        'STD alone (LLVM\'s DF); Capstone folds it into rflags'),
+    Row('capstone', 'writes', r'cld|std|popfq?', only('REG_SYS'), only('REG_FLAGS'),
+        'the direction flag is a register of its own; Capstone folds it into rflags'),
+    Row('capstone', 'writes', r'call|jmp|' + X86_JUMPS + r'|ret[fq]?|syscall|'
+        r'sysretq?|iret[dq]?', only(), only('REG_PC'), 'a branch\'s write of the PC is its resolved target, which the '
+        'block\'s outcome carries (02 §1.1, §2)'),
+    Row('*', 'reads', r'rd[fg]sbase', only('REG_SEG3', 'REG_SEG4'), only(),
+        'RDFSBASE and RDGSBASE read the segment register\'s base'),
+    Row('*', 'reads', r'bs[fr]', X86_GPRS, only(),
+        'a zero source leaves the destination as it was: the old value is a read'),
+    Row('*', 'reads', r'vzeroupper', X86_VECS, only(),
+        'VZEROUPPER keeps the low half of every register: a write that keeps part names the '
+        'old value as a read (02a §1)'),
+    Row('*', 'reads', r'f?xsave\w*|f?xrstor\w*|xgetbv', X86_STATE, only(),
+        'a state save reads the registers it saves (XSAVE the bound registers, their '
+        'configuration and PKRU among them), and XSAVE, XRSTOR and XGETBV read XCR0'),
+    Row('*', 'writes', r'f?xrstor\w*', X86_STATE, only(),
+        'a state restore writes the registers it restores'),
+    Row('*', 'reads', r'nop', only(), X86_GPRS | X86_SEGS,
+        'a NOP uses nothing of its ModRM operand; the decoders list that operand\'s registers'),
+    Row('llvm', 'reads', r'call|rdssp[dq]', only(), X86_GPRS | only('REG_SYS'),
+        'the emulated machine has no shadow stack: a call reads no SSP and RDSSP is a NOP'),
+    Row('llvm', 'writes', r'rdssp[dq]', only(), X86_GPRS,
+        'the emulated machine has no shadow stack: RDSSP is a NOP'),
+]
+
+# PLAN validation §1: "in the referee's workaround table for a Capstone or LLVM defect"
+X86_WORKAROUNDS = [
+    Row('llvm', 'decode', r'GEN_OP_SHL ' + X86_PREFIX + r'(c[01]|d[0-3])[37bf][0-7]\w*|'
+        r'GEN_OP_TEST ' + X86_PREFIX + r'f[67][048c][89a-f]\w*', only('decoded'),
+        only('undecoded'), 'LLVM does not have the second encodings of SHL and TEST'),
+    Row('llvm', 'decode', r'GEN_OP_MOV 66f3c7\w+', only('decoded'), only('undecoded'),
+        'LLVM does not decode a 16-bit MOV of a number behind XRELEASE'),
+    Row('capstone', 'decode', r'GEN_OP_\w+ ' + X86_PREFIX + r'(0fb[abcdef]\w+|63\w+)',
+        only('decoded'), only('undecoded'), 'Capstone does not decode BT, BSF, BSR and MOVSX '
+        'behind an F2 or F3 prefix, which they ignore, nor MOVSXD without REX.W'),
+    Row('capstone', 'decode', r'GEN_OP_INT_ADD c4[ec]2\w\we\w{3,}', only('decoded'),
+        only('undecoded'), 'Capstone does not have CMPccXADD'),
+    Row('llvm', 'load', r'movntq', only(False), only(True),
+        'LLVM marks the memory MOVNTQ writes as read'),
+    Row('capstone', 'load', r'mov(ntq|nts[sd])', only(False), only(True),
+        'Capstone marks the memory of MOVNTQ, MOVNTSS and MOVNTSD as read'),
+    Row('capstone', 'store', r'mov(ntq|nts[sd])', only(True), only(False),
+        'Capstone marks the memory of MOVNTQ, MOVNTSS and MOVNTSD as read'),
+    Row('capstone', 'reads', r'v?pcmpestr[im]', only('REG_GPR0', 'REG_GPR2'), only(),
+        'Capstone leaves out the lengths PCMPESTRx takes from rax and rdx'),
+    Row('capstone', 'writes', r'v?pcmp[ei]str[im]', only('REG_FLAGS', 'REG_VEC0', 'REG_GPR1'),
+        only(), 'Capstone leaves out the flags and the result of PCMPxSTRx'),
+    Row('capstone', 'writes', r'vcvtpd2ps|vbroadcasti128', X86_VECS, only(),
+        'Capstone gives the operands of these from memory no access'),
+    Row('capstone', 'load', r'vcvtpd2ps|vbroadcasti128', only(True), only(False),
+        'Capstone gives the operands of these from memory no access'),
+    Row('*', 'load', r'((rep|repne) )?(lods|movs|cmps|scas)[bwdq]', only(True), only(False),
+        'neither decoder marks the memory a string instruction reads'),
+    Row('*', 'store', r'((rep|repne) )?(movs|stos)[bwdq]', only(True), only(False),
+        'neither decoder marks the memory a string instruction writes'),
+    Row('*', 'reads', r'leave', only(), only('REG_SP'),
+        'both decoders list rsp as read by LEAVE, which loads rsp from rbp'),
+    Row('*', 'writes', r'cdq|cqo|cwd', only(), only('REG_GPR0'),
+        'both decoders list rax as written by the sign extension into rdx'),
+    Row('*', 'reads', r'cmpxchg', X86_GPRS, only(),
+        'both decoders leave out the destination register CMPXCHG compares with rax'),
+    Row('*', 'reads', r'fcmov\w+', only('REG_FLAGS'), only(),
+        'both decoders leave out the flags FCMOVcc tests'),
+    Row('*', 'reads', r'ffreep?', only(), X86_FPRS,
+        'both decoders list st(i) as read by FFREE, which only tags it empty'),
+    Row('*', 'reads', r's[gi]dt', only('REG_SYS'), only(),
+        'both decoders leave out the register SGDT and SIDT store'),
+    Row('*', 'writes', r'l[sfg]s', only('REG_SEG3', 'REG_SEG4', 'REG_SEG5'), only(),
+        'both decoders leave out the segment register a far pointer load is named for'),
+    Row('llvm', 'load', r'l[sfg]s', only(True), only(False),
+        'LLVM marks no load on a far pointer load'),
+    Row('llvm', 'store', r's[gi]dt|push', only(True), only(False),
+        'LLVM marks no store on SGDT, SIDT and the push of a segment register'),
+    *[Row('llvm', field, r'rep movq', ours, theirs,
+          'with REX.W LLVM takes the F3 of MOVQ xmm, xmm/m64 for a repeat prefix and decodes '
+          'the MMX move of 0F 7E behind it; the prefix is the opcode\'s, and W is ignored')
+      for field, ours, theirs in (
+          ('reads', X86_VECS, X86_FPRS | only('REG_SYS')),
+          ('writes', X86_VECS, X86_GPRS | only('REG_SYS')),
+          ('load', only(True), only(False)), ('store', only(False), only(True)))],
+    Row('capstone', 'decode', r'GEN_OP_\w+ c4\w(1[89a-f][159d]c[45]|2[89a-f][159d](06|2b)|'
+        r'3[89a-f][159d](1[45]|20|6[0-3]))\w+', only('decoded'), only('undecoded'),
+        'Capstone has no VEX.W=1 form of VPINSRW, VPEXTRW, VPHADDSW, VPACKUSDW, VPEXTRB, '
+        'VPINSRB and the string comparisons, which ignore W or take the size of their '
+        'lengths from it; the processor executes them'),
+    Row('capstone', 'reads', r'push', only('REG_SP'), only(),
+        'Capstone lists the stack pointer of a segment register\'s push as written only'),
+    Row('llvm', 'reads', r'push', only('REG_SP', 'REG_SEG3', 'REG_SEG4'), only(),
+        'LLVM gives the push of a segment register no registers'),
+    Row('llvm', 'writes', r'push', only('REG_SP'), only(),
+        'LLVM gives the push of a segment register no registers'),
+    Row('llvm', 'reads', r'sysretq?|iret[dq]?',
+        only('REG_GPR1', 'REG_GPR11', 'REG_FLAGS', 'REG_SP'), only(),
+        'LLVM gives SYSRET and IRET no registers: the one returns to rcx with the flags in '
+        'r11, the other by the frame rsp points at'),
+    Row('llvm', 'writes', r'sysretq?|iret[dq]?', only('REG_FLAGS', 'REG_SP'), only(),
+        'LLVM gives SYSRET and IRET no registers: both load the flags, and IRET rsp'),
+    Row('llvm', 'reads', r'.*', only('REG_SEG3', 'REG_SEG4'), only(),
+        'LLVM gives a segment override that another prefix follows as an instruction of its '
+        'own, before the one it belongs to'),
+    Row('capstone', 'reads', r'((rep|repne) )?' + X86_STRINGS + r'|xlatb|v?maskmov(q|dqu)',
+        only('REG_SEG3', 'REG_SEG4'), only(),
+        'Capstone does not say which segment an implicit address is in'),
+    Row('capstone', 'reads', r'fi?comp?', only(), only('REG_SEG1', 'REG_SEG5'),
+        'Capstone lists DS or SS as read by a compare with memory, whatever its segment'),
+    Row('capstone', 'writes', r'fxam', only(), X86_FPRS,
+        'Capstone lists the register FXAM classifies as written'),
+    Row('capstone', 'writes', r'fnsave|frstor', X86_FPRS | only('REG_FCSR', 'REG_SYS'), only(),
+        'Capstone gives FNSAVE and FRSTOR none of the registers they store and load'),
+    Row('capstone', 'load', r'frstor', only(True), only(False),
+        'Capstone marks the memory FRSTOR loads as written'),
+    Row('capstone', 'store', r'frstor', only(False), only(True),
+        'Capstone marks the memory FRSTOR loads as written'),
+    Row('capstone', 'reads', r'cvtt?pd2pi|cvtpi2pd', X86_GPRS | X86_VECS | only('REG_FCSR'),
+        X86_FPRS | only('REG_SYS'), 'Capstone takes prefix 66 over the F2 or F3 that makes '
+        'the encoding a conversion between a general register and an SSE one'),
+    Row('capstone', 'writes', r'cvtt?pd2pi|cvtpi2pd', X86_GPRS, X86_FPRS | only('REG_SYS'),
+        'Capstone takes prefix 66 over the F2 or F3 that makes the encoding a conversion '
+        'between a general register and an SSE one'),
+    # PLAN validation §1: "in the referee's workaround table for a Capstone or LLVM defect"
+    Row('capstone', 'reads', r'bswap', X86_GPRS, only(),
+        'Capstone gives the operand of a 16-bit BSWAP no access'),
+    Row('capstone', 'writes', r'bswap', X86_GPRS, only(),
+        'Capstone gives the operand of a 16-bit BSWAP no access'),
+    Row('capstone', 'load_addr', r'(lock )?bt[crs]?', X86_GPRS, only(),
+        'Capstone leaves out the bit offset, which says how far from its address a bit string '
+        'instruction goes'),
+    Row('capstone', 'store_addr', r'(lock )?bt[crs]?', X86_GPRS, only(),
+        'Capstone leaves out the bit offset, which says how far from its address a bit string '
+        'instruction goes'),
+    Row('llvm', 'reads', r'ret[fq]?|enter|loop(n?e)?|(rep|repne) \w+',
+        only('REG_SP', 'REG_FP_REG', 'REG_GPR1'), only(),
+        'LLVM gives RET and ENTER no stack registers and a repeat or LOOP no count register'),
+    Row('llvm', 'writes', r'ret[fq]?|call|enter|loop(n?e)?|(rep|repne) \w+',
+        only('REG_SP', 'REG_FP_REG', 'REG_GPR1'), only(),
+        'LLVM gives RET, CALL and ENTER no stack registers and a repeat or LOOP no count'),
+    Row('llvm', 'load', r'ret[fq]?', only(True), only(False), 'LLVM marks no load on RET'),
+    Row('llvm', 'store', r'call|enter', only(True), only(False),
+        'LLVM marks no store on CALL and ENTER'),
+    Row('llvm', 'load', X86_UNMODELLED_LOAD, only(False), only(True),
+        'LLVM marks an instruction it does not model as possibly loading'),
+    Row('llvm', 'store', X86_UNMODELLED_STORE, only(False), only(True),
+        'LLVM marks an instruction it does not model as possibly storing'),
+    Row('llvm', 'writes', r'f?emms', only(), X86_FPRS,
+        'LLVM lists the eight registers EMMS marks empty as written; it writes the tag word'),
+    Row('capstone', 'load', r'leave|pop\w*|ret[fq]?|xlatb|xsave\w*', only(True), only(False),
+        'Capstone gives an implicit memory read (the stack, XLAT\'s table, the XSAVE header) '
+        'no operand'),
+    Row('capstone', 'load', r'v?rounds[sd]', only(True), only(False),
+        'Capstone gives the memory source of ROUNDSS and ROUNDSD no access'),
+    Row('capstone', 'store', r'push\w*|call|enter|(lock )?cmpxchg(8b|16b)?', only(True),
+        only(False), 'Capstone gives an implicit stack write no operand and marks the memory '
+        'operand of CMPXCHG as read only'),
+    Row('capstone', 'load', X86_STORES + r'|lea|nop|v?p?maskmov\w+', only(False), only(True),
+        'Capstone marks the memory destination of a store, and the address operand of LEA and '
+        'NOP, as read'),
+    Row('capstone', 'store', X86_STORES + r'|(lock )?(' + X86_ROTATES + ')', only(True),
+        only(False), 'Capstone marks the memory destination of a store and of a rotate as read '
+        'only'),
+    Row('capstone', 'reads', r'.*', only('REG_FCSR'), only(),
+        'Capstone lists neither MXCSR nor the x87 control word'),
+    Row('capstone', 'writes', r'fldcw|fldenv|fninit|fn?stenv|v?ldmxcsr', only('REG_FCSR'),
+        only(), 'Capstone lists neither MXCSR nor the x87 control word'),
+    Row('capstone', 'reads', r'cmov' + X86_CC + r'|adox|adcx|xlatb|(lock )?cmpxchg(8|16)b',
+        X86_GPRS, only(), 'Capstone marks a destination that is also a source as write only, '
+        'and gives XLAT and CMPXCHG16B no implicit registers'),
+    Row('capstone', 'writes', r'xlatb|(lock )?cmpxchg(8|16)b|(lock )?xadd',
+        X86_GPRS | only('REG_FLAGS'), only(),
+        'Capstone gives XLAT, CMPXCHG16B and XADD their implicit destinations incompletely'),
+    Row('capstone', 'writes', r'test', only('REG_FLAGS'), X86_GPRS,
+        'Capstone marks the first operand of TEST as written, and leaves out the flags and '
+        'every access of the TEST of a byte in memory'),
+    Row('capstone', 'reads', r'test', X86_GPRS, only(),
+        'Capstone gives the operands of the TEST of a byte in memory no access'),
+    Row('capstone', 'load', r'test', only(True), only(False),
+        'Capstone gives the operands of the TEST of a byte in memory no access'),
+    Row('capstone', 'reads', r'v?(cvt\w+|sqrts[sd]|rsqrtss|rcpss|rounds[sd]|vp?gather\w+)',
+        X86_VECS, only(), 'Capstone marks the destination a scalar result merges into, and '
+        'the destination and mask of a gather, as write only'),
+    Row('capstone', 'writes', r'vp?gather\w+', X86_VECS, only(),
+        'Capstone marks the mask a gather clears as read only'),
+    Row('capstone', 'reads', r'ret[fq]?', only(), only('REG_SEG5'),
+        'Capstone lists SS as read by a return; in 64-bit mode it is not'),
+]
+
+# PLAN validation §0: "They are run after a trace exists, over the bytes the trace recorded"
+X86 = Isa(
+    llvm=('X86', 'x86_64', ['--output-asm-variant=1']), mnemonic=x86_mnemonic,
+    registers=x86_witnesses(), implicit=X86_IMPLICIT, prefixes=X86_PREFIXES,
+    capstone=('CS_ARCH_X86', ('CS_MODE_64',), 'CS_OPT_SYNTAX_INTEL'), operand=plain_operand,
+    address=r'Reg Imm Reg (Imm|Expr) Reg', generic=x86_generic, stated=x86_stated,
+    opcode=x86_opcode, atomic=x86_atomic, kind=x86_kind, choices=X86_CHOICES,
+    workarounds=X86_WORKAROUNDS)
+
+
+RULES = {'riscv64': RISCV, 'x86_64': X86}
 
 
 # --- LLVM ----------------------------------------------------------------------------------------

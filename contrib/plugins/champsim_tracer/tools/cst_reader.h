@@ -1786,10 +1786,14 @@ private:
         int data = load ? F_LOAD_DATA : F_STORE_DATA;
         int page = load ? F_LOAD_PPAGE : F_STORE_PPAGE;
         int lane = load ? F_LOAD_DATA_LANE_MASK : F_STORE_DATA_LANE_MASK;
+        // PLAN 01 §3.3: "Addresses and sizes are always recorded even when a wide value
+        // cannot be."
+        // PLAN format §5.3: "an address and a size are recorded whether or not the value
+        // could be"
         for (uint64_t k = 0; k < n; k++) {
             push(b, t, layers, i, addr, k);
+            push(b, t, layers, i, size, k);
             if (h_.flags & ids_.mem_data) {
-                push(b, t, layers, i, size, k);
                 push(b, t, layers, i, data, k);
             }
             if (h_.flags & ids_.physaddr) {

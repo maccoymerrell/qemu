@@ -109,10 +109,11 @@ class Machine:
 
     # PLAN 02 §1.7: "Changed bytes under a block's start PC mint a new revision of that block"
     def store(self, addr, size, value):
-        """Write the datum (None: unknown bytes); a write over a patched instruction changes
-        the instruction the model runs there."""
+        """Write the datum of `size` bytes (None: unknown bytes); a write over a patched
+        instruction changes the instruction the model runs there."""
         self.span(addr, size)
-        data = [None] * size if value is None else list((value & MASK).to_bytes(8, 'little'))
+        whole = (1 << 8 * size) - 1     # an access may be wider than a register
+        data = [None] * size if value is None else list((value & whole).to_bytes(size, 'little'))
         for k in range(size):
             self.mem[addr + k] = data[k]
         for site, forms in self.patches.items():

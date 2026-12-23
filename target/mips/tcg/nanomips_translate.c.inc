@@ -1068,6 +1068,21 @@ static void gen_scwp(DisasContext *ctx, uint32_t base, int16_t offset,
                                eva ? MIPS_HFLAG_UM : ctx->mem_idx,
                                MO_64 | MO_ALIGN);
     insn_facts_own_mem(tcg_ctx->insn_facts, false);
+    /*
+     * PLAN 02 §1.5: "A store-exclusive that fails writes its status and
+     * performs no store."
+     */
+    if (ctx->base.plugin_enabled) {
+        TCGv_i64 failed = tcg_temp_new_i64();
+        TCGv_i64 at = tcg_temp_new_i64();
+
+        tcg_gen_setcond_i64(TCG_COND_NE, failed, val, llval);
+        tcg_gen_extu_tl_i64(at, taddr);
+        plugin_gen_store_unless(failed, at, tval,
+                                make_memop_idx(mo_endian(ctx) | MO_UQ,
+                                               eva ? MIPS_HFLAG_UM
+                                                   : ctx->mem_idx));
+    }
     if (reg1 != 0) {
         tcg_gen_movi_tl(cpu_gpr[reg1], 1);
     }
@@ -2810,19 +2825,28 @@ static void gen_compute_imm_branch(DisasContext *ctx, uint32_t opc,
     clear_branch_hflags(ctx);
     ctx->base.is_jmp = DISAS_NORETURN;
 
+    /*
+     * The exits to the branch's target are its taken side, here and in the
+     * two generators below, which end the block themselves: they come last,
+     * the mark standing from where it is made to the instruction's end.
+     * PLAN 02 §2: "a branch whose target is its own fall-through still has a
+     * direction"
+     */
     if (cond == TCG_COND_ALWAYS) {
         /* Uncoditional compact branch */
+        plugin_gen_taken_side();
         gen_goto_tb(ctx, 0, ctx->btarget);
     } else {
         /* Conditional compact branch */
-        TCGLabel *fs = gen_new_label();
+        TCGLabel *taken = gen_new_label();
 
-        tcg_gen_brcond_tl(tcg_invert_cond(cond), t0, timm, fs);
-
-        gen_goto_tb(ctx, 1, ctx->btarget);
-        gen_set_label(fs);
+        tcg_gen_brcond_tl(cond, t0, timm, taken);
 
         gen_goto_tb(ctx, 0, ctx->base.pc_next + 4);
+        gen_set_label(taken);
+
+        plugin_gen_taken_side();
+        gen_goto_tb(ctx, 1, ctx->btarget);
     }
 }
 
@@ -2849,6 +2873,11 @@ static void gen_compute_nanomips_pbalrsc_branch(DisasContext *ctx, int rs,
     ctx->base.is_jmp = DISAS_NORETURN;
 
     /* unconditional branch to register */
+    /*
+     * PLAN 02 §2: "a branch whose target is its own fall-through still has a
+     * direction"
+     */
+    plugin_gen_taken_side();
     tcg_gen_mov_tl(cpu_PC, btarget);
     tcg_gen_lookup_and_goto_ptr();
 }
@@ -2934,6 +2963,7 @@ static void gen_compute_compact_branch_nm(DisasContext *ctx, uint32_t opc,
              */
             clear_branch_hflags(ctx);
             ctx->base.is_jmp = DISAS_NORETURN;
+            plugin_gen_taken_side();
             gen_goto_tb(ctx, 0, ctx->btarget);
             break;
         default:
@@ -2944,46 +2974,46 @@ static void gen_compute_compact_branch_nm(DisasContext *ctx, uint32_t opc,
         }
     } else {
         /* Conditional compact branch */
-        TCGLabel *fs = gen_new_label();
+        TCGLabel *taken = gen_new_label();
 
         switch (opc) {
         case OPC_BGEUC:
             MIPS_FACTS_ARM();
             if (rs == 0 && rt != 0) {
                 /* OPC_BLEZALC */
-                tcg_gen_brcondi_tl(tcg_invert_cond(TCG_COND_LE), t1, 0, fs);
+                tcg_gen_brcondi_tl(TCG_COND_LE, t1, 0, taken);
             } else if (rs != 0 && rt != 0 && rs == rt) {
                 /* OPC_BGEZALC */
-                tcg_gen_brcondi_tl(tcg_invert_cond(TCG_COND_GE), t1, 0, fs);
+                tcg_gen_brcondi_tl(TCG_COND_GE, t1, 0, taken);
             } else {
                 /* OPC_BGEUC */
-                tcg_gen_brcond_tl(tcg_invert_cond(TCG_COND_GEU), t0, t1, fs);
+                tcg_gen_brcond_tl(TCG_COND_GEU, t0, t1, taken);
             }
             break;
         case OPC_BLTUC:
             MIPS_FACTS_ARM();
             if (rs == 0 && rt != 0) {
                 /* OPC_BGTZALC */
-                tcg_gen_brcondi_tl(tcg_invert_cond(TCG_COND_GT), t1, 0, fs);
+                tcg_gen_brcondi_tl(TCG_COND_GT, t1, 0, taken);
             } else if (rs != 0 && rt != 0 && rs == rt) {
                 /* OPC_BLTZALC */
-                tcg_gen_brcondi_tl(tcg_invert_cond(TCG_COND_LT), t1, 0, fs);
+                tcg_gen_brcondi_tl(TCG_COND_LT, t1, 0, taken);
             } else {
                 /* OPC_BLTUC */
-                tcg_gen_brcond_tl(tcg_invert_cond(TCG_COND_LTU), t0, t1, fs);
+                tcg_gen_brcond_tl(TCG_COND_LTU, t0, t1, taken);
             }
             break;
         case OPC_BGEC:
             MIPS_FACTS_ARM();
             if (rs == 0 && rt != 0) {
                 /* OPC_BLEZC */
-                tcg_gen_brcondi_tl(tcg_invert_cond(TCG_COND_LE), t1, 0, fs);
+                tcg_gen_brcondi_tl(TCG_COND_LE, t1, 0, taken);
             } else if (rs != 0 && rt != 0 && rs == rt) {
                 /* OPC_BGEZC */
-                tcg_gen_brcondi_tl(tcg_invert_cond(TCG_COND_GE), t1, 0, fs);
+                tcg_gen_brcondi_tl(TCG_COND_GE, t1, 0, taken);
             } else {
                 /* OPC_BGEC */
-                tcg_gen_brcond_tl(tcg_invert_cond(TCG_COND_GE), t0, t1, fs);
+                tcg_gen_brcond_tl(TCG_COND_GE, t0, t1, taken);
             }
             break;
         case OPC_BLTC:
@@ -2994,18 +3024,18 @@ static void gen_compute_compact_branch_nm(DisasContext *ctx, uint32_t opc,
             MIPS_FACTS_ARM();
             if (rs == 0 && rt != 0) {
                 /* OPC_BGTZC */
-                tcg_gen_brcondi_tl(tcg_invert_cond(TCG_COND_GT), t1, 0, fs);
+                tcg_gen_brcondi_tl(TCG_COND_GT, t1, 0, taken);
             } else if (rs != 0 && rt != 0 && rs == rt) {
                 /* OPC_BLTZC */
-                tcg_gen_brcondi_tl(tcg_invert_cond(TCG_COND_LT), t1, 0, fs);
+                tcg_gen_brcondi_tl(TCG_COND_LT, t1, 0, taken);
             } else {
                 /* OPC_BLTC */
-                tcg_gen_brcond_tl(tcg_invert_cond(TCG_COND_LT), t0, t1, fs);
+                tcg_gen_brcond_tl(TCG_COND_LT, t0, t1, taken);
             }
             break;
         case OPC_BEQZC:
             MIPS_FACTS_ARM();
-            tcg_gen_brcondi_tl(tcg_invert_cond(TCG_COND_EQ), t0, 0, fs);
+            tcg_gen_brcondi_tl(TCG_COND_EQ, t0, 0, taken);
             break;
         default:
             MIPS_FACTS_ARM();
@@ -3019,10 +3049,15 @@ static void gen_compute_compact_branch_nm(DisasContext *ctx, uint32_t opc,
         ctx->base.is_jmp = DISAS_NORETURN;
 
         /* Generating branch here as compact branches don't have delay slot */
-        gen_goto_tb(ctx, 1, ctx->btarget);
-        gen_set_label(fs);
-
+        /*
+         * PLAN 02 §2: "a branch whose target is its own fall-through still
+         * has a direction"
+         */
         gen_goto_tb(ctx, 0, ctx->base.pc_next + 4);
+        gen_set_label(taken);
+
+        plugin_gen_taken_side();
+        gen_goto_tb(ctx, 1, ctx->btarget);
     }
 }
 
@@ -5187,10 +5222,11 @@ static int decode_nanomips_32_48_opc(CPUMIPSState *env, DisasContext *ctx)
                     break;
                 case NM_P_PREFE:
                     /*
-                     * PLAN 04 §2.1: "the `case OPC_*` arms of `translate.c`
-                     * and the companion `*_translate.c*` files"
+                     * PLAN 04 §2.2: "Address-only operations fire one
+                     * callback with `size = 0` at the synthesized address"
                      */
                     MIPS_FACTS_ARM();
+                    mips_facts_eva();
                     if (rt == 31) {
                         /* case NM_SYNCIE */
                         check_eva(ctx);
@@ -5231,6 +5267,7 @@ static int decode_nanomips_32_48_opc(CPUMIPSState *env, DisasContext *ctx)
                      * and the companion `*_translate.c*` files"
                      */
                     MIPS_FACTS_ARM();
+                    mips_facts_eva();
                     check_eva(ctx);
                     check_cp0_enabled(ctx);
                     check_nms_dl_il_sl_tl_l2c(ctx);

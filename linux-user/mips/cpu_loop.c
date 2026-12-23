@@ -25,6 +25,8 @@
 #include "elf.h"
 #include "internal.h"
 #include "fpu_helper.h"
+/* PLAN 03 §P2: "In user mode a `SYSCALL`'s `after` fires once the" */
+#include "qemu/plugin.h"
 
 # ifdef TARGET_ABI_MIPSO32
 #  define MIPS_SYSCALL_NUMBER_UNUSED -1
@@ -207,6 +209,28 @@ done_syscall:
             EXCP_DUMP(env, "qemu: unhandled CPU exception 0x%x - aborting\n", trapnr);
             abort();
         }
+        /*
+         * The system has serviced an exception of the program's own and
+         * returns to it as the architecture's ERET does, which ends the
+         * link of a load-linked: a store-conditional after the return
+         * fails.  A request to leave the loop (EXCP_INTERRUPT, which also
+         * brings a fault the host answers with a signal, whose handler
+         * returns by a system call) and the emulator's exclusive step
+         * (EXCP_ATOMIC) are no exception of the program's.
+         * PLAN 02 §1.5: "A store-exclusive that fails writes its status and
+         * performs no store."
+         */
+        if (trapnr != EXCP_INTERRUPT && trapnr != EXCP_ATOMIC) {
+            env->lladdr = -1;
+        }
+        /*
+         * PLAN 04 §2.2: "calls `plugin_syscall_completed(cpu)` after
+         * `do_syscall` returns and the result registers are written"
+         * The system call, its result in v0 and a3, and the breakpoint and
+         * the trap the host answers with a signal have been serviced; the
+         * signal is delivered after the instruction is.
+         */
+        plugin_syscall_completed(cs);
         process_pending_signals(env);
     }
 }

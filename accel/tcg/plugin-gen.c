@@ -315,6 +315,8 @@ void qemu_plugin_register_after_insn_cb(struct qemu_plugin_insn *insn,
     rec->next_pc = f->pc + f->len;
     rec->kind = f->kind;
     rec->chooses = (f->flags & FLAG_CONDITIONAL) || f->kind == KIND_SELFLOOP;
+    rec->slot = f->delay_slot;
+    rec->slot_follows = f->slot_follows;
     rec->n_dst = f->n_dst;
     for (unsigned int i = 0; i < f->n_dst; i++) {
         InsnFactsRegBytes *bytes;

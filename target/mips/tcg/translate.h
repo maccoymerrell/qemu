@@ -518,6 +518,7 @@ void mips_facts_into(RegRole src_role, int src, RegRole dst_role, int dst);
 void mips_facts_imm(DisasContext *ctx, int64_t imm, MipsFactsMark mark);
 void mips_facts_word(DisasContext *ctx, const char *word, bool address_only);
 void mips_facts_address(RegRole role, int reg);
+void mips_facts_eva(void);
 void mips_facts_lanes(DisasContext *ctx, int src_el, int dst_el,
                       bool parallel);
 void mips_facts_selects(void);

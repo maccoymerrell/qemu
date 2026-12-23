@@ -171,6 +171,12 @@ struct qemu_plugin_after {
     uint64_t next_pc;       /* the PC after the instruction */
     uint8_t kind;           /* Kind */
     bool chooses;           /* it goes one of two ways */
+    /*
+     * PLAN 04 §2.2: "the slot on MIPS, and a not-taken branch-likely whose
+     * annulled slot is skipped"
+     */
+    bool slot;              /* the delay slot of the branch before it */
+    bool slot_follows;      /* its delay slot comes after it */
     uint16_t n_dst;
     /*
      * PLAN 02 §1.3: "computed from the active-lane state at this execution

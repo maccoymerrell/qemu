@@ -814,9 +814,13 @@ static void plugin_after_deliver(CPUState *cpu, InsnExec *exec)
 
 /*
  * PLAN 04 §2.2: "`plugin_gen_insn_end`, after the instruction's own ops"
- * A conditional trap that ends here did not fire: it goes on to the next
- * instruction, not taken.
+ * An instruction that goes one of two ways and ends here went on to the
+ * next instruction, not taken: a conditional trap that did not fire, a MIPS
+ * compact branch that fell through.  A branch whose delay slot follows has
+ * not gone yet: where it goes is told at the exit after the slot.
  * PLAN 02 §2: "taken when it fires, not taken when it falls through"
+ * PLAN 04 §2.2: "branch whose slot follows (its translation emits no exit;
+ * the exit comes after the slot)"
  */
 void HELPER(plugin_after)(CPUArchState *env)
 {
@@ -827,7 +831,7 @@ void HELPER(plugin_after)(CPUArchState *env)
     if (!rec) {
         return;
     }
-    if (rec->kind == KIND_SYSCALL && rec->chooses) {
+    if (rec->kind != KIND_NONE && rec->chooses && !rec->slot_follows) {
         exec.has_outcome = exec.has_target = true;
         exec.target = rec->next_pc;
     }
@@ -879,7 +883,29 @@ static void plugin_after_at_exit(CPUState *cpu, uint64_t target,
     if (!rec) {
         return;
     }
-    if (rec->kind != KIND_NONE) {
+    if (rec->slot) {
+        /*
+         * The exit after a delay slot is where its branch went: the
+         * block's outcome, taken where the translator emitted the exit on
+         * the taken side.
+         * PLAN 04 §2.2: "the slot on MIPS, and a not-taken branch-likely whose
+         * annulled slot is skipped"
+         */
+        exec.has_outcome = exec.has_target = true;
+        exec.target = target;
+        exec.taken = taken_side;
+    } else if (rec->slot_follows) {
+        /*
+         * A branch that leaves for its slot has not gone yet; one that
+         * leaves for anywhere else annulled the slot, and was not taken.
+         * PLAN 02 §2: "A not-taken branch-likely annuls its slot: the slot is
+         * never recorded."
+         */
+        if (target != rec->next_pc) {
+            exec.has_outcome = exec.has_target = true;
+            exec.target = target;
+        }
+    } else if (rec->kind != KIND_NONE) {
         exec.has_outcome = exec.has_target = true;
         exec.target = target;
         exec.taken = !rec->chooses || taken_side || target != rec->next_pc;
@@ -1234,9 +1260,16 @@ unsigned int plugin_regfile_rows(CPUState *cpu, GByteArray *snapshot,
  */
 void plugin_syscall_completed(CPUState *cpu)
 {
+    const struct qemu_plugin_after *rec = cpu->plugin_after;
     InsnExec exec = { .has_outcome = true };
 
-    if (cpu->plugin_after) {
+    if (rec) {
+        /*
+         * A conditional trap the host answered fired.
+         * PLAN 02 §2: "taken when it fires, not taken when it falls
+         * through"
+         */
+        exec.taken = rec->chooses;
         plugin_after_deliver(cpu, &exec);
     } else if (cpu->plugin_syscall_before) {
         g_byte_array_free(cpu->plugin_syscall_before, true);

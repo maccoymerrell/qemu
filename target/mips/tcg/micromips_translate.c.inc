@@ -3329,6 +3329,7 @@ static void decode_micromips32_opc(CPUMIPSState *env, DisasContext *ctx)
                  * the companion `*_translate.c*` files"
                  */
                 MIPS_FACTS_ARM();
+                mips_facts_eva();
                 /* Treat as no-op */
                 if ((ctx->insn_flags & ISA_MIPS_R6) && (rt >= 24)) {
                     /* hint codes 24-31 are reserved and signal RI */
@@ -3337,6 +3338,7 @@ static void decode_micromips32_opc(CPUMIPSState *env, DisasContext *ctx)
                 break;
             case CACHEE:
                 MIPS_FACTS_ARM();
+                mips_facts_eva();
                 /* Treat as no-op */
                 if (ctx->hflags & MIPS_HFLAG_ITC_CACHE) {
                     gen_cache_operation(ctx, rt, rs, offset);

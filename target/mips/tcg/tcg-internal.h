@@ -16,6 +16,14 @@
 #include "cpu.h"
 
 void mips_tcg_init(void);
+
+/*
+ * The registers LWM and SWM move, in the order they move them: the helpers
+ * move them and the translator states them.
+ * PLAN 04 §2.1: "one load or store position the instruction performs inside a
+ * helper, invisible to the op-walk"
+ */
+extern const int multiple_regs[9];
 void mips_translate_code(CPUState *cs, TranslationBlock *tb,
                          int *max_insns, vaddr pc, void *host_pc);
 
@@ -51,6 +59,8 @@ uint32_t compute_pagemask(uint32_t val);
 
 void r4k_invalidate_tlb(CPUMIPSState *env, int idx, int use_extra);
 uint32_t cpu_mips_get_random(CPUMIPSState *env);
+/* PLAN 04 §2.2: "`dst_values[i]` = the current value of `facts->dst[i]`" */
+bool mips_cp0_value(CPUMIPSState *env, unsigned int at, uint64_t *value);
 
 bool mips_io_recompile_replay_branch(CPUState *cs, const TranslationBlock *tb);
 

@@ -13,6 +13,9 @@ static int cpu_post_load(void *opaque, int version_id)
     restore_msa_fp_status(env);
     compute_hflags(env);
     restore_pamask(env);
+    /* PLAN 01 §3.4: "a false dependency edge costs a consumer as much" */
+    env->active_tc.mxu_enabled = extract32(env->active_tc.mxu_cr,
+                                           MXU_CR_MXU_EN, 1);
 
     return 0;
 }

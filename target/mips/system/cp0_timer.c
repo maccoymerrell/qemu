@@ -78,6 +78,16 @@ uint32_t cpu_mips_get_count(CPUMIPSState *env)
     }
 }
 
+/*
+ * The count as a move would read it, the timer left as it is.
+ * PLAN 04 §2.2: "`dst_values[i]` = the current value of `facts->dst[i]`"
+ */
+uint32_t cpu_mips_peek_count(CPUMIPSState *env)
+{
+    return env->CP0_Cause & (1 << CP0Ca_DC) ? env->CP0_Count
+                                            : cpu_mips_get_count_val(env);
+}
+
 void cpu_mips_store_count(CPUMIPSState *env, uint32_t count)
 {
     /*

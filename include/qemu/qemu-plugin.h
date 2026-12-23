@@ -1226,6 +1226,11 @@ typedef struct InsnFacts {
     uint8_t kind;               /* Kind */
     uint8_t flags;              /* Flags */
     bool delay_slot;
+    /*
+     * The instruction's delay slot follows it: its block ends with the slot.
+     * PLAN 04 §2.1: "every branch and jump except the compact (R6) forms"
+     */
+    bool slot_follows;
     bool has_static_target;     /* KIND_DIRECT only */
     bool has_imm;
     uint64_t static_target;

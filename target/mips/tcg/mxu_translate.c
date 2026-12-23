@@ -17,6 +17,42 @@
 
 #include "qemu/osdep.h"
 #include "translate.h"
+/* PLAN 02 §1.3: "the opcode kind only says where to read them" */
+#include "internal.h"
+
+/*
+ * The statements of the arms of the MXU decoder, generated from the tables
+ * of target/mips (MIPS_FACTS_ARM(), translate.h), and the fields of an MXU
+ * instruction as the rows name them: the registers XRa, XRb, XRc and XRd by
+ * the bit their number starts at (XR6W is the five-bit number of S32M2I and
+ * S32I2M, of which 16 is the control register), the general registers
+ * likewise, the displacements as they are added, the shift amounts, S32LUI's
+ * immediate, the pattern of a load, D32ADD's carry field and the selector of
+ * a minimum or a maximum.
+ * PLAN 04 §2.1: "the `case OPC_*` arms of `translate.c` and the companion
+ * `*_translate.c*` files"
+ */
+#define MIPS_FACTS_FILE mxu
+#include "insn-facts-mips.c.inc"
+
+#define XR6     MIPS_FACTS_XR(extract32(ctx->opcode, 6, 4))
+#define XR10    MIPS_FACTS_XR(extract32(ctx->opcode, 10, 4))
+#define XR14    MIPS_FACTS_XR(extract32(ctx->opcode, 14, 4))
+#define XR18    MIPS_FACTS_XR(extract32(ctx->opcode, 18, 4))
+#define XR6W    extract32(ctx->opcode, 6, 5)
+#define MR11    extract32(ctx->opcode, 11, 5)
+#define MR16    extract32(ctx->opcode, 16, 5)
+#define MR21    extract32(ctx->opcode, 21, 5)
+#define MXS8    ((int8_t)extract32(ctx->opcode, 10, 8))
+#define MXS10   (sextract32(ctx->opcode, 10, 9) * 2)
+#define MXS12   (sextract32(ctx->opcode, 10, 10) * 4)
+#define MXSFT4  extract32(ctx->opcode, 22, 4)
+#define MXBITS5 extract32(ctx->opcode, 16, 5)
+#define MXLUI   extract32(ctx->opcode, 10, 8)
+#define MXOPTN3 extract32(ctx->opcode, 18, 3)
+#define MXOPTN2 extract32(ctx->opcode, 19, 2)
+#define MXADDC  extract32(ctx->opcode, 22, 2)
+#define MXOP18  extract32(ctx->opcode, 18, 3)
 
 /*
  *
@@ -683,7 +719,13 @@ static void gen_mxu_s32i2m(DisasContext *ctx)
     if (XRa <= 15) {
         gen_store_mxu_gpr(t0, XRa);
     } else if (XRa == 16) {
+        /* PLAN 01 §3.4: "a false dependency edge costs a consumer as much" */
+        TCGv enabled = tcg_temp_new();
+
         gen_store_mxu_cr(t0);
+        tcg_gen_extract_tl(enabled, t0, MXU_CR_MXU_EN, 1);
+        tcg_gen_st8_tl(enabled, tcg_env,
+                       offsetof(CPUMIPSState, active_tc.mxu_enabled));
     }
 }
 
@@ -710,10 +752,73 @@ static void gen_mxu_s32m2i(DisasContext *ctx)
 }
 
 /*
+ * The lanes a pattern field picks.  The table of elements has those every
+ * encoding of an instruction has alike; what differs with the pattern is
+ * stated where the pattern is read.
+ * PLAN 02 §1.3: "Each element access is recorded with the register lane it
+ * fills or drains."
+ */
+
+/*
+ * Element @n, of @el bytes, of XRa is all that a load fills or a store
+ * drains.  What a load keeps of the register its old value passes on to it,
+ * each lane in its place.
+ * PLAN 02a §1: "A read-modify-write that keeps part of a register (a merge)
+ * names the old value as a read"
+ * format.rst: "an element insert writes one dst lane while reading the rest
+ * as pass-through"
+ */
+static void mxu_facts_element(DisasContext *ctx, int el, int n, bool load)
+{
+    unsigned int total = 4 / el;
+
+    mips_facts_lanes(ctx, el, el, load);
+    mips_facts_lane_rule(ctx, XR6, load, 1u << n, 0);
+    if (load) {
+        mips_facts_lane_rule(ctx, XR6, false,
+                             mips_lanes_rows(total, total, 0, total) &
+                             ~(1ull << n), 0);
+    }
+}
+
+/*
+ * The 16-bit halves of XRb and of XRc, a set of bits each, that go into the
+ * result.  Of a register in @whole, the accumulators' numbers, all goes.
+ */
+static void mxu_facts_halves(DisasContext *ctx, uint32_t of_b, uint32_t of_c,
+                             uint32_t whole)
+{
+    uint32_t XRb = extract32(ctx->opcode, 10, 4);
+    uint32_t XRc = extract32(ctx->opcode, 14, 4);
+
+    if (!extract32(whole, XRb, 1)) {
+        mips_facts_lane_rule(ctx, XR10, false, of_b, 0);
+    }
+    if (!extract32(whole, XRc, 1)) {
+        mips_facts_lane_rule(ctx, XR14, false, of_c, 0);
+    }
+}
+
+/*
+ * The halves of a pattern of two operations: both of XRc's, in their places,
+ * with XRb's in their places (WW), the low one twice (LW), the high one
+ * twice (HW), or each in the other's place (XW).
+ */
+static void mxu_facts_pattern(DisasContext *ctx, uint32_t optn2, uint32_t whole)
+{
+    mxu_facts_halves(ctx, optn2 == MXU_OPTN2_LW ? 1 :
+                          optn2 == MXU_OPTN2_HW ? 2 : 3, 3, whole);
+}
+
+/*
  * S8LDD XRa, Rb, s8, optn3 - Load a byte from memory to XRF
  *
  * S8LDI XRa, Rb, s8, optn3 - Load a byte from memory to XRF,
  * post modify address register
+ *
+ * PLAN 02 §1.3: "Each element access is recorded with the register lane it
+ * fills or drains."
+ * The byte fills one of the register's four, both its halves, or all four.
  */
 static void gen_mxu_s8ldd(DisasContext *ctx, bool postmodify)
 {
@@ -728,6 +833,12 @@ static void gen_mxu_s8ldd(DisasContext *ctx, bool postmodify)
     optn3 = extract32(ctx->opcode, 18, 3);
     Rb = extract32(ctx->opcode, 21, 5);
 
+    if (optn3 <= MXU_OPTN3_PTN3) {
+        mxu_facts_element(ctx, 1, optn3, true);
+    } else {
+        mips_facts_lanes(ctx, 0, optn3 == MXU_OPTN3_PTN7 ? 1 : 2, true);
+        mips_facts_repeats();
+    }
     gen_load_gpr(t0, Rb);
     tcg_gen_addi_tl(t0, t0, (int8_t)s8);
     if (postmodify) {
@@ -794,6 +905,9 @@ static void gen_mxu_s8ldd(DisasContext *ctx, bool postmodify)
  *
  * S8SDI XRa, Rb, s8, optn3 - Store a byte from XRF to memory,
  * post modify address register
+ *
+ * PLAN 02 §1.3: "Each element access is recorded with the register lane it
+ * fills or drains."
  */
 static void gen_mxu_s8std(DisasContext *ctx, bool postmodify)
 {
@@ -813,6 +927,7 @@ static void gen_mxu_s8std(DisasContext *ctx, bool postmodify)
         return;
     }
 
+    mxu_facts_element(ctx, 1, optn3, false);
     gen_load_gpr(t0, Rb);
     tcg_gen_addi_tl(t0, t0, (int8_t)s8);
     if (postmodify) {
@@ -847,6 +962,10 @@ static void gen_mxu_s8std(DisasContext *ctx, bool postmodify)
  *
  * S16LDI XRa, Rb, s10, optn2 - Load a halfword from memory to XRF,
  * post modify address register
+ *
+ * PLAN 02 §1.3: "Each element access is recorded with the register lane it
+ * fills or drains."
+ * The half fills one of the register's two, all of it extended, or both.
  */
 static void gen_mxu_s16ldd(DisasContext *ctx, bool postmodify)
 {
@@ -862,6 +981,12 @@ static void gen_mxu_s16ldd(DisasContext *ctx, bool postmodify)
     optn2 = extract32(ctx->opcode,  19, 2);
     Rb    = extract32(ctx->opcode,  21, 5);
 
+    if (optn2 <= MXU_OPTN2_PTN1) {
+        mxu_facts_element(ctx, 2, optn2, true);
+    } else if (optn2 == MXU_OPTN2_PTN3) {
+        mips_facts_lanes(ctx, 0, 2, true);
+        mips_facts_repeats();
+    }
     gen_load_gpr(t0, Rb);
     tcg_gen_addi_tl(t0, t0, s10);
     if (postmodify) {
@@ -901,6 +1026,9 @@ static void gen_mxu_s16ldd(DisasContext *ctx, bool postmodify)
  *
  * S16SDI XRa, Rb, s8, optn2 - Store a byte from XRF to memory,
  * post modify address register
+ *
+ * PLAN 02 §1.3: "Each element access is recorded with the register lane it
+ * fills or drains."
  */
 static void gen_mxu_s16std(DisasContext *ctx, bool postmodify)
 {
@@ -921,6 +1049,7 @@ static void gen_mxu_s16std(DisasContext *ctx, bool postmodify)
         return;
     }
 
+    mxu_facts_element(ctx, 2, optn2, false);
     gen_load_gpr(t0, Rb);
     tcg_gen_addi_tl(t0, t0, s10);
     if (postmodify) {
@@ -989,6 +1118,9 @@ static void gen_mxu_s32mul(DisasContext *ctx, bool mulu)
  *   with rounding and packing result
  * D16MULE XRa, XRb, XRc, XRd, optn2 - Signed Q15 fraction pattern
  *   multiplication with rounding
+ *
+ * PLAN 02a §1: "the element width and lane count of each vector operand"
+ * D16MULF's result has the halves' own places where the pattern keeps them.
  */
 static void gen_mxu_d16mul(DisasContext *ctx, bool fractional,
                            bool packed_result)
@@ -1006,6 +1138,11 @@ static void gen_mxu_d16mul(DisasContext *ctx, bool fractional,
     XRc = extract32(ctx->opcode, 14, 4);
     XRd = extract32(ctx->opcode, 18, 4);
     optn2 = extract32(ctx->opcode, 22, 2);
+
+    mxu_facts_pattern(ctx, optn2, 0);
+    if (packed_result) {
+        mips_facts_lanes(ctx, 2, 2, optn2 == MXU_OPTN2_WW);
+    }
 
     /*
      * TODO: XRd field isn't used for D16MULF
@@ -1093,6 +1230,8 @@ static void gen_mxu_d16mul(DisasContext *ctx, bool fractional,
  *   Signed Q15 fraction pattern multiply accumulate and pack
  * D16MACE XRa, XRb, XRc, XRd, aptn2, optn2
  *   Signed Q15 fraction pattern multiply and accumulate
+ *
+ * PLAN 02a §1: "the element width and lane count of each vector operand"
  */
 static void gen_mxu_d16mac(DisasContext *ctx, bool fractional,
                            bool packed_result)
@@ -1112,6 +1251,7 @@ static void gen_mxu_d16mac(DisasContext *ctx, bool fractional,
     optn2 = extract32(ctx->opcode, 22, 2);
     aptn2 = extract32(ctx->opcode, 24, 2);
 
+    mxu_facts_pattern(ctx, optn2, BIT(XRa) | BIT(XRd));
     gen_load_mxu_gpr(t1, XRb);
     tcg_gen_sextract_tl(t0, t1, 0, 16);
     tcg_gen_sextract_tl(t1, t1, 16, 16);
@@ -1215,6 +1355,8 @@ static void gen_mxu_d16mac(DisasContext *ctx, bool fractional,
 /*
  * D16MADL XRa, XRb, XRc, XRd, aptn2, optn2 - Double packed
  * unsigned 16 bit pattern multiply and add/subtract.
+ *
+ * PLAN 02a §1: "the element width and lane count of each vector operand"
  */
 static void gen_mxu_d16madl(DisasContext *ctx)
 {
@@ -1233,6 +1375,8 @@ static void gen_mxu_d16madl(DisasContext *ctx)
     optn2 = extract32(ctx->opcode, 22, 2);
     aptn2 = extract32(ctx->opcode, 24, 2);
 
+    mxu_facts_pattern(ctx, optn2, BIT(XRa));
+    mips_facts_lanes(ctx, 2, 2, optn2 == MXU_OPTN2_WW);
     gen_load_mxu_gpr(t1, XRb);
     tcg_gen_sextract_tl(t0, t1,  0, 16);
     tcg_gen_sextract_tl(t1, t1, 16, 16);
@@ -1287,12 +1431,21 @@ static void gen_mxu_d16madl(DisasContext *ctx)
 
     tcg_gen_andi_tl(t2, t2, 0xffff);
     tcg_gen_shli_tl(t3, t3, 16);
-    tcg_gen_or_tl(mxu_gpr[XRd - 1], t3, t2);
+    /*
+     * XR0 keeps nothing: a result sent to it is discarded, where upstream
+     * indexed the registers with it.
+     * PLAN 04 §2.1: "every register the instruction may read and may
+     * write, from the decode rule"
+     */
+    tcg_gen_or_tl(t3, t3, t2);
+    gen_store_mxu_gpr(t3, XRd);
 }
 
 /*
  * S16MAD XRa, XRb, XRc, XRd, aptn2, optn2 - Single packed
  * signed 16 bit pattern multiply and 32-bit add/subtract.
+ *
+ * PLAN 02a §1: "the element width and lane count of each vector operand"
  */
 static void gen_mxu_s16mad(DisasContext *ctx)
 {
@@ -1313,6 +1466,9 @@ static void gen_mxu_s16mad(DisasContext *ctx)
     if (pad) {
         /* FIXME check if it influence the result */
     }
+    mxu_facts_halves(ctx, optn2 == MXU_OPTN2_WW || optn2 == MXU_OPTN2_HW ? 2 : 1,
+                     optn2 == MXU_OPTN2_WW || optn2 == MXU_OPTN2_XW ? 2 : 1,
+                     BIT(XRa));
 
     gen_load_mxu_gpr(t0, XRb);
     gen_load_mxu_gpr(t1, XRc);
@@ -2144,11 +2300,19 @@ static void gen_mxu_S32MAX_S32MIN(DisasContext *ctx)
     } else if (unlikely((XRb == 0) || (XRc == 0))) {
         /* exactly one operand is zero register - find which one is not...*/
         uint32_t XRx = XRb ? XRb : XRc;
+        /*
+         * XR0 reads as zero: the operand is the constant, where upstream
+         * passed the integer 0 for the TCG value.
+         * PLAN 04 §2.1: "every register the instruction may read and may
+         * write, from the decode rule"
+         */
+        TCGv_i32 zero = tcg_constant_i32(0);
+
         /* ...and do max/min operation with one operand 0 */
         if (opc == OPC_MXU_S32MAX) {
-            tcg_gen_smax_i32(mxu_gpr[XRa - 1], mxu_gpr[XRx - 1], 0);
+            tcg_gen_smax_i32(mxu_gpr[XRa - 1], mxu_gpr[XRx - 1], zero);
         } else {
-            tcg_gen_smin_i32(mxu_gpr[XRa - 1], mxu_gpr[XRx - 1], 0);
+            tcg_gen_smin_i32(mxu_gpr[XRa - 1], mxu_gpr[XRx - 1], zero);
         }
     } else if (unlikely(XRb == XRc)) {
         /* both operands same -> just set destination to one of them */
@@ -2649,6 +2813,11 @@ static void gen_mxu_q8movzn(DisasContext *ctx, TCGCond cond)
     gen_load_mxu_gpr(t1, XRb);
     gen_load_mxu_gpr(t2, XRa);
 
+    /*
+     * PLAN 04 §2.1: "an architectural dependency the implementation
+     * does not exhibit (the untaken source of a conditional move"
+     */
+    mips_facts_selects();
     tcg_gen_extract_tl(t3, t1, 24, 8);
     tcg_gen_brcondi_tl(cond, t3, 0, l_quarterdone);
     tcg_gen_extract_tl(t3, t0, 24, 8);
@@ -2708,6 +2877,11 @@ static void gen_mxu_d16movzn(DisasContext *ctx, TCGCond cond)
     gen_load_mxu_gpr(t1, XRb);
     gen_load_mxu_gpr(t2, XRa);
 
+    /*
+     * PLAN 04 §2.1: "an architectural dependency the implementation
+     * does not exhibit (the untaken source of a conditional move"
+     */
+    mips_facts_selects();
     tcg_gen_extract_tl(t3, t1, 16, 16);
     tcg_gen_brcondi_tl(cond, t3, 0, l_halfdone);
     tcg_gen_extract_tl(t3, t0, 16, 16);
@@ -2751,6 +2925,11 @@ static void gen_mxu_s32movzn(DisasContext *ctx, TCGCond cond)
     gen_load_mxu_gpr(t0, XRc);
     gen_load_mxu_gpr(t1, XRb);
 
+    /*
+     * PLAN 04 §2.1: "an architectural dependency the implementation
+     * does not exhibit (the untaken source of a conditional move"
+     */
+    mips_facts_selects();
     tcg_gen_brcondi_tl(cond, t1, 0, l_done);
     gen_store_mxu_gpr(t0, XRa);
     gen_set_label(l_done);
@@ -2794,6 +2973,11 @@ static void gen_mxu_S32CPS(DisasContext *ctx)
         TCGLabel *l_not_less = gen_new_label();
         TCGLabel *l_done = gen_new_label();
 
+        /*
+         * PLAN 04 §2.1: "an architectural dependency the implementation
+         * does not exhibit (the untaken source of a conditional move"
+         */
+        mips_facts_selects();
         tcg_gen_brcondi_tl(TCG_COND_GE, mxu_gpr[XRc - 1], 0, l_not_less);
         tcg_gen_neg_tl(t0, mxu_gpr[XRb - 1]);
         tcg_gen_br(l_done);
@@ -2838,6 +3022,11 @@ static void gen_mxu_D16CPS(DisasContext *ctx)
 
         tcg_gen_sextract_tl(t0, mxu_gpr[XRc - 1], 16, 16);
         tcg_gen_sextract_tl(t1, mxu_gpr[XRb - 1], 16, 16);
+        /*
+         * PLAN 04 §2.1: "an architectural dependency the implementation
+         * does not exhibit (the untaken source of a conditional move"
+         */
+        mips_facts_selects();
         tcg_gen_brcondi_tl(TCG_COND_GE, t0, 0, l_done_hi);
         tcg_gen_subfi_tl(t1, 0, t1);
 
@@ -2996,7 +3185,13 @@ static void gen_mxu_q8adde(DisasContext *ctx, bool accumulate)
     XRb   = extract32(ctx->opcode, 10, 4);
     XRa   = extract32(ctx->opcode,  6, 4);
 
-    if (unlikely((XRb == 0) && (XRc == 0))) {
+    /*
+     * Q8ACCE of two zeros leaves its accumulators as they are, which upstream
+     * cleared.
+     * PLAN 02a §1: "A read-modify-write that keeps part of a register (a
+     * merge) names the old value as a read"
+     */
+    if (unlikely((XRb == 0) && (XRc == 0)) && !accumulate) {
         /* both operands zero registers -> just set destination to zero */
         if (XRa != 0) {
             tcg_gen_movi_tl(mxu_gpr[XRa - 1], 0);
@@ -3089,8 +3284,13 @@ static void gen_mxu_d8sum(DisasContext *ctx, bool sumc)
     } else if (unlikely(XRa == 0)) {
         /* destination is zero register -> do nothing */
     } else if (unlikely((XRb == 0) && (XRc == 0))) {
-        /* both operands zero registers -> just set destination to zero */
-        tcg_gen_movi_tl(mxu_gpr[XRa - 1], 0);
+        /*
+         * Both sums are of zeros, and D8SUMC adds 2 to each, which upstream
+         * left out.
+         * PLAN 04 §2.2: "`dst_values[i]` = the current value of
+         * `facts->dst[i]`"
+         */
+        tcg_gen_movi_tl(mxu_gpr[XRa - 1], sumc ? 0x00020002 : 0);
     } else {
         /* the most general case */
         TCGv t0 = tcg_temp_new();
@@ -3109,7 +3309,13 @@ static void gen_mxu_d8sum(DisasContext *ctx, bool sumc)
             tcg_gen_add_tl(t4, t4, t2);
             tcg_gen_add_tl(t4, t4, t3);
         } else {
-            tcg_gen_mov_tl(t4, 0);
+            /*
+             * XR0 reads as zero: the sum of its bytes is the constant, where
+             * upstream passed the integer 0 for the TCG value.
+             * PLAN 04 §2.1: "every register the instruction may read and may
+             * write, from the decode rule"
+             */
+            tcg_gen_movi_tl(t4, 0);
         }
         if (XRc != 0) {
             tcg_gen_extract_tl(t0, mxu_gpr[XRc - 1],  0, 8);
@@ -3120,7 +3326,8 @@ static void gen_mxu_d8sum(DisasContext *ctx, bool sumc)
             tcg_gen_add_tl(t5, t5, t2);
             tcg_gen_add_tl(t5, t5, t3);
         } else {
-            tcg_gen_mov_tl(t5, 0);
+            /* XR0 again: see the sum above. */
+            tcg_gen_movi_tl(t5, 0);
         }
 
         if (sumc) {
@@ -3136,6 +3343,8 @@ static void gen_mxu_d8sum(DisasContext *ctx, bool sumc)
 /*
  * Q16ADD XRa, XRb, XRc, XRd, aptn2, optn2 - Quad packed
  * 16-bit pattern addition.
+ *
+ * PLAN 02a §1: "the element width and lane count of each vector operand"
  */
 static void gen_mxu_q16add(DisasContext *ctx)
 {
@@ -3155,6 +3364,8 @@ static void gen_mxu_q16add(DisasContext *ctx)
     TCGv t4 = tcg_temp_new();
     TCGv t5 = tcg_temp_new();
 
+    mxu_facts_pattern(ctx, optn2, 0);
+    mips_facts_lanes(ctx, 2, 2, optn2 == MXU_OPTN2_WW);
     gen_load_mxu_gpr(t1, XRb);
     tcg_gen_extract_tl(t0, t1,  0, 16);
     tcg_gen_extract_tl(t1, t1, 16, 16);
@@ -3214,8 +3425,16 @@ static void gen_mxu_q16add(DisasContext *ctx)
     tcg_gen_shli_tl(t4, t4, 16);
     tcg_gen_extract_tl(t5, t5, 0, 16);
 
-    tcg_gen_or_tl(mxu_gpr[XRa - 1], t4, t5);
-    tcg_gen_or_tl(mxu_gpr[XRd - 1], t0, t1);
+    /*
+     * XR0 keeps nothing: a result sent to it is discarded, where upstream
+     * indexed the registers with it.
+     * PLAN 04 §2.1: "every register the instruction may read and may
+     * write, from the decode rule"
+     */
+    tcg_gen_or_tl(t4, t4, t5);
+    tcg_gen_or_tl(t0, t0, t1);
+    gen_store_mxu_gpr(t4, XRa);
+    gen_store_mxu_gpr(t0, XRd);
 }
 
 /*
@@ -3980,6 +4199,9 @@ static void gen_mxu_q16scop(DisasContext *ctx)
 /*
  *  S32SFL XRa, XRd, XRb, XRc
  *    Shuffle bytes according to one of four patterns.
+ *
+ * PLAN 02a §1: "the element width and lane count of each vector operand"
+ * The fourth moves halves.
  */
 static void gen_mxu_s32sfl(DisasContext *ctx)
 {
@@ -3996,6 +4218,9 @@ static void gen_mxu_s32sfl(DisasContext *ctx)
     TCGv t2 = tcg_temp_new();
     TCGv t3 = tcg_temp_new();
 
+    if (ptn2 == 3) {
+        mips_facts_lanes(ctx, 2, 2, false);
+    }
     gen_load_mxu_gpr(t0, XRb);
     gen_load_mxu_gpr(t1, XRc);
 
@@ -4106,6 +4331,8 @@ static void gen_mxu_q8sad(DisasContext *ctx)
  *  S32ALNI XRc, XRb, XRa, optn3
  *    Arrange bytes from XRb and XRc according to one of five sets of
  *    rules determined by optn3, and place the result in XRa.
+ *
+ * PLAN 02a §1: "the element width and lane count of each vector operand"
  */
 static void gen_mxu_S32ALNI(DisasContext *ctx)
 {
@@ -4117,6 +4344,12 @@ static void gen_mxu_S32ALNI(DisasContext *ctx)
     XRb   = extract32(ctx->opcode, 10, 4);
     XRa   = extract32(ctx->opcode,  6, 4);
 
+    if (optn3 <= MXU_OPTN3_PTN4) {
+        mips_facts_lane_rule(ctx, XR10, false, mips_lanes_align(optn3, false),
+                             0);
+        mips_facts_lane_rule(ctx, XR14, false, mips_lanes_align(optn3, true),
+                             0);
+    }
     if (unlikely(pad != 0)) {
         /* opcode padding incorrect -> do nothing */
     } else if (unlikely(XRa == 0)) {
@@ -4141,7 +4374,12 @@ static void gen_mxu_S32ALNI(DisasContext *ctx)
             break;
         }
     } else if (unlikely(XRc == 0)) {
-        /* XRc zero register -> just appropriatelly shift XRb into XRa */
+        /*
+         * XRc zero register -> just appropriatelly shift XRb into XRa: up, as
+         * the general case below has it, where upstream shifted it down.
+         * PLAN 04 §2.2: "`dst_values[i]` = the current value of
+         * `facts->dst[i]`"
+         */
         switch (optn3) {
         case MXU_OPTN3_PTN0:
             tcg_gen_mov_i32(mxu_gpr[XRa - 1], mxu_gpr[XRb - 1]);
@@ -4149,7 +4387,7 @@ static void gen_mxu_S32ALNI(DisasContext *ctx)
         case MXU_OPTN3_PTN1:
         case MXU_OPTN3_PTN2:
         case MXU_OPTN3_PTN3:
-            tcg_gen_shri_i32(mxu_gpr[XRa - 1], mxu_gpr[XRb - 1], 8 * optn3);
+            tcg_gen_shli_i32(mxu_gpr[XRa - 1], mxu_gpr[XRb - 1], 8 * optn3);
             break;
         case MXU_OPTN3_PTN4:
             tcg_gen_movi_i32(mxu_gpr[XRa - 1], 0);
@@ -4276,6 +4514,9 @@ static void gen_mxu_S32ALNI(DisasContext *ctx)
  *  S32ALN XRc, XRb, XRa, rs
  *    Arrange bytes from XRb and XRc according to one of five sets of
  *    rules determined by rs[2:0], and place the result in XRa.
+ *
+ * PLAN 02 §1.3: "computed from the active-lane state at this execution
+ * (predicate, mask, `vl`); the opcode kind only says where to read them"
  */
 static void gen_mxu_S32ALN(DisasContext *ctx)
 {
@@ -4286,6 +4527,10 @@ static void gen_mxu_S32ALN(DisasContext *ctx)
     XRb = extract32(ctx->opcode, 10, 4);
     XRa = extract32(ctx->opcode,  6, 4);
 
+    mips_facts_lane_rule(ctx, XR10, false, 0,
+                         mips_lanes_gpr(rs, 0, MIPS_LANES_ALIGN_B));
+    mips_facts_lane_rule(ctx, XR14, false, 0,
+                         mips_lanes_gpr(rs, 0, MIPS_LANES_ALIGN_C));
     if (unlikely(XRa == 0)) {
         /* destination is zero register -> do nothing */
     } else if (unlikely((XRb == 0) && (XRc == 0))) {
@@ -4408,20 +4653,29 @@ static void decode_opc_mxu__pool00(DisasContext *ctx)
     switch (opcode) {
     case OPC_MXU_S32MAX:
     case OPC_MXU_S32MIN:
+        /*
+         * PLAN 04 §2.1: "the `case OPC_*` arms of `translate.c` and the
+         * companion `*_translate.c*` files"
+         */
+        MIPS_FACTS_ARM();
         gen_mxu_S32MAX_S32MIN(ctx);
         break;
     case OPC_MXU_D16MAX:
     case OPC_MXU_D16MIN:
+        MIPS_FACTS_ARM();
         gen_mxu_D16MAX_D16MIN(ctx);
         break;
     case OPC_MXU_Q8MAX:
     case OPC_MXU_Q8MIN:
+        MIPS_FACTS_ARM();
         gen_mxu_Q8MAX_Q8MIN(ctx);
         break;
     case OPC_MXU_Q8SLT:
+        MIPS_FACTS_ARM();
         gen_mxu_q8slt(ctx, false);
         break;
     case OPC_MXU_Q8SLTU:
+        MIPS_FACTS_ARM();
         gen_mxu_q8slt(ctx, true);
         break;
     default:
@@ -4443,15 +4697,23 @@ static bool decode_opc_mxu_s32madd_sub(DisasContext *ctx)
 
     switch (opcode) {
     case OPC_MXU_S32MADD:
+        MIPS_FACTS_ARM();
         gen_mxu_s32madd_sub(ctx, false, false);
         break;
     case OPC_MXU_S32MADDU:
+        /*
+         * PLAN 04 §2.1: "the `case OPC_*` arms of `translate.c` and the
+         * companion `*_translate.c*` files"
+         */
+        MIPS_FACTS_ARM();
         gen_mxu_s32madd_sub(ctx, false, true);
         break;
     case OPC_MXU_S32MSUB:
+        MIPS_FACTS_ARM();
         gen_mxu_s32madd_sub(ctx, true, false);
         break;
     case OPC_MXU_S32MSUBU:
+        MIPS_FACTS_ARM();
         gen_mxu_s32madd_sub(ctx, true, true);
         break;
     default:
@@ -4466,24 +4728,35 @@ static void decode_opc_mxu__pool01(DisasContext *ctx)
 
     switch (opcode) {
     case OPC_MXU_S32SLT:
+        MIPS_FACTS_ARM();
         gen_mxu_S32SLT(ctx);
         break;
     case OPC_MXU_D16SLT:
+        MIPS_FACTS_ARM();
         gen_mxu_D16SLT(ctx);
         break;
     case OPC_MXU_D16AVG:
+        MIPS_FACTS_ARM();
         gen_mxu_d16avg(ctx, false);
         break;
     case OPC_MXU_D16AVGR:
+        MIPS_FACTS_ARM();
         gen_mxu_d16avg(ctx, true);
         break;
     case OPC_MXU_Q8AVG:
+        MIPS_FACTS_ARM();
         gen_mxu_q8avg(ctx, false);
         break;
     case OPC_MXU_Q8AVGR:
+        MIPS_FACTS_ARM();
         gen_mxu_q8avg(ctx, true);
         break;
     case OPC_MXU_Q8ADD:
+        /*
+         * PLAN 04 §2.1: "the `case OPC_*` arms of `translate.c` and the
+         * companion `*_translate.c*` files"
+         */
+        MIPS_FACTS_ARM();
         gen_mxu_Q8ADD(ctx);
         break;
     default:
@@ -4499,15 +4772,19 @@ static void decode_opc_mxu__pool02(DisasContext *ctx)
 
     switch (opcode) {
     case OPC_MXU_S32CPS:
+        MIPS_FACTS_ARM();
         gen_mxu_S32CPS(ctx);
         break;
     case OPC_MXU_D16CPS:
+        MIPS_FACTS_ARM();
         gen_mxu_D16CPS(ctx);
         break;
     case OPC_MXU_Q8ABD:
+        MIPS_FACTS_ARM();
         gen_mxu_Q8ABD(ctx);
         break;
     case OPC_MXU_Q16SAT:
+        MIPS_FACTS_ARM();
         gen_mxu_Q16SAT(ctx);
         break;
     default:
@@ -4523,9 +4800,15 @@ static void decode_opc_mxu__pool03(DisasContext *ctx)
 
     switch (opcode) {
     case OPC_MXU_D16MULF:
+        /*
+         * PLAN 04 §2.1: "the `case OPC_*` arms of `translate.c` and the
+         * companion `*_translate.c*` files"
+         */
+        MIPS_FACTS_ARM();
         gen_mxu_d16mul(ctx, true, true);
         break;
     case OPC_MXU_D16MULE:
+        MIPS_FACTS_ARM();
         gen_mxu_d16mul(ctx, true, false);
         break;
     default:
@@ -4569,6 +4852,11 @@ static void decode_opc_mxu__pool06(DisasContext *ctx)
     switch (opcode) {
     case OPC_MXU_S32LDST:
     case OPC_MXU_S32LDSTR:
+        /*
+         * PLAN 04 §2.1: "the `case OPC_*` arms of `translate.c` and the
+         * companion `*_translate.c*` files"
+         */
+        MIPS_FACTS_ARM();
         if (strd2 <= 2) {
             gen_mxu_s32ldxvx(ctx, opcode, false, strd2);
             break;
@@ -4589,6 +4877,7 @@ static void decode_opc_mxu__pool07(DisasContext *ctx)
     switch (opcode) {
     case OPC_MXU_S32LDST:
     case OPC_MXU_S32LDSTR:
+        MIPS_FACTS_ARM();
         if (strd2 <= 2) {
             gen_mxu_s32stxvx(ctx, opcode, false, strd2);
             break;
@@ -4635,6 +4924,11 @@ static void decode_opc_mxu__pool10(DisasContext *ctx)
     switch (opcode) {
     case OPC_MXU_S32LDST:
     case OPC_MXU_S32LDSTR:
+        /*
+         * PLAN 04 §2.1: "the `case OPC_*` arms of `translate.c` and the
+         * companion `*_translate.c*` files"
+         */
+        MIPS_FACTS_ARM();
         if (strd2 <= 2) {
             gen_mxu_s32ldxvx(ctx, opcode, true, strd2);
             break;
@@ -4655,6 +4949,7 @@ static void decode_opc_mxu__pool11(DisasContext *ctx)
     switch (opcode) {
     case OPC_MXU_S32LDST:
     case OPC_MXU_S32LDSTR:
+        MIPS_FACTS_ARM();
         if (strd2 <= 2) {
             gen_mxu_s32stxvx(ctx, opcode, true, strd2);
             break;
@@ -4673,12 +4968,19 @@ static void decode_opc_mxu__pool12(DisasContext *ctx)
 
     switch (opcode) {
     case OPC_MXU_D32ACC:
+        MIPS_FACTS_ARM();
         gen_mxu_d32acc(ctx);
         break;
     case OPC_MXU_D32ACCM:
+        /*
+         * PLAN 04 §2.1: "the `case OPC_*` arms of `translate.c` and the
+         * companion `*_translate.c*` files"
+         */
+        MIPS_FACTS_ARM();
         gen_mxu_d32accm(ctx);
         break;
     case OPC_MXU_D32ASUM:
+        MIPS_FACTS_ARM();
         gen_mxu_d32asum(ctx);
         break;
     default:
@@ -4694,12 +4996,15 @@ static void decode_opc_mxu__pool13(DisasContext *ctx)
 
     switch (opcode) {
     case OPC_MXU_Q16ACC:
+        MIPS_FACTS_ARM();
         gen_mxu_q16acc(ctx);
         break;
     case OPC_MXU_Q16ACCM:
+        MIPS_FACTS_ARM();
         gen_mxu_q16accm(ctx);
         break;
     case OPC_MXU_D16ASUM:
+        MIPS_FACTS_ARM();
         gen_mxu_d16asum(ctx);
         break;
     default:
@@ -4715,12 +5020,19 @@ static void decode_opc_mxu__pool14(DisasContext *ctx)
 
     switch (opcode) {
     case OPC_MXU_Q8ADDE:
+        /*
+         * PLAN 04 §2.1: "the `case OPC_*` arms of `translate.c` and the
+         * companion `*_translate.c*` files"
+         */
+        MIPS_FACTS_ARM();
         gen_mxu_q8adde(ctx, false);
         break;
     case OPC_MXU_D8SUM:
+        MIPS_FACTS_ARM();
         gen_mxu_d8sum(ctx, false);
         break;
     case OPC_MXU_D8SUMC:
+        MIPS_FACTS_ARM();
         gen_mxu_d8sum(ctx, true);
         break;
     default:
@@ -4736,15 +5048,19 @@ static void decode_opc_mxu__pool15(DisasContext *ctx)
 
     switch (opcode) {
     case OPC_MXU_S32MUL:
+        MIPS_FACTS_ARM();
         gen_mxu_s32mul(ctx, false);
         break;
     case OPC_MXU_S32MULU:
+        MIPS_FACTS_ARM();
         gen_mxu_s32mul(ctx, true);
         break;
     case OPC_MXU_S32EXTR:
+        MIPS_FACTS_ARM();
         gen_mxu_s32extr(ctx);
         break;
     case OPC_MXU_S32EXTRV:
+        MIPS_FACTS_ARM();
         gen_mxu_s32extrv(ctx);
         break;
     default:
@@ -4760,27 +5076,39 @@ static void decode_opc_mxu__pool16(DisasContext *ctx)
 
     switch (opcode) {
     case OPC_MXU_D32SARW:
+        /*
+         * PLAN 04 §2.1: "the `case OPC_*` arms of `translate.c` and the
+         * companion `*_translate.c*` files"
+         */
+        MIPS_FACTS_ARM();
         gen_mxu_d32sarl(ctx, true);
         break;
     case OPC_MXU_S32ALN:
+        MIPS_FACTS_ARM();
         gen_mxu_S32ALN(ctx);
         break;
     case OPC_MXU_S32ALNI:
+        MIPS_FACTS_ARM();
         gen_mxu_S32ALNI(ctx);
         break;
     case OPC_MXU_S32LUI:
+        MIPS_FACTS_ARM();
         gen_mxu_s32lui(ctx);
         break;
     case OPC_MXU_S32NOR:
+        MIPS_FACTS_ARM();
         gen_mxu_S32NOR(ctx);
         break;
     case OPC_MXU_S32AND:
+        MIPS_FACTS_ARM();
         gen_mxu_S32AND(ctx);
         break;
     case OPC_MXU_S32OR:
+        MIPS_FACTS_ARM();
         gen_mxu_S32OR(ctx);
         break;
     case OPC_MXU_S32XOR:
+        MIPS_FACTS_ARM();
         gen_mxu_S32XOR(ctx);
         break;
     default:
@@ -4803,18 +5131,27 @@ static void decode_opc_mxu__pool17(DisasContext *ctx)
 
     switch (opcode) {
     case OPC_MXU_LXW:
+          /*
+           * PLAN 04 §2.1: "the `case OPC_*` arms of `translate.c` and the
+           * companion `*_translate.c*` files"
+           */
+          MIPS_FACTS_ARM();
           gen_mxu_lxx(ctx, strd2, mo_endian(ctx) | MO_UL);
           break;
     case OPC_MXU_LXB:
+          MIPS_FACTS_ARM();
           gen_mxu_lxx(ctx, strd2, mo_endian(ctx) | MO_SB);
           break;
     case OPC_MXU_LXH:
+          MIPS_FACTS_ARM();
           gen_mxu_lxx(ctx, strd2, mo_endian(ctx) | MO_SW);
           break;
     case OPC_MXU_LXBU:
+          MIPS_FACTS_ARM();
           gen_mxu_lxx(ctx, strd2, mo_endian(ctx) | MO_UB);
           break;
     case OPC_MXU_LXHU:
+          MIPS_FACTS_ARM();
           gen_mxu_lxx(ctx, strd2, mo_endian(ctx) | MO_UW);
           break;
     default:
@@ -4830,21 +5167,31 @@ static void decode_opc_mxu__pool18(DisasContext *ctx)
 
     switch (opcode) {
     case OPC_MXU_D32SLLV:
+        MIPS_FACTS_ARM();
         gen_mxu_d32sxxv(ctx, false, false);
         break;
     case OPC_MXU_D32SLRV:
+        MIPS_FACTS_ARM();
         gen_mxu_d32sxxv(ctx, true, false);
         break;
     case OPC_MXU_D32SARV:
+        MIPS_FACTS_ARM();
         gen_mxu_d32sxxv(ctx, true, true);
         break;
     case OPC_MXU_Q16SLLV:
+        /*
+         * PLAN 04 §2.1: "the `case OPC_*` arms of `translate.c` and the
+         * companion `*_translate.c*` files"
+         */
+        MIPS_FACTS_ARM();
         gen_mxu_q16sxxv(ctx, false, false);
         break;
     case OPC_MXU_Q16SLRV:
+        MIPS_FACTS_ARM();
         gen_mxu_q16sxxv(ctx, true, false);
         break;
     case OPC_MXU_Q16SARV:
+        MIPS_FACTS_ARM();
         gen_mxu_q16sxxv(ctx, true, true);
         break;
     default:
@@ -4860,9 +5207,11 @@ static void decode_opc_mxu__pool19(DisasContext *ctx)
 
     switch (opcode) {
     case OPC_MXU_Q8MUL:
+        MIPS_FACTS_ARM();
         gen_mxu_q8mul_mac(ctx, false, false);
         break;
     case OPC_MXU_Q8MULSU:
+        MIPS_FACTS_ARM();
         gen_mxu_q8mul_mac(ctx, true, false);
         break;
     default:
@@ -4878,21 +5227,31 @@ static void decode_opc_mxu__pool20(DisasContext *ctx)
 
     switch (opcode) {
     case OPC_MXU_Q8MOVZ:
+        /*
+         * PLAN 04 §2.1: "the `case OPC_*` arms of `translate.c` and the
+         * companion `*_translate.c*` files"
+         */
+        MIPS_FACTS_ARM();
         gen_mxu_q8movzn(ctx, TCG_COND_NE);
         break;
     case OPC_MXU_Q8MOVN:
+        MIPS_FACTS_ARM();
         gen_mxu_q8movzn(ctx, TCG_COND_EQ);
         break;
     case OPC_MXU_D16MOVZ:
+        MIPS_FACTS_ARM();
         gen_mxu_d16movzn(ctx, TCG_COND_NE);
         break;
     case OPC_MXU_D16MOVN:
+        MIPS_FACTS_ARM();
         gen_mxu_d16movzn(ctx, TCG_COND_EQ);
         break;
     case OPC_MXU_S32MOVZ:
+        MIPS_FACTS_ARM();
         gen_mxu_s32movzn(ctx, TCG_COND_NE);
         break;
     case OPC_MXU_S32MOVN:
+        MIPS_FACTS_ARM();
         gen_mxu_s32movzn(ctx, TCG_COND_EQ);
         break;
     default:
@@ -4908,9 +5267,11 @@ static void decode_opc_mxu__pool21(DisasContext *ctx)
 
     switch (opcode) {
     case OPC_MXU_Q8MAC:
+        MIPS_FACTS_ARM();
         gen_mxu_q8mul_mac(ctx, false, true);
         break;
     case OPC_MXU_Q8MACSU:
+        MIPS_FACTS_ARM();
         gen_mxu_q8mul_mac(ctx, true, true);
         break;
     default:
@@ -4924,187 +5285,287 @@ static void decode_opc_mxu__pool21(DisasContext *ctx)
 bool decode_ase_mxu(DisasContext *ctx, uint32_t insn)
 {
     uint32_t opcode = extract32(insn, 0, 6);
+    bool found = true;
 
-    if (opcode == OPC_MXU_S32M2I) {
+    /*
+     * The two moves between an MXU register and a general register, which
+     * are instructions whether the MXU is enabled or not.
+     * PLAN 04 §2.1: "A decode site is the unit that states facts; the set of
+     * sites per target is closed and enumerable from the base's own sources"
+     */
+    switch (opcode) {
+    case OPC_MXU_S32M2I:
+        MIPS_FACTS_ARM();
         gen_mxu_s32m2i(ctx);
         return true;
-    }
-
-    if (opcode == OPC_MXU_S32I2M) {
+    case OPC_MXU_S32I2M:
+        MIPS_FACTS_ARM();
         gen_mxu_s32i2m(ctx);
         return true;
     }
 
     {
-        TCGv t_mxu_cr = tcg_temp_new();
+        TCGOp *before = tcg_last_op();
+        TCGv t_enabled = tcg_temp_new();
         TCGLabel *l_exit = gen_new_label();
 
-        gen_load_mxu_cr(t_mxu_cr);
-        tcg_gen_andi_tl(t_mxu_cr, t_mxu_cr, MXU_CR_MXU_EN);
-        tcg_gen_brcondi_tl(TCG_COND_NE, t_mxu_cr, MXU_CR_MXU_EN, l_exit);
+        /*
+         * The enable bit, not from the register that holds it (cpu.h).
+         * PLAN 02a §2: "Nothing an instruction's implementation does beyond
+         * the architecture is reported"
+         */
+        tcg_gen_ld8u_tl(t_enabled, tcg_env,
+                        offsetof(CPUMIPSState, active_tc.mxu_enabled));
+        tcg_gen_brcondi_tl(TCG_COND_EQ, t_enabled, 0, l_exit);
 
         switch (opcode) {
         case OPC_MXU_S32MADD:
         case OPC_MXU_S32MADDU:
         case OPC_MXU_S32MSUB:
         case OPC_MXU_S32MSUBU:
-            return decode_opc_mxu_s32madd_sub(ctx);
+            MIPS_FACTS_ARM();
+            found = decode_opc_mxu_s32madd_sub(ctx);
+            break;
         case OPC_MXU__POOL00:
+            MIPS_FACTS_ARM();
             decode_opc_mxu__pool00(ctx);
             break;
         case OPC_MXU_D16MUL:
+            MIPS_FACTS_ARM();
             gen_mxu_d16mul(ctx, false, false);
             break;
         case OPC_MXU_D16MAC:
+            MIPS_FACTS_ARM();
             gen_mxu_d16mac(ctx, false, false);
             break;
         case OPC_MXU_D16MACF:
+            MIPS_FACTS_ARM();
             gen_mxu_d16mac(ctx, true, true);
             break;
         case OPC_MXU_D16MADL:
+            /*
+             * PLAN 04 §2.1: "the `case OPC_*` arms of `translate.c` and the
+             * companion `*_translate.c*` files"
+             */
+            MIPS_FACTS_ARM();
             gen_mxu_d16madl(ctx);
             break;
         case OPC_MXU_S16MAD:
+            MIPS_FACTS_ARM();
             gen_mxu_s16mad(ctx);
             break;
         case OPC_MXU_Q16ADD:
+            MIPS_FACTS_ARM();
             gen_mxu_q16add(ctx);
             break;
         case OPC_MXU_D16MACE:
+            MIPS_FACTS_ARM();
             gen_mxu_d16mac(ctx, true, false);
             break;
         case OPC_MXU__POOL01:
+            MIPS_FACTS_ARM();
             decode_opc_mxu__pool01(ctx);
             break;
         case OPC_MXU__POOL02:
+            MIPS_FACTS_ARM();
             decode_opc_mxu__pool02(ctx);
             break;
         case OPC_MXU__POOL03:
+            MIPS_FACTS_ARM();
             decode_opc_mxu__pool03(ctx);
             break;
         case OPC_MXU__POOL04:
+            MIPS_FACTS_ARM();
             decode_opc_mxu__pool04(ctx);
             break;
         case OPC_MXU__POOL05:
+            MIPS_FACTS_ARM();
             decode_opc_mxu__pool05(ctx);
             break;
         case OPC_MXU__POOL06:
+            MIPS_FACTS_ARM();
             decode_opc_mxu__pool06(ctx);
             break;
         case OPC_MXU__POOL07:
+            MIPS_FACTS_ARM();
             decode_opc_mxu__pool07(ctx);
             break;
         case OPC_MXU__POOL08:
+            /*
+             * PLAN 04 §2.1: "the `case OPC_*` arms of `translate.c` and the
+             * companion `*_translate.c*` files"
+             */
+            MIPS_FACTS_ARM();
             decode_opc_mxu__pool08(ctx);
             break;
         case OPC_MXU__POOL09:
+            MIPS_FACTS_ARM();
             decode_opc_mxu__pool09(ctx);
             break;
         case OPC_MXU__POOL10:
+            MIPS_FACTS_ARM();
             decode_opc_mxu__pool10(ctx);
             break;
         case OPC_MXU__POOL11:
+            MIPS_FACTS_ARM();
             decode_opc_mxu__pool11(ctx);
             break;
         case OPC_MXU_D32ADD:
+            MIPS_FACTS_ARM();
             gen_mxu_d32add(ctx);
             break;
         case OPC_MXU__POOL12:
+            MIPS_FACTS_ARM();
             decode_opc_mxu__pool12(ctx);
             break;
         case OPC_MXU__POOL13:
+            MIPS_FACTS_ARM();
             decode_opc_mxu__pool13(ctx);
             break;
         case OPC_MXU__POOL14:
+            MIPS_FACTS_ARM();
             decode_opc_mxu__pool14(ctx);
             break;
         case OPC_MXU_Q8ACCE:
+            MIPS_FACTS_ARM();
             gen_mxu_q8adde(ctx, true);
             break;
         case OPC_MXU_S8LDD:
+            MIPS_FACTS_ARM();
             gen_mxu_s8ldd(ctx, false);
             break;
         case OPC_MXU_S8STD:
+            MIPS_FACTS_ARM();
             gen_mxu_s8std(ctx, false);
             break;
         case OPC_MXU_S8LDI:
+            /*
+             * PLAN 04 §2.1: "the `case OPC_*` arms of `translate.c` and the
+             * companion `*_translate.c*` files"
+             */
+            MIPS_FACTS_ARM();
             gen_mxu_s8ldd(ctx, true);
             break;
         case OPC_MXU_S8SDI:
+            MIPS_FACTS_ARM();
             gen_mxu_s8std(ctx, true);
             break;
         case OPC_MXU__POOL15:
+            MIPS_FACTS_ARM();
             decode_opc_mxu__pool15(ctx);
             break;
         case OPC_MXU__POOL16:
+            MIPS_FACTS_ARM();
             decode_opc_mxu__pool16(ctx);
             break;
         case OPC_MXU__POOL17:
+            MIPS_FACTS_ARM();
             decode_opc_mxu__pool17(ctx);
             break;
         case OPC_MXU_S16LDD:
+            MIPS_FACTS_ARM();
             gen_mxu_s16ldd(ctx, false);
             break;
         case OPC_MXU_S16STD:
+            MIPS_FACTS_ARM();
             gen_mxu_s16std(ctx, false);
             break;
         case OPC_MXU_S16LDI:
+            MIPS_FACTS_ARM();
             gen_mxu_s16ldd(ctx, true);
             break;
         case OPC_MXU_S16SDI:
+            MIPS_FACTS_ARM();
             gen_mxu_s16std(ctx, true);
             break;
         case OPC_MXU_D32SLL:
+            MIPS_FACTS_ARM();
             gen_mxu_d32sxx(ctx, false, false);
             break;
         case OPC_MXU_D32SLR:
+            MIPS_FACTS_ARM();
             gen_mxu_d32sxx(ctx, true, false);
             break;
         case OPC_MXU_D32SARL:
+            /*
+             * PLAN 04 §2.1: "the `case OPC_*` arms of `translate.c` and the
+             * companion `*_translate.c*` files"
+             */
+            MIPS_FACTS_ARM();
             gen_mxu_d32sarl(ctx, false);
             break;
         case OPC_MXU_D32SAR:
+            MIPS_FACTS_ARM();
             gen_mxu_d32sxx(ctx, true, true);
             break;
         case OPC_MXU_Q16SLL:
+            MIPS_FACTS_ARM();
             gen_mxu_q16sxx(ctx, false, false);
             break;
         case OPC_MXU__POOL18:
+            MIPS_FACTS_ARM();
             decode_opc_mxu__pool18(ctx);
             break;
         case OPC_MXU_Q16SLR:
+            MIPS_FACTS_ARM();
             gen_mxu_q16sxx(ctx, true, false);
             break;
         case OPC_MXU_Q16SAR:
+            MIPS_FACTS_ARM();
             gen_mxu_q16sxx(ctx, true, true);
             break;
         case OPC_MXU__POOL19:
+            MIPS_FACTS_ARM();
             decode_opc_mxu__pool19(ctx);
             break;
         case OPC_MXU__POOL20:
+            MIPS_FACTS_ARM();
             decode_opc_mxu__pool20(ctx);
             break;
         case OPC_MXU__POOL21:
+            MIPS_FACTS_ARM();
             decode_opc_mxu__pool21(ctx);
             break;
         case OPC_MXU_Q16SCOP:
+            MIPS_FACTS_ARM();
             gen_mxu_q16scop(ctx);
             break;
         case OPC_MXU_Q8MADL:
+            MIPS_FACTS_ARM();
             gen_mxu_q8madl(ctx);
             break;
         case OPC_MXU_S32SFL:
+            /*
+             * PLAN 04 §2.1: "the `case OPC_*` arms of `translate.c` and the
+             * companion `*_translate.c*` files"
+             */
+            MIPS_FACTS_ARM();
             gen_mxu_s32sfl(ctx);
             break;
         case OPC_MXU_Q8SAD:
+            MIPS_FACTS_ARM();
             gen_mxu_q8sad(ctx);
             break;
         default:
-            return false;
+            found = false;
+            break;
         }
 
+        /*
+         * An instruction that is none of the MXU's (MADD and its like share
+         * their opcodes with it) is the next decoder's, on or off, and reads
+         * no control register.
+         * PLAN 02 §1.1: "Nothing the emulator does to implement an
+         * instruction (a merge read to build a partial write, an internal
+         * temporary, a PC write at the end of a translated block) is an
+         * architectural operand and none appears."
+         */
+        if (!found) {
+            tcg_remove_ops_after(before);
+            return false;
+        }
         gen_set_label(l_exit);
     }
 
-    return true;
+    return found;
 }

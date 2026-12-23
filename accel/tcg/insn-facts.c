@@ -210,7 +210,7 @@ typedef struct IFStatement {
      */
     bool undefined;
     uint8_t kind, flags;
-    bool has_static, delay_slot;
+    bool has_static, delay_slot, slot_follows;
     uint64_t static_target;
     bool has_imm, imm_has_dst, imm_address, imm_store_data;
     int64_t imm;
@@ -377,7 +377,7 @@ static void reset_statements(InsnFactsCtx *ctx)
     st->undefined = false;
     st->kind = KIND_NONE;
     st->flags = 0;
-    st->has_static = st->delay_slot = false;
+    st->has_static = st->delay_slot = st->slot_follows = false;
     st->static_target = 0;
     st->has_imm = st->imm_has_dst = false;
     st->imm_address = st->imm_store_data = false;
@@ -722,6 +722,14 @@ void insn_facts_delay_slot(InsnFactsCtx *ctx)
 {
     if (live(ctx)) {
         ctx->st.delay_slot = true;
+    }
+}
+
+/* PLAN 04 §2.1: "every branch and jump except the compact (R6) forms" */
+void insn_facts_slot_follows(InsnFactsCtx *ctx)
+{
+    if (live(ctx)) {
+        ctx->st.slot_follows = true;
     }
 }
 
@@ -1177,6 +1185,17 @@ uint64_t insn_facts_code_page(CPUArchState *env, uint64_t addr, void **hostp,
  */
 void insn_facts_no_fetch(size_t insns_before)
 {
+}
+
+/*
+ * No translation is decode-only, so a translator ends its blocks where its
+ * execution needs them to.
+ * PLAN 04 §2.1: "runs the same translator in decode-only mode
+ * (`CF_NO_GOTO_TB`, no code generation retained, no execution)"
+ */
+bool insn_facts_decoding(void)
+{
+    return false;
 }
 #else
 
@@ -2380,6 +2399,7 @@ static void fill_facts(InsnFactsCtx *ctx, IFSlot *s)
     s->facts.kind = st->kind;
     s->facts.flags = st->flags;
     s->facts.delay_slot = st->delay_slot;
+    s->facts.slot_follows = st->slot_follows;
     s->facts.has_static_target = st->has_static;
     s->facts.static_target = st->static_target;
     s->facts.has_imm = st->has_imm;
@@ -2939,6 +2959,17 @@ static vaddr decode_block(CPUState *cpu, vaddr pc, int limit, size_t *n_insns)
     return pc + tb.size;
 }
 
+/*
+ * PLAN 04 §2.1: "runs the same translator in decode-only mode
+ * (`CF_NO_GOTO_TB`, no code generation retained, no execution)"
+ */
+bool insn_facts_decoding(void)
+{
+    InsnFactsCtx *ctx = tcg_ctx->insn_facts;
+
+    return ctx && ctx->decode_only;
+}
+
 static void slot_free(gpointer slot)
 {
     IFSlot *s = slot;
@@ -2954,15 +2985,30 @@ static void slot_free(gpointer slot)
  * Append the facts of the decoded block to @out from @n, over the copies in
  * @decoded; true once the block holds the first instruction with
  * kind != NONE (and its slot).
+ * PLAN 02 §0: "up to and including the next instruction with a branch
+ * type (§2), plus, on MIPS, that branch's delay slot"
+ * A slot met here begins the decode, its branch behind it: the decode ends
+ * after the slot.  A branch whose slot its block does not hold, with
+ * instructions before it, is the next block's first instead (@again), so
+ * that it is decoded with its slot; a block's first is its decode's end.
  */
 static bool decode_collect(InsnFactsCtx *ctx, size_t n_insns, int max,
-                           GPtrArray *decoded, InsnFacts *out, int *n)
+                           GPtrArray *decoded, InsnFacts *out, int *n,
+                           uint64_t *again)
 {
     for (size_t i = 0; i < n_insns && *n < max; i++) {
         const IFSlot *s = g_ptr_array_index(ctx->slots, i);
-        IFSlot *keep = slot_at(decoded, *n);
+        IFSlot *keep;
 
+        if (s->facts.slot_follows && i > 0 && i + 1 == n_insns) {
+            *again = s->facts.pc;
+            return false;
+        }
+        keep = slot_at(decoded, *n);
         out[(*n)++] = *slot_copy(keep, s);
+        if (s->facts.delay_slot) {
+            return true;
+        }
         if (s->facts.kind == KIND_NONE) {
             continue;
         }
@@ -3026,11 +3072,12 @@ int qemu_plugin_decode_at(unsigned int vcpu_index, uint64_t vaddr,
     }
     while (!done && n < max) {
         size_t n_insns = 0;
+        uint64_t next = decode_block(cpu, vaddr, max - n, &n_insns);
 
-        vaddr = decode_block(cpu, vaddr, max - n, &n_insns);
-        done = decode_collect(ctx, n_insns, max, cpu->plugin_decoded, out,
-                              &n) ||
+        done = decode_collect(ctx, n_insns, max, cpu->plugin_decoded, out, &n,
+                              &next) ||
                n_insns == 0;
+        vaddr = next;
     }
     mmap_unlock();
     return n;

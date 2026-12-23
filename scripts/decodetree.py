@@ -1629,6 +1629,10 @@ Generation fails for a pattern with no row in the words or the implicit
 table, for a row that names no pattern of the scope (the input files, and
 every file --insn-facts-scope adds), and for a malformed cell.  Without
 the tables the output is unchanged.
+
+A target whose tables also hold the rows of the arms of its opcode switches
+(MIPS) names such a site FILE:FUNCTION:LABELS; a site with a ':' is no
+pattern's, and its row is stated by the target's own generator.
 '''
 
 INSN_FACTS_ROLES = ('GPR', 'FPR', 'VEC', 'PRED', 'FLAGS', 'FPCTRL',
@@ -1846,9 +1850,12 @@ class InsnFacts:
                   (self.implicit_path, self.implicit)]
         if self.lanes is not None:
             tables.append((self.lanes_path, self.lanes))
+        # PLAN 04 §2.1: "the `case OPC_*` arms of `translate.c` and the
+        # companion `*_translate.c*` files, plus the `.decode` files"
+        # One table holds the rows of both: an arm's site has a ':'.
         for path, rows in tables:
             for site, (number, _) in rows.items():
-                if site not in sites:
+                if site not in sites and ':' not in site:
                     error_with_file(path, number,
                                     f'{site} names no pattern')
 

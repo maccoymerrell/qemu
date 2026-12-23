@@ -13,6 +13,8 @@
 #include "qemu/osdep.h"
 #include "translate.h"
 #include "fpu_helper.h"
+/* the lanes: PLAN 02 §1.3: "computed from the active-lane state at this" */
+#include "internal.h"
 
 static int elm_n(DisasContext *ctx, int x);
 static int elm_df(DisasContext *ctx, int x);
@@ -148,18 +150,27 @@ void msa_translate_init(void)
  * Check if MSA is enabled.
  * This function is always called with MSA available.
  * If MSA is disabled, raise an exception.
+ *
+ * Whether MSA is enabled is no fact of the instruction, which executes at
+ * the same PC once its trap is served (an operating system enables the unit
+ * at a thread's first use of it): where the instruction is being stated its
+ * translation goes on behind the trap, where nothing runs, so that what is
+ * stated of it is what it does where it executes, as the instructions of the
+ * FPU and of the DSP ASE are translated behind theirs.
+ * PLAN 02a §1: "the facts that do not change between executions"
+ * PLAN 02a §1: "Static facts list what MAY occur (registers, dependencies)"
  */
 static inline bool check_msa_enabled(DisasContext *ctx)
 {
     if (unlikely((ctx->hflags & MIPS_HFLAG_FPU) &&
                  !(ctx->hflags & MIPS_HFLAG_F64))) {
-        gen_reserved_instruction(ctx);
-        return false;
+        gen_reserved_in_state(ctx);
+        return tcg_ctx->insn_facts != NULL;
     }
 
     if (unlikely(!(ctx->hflags & MIPS_HFLAG_MSA))) {
         generate_exception_end(ctx, EXCP_MSADIS);
-        return false;
+        return tcg_ctx->insn_facts != NULL;
     }
     return true;
 }
@@ -192,6 +203,165 @@ typedef void gen_helper_piiii(TCGv_ptr, TCGv_i32, TCGv_i32, TCGv_i32, TCGv_i32);
     { \
         return trans_func(ctx, a, NAME##_tab[a->df]); \
     }
+
+/*
+ * A site whose encoding selects the lanes of its operands that take part
+ * states them (LANES: one of the functions below) before it translates;
+ * every other site's operands take part whole.
+ * PLAN 02 §1.3: "computed from the active-lane state at this execution
+ * (predicate, mask, `vl`); the opcode kind only says where to read them"
+ */
+#define TRANS_LANES(NAME, LANES, trans_func, ...) \
+    TRANS(NAME, (LANES(ctx, a), trans_func), __VA_ARGS__)
+
+#define TRANS_DF_LANES(NAME, LANES, trans_func, gen_func, gen_b) \
+    TRANS_LANES(NAME, LANES, trans_func, \
+                ((gen_helper_piii * const[]) { \
+                    gen_b, gen_func##_h, gen_func##_w, gen_func##_d \
+                })[a->df])
+
+/* Both sources take part on @lanes. */
+static void msa_lanes_3r(DisasContext *ctx, arg_msa_r *a, uint64_t lanes)
+{
+    mips_facts_lane_rule(ctx, a->ws, false, lanes, 0);
+    mips_facts_lane_rule(ctx, a->wt, false, lanes, 0);
+}
+
+/* The left half of each source, its upper elements (ILVL). */
+static void msa_lanes_left(DisasContext *ctx, arg_msa_r *a)
+{
+    unsigned int n = 16 >> a->df;
+
+    msa_lanes_3r(ctx, a, mips_lanes_rows(n, n, n / 2, n / 2));
+}
+
+/* The right half of each source (ILVR). */
+static void msa_lanes_right(DisasContext *ctx, arg_msa_r *a)
+{
+    unsigned int n = 16 >> a->df;
+
+    msa_lanes_3r(ctx, a, mips_lanes_rows(n, n, 0, n / 2));
+}
+
+/* The even elements of each source (ILVEV, PCKEV). */
+static void msa_lanes_even(DisasContext *ctx, arg_msa_r *a)
+{
+    msa_lanes_3r(ctx, a, mips_lanes_rows(16 >> a->df, 2, 0, 1));
+}
+
+/* The odd elements of each source (ILVOD, PCKOD). */
+static void msa_lanes_odd(DisasContext *ctx, arg_msa_r *a)
+{
+    msa_lanes_3r(ctx, a, mips_lanes_rows(16 >> a->df, 2, 1, 1));
+}
+
+/*
+ * An element is made of the odd half-width element of ws and the even one
+ * of wt (HADD, HSUB).
+ */
+static void msa_lanes_halves(DisasContext *ctx, arg_msa_r *a)
+{
+    unsigned int n = 32 >> a->df;
+
+    mips_facts_lane_rule(ctx, a->ws, false, mips_lanes_rows(n, 2, 1, 1), 0);
+    mips_facts_lane_rule(ctx, a->wt, false, mips_lanes_rows(n, 2, 0, 1), 0);
+}
+
+/* The left half of the source's half-width elements (FEXUPL, FFQL). */
+static void msa_lanes_2rf_left(DisasContext *ctx, arg_msa_r *a)
+{
+    unsigned int n = 32 >> a->df;
+
+    mips_facts_lane_rule(ctx, a->ws, false,
+                         mips_lanes_rows(n, n, n / 2, n / 2), 0);
+}
+
+/* The right half of the source's half-width elements (FEXUPR, FFQR). */
+static void msa_lanes_2rf_right(DisasContext *ctx, arg_msa_r *a)
+{
+    unsigned int n = 32 >> a->df;
+
+    mips_facts_lane_rule(ctx, a->ws, false,
+                         mips_lanes_rows(n, n, 0, n / 2), 0);
+}
+
+/*
+ * A slide by the bytes general register wt holds: the rows of ws from there
+ * on, and the rows of wd's old value below it (SLD).
+ */
+static void msa_lanes_sld(DisasContext *ctx, arg_msa_r *a)
+{
+    mips_facts_lane_rule(ctx, a->ws, false, 0,
+                         mips_lanes_gpr(a->wt, a->df, MIPS_LANES_SLID));
+    mips_facts_lane_rule(ctx, a->wd, false, 0,
+                         mips_lanes_gpr(a->wt, a->df, MIPS_LANES_UNDER));
+}
+
+/* The element of ws general register wt indexes (SPLAT). */
+static void msa_lanes_splat(DisasContext *ctx, arg_msa_r *a)
+{
+    mips_facts_lane_rule(ctx, a->ws, false, 0,
+                         mips_lanes_gpr(a->wt, a->df, MIPS_LANES_INDEXED));
+}
+
+/* The same slide by the bytes the encoding holds (SLDI). */
+static void msa_lanes_sldi(DisasContext *ctx, arg_msa_elm_df *a)
+{
+    if (a->df < 0) {
+        return;
+    }
+    mips_facts_lane_rule(ctx, a->ws, false,
+                         mips_lanes_slide(a->df, a->n, false), 0);
+    mips_facts_lane_rule(ctx, a->wd, false,
+                         mips_lanes_slide(a->df, a->n, true), 0);
+}
+
+/* Element @n alone of register @reg takes part. */
+static void msa_lane(DisasContext *ctx, arg_msa_elm_df *a, int reg,
+                     bool write, int n)
+{
+    unsigned int total = 16 >> MAX(a->df, 0);
+
+    mips_facts_lane_rule(ctx, reg, write,
+                         mips_lanes_rows(total, total, n, 1), 0);
+}
+
+/* The element of ws the encoding indexes (SPLATI, COPY_S, COPY_U). */
+static void msa_lanes_from(DisasContext *ctx, arg_msa_elm_df *a)
+{
+    msa_lane(ctx, a, a->ws, false, MAX(a->n, 0));
+}
+
+/*
+ * The element of wd the encoding indexes is written, and no other (INSERT,
+ * INSVE): wd keeps the rest.  Where the instruction works lane by lane
+ * (@placed) the old value of wd passes the elements kept on, and they are
+ * the lanes read of it; where it does not, a lane read is one that feeds
+ * every lane written, which no element kept does.
+ * PLAN 02a §1: "A read-modify-write that keeps part of a register (a merge)
+ * names the old value as a read"
+ * format.rst: "an element insert writes one dst lane while reading the rest
+ * as pass-through"
+ */
+static void msa_lanes_into(DisasContext *ctx, arg_msa_elm_df *a, bool placed)
+{
+    unsigned int total = 16 >> MAX(a->df, 0);
+    int n = MAX(a->n, 0);
+    uint64_t kept = mips_lanes_rows(total, total, 0, total) & ~(1ull << n);
+
+    msa_lane(ctx, a, a->wd, true, n);
+    mips_facts_lane_rule(ctx, a->wd, false, placed ? kept : 0, 0);
+}
+
+/*
+ * Element 0 of ws goes into the element of wd it indexes (INSVE), which is
+ * its own lane where that is element 0, as the decode rule's row has it.
+ */
+static void msa_lanes_insve(DisasContext *ctx, arg_msa_elm_df *a)
+{
+    msa_lanes_into(ctx, a, a->n == 0);
+    msa_lane(ctx, a, a->ws, false, 0);
+}
 
 static void gen_check_zero_element(TCGv tresult, uint8_t df, uint8_t wt,
                                    TCGCond cond)
@@ -234,6 +404,11 @@ static bool gen_msa_BxZ_V(DisasContext *ctx, int wt, int sa, TCGCond cond)
     tcg_gen_trunc_i64_tl(bcond, t0);
 
     ctx->btarget = ctx->base.pc_next + (sa << 2) + 4;
+    /*
+     * PLAN 04 §2.1: "the kind, flags and, for a DIRECT kind, the target the
+     * translator computed for its own block chaining (03 P1)"
+     */
+    mips_facts_branch(ctx, true, -1, -1);
 
     ctx->hflags |= MIPS_HFLAG_BC;
     ctx->hflags |= MIPS_HFLAG_BDS32;
@@ -265,6 +440,11 @@ static bool gen_msa_BxZ(DisasContext *ctx, int df, int wt, int sa, bool if_not)
     gen_check_zero_element(bcond, df, wt, if_not ? TCG_COND_EQ : TCG_COND_NE);
 
     ctx->btarget = ctx->base.pc_next + (sa << 2) + 4;
+    /*
+     * PLAN 04 §2.1: "the kind, flags and, for a DIRECT kind, the target the
+     * translator computed for its own block chaining (03 P1)"
+     */
+    mips_facts_branch(ctx, true, -1, -1);
     ctx->hflags |= MIPS_HFLAG_BC;
     ctx->hflags |= MIPS_HFLAG_BDS32;
 
@@ -306,9 +486,21 @@ TRANS(BSELI,    trans_msa_i8, gen_helper_msa_bseli_b);
 
 static bool trans_SHF(DisasContext *ctx, arg_msa_i *a)
 {
+    unsigned int set = 0;
+
     if (a->df == DF_DOUBLE) {
         return false;
     }
+    /*
+     * PLAN 02 §1.3: "computed from the active-lane state at this execution
+     * (predicate, mask, `vl`); the opcode kind only says where to read them"
+     * Of each four elements of ws, those the immediate's four fields name.
+     */
+    for (int i = 0; i < 4; i++) {
+        set |= 1 << extract32(a->sa, 2 * i, 2);
+    }
+    mips_facts_lane_rule(ctx, a->ws, false,
+                         mips_lanes_pick(16 >> a->df, set), 0);
 
     if (!check_msa_enabled(ctx)) {
         return true;
@@ -496,22 +688,33 @@ TRANS_DF_iii_b(DPADD_U, trans_msa_3r,   gen_helper_msa_dpadd_u);
 TRANS_DF_iii_b(DPSUB_S, trans_msa_3r,   gen_helper_msa_dpsub_s);
 TRANS_DF_iii_b(DPSUB_U, trans_msa_3r,   gen_helper_msa_dpsub_u);
 
-TRANS(SLD,              trans_msa_3rf,  gen_helper_msa_sld_df);
-TRANS(SPLAT,            trans_msa_3rf,  gen_helper_msa_splat_df);
-TRANS_DF_iii(PCKEV,     trans_msa_3r,   gen_helper_msa_pckev);
-TRANS_DF_iii(PCKOD,     trans_msa_3r,   gen_helper_msa_pckod);
-TRANS_DF_iii(ILVL,      trans_msa_3r,   gen_helper_msa_ilvl);
-TRANS_DF_iii(ILVR,      trans_msa_3r,   gen_helper_msa_ilvr);
-TRANS_DF_iii(ILVEV,     trans_msa_3r,   gen_helper_msa_ilvev);
-TRANS_DF_iii(ILVOD,     trans_msa_3r,   gen_helper_msa_ilvod);
+/* PLAN 02 §1.3: "(predicate, mask, `vl`); the opcode kind only says where" */
+TRANS_LANES(SLD, msa_lanes_sld, trans_msa_3rf, gen_helper_msa_sld_df);
+TRANS_LANES(SPLAT, msa_lanes_splat, trans_msa_3rf, gen_helper_msa_splat_df);
+TRANS_DF_LANES(PCKEV, msa_lanes_even, trans_msa_3r,
+               gen_helper_msa_pckev, gen_helper_msa_pckev_b);
+TRANS_DF_LANES(PCKOD, msa_lanes_odd, trans_msa_3r,
+               gen_helper_msa_pckod, gen_helper_msa_pckod_b);
+TRANS_DF_LANES(ILVL, msa_lanes_left, trans_msa_3r,
+               gen_helper_msa_ilvl, gen_helper_msa_ilvl_b);
+TRANS_DF_LANES(ILVR, msa_lanes_right, trans_msa_3r,
+               gen_helper_msa_ilvr, gen_helper_msa_ilvr_b);
+TRANS_DF_LANES(ILVEV, msa_lanes_even, trans_msa_3r,
+               gen_helper_msa_ilvev, gen_helper_msa_ilvev_b);
+TRANS_DF_LANES(ILVOD, msa_lanes_odd, trans_msa_3r,
+               gen_helper_msa_ilvod, gen_helper_msa_ilvod_b);
 
 TRANS(VSHF,             trans_msa_3rf,  gen_helper_msa_vshf_df);
 TRANS_DF_iii(SRAR,      trans_msa_3r,   gen_helper_msa_srar);
 TRANS_DF_iii(SRLR,      trans_msa_3r,   gen_helper_msa_srlr);
-TRANS_DF_iii_b(HADD_S,  trans_msa_3r,   gen_helper_msa_hadd_s);
-TRANS_DF_iii_b(HADD_U,  trans_msa_3r,   gen_helper_msa_hadd_u);
-TRANS_DF_iii_b(HSUB_S,  trans_msa_3r,   gen_helper_msa_hsub_s);
-TRANS_DF_iii_b(HSUB_U,  trans_msa_3r,   gen_helper_msa_hsub_u);
+TRANS_DF_LANES(HADD_S, msa_lanes_halves, trans_msa_3r,
+               gen_helper_msa_hadd_s, NULL);
+TRANS_DF_LANES(HADD_U, msa_lanes_halves, trans_msa_3r,
+               gen_helper_msa_hadd_u, NULL);
+TRANS_DF_LANES(HSUB_S, msa_lanes_halves, trans_msa_3r,
+               gen_helper_msa_hsub_s, NULL);
+TRANS_DF_LANES(HSUB_U, msa_lanes_halves, trans_msa_3r,
+               gen_helper_msa_hsub_u, NULL);
 
 static bool trans_MOVE_V(DisasContext *ctx, arg_msa_elm *a)
 {
@@ -578,9 +781,10 @@ static bool trans_msa_elm(DisasContext *ctx, arg_msa_elm_df *a,
     return true;
 }
 
-TRANS(SLDI,   trans_msa_elm, gen_helper_msa_sldi_df);
-TRANS(SPLATI, trans_msa_elm, gen_helper_msa_splati_df);
-TRANS(INSVE,  trans_msa_elm, gen_helper_msa_insve_df);
+/* PLAN 02 §1.3: "(predicate, mask, `vl`); the opcode kind only says where" */
+TRANS_LANES(SLDI, msa_lanes_sldi, trans_msa_elm, gen_helper_msa_sldi_df);
+TRANS_LANES(SPLATI, msa_lanes_from, trans_msa_elm, gen_helper_msa_splati_df);
+TRANS_LANES(INSVE, msa_lanes_insve, trans_msa_elm, gen_helper_msa_insve_df);
 
 static bool trans_msa_elm_fn(DisasContext *ctx, arg_msa_elm_df *a,
                              gen_helper_piii * const gen_msa_elm[4])
@@ -609,6 +813,8 @@ static bool trans_msa_elm_fn(DisasContext *ctx, arg_msa_elm_df *a,
 
 static bool trans_COPY_U(DisasContext *ctx, arg_msa_elm_df *a)
 {
+    /* PLAN 02 §1.3: "(predicate, mask, `vl`); the opcode kind only says" */
+    msa_lanes_from(ctx, a);
     if (a->wd == 0) {
         /* Treat as NOP. */
         return true;
@@ -624,6 +830,7 @@ static bool trans_COPY_U(DisasContext *ctx, arg_msa_elm_df *a)
 
 static bool trans_COPY_S(DisasContext *ctx, arg_msa_elm_df *a)
 {
+    msa_lanes_from(ctx, a);
     if (a->wd == 0) {
         /* Treat as NOP. */
         return true;
@@ -644,6 +851,7 @@ static bool trans_INSERT(DisasContext *ctx, arg_msa_elm_df *a)
         gen_helper_msa_insert_w, NULL_IF_MIPS32(gen_helper_msa_insert_d)
     };
 
+    msa_lanes_into(ctx, a, true);
     return trans_msa_elm_fn(ctx, a, gen_msa_insert);
 }
 
@@ -749,17 +957,25 @@ TRANS(FRSQRT,   trans_msa_2rf, gen_helper_msa_frsqrt_df);
 TRANS(FRCP,     trans_msa_2rf, gen_helper_msa_frcp_df);
 TRANS(FRINT,    trans_msa_2rf, gen_helper_msa_frint_df);
 TRANS(FLOG2,    trans_msa_2rf, gen_helper_msa_flog2_df);
-TRANS(FEXUPL,   trans_msa_2rf, gen_helper_msa_fexupl_df);
-TRANS(FEXUPR,   trans_msa_2rf, gen_helper_msa_fexupr_df);
-TRANS(FFQL,     trans_msa_2rf, gen_helper_msa_ffql_df);
-TRANS(FFQR,     trans_msa_2rf, gen_helper_msa_ffqr_df);
+/* PLAN 02 §1.3: "(predicate, mask, `vl`); the opcode kind only says where" */
+TRANS_LANES(FEXUPL, msa_lanes_2rf_left, trans_msa_2rf,
+            gen_helper_msa_fexupl_df);
+TRANS_LANES(FEXUPR, msa_lanes_2rf_right, trans_msa_2rf,
+            gen_helper_msa_fexupr_df);
+TRANS_LANES(FFQL, msa_lanes_2rf_left, trans_msa_2rf, gen_helper_msa_ffql_df);
+TRANS_LANES(FFQR, msa_lanes_2rf_right, trans_msa_2rf, gen_helper_msa_ffqr_df);
 TRANS(FTINT_S,  trans_msa_2rf, gen_helper_msa_ftint_s_df);
 TRANS(FTINT_U,  trans_msa_2rf, gen_helper_msa_ftint_u_df);
 TRANS(FFINT_S,  trans_msa_2rf, gen_helper_msa_ffint_s_df);
 TRANS(FFINT_U,  trans_msa_2rf, gen_helper_msa_ffint_u_df);
 
+/*
+ * A load (@load) or a store of a whole register, which a helper makes.
+ * PLAN 04 §2.1: "one load or store position the instruction performs inside a
+ * helper, invisible to the op-walk"
+ */
 static bool trans_msa_ldst(DisasContext *ctx, arg_msa_i *a,
-                           gen_helper_piv *gen_msa_ldst)
+                           gen_helper_piv *gen_msa_ldst, bool load)
 {
     TCGv taddr;
 
@@ -770,13 +986,27 @@ static bool trans_msa_ldst(DisasContext *ctx, arg_msa_i *a,
     taddr = tcg_temp_new();
 
     gen_base_offset_addr(ctx, taddr, a->ws, a->sa << a->df);
+    /* The register is loaded and stored whole, whatever its elements. */
+    mips_facts_helper_access(ctx, REG_ROLE_VEC, a->wd, load, 16);
     gen_msa_ldst(tcg_env, tcg_constant_i32(a->wd), taddr);
 
     return true;
 }
 
-TRANS_DF_iv(LD, trans_msa_ldst, gen_helper_msa_ld);
-TRANS_DF_iv(ST, trans_msa_ldst, gen_helper_msa_st);
+static bool trans_msa_ld(DisasContext *ctx, arg_msa_i *a,
+                         gen_helper_piv *gen_msa_ld)
+{
+    return trans_msa_ldst(ctx, a, gen_msa_ld, true);
+}
+
+static bool trans_msa_st(DisasContext *ctx, arg_msa_i *a,
+                         gen_helper_piv *gen_msa_st)
+{
+    return trans_msa_ldst(ctx, a, gen_msa_st, false);
+}
+
+TRANS_DF_iv(LD, trans_msa_ld, gen_helper_msa_ld);
+TRANS_DF_iv(ST, trans_msa_st, gen_helper_msa_st);
 
 static bool trans_LSA(DisasContext *ctx, arg_r *a)
 {

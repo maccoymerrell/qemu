@@ -240,6 +240,12 @@ void insn_facts_branch(InsnFactsCtx *ctx, Kind kind, Flags flags,
 void insn_facts_delay_slot(InsnFactsCtx *ctx);
 
 /*
+ * MIPS: this instruction is a branch whose delay slot follows it.
+ * PLAN 04 §2.1: "every branch and jump except the compact (R6) forms"
+ */
+void insn_facts_slot_follows(InsnFactsCtx *ctx);
+
+/*
  * The transforms of an address term, the @ea_ext flags of
  * insn_facts_helper_access().
  *
@@ -631,5 +637,14 @@ InsnFactsExitPc insn_facts_exit_pc(const struct TCGOp *goto_tb, uint64_t *pc);
  * PLAN 04 §2.1: "A stated register the op-walk never touched is kept"
  */
 void insn_facts_finish(InsnFactsCtx *ctx);
+
+/*
+ * Whether the translation in progress is a decode-only one: a translator
+ * whose blocks end where its execution needs them to may end them where
+ * the decode's block ends instead.
+ * PLAN 04 §2.1: "returns the facts up to and including the first `kind !=
+ * NONE` instruction and, on MIPS, its slot."
+ */
+bool insn_facts_decoding(void);
 
 #endif /* EXEC_INSN_FACTS_H */

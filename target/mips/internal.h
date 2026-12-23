@@ -13,6 +13,8 @@
 #include "tcg/tcg-internal.h"
 #endif
 #include "cpu.h"
+/* the lanes: PLAN 02 §1.3: "computed from the active-lane state at this" */
+#include "hw/registerfields.h"
 
 /*
  * MMU types, the first four entries have the same layout as the
@@ -210,6 +212,8 @@ void msa_reset(CPUMIPSState *env);
 
 /* cp0_timer.c */
 uint32_t cpu_mips_get_count(CPUMIPSState *env);
+/* PLAN 04 §2.2: "`dst_values[i]` = the current value of `facts->dst[i]`" */
+uint32_t cpu_mips_peek_count(CPUMIPSState *env);
 void cpu_mips_store_count(CPUMIPSState *env, uint32_t value);
 void cpu_mips_store_compare(CPUMIPSState *env, uint32_t value);
 void cpu_mips_start_count(CPUMIPSState *env);
@@ -413,6 +417,87 @@ static inline void compute_hflags(CPUMIPSState *env)
             env->hflags |= MIPS_HFLAG_ELPA;
         }
     }
+}
+
+/*
+ * The lanes of one vector operand that take part.  MSA has no predicate: the
+ * encoding says which lanes, a mask made as the instruction is translated
+ * (mips_lanes_rows, mips_lanes_pick, mips_lanes_slide), or the value of a
+ * general register does (SLD, SPLAT), which a rule has the hook read as the
+ * instruction executes (mips_lanes_gpr, mips_active_lanes).  The patterns of
+ * the MXU pick lanes likewise, and S32ALN's is a general register's value.
+ * PLAN 02 §1.3: "computed from the active-lane state at this execution
+ * (predicate, mask, `vl`); the opcode kind only says where to read them"
+ */
+/* a rule: where the value of register GPR says, in elements of 2^DF bytes */
+FIELD(MIPS_LANES, GPR, 0, 5)
+FIELD(MIPS_LANES, DF, 5, 2)
+FIELD(MIPS_LANES, PART, 7, 3)
+
+typedef enum MipsLanesPart {
+    MIPS_LANES_FIXED,   /* no rule: the encoding's lanes stand */
+    MIPS_LANES_INDEXED, /* the element the register indexes (SPLAT's ws) */
+    MIPS_LANES_SLID,    /* each row from the offset on (SLD's ws) */
+    MIPS_LANES_UNDER,   /* each row below the offset (SLD's wd) */
+    MIPS_LANES_ALIGN_B, /* the bytes S32ALN takes of XRb, */
+    MIPS_LANES_ALIGN_C, /* and of XRc */
+} MipsLanesPart;
+
+/* Of @total lanes in rows of @per, @count of each row from @first. */
+static inline uint64_t mips_lanes_rows(unsigned int total, unsigned int per,
+                                       unsigned int first, unsigned int count)
+{
+    uint64_t lanes = 0;
+
+    for (unsigned int at = 0; count && at < total; at += per) {
+        lanes |= MAKE_64BIT_MASK(first, count) << at;
+    }
+    return lanes;
+}
+
+/* Of @total lanes, those of @set in each four. */
+static inline uint64_t mips_lanes_pick(unsigned int total, unsigned int set)
+{
+    uint64_t lanes = 0;
+
+    for (unsigned int at = 0; at < total; at += 4) {
+        lanes |= (uint64_t)set << at;
+    }
+    return lanes;
+}
+
+static inline uint16_t mips_lanes_gpr(unsigned int gpr, unsigned int df,
+                                      MipsLanesPart part)
+{
+    uint32_t rule = FIELD_DP32(0, MIPS_LANES, GPR, gpr);
+
+    rule = FIELD_DP32(rule, MIPS_LANES, DF, df);
+    return FIELD_DP32(rule, MIPS_LANES, PART, part);
+}
+
+/*
+ * A slide by @n bytes works on rows of 16 >> @df bytes: a row takes the
+ * source's row from byte @n on, and above those the bytes of its own old row
+ * below @n (@under).  The lanes of either, in lanes of 2^@df bytes: a row is
+ * some lanes, or a lane some rows.
+ */
+static inline uint64_t mips_lanes_slide(unsigned int df, unsigned int n,
+                                        bool under)
+{
+    unsigned int el = 1 << df, total = 16 >> df;
+    unsigned int per = MAX(total / el, 1), from = n / el;
+
+    return under ? mips_lanes_rows(total, per, 0, DIV_ROUND_UP(n, el))
+                 : mips_lanes_rows(total, per, from, per - from);
+}
+
+/*
+ * The four bytes that start @n bytes, four at most, below the top of XRb with
+ * XRc beneath it: those of XRb that are among them, or (@c) of XRc.
+ */
+static inline uint64_t mips_lanes_align(unsigned int n, bool c)
+{
+    return c ? mips_lanes_rows(4, 4, 4 - n, n) : mips_lanes_rows(4, 4, 0, 4 - n);
 }
 
 #endif

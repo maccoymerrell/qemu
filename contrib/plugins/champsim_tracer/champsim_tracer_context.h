@@ -20,8 +20,9 @@
 // PLAN 01 §3.6: "No page-table root, ASID, or process id is ever stored or compared as the
 // identity of what is traced"
 //
-// SKELETON: space_index and mint_thread are written; refresh, apply and return_to_user are
-// declarations only, and land with the instrument's event queue.
+// SKELETON: space_index, mint_thread and the gate of a run with no marker window are
+// written; the content gate, apply and return_to_user land with the markers and the
+// instrument's event queue.
 
 #ifndef CHAMPSIM_TRACER_CONTEXT_H
 #define CHAMPSIM_TRACER_CONTEXT_H
@@ -35,6 +36,7 @@
 #include <vector>
 
 #include "champsim_tracer_common.h"
+#include "champsim_tracer_encode.h"
 #include "champsim_tracer_entry.h"
 
 namespace champsim_tracer {
@@ -151,6 +153,13 @@ void apply(unsigned int vcpu, const Event *e);
 // address space resumes; with no such entry a thread is minted.  A pending span is attributed
 // to the thread either way.
 void return_to_user(unsigned int vcpu, uint64_t sp, uint64_t target_pc);
+
+// Registers the instrument reports changed, with their values, as the rows of a register
+// file: each under its generic id.
+// PLAN 02 §9.4: "each thread's full register file at its first appearance in a segment and
+// wherever its registers change with no instruction to show it"
+RegFile register_rows(const ::RegRef *regs, const uint8_t (*values)[QEMU_PLUGIN_VALUE_MAX],
+                      unsigned int n);
 
 // A new thread in `space`, with its full register file sent to T9 ahead of its first entry.
 // The registers are those of the calling vCPU, as they stand; it takes the Tracer's lock.

@@ -1,0 +1,371 @@
+/*
+ * PLAN 04 §1.1: "`champsim_tracer_entry.{h,cc}` | T3 | `Entry`, `VcpuBuild`, `after`, `mem`,
+ * `Seal`"
+ *
+ * ChampSim Tracer, part T3: the entry builder
+ *
+ * Copyright (c) 2026 Maccoy Merrell
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+
+#include "champsim_tracer_entry.h"
+
+#include <algorithm>
+#include <cassert>
+#include <cstdio>
+#include <cstring>
+#include <memory>
+#include <mutex>
+
+#include "champsim_tracer_emit.h"
+#include "champsim_tracer_window.h"
+
+namespace champsim_tracer {
+
+namespace {
+
+// Whether `tmpl` is the block an entry ran: at the entry's range it holds the very
+// instructions that executed.
+// PLAN 02 §1.7: "bytes that return to an earlier form are that earlier revision again; a record
+// names the bytes that executed"
+bool holds(const Template &tmpl, uint32_t first, const std::vector<const Insn *> &ran)
+{
+    return tmpl.insns.size() >= first + ran.size() &&
+           std::equal(ran.begin(), ran.end(), tmpl.insns.begin() + first);
+}
+
+// The template of the block in one segment's store: the revision that stands for the bytes
+// as the log last decoded them, which is what ran unless another vCPU has decoded changed
+// bytes there since; then the revision that does hold what ran.  Null where the store has
+// none.
+// PLAN 03 §T2: "bytes equal to an older revision's select that revision"
+// The block's first instruction is a delay slot only where it ran as one (find_or_create).
+Template *block_in(TemplateStore &store, const Decoded &log, const VcpuBuild &build)
+{
+    uint32_t first = build.open->first;
+    const bool slot = first == 0 && build.ran.front()->delay_slot;
+    Template *newest = store.find_or_create(build.start_pc, slot, log, Origin::CP, build.system);
+
+    if (holds(*newest, first, build.ran)) {
+        return newest;
+    }
+    for (Template *revision : store.by_start[build.start_pc]) {
+        if (holds(*revision, first, build.ran)) {
+            return revision;
+        }
+    }
+    return nullptr;
+}
+
+// The datum of an access the emulator reports, least significant byte first.
+// PLAN 04 §2.2: "the `qemu_plugin_mem_value` for ≤ 16 bytes, else a read-back of the bytes just
+// transferred"
+void take_value(Access &a, const qemu_plugin_mem_value &value)
+{
+    uint64_t halves[2] = { 0, 0 };
+
+    switch (value.type) {
+    case QEMU_PLUGIN_MEM_VALUE_U8:
+        halves[0] = value.data.u8;
+        break;
+    case QEMU_PLUGIN_MEM_VALUE_U16:
+        halves[0] = value.data.u16;
+        break;
+    case QEMU_PLUGIN_MEM_VALUE_U32:
+        halves[0] = value.data.u32;
+        break;
+    case QEMU_PLUGIN_MEM_VALUE_U64:
+        halves[0] = value.data.u64;
+        break;
+    case QEMU_PLUGIN_MEM_VALUE_U128:
+        halves[0] = value.data.u128.low;
+        halves[1] = value.data.u128.high;
+        break;
+    }
+    if (a.size <= sizeof(halves)) {
+        a.value_len = static_cast<uint8_t>(a.size);
+        std::memcpy(a.value, halves, a.size);
+    }
+}
+
+// T3.2: open an entry where execution is in its block: at the block's start, or at the index
+// a cut block resumes at or a context is gated at.
+// PLAN 03 §T4: "the next `after` opens an entry at its index (a continuation of that block by
+// the entry rule, `lo = i`)"
+void open_entry(Vcpu &self)
+{
+    VcpuBuild &build = self.build;
+    Entry &opened = build.open.emplace(&self.arena);
+
+    opened.first = opened.last = build.index;
+    // PLAN 03 §T3: "`open.ctx = {ctx.thread, ctx.space, ctx.thread.depth}`."
+    opened.ctx = EntryCtx{ self.ctx.thread, self.ctx.space, self.ctx.thread->depth };
+}
+
+// T3.3: the instruction joins the open entry with what this execution of it did.
+// PLAN 03 §T3: "accesses collected since the previous after (the memory callbacks buffer them
+// per vCPU"
+void record(Vcpu &self, const Insn *insn, const InsnExec *exec, bool regdata)
+{
+    Entry &open = *self.build.open;
+    EntryInsn &ran = open.insn.emplace_back(&self.arena);
+
+    ran.accesses.assign(self.accesses.begin(), self.accesses.end());
+    self.accesses.clear();
+    if (regdata) {
+        for (size_t d = 0; d < insn->dst.size(); d++) {
+            Value value;
+
+            value.len = exec->dst_value_len[d];
+            std::memcpy(value.bytes, exec->dst_values[d], value.len);
+            ran.dst_values.push_back(value);
+        }
+    }
+    if (insn->has_vec && exec->lanes != nullptr) {
+        ran.lanes.assign(exec->lanes, exec->lanes + insn->vec.lanes_per_operand.size());
+    }
+    open.last++;
+    self.build.ran.push_back(insn);
+}
+
+// T3.5: where control went, as the delivery that ends the block carries it.  A system call
+// the host has completed went to the instruction after it: the OS is outside the trace.
+// PLAN 03 §T3: "`open.outcome = exec.outcome` (user-mode `SYSCALL`: not taken, the
+// fall-through)"
+std::optional<Outcome> outcome_of(const Insn *insn, const InsnExec *exec)
+{
+    if (!exec->has_outcome) {
+        return std::nullopt;
+    }
+    if (!exec->has_target) {
+        return Outcome{ false, insn->next_pc() };
+    }
+    return Outcome{ exec->taken, exec->target };
+}
+
+// Seal from a delivery: the Tracer's lock is taken if the delivery does not hold it yet, and
+// is then held to the delivery's end.
+// PLAN 03 §4: "guarded by one lock held for the duration of a mutation, never across a session"
+void seal_locked(std::unique_lock<std::mutex> &hold, unsigned int vcpu, SealHow how)
+{
+    if (!hold.owns_lock()) {
+        hold.lock();
+    }
+    seal(vcpu, how);
+}
+
+// T3.2: where the arriving instruction stands in its block, whether its context is gated or
+// not.  Execution goes on in the block while the instruction is the one after the last that
+// retired there.  Anything else shows that execution left the block: the entry open there is
+// sealed as cut, and where the block would have gone on is kept for the thread as a cut of it.
+// An instruction that does not go on a block begins the rest of a block cut at its PC, or a
+// block of its own.
+// PLAN 02 §0: "If the block resumes at that PC, the rest is a **continuation entry** of the
+// same template at the next index"
+// PLAN 03 §T3: "record `cuts[thread][pc_i] = (template, i)`; the event stream carries the
+// exception (T4)."
+void locate(std::unique_lock<std::mutex> &hold, unsigned int vcpu, const Insn *insn)
+{
+    Vcpu &self = vcpu_of(vcpu);
+    VcpuBuild &build = self.build;
+
+    if (build.index != 0 && insn->pc != build.expect) {
+        build.cuts[self.ctx.thread][build.expect] = Cut{ build.start_pc, build.index };
+        if (build.open) {
+            seal_locked(hold, vcpu, SealHow::CUT);
+        }
+        build.index = 0;
+    }
+    if (build.index != 0) {
+        return;
+    }
+    auto &cuts = build.cuts[self.ctx.thread];
+    auto resumed = cuts.find(insn->pc);
+
+    build.start_pc = insn->pc;
+    build.system = build.tb_system;
+    if (resumed != cuts.end()) {
+        build.start_pc = resumed->second.start_pc;
+        build.index = resumed->second.index;
+        cuts.erase(resumed);
+    }
+}
+
+// The instruction has retired: execution is one instruction further in its block, or, where
+// it ends the block, between blocks.  Says whether it does.
+// PLAN 03 §T3: "at most one; the PC it expects next is its last insn's pc + len"
+bool advance(VcpuBuild &build, const Insn *insn)
+{
+    build.index++;
+    build.expect = insn->next_pc();
+    // The block ends at the delivery that carries its outcome: its terminator's.
+    if (insn->ends_block()) {
+        build.index = 0;
+        return true;
+    }
+    return false;
+}
+
+// The block of an instruction that executed, decoded from there to its end.  The emulator
+// translates no further than it has come: a block may run on behind an instruction that always
+// raises, or over a page's end.  Where execution goes elsewhere from there (a handler that does
+// not return to the block) no translation brings the rest, and the block has it all the same;
+// no entry of the block can be written before its length is known.  So what the log does not
+// hold is decoded from its bytes.  The Tracer's lock is released for it, since a decode takes
+// the emulator's translation lock and a translation takes the Tracer's under that.  What no
+// fetch would reach stays out, and its block open, until one does.
+// PLAN 02 §0: "its extent follows from its bytes, it is never minted at another length"
+void decode_rest(std::unique_lock<std::mutex> &hold, unsigned int vcpu, const Insn *insn)
+{
+    Decoded &log = tracer().decoded;
+    InsnFacts facts[32];
+
+    if (insn->whole_at == log.changes) {
+        return;
+    }
+    if (!hold.owns_lock()) {
+        hold.lock();
+    }
+    for (const Insn *last = log.reach(insn); !last->ends_block(); last = log.reach(last)) {
+        hold.unlock();
+        const int n = qemu_plugin_decode_at(vcpu, last->next_pc(), 32, facts);
+
+        hold.lock();
+        if (n <= 0) {
+            return;
+        }
+        decoded_at(facts, n);
+    }
+    insn->whole_at = log.changes.load();
+}
+
+// An instruction of an ungated context makes no entry; the position goes on.  An entry still
+// open from while the context was gated ends where the context turned.  Execution stays in
+// the block, so no cut is kept: the position continues it.
+// PLAN 03 §T4: "if `was && !gated`: seal `open` as CUT (unresolved; the block departed into
+// an untraced span)"
+void untraced(std::unique_lock<std::mutex> &hold, unsigned int vcpu, const Insn *insn)
+{
+    Vcpu &self = vcpu_of(vcpu);
+
+    if (self.build.open) {
+        seal_locked(hold, vcpu, SealHow::CUT);
+    }
+    advance(self.build, insn);
+    self.accesses.clear();
+}
+
+} // namespace
+
+// PLAN 03 §P2: "An address-only operation (prefetch, cache or TLB maintenance by address) fires
+// one memory callback with `size = 0` and the synthesized address."
+void mem(unsigned int vcpu, qemu_plugin_meminfo_t info, uint64_t vaddr, void *)
+{
+    Tracer &state = tracer();
+    Vcpu &self = vcpu_of(vcpu);
+    Access a = {};
+
+    if (!self.ctx.gated) {
+        return;
+    }
+    a.dir = qemu_plugin_mem_is_store(info) ? ACCESS_STORE : ACCESS_LOAD;
+    a.addr = vaddr;
+    if (!qemu_plugin_mem_is_address_only(info)) {
+        a.size = 1u << qemu_plugin_mem_size_shift(info);
+        take_value(a, qemu_plugin_mem_get_value(info));
+    }
+    // PLAN 04 §3.4: "under `physaddr=1` and system mode, `a.phys_page =
+    // qemu_plugin_phys_page(a.addr)`"
+    // The page asked for is this access's own: one made as another privilege's has that
+    // privilege's translation, not the executing one's.
+    if (state.system && state.options.physaddr) {
+        a.has_phys_page = qemu_plugin_mem_phys_page(vcpu, info, vaddr, &a.phys_page);
+    }
+    self.accesses.push_back(a);
+}
+
+// PLAN 03 §T3: "`how ∈ {TERMINATOR, CUT}`; a CUT entry has no `outcome` and no wrong path."
+// The entry's template is looked up here, in each open segment's store: the block from its
+// start PC as the log holds it now, which is the block that ran.
+void seal(unsigned int vcpu, SealHow how)
+{
+    Tracer &state = tracer();
+    VcpuBuild &build = vcpu_of(vcpu).build;
+
+    if (!build.open) {
+        return;
+    }
+    Entry &entry = *build.open;
+
+    // The outcome is taken at the terminator, ahead of its seal (T3.5): a cut entry has none.
+    assert(how == SealHow::TERMINATOR || !entry.outcome);
+    if (entry.last != entry.first) {
+        for (const std::unique_ptr<Segment> &segment : state.segments) {
+            entry.tmpl = block_in(segment->store, state.decoded, build);
+            if (entry.tmpl == nullptr) {
+                // Another vCPU decoded changed bytes inside the block while it ran, and the
+                // store holds no revision of what did run: the entry cannot be named.
+                std::fprintf(stderr, "champsim_tracer: the block at 0x%llx changed under its "
+                             "execution; its entry is not recorded\n",
+                             static_cast<unsigned long long>(build.start_pc));
+                continue;
+            }
+            emit::push(*segment, entry);
+        }
+    }
+    build.open.reset();
+    build.ran.clear();
+}
+
+// PLAN 04 §3.4: "`after(vcpu, const InsnExec *exec, udata)` — 03 T3.1–T3.5 step for step."
+void after(unsigned int vcpu, const InsnExec *exec, void *udata)
+{
+    Tracer &state = tracer();
+    Vcpu &self = vcpu_of(vcpu);
+    VcpuBuild &build = self.build;
+    const Insn *insn = static_cast<const Insn *>(udata);
+    std::unique_lock<std::mutex> hold(state.lock, std::defer_lock);
+
+    // An instruction that raised did not retire: it is in no range, and what its attempt
+    // reported does not stand.  The emulator may simply make the attempt again; whether
+    // execution left the block is what the next instruction to arrive shows.
+    // PLAN 03 §T3: "`last = i` (the instruction is not in the range)"
+    if (exec->raised) {
+        self.accesses.clear();
+        return;
+    }
+    // A system call the host has completed is the one delivery that can arrive while the
+    // process's exit, on another thread, seals this vCPU's entry: every other instruction is
+    // delivered before its vCPU can stop.  It is made under the lock from its start.
+    // PLAN 03 §P2: "In user mode a `SYSCALL`'s `after` fires once the host has completed the
+    // call"
+    if (exec->has_outcome && !exec->has_target) {
+        hold.lock();
+    }
+    locate(hold, vcpu, insn);
+    // PLAN 04 §3.4: "Step 2: the ungated case (`!ctx.gated`) returns after step 1."
+    if (!self.ctx.gated) {
+        untraced(hold, vcpu, insn);
+        return;
+    }
+    if (!build.open) {
+        decode_rest(hold, vcpu, insn);
+        open_entry(self);
+    }
+    record(self, insn, exec, state.options.regdata);
+    if (advance(build, insn)) {
+        build.open->outcome = outcome_of(insn, exec);
+        seal_locked(hold, vcpu, SealHow::TERMINATOR);
+        // What a completed system call changed beside its stated destinations has no place in
+        // the block's template: it follows the call's entry as its thread's update.
+        // PLAN 02 §3.2: "return value and whatever else it wrote) are recorded as the syscall's
+        // destinations"
+        if (exec->n_changed != 0 && state.options.regdata) {
+            emit::regfile(*self.ctx.thread, register_rows(exec->changed, exec->changed_values,
+                                                          exec->n_changed));
+        }
+    }
+}
+
+} // namespace champsim_tracer

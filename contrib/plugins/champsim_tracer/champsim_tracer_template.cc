@@ -112,8 +112,8 @@ uint64_t hash_of(const Template &tmpl)
     return hash;
 }
 
-// 03 T2.1 in one segment's store, for one translation's instructions: the templates that expect
-// an instruction's PC take what the log now holds from it on.
+// 03 T2.1 in each open segment's store, for the instructions of one decode: the templates that
+// expect an instruction's PC take what the log now holds from it on.
 // PLAN 03 §T2: "If `VcpuDecode.open` exists and `f.pc == open.next_pc()`"
 //
 // No template is made here.  A block begins at a branch target, and a translation begins
@@ -124,11 +124,23 @@ uint64_t hash_of(const Template &tmpl)
 // block, from the log (find_or_create).
 // PLAN 02 §0: "the instructions from a branch target up to and including the"
 // PLAN 01 §3.2: "every *true basic block* the program ran (branch target → next branch)"
-void place(TemplateStore &store, const Decoded &log, const std::vector<const Insn *> &decoded)
+void place(const std::vector<const Insn *> &decoded)
 {
-    for (const Insn *insn : decoded) {
-        store.resume(insn->pc, log);
+    Tracer &state = tracer();
+
+    for (std::unique_ptr<Segment> &segment : state.segments) {
+        for (const Insn *insn : decoded) {
+            segment->store.resume(insn->pc, state.decoded);
+        }
     }
+}
+
+// The target's registers under their generic ids, made once the target's name is known.
+const RegMap &reg_map()
+{
+    static const RegMap regs(tracer().target_name.c_str());
+
+    return regs;
 }
 
 } // namespace
@@ -336,20 +348,40 @@ Template *TemplateStore::find_or_create(uint64_t start_pc, bool slot, const Deco
 void translate(qemu_plugin_id_t, struct qemu_plugin_tb *tb)
 {
     Tracer &state = tracer();
-    static const RegMap regs(state.target_name.c_str());
     std::lock_guard<std::mutex> hold(state.lock);
     std::vector<const Insn *> decoded;
 
     for (size_t i = 0; i < qemu_plugin_tb_n_insns(tb); i++) {
         struct qemu_plugin_insn *insn = qemu_plugin_tb_get_insn(tb, i);
 
-        decoded.push_back(state.decoded.put(decoded_insn(state, regs,
-                                                         *qemu_plugin_insn_facts(insn),
-                                                         qemu_plugin_insn_symbol(insn))));
+        const Insn *logged = state.decoded.put(decoded_insn(state, reg_map(),
+                                                            *qemu_plugin_insn_facts(insn),
+                                                            qemu_plugin_insn_symbol(insn)));
+
+        decoded.push_back(logged);
+        // The callbacks are keyed by the log's instruction, which never moves.  The block and
+        // the index are the entry builder's to keep: each segment has its own template of
+        // the block.
+        // PLAN 03 §T2: "register `after` and memory callbacks on the instruction with `key =
+        // (template.id, index)`"
+        qemu_plugin_register_after_insn_cb(insn, after, const_cast<Insn *>(logged));
+        qemu_plugin_register_vcpu_mem_cb(insn, mem, QEMU_PLUGIN_CB_NO_REGS, QEMU_PLUGIN_MEM_RW,
+                                         const_cast<Insn *>(logged));
     }
-    for (std::unique_ptr<Segment> &segment : state.segments) {
-        place(segment->store, state.decoded, decoded);
+    place(decoded);
+}
+
+// PLAN 04 §2.1: "returns the facts up to and including the first `kind != NONE` instruction
+// and, on MIPS, its slot"
+void decoded_at(const InsnFacts *facts, size_t n)
+{
+    std::vector<const Insn *> decoded;
+
+    for (size_t i = 0; i < n; i++) {
+        decoded.push_back(
+            tracer().decoded.put(decoded_insn(tracer(), reg_map(), facts[i], nullptr)));
     }
+    place(decoded);
 }
 
 

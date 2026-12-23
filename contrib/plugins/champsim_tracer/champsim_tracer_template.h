@@ -234,6 +234,13 @@ private:
 // makes the template where an entry first names the block (TemplateStore::find_or_create).
 void translate(qemu_plugin_id_t id, struct qemu_plugin_tb *tb);
 
+// The facts of a decode the tracer asked for itself go where a translation's do: into the
+// run's log and, in each open segment's store, onto the templates that expect them.  Nothing
+// executed, so no callback is registered.  The caller holds the Tracer's lock.
+// PLAN 04 §2.1: "runs the same translator in decode-only mode (`CF_NO_GOTO_TB`, no code
+// generation retained, no execution)"
+void decoded_at(const InsnFacts *facts, size_t n);
+
 // T5, at a correct-path terminator seal: one more run of the entry's template, one more visit of
 // the target its outcome names.
 // PLAN 03 §T5: "Nothing is recorded on the wrong path: the history is correct-path only (02

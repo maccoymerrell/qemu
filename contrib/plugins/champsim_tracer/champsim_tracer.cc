@@ -478,6 +478,15 @@ void vcpu_init(qemu_plugin_id_t, unsigned int vcpu)
     check_root(vcpu);
     if (*slot == nullptr) {
         *slot = new Vcpu();
+    } else {
+        // qemu-user gives a new thread the index of a vCPU that has ended: the entry the
+        // ended thread left open is sealed before the record serves the new one.
+        // PLAN 02 §0: "Whatever takes execution away mid-block (a fault, an interrupt, an
+        // address-space change, a close with no boundary coming, a wrong-path fetch fault) ends
+        // the entry there."
+        std::lock_guard<std::mutex> hold(tracer().lock);
+
+        seal(vcpu, SealHow::CUT);
     }
     // A user-mode vCPU is one guest thread for as long as it runs, in the process's one
     // address space: its thread is minted as it starts, with the registers the loader or the
@@ -492,6 +501,9 @@ void vcpu_init(qemu_plugin_id_t, unsigned int vcpu)
         ctx.space = space_index(root);
         ctx.thread = mint_thread(vcpu, ctx.space);
     }
+    // PLAN 03 §T4: "It is called at every `AS_CHANGE`, at vCPU start, and at the vCPU's next tick
+    // after a latch change"
+    refresh(vcpu);
 }
 
 // The program's exit closes every segment still open.
@@ -502,6 +514,15 @@ void at_exit(qemu_plugin_id_t, void *)
     Tracer &state = tracer();
     std::lock_guard<std::mutex> hold(state.lock);
 
+    // No block boundary is coming for a thread the exit stops: what each vCPU has open is
+    // sealed where it stands.  The exit instruction itself is delivered with the event queue.
+    // PLAN 04 §3.7: "`close_segment` with no boundary coming (SHUTDOWN/RESET/CEILING) seals
+    // every vCPU's `open` as CUT first."
+    for (int vcpu = 0; vcpu < qemu_plugin_num_vcpus(); vcpu++) {
+        if (*static_cast<Vcpu **>(qemu_plugin_scoreboard_find(vcpu_board, vcpu)) != nullptr) {
+            seal(vcpu, SealHow::CUT);
+        }
+    }
     close_segment(Close::EXIT);
 }
 

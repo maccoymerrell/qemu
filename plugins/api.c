@@ -339,6 +339,48 @@ bool qemu_plugin_mem_is_store(qemu_plugin_meminfo_t info)
     return get_plugin_meminfo_rw(info) & QEMU_PLUGIN_MEM_W;
 }
 
+/*
+ * PLAN 04 §2.8: "upstream, extended: the value up to 64 bytes, `size = 0`
+ * for an address-only operation"
+ */
+bool qemu_plugin_mem_is_address_only(qemu_plugin_meminfo_t info)
+{
+    return info & QEMU_PLUGIN_MEMINFO_ADDRESS_ONLY;
+}
+
+/*
+ * PLAN 02 §1.2: "One access per architectural access, with its true
+ * address and size"
+ * An access stated whole keeps its size with the vCPU.
+ */
+uint32_t qemu_plugin_mem_size(qemu_plugin_meminfo_t info)
+{
+    if (info & QEMU_PLUGIN_MEMINFO_ADDRESS_ONLY) {
+        return 0;
+    }
+    if (info & QEMU_PLUGIN_MEMINFO_AREA) {
+        return current_cpu->neg.plugin_mem_value_high;
+    }
+    return 1u << qemu_plugin_mem_size_shift(info);
+}
+
+/*
+ * PLAN 04 §2.2: "else a read-back of the bytes just transferred"
+ * An access stated whole has its bytes from memory, where memory still
+ * holds them, and no value otherwise.
+ */
+int qemu_plugin_mem_get_bytes(qemu_plugin_meminfo_t info, uint8_t *buf)
+{
+    if (!(info & QEMU_PLUGIN_MEMINFO_AREA)) {
+        return -1;
+    }
+    if (!(info & QEMU_PLUGIN_MEMINFO_HELD)) {
+        return 0;
+    }
+    return plugin_mem_read_back(current_cpu, qemu_plugin_mem_is_store(info),
+                                buf);
+}
+
 qemu_plugin_mem_value qemu_plugin_mem_get_value(qemu_plugin_meminfo_t info)
 {
     uint64_t low = current_cpu->neg.plugin_mem_value_low;

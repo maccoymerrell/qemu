@@ -28,6 +28,21 @@ DEF_HELPER_FLAGS_1(lookup_tb_ptr, TCG_CALL_NO_WG_SE, cptr, env)
 
 DEF_HELPER_FLAGS_1(exit_atomic, TCG_CALL_NO_WG, noreturn, env)
 
+#ifdef CONFIG_PLUGIN
+/*
+ * The delivery of the pending `after`: at the instruction's end, at a block
+ * exit that leaves the PC written, and at a chained exit to a known PC; an
+ * exit says whether it is on the taken side of its branch.  An instruction
+ * with lane rules is armed by a call, which reads its lanes.
+ * PLAN 04 §2.2: "called by the three block-exit emitters in
+ * `tcg/tcg-op.c`"
+ */
+DEF_HELPER_FLAGS_1(plugin_after, TCG_CALL_NO_WG, void, env)
+DEF_HELPER_FLAGS_2(plugin_after_exit, TCG_CALL_NO_WG, void, env, i32)
+DEF_HELPER_FLAGS_3(plugin_after_jump, TCG_CALL_NO_WG, void, env, i64, i32)
+DEF_HELPER_FLAGS_2(plugin_arm_lanes, TCG_CALL_NO_WG, void, env, ptr)
+#endif
+
 #ifndef IN_HELPER_PROTO
 /*
  * Pass calls to memset directly to libc, without a thunk in qemu.

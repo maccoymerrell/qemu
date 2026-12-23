@@ -34,13 +34,40 @@ make_plugin_meminfo(MemOpIdx oi, enum qemu_plugin_mem_rw rw)
 }
 
 /*
+ * PLAN 04 §2.8: "upstream, extended: the value up to 64 bytes, `size = 0`
+ * for an address-only operation"
+ * An operation by address that moves no datum says so in its meminfo,
+ * above the direction; qemu_plugin_mem_is_address_only() reads it.
+ */
+#define QEMU_PLUGIN_MEMINFO_ADDRESS_ONLY (1u << 18)
+
+/*
+ * An access a translator stated (plugin_gen_store_unless()) says so in its
+ * meminfo: for an instruction whose accesses its translator states, the
+ * memory operations the emulator carries it out with are not reported.
+ * PLAN 02a §2: "Nothing an instruction's implementation does beyond the
+ * architecture is reported: no merge reads, no temporaries"
+ */
+#define QEMU_PLUGIN_MEMINFO_STATED (1u << 19)
+
+/*
+ * An access stated whole (plugin_gen_access()): its address and its size
+ * are with the vCPU, where an access's value is otherwise kept, and
+ * qemu_plugin_mem_size() reads the size.  HELD: memory holds its datum at
+ * the callback, and qemu_plugin_mem_get_bytes() reads it back.
+ * PLAN 04 §2.2: "else a read-back of the bytes just transferred"
+ */
+#define QEMU_PLUGIN_MEMINFO_AREA (1u << 20)
+#define QEMU_PLUGIN_MEMINFO_HELD (1u << 21)
+
+/*
  * Extract the memory operation direction from a qemu_plugin_meminfo_t.
  * Other portions may be extracted via get_memop and get_mmuidx.
  */
 static inline enum qemu_plugin_mem_rw
 get_plugin_meminfo_rw(qemu_plugin_meminfo_t i)
 {
-    return i >> 16;
+    return (i >> 16) & QEMU_PLUGIN_MEM_RW;
 }
 
 #ifdef CONFIG_PLUGIN
@@ -111,6 +138,58 @@ struct qemu_plugin_dyn_cb {
 };
 
 /* Internal context for instrumenting an instruction */
+/*
+ * What the delivery of one instruction's `after` needs when the instruction
+ * runs.  The instruction's facts are served in the translation callback
+ * only, so the record copies what it needs of them there; it lives until the
+ * translations are flushed.
+ * PLAN 02a §2: "available at the instruction's completion and not later"
+ */
+struct qemu_plugin_after_dst {
+    intptr_t offset;        /* where the target's CPUArchState keeps it */
+    uint8_t len;            /* bytes delivered; 0: not observable */
+    /*
+     * A register not every CPU has as it is declared: how many of its
+     * bytes the CPU has when the instruction ends, which is how many of
+     * them are delivered, and the number the function knows the register
+     * by.  NULL: len of them, on every CPU.
+     * PLAN 02a §10: "Report a value it did not observe as if it had (01
+     * §4.7): an absent value is reported absent."
+     */
+    uint16_t arch_id;
+    uint16_t (*bytes)(CPUArchState *env, uint16_t arch_id);
+};
+
+struct qemu_plugin_after {
+    qemu_plugin_after_insn_cb_t cb;
+    void *udata;
+    uint64_t next_pc;       /* the PC after the instruction */
+    uint8_t kind;           /* Kind */
+    bool chooses;           /* it goes one of two ways */
+    uint16_t n_dst;
+    /*
+     * PLAN 02 §1.3: "computed from the active-lane state at this execution
+     * (predicate, mask, `vl`); the opcode kind only says where to read them"
+     * Both arrays are kept after dst[].
+     */
+    uint16_t n_lane;        /* operands with lanes stated; 0: none */
+    const uint64_t *lane;   /* the lanes the encoding fixes for each */
+    const uint16_t *rule;   /* where each one's are read; NULL: nowhere */
+    struct qemu_plugin_after_dst dst[];
+};
+
+/*
+ * Whether the instruction in flight is one that can retire into its trap.
+ * An exception number a target gives such an instruction's own trap and
+ * other events too is a trap here alone.
+ * PLAN 04 §2.2: "on the current PC is `REEXEC`; a syscall-type or firing trap
+ * is `TRAP`"
+ */
+static inline bool plugin_trap_owed(const CPUState *cpu)
+{
+    return cpu->plugin_after && cpu->plugin_after->kind == KIND_SYSCALL;
+}
+
 struct qemu_plugin_insn {
     uint64_t vaddr;
     GArray *insn_cbs;
@@ -120,6 +199,18 @@ struct qemu_plugin_insn {
 
     /* if set, the instruction calls helpers that might access guest memory */
     bool mem_helper;
+
+    /* the `after` a plugin asked for on this instruction; NULL: none */
+    const struct qemu_plugin_after *after;
+    /*
+     * plugin_gen_lanes(): the lanes the encoding fixes (uint64_t, one per
+     * operand) and where the rest are read (uint16_t, one per operand, or
+     * empty); NULL: none yet
+     */
+    GArray *lanes;
+    GArray *lane_rules;
+    /* plugin_gen_store_unless(): its accesses are its translator's statements */
+    bool mem_stated;
 };
 
 /* A scoreboard is an array of values, indexed by vcpu_index */
@@ -172,6 +263,53 @@ void qemu_plugin_vcpu_mem_cb(CPUState *cpu, uint64_t vaddr,
                              MemOpIdx oi, enum qemu_plugin_mem_rw rw);
 
 void qemu_plugin_flush_cb(void);
+
+/*
+ * PLAN 04 §2.2: "lands in `cpu_exec`'s `sigsetjmp` frame. There,
+ * `plugin_deliver_raise(cpu)`: if"
+ * plugin_attempt() records the access a faulting instruction was making,
+ * where the fault is raised; plugin_deliver_raise() is the landing's.
+ * PLAN 04 §2.2: "calls `plugin_syscall_completed(cpu)` after `do_syscall`
+ * returns and the result registers are written"
+ * A call the guest will make again completed like any other: its
+ * instruction executed, and executes again.
+ */
+void plugin_attempt(CPUState *cpu, uint64_t addr, bool store);
+void plugin_deliver_raise(CPUState *cpu);
+void plugin_syscall_completed(CPUState *cpu);
+/*
+ * PLAN 02 §3.2: "The instruction retires and ends its block; its own
+ * architectural writes"
+ * plugin_trap_entered(): in system mode, the delivery of an instruction
+ * that retired into its trap, once the exception's entry is made.
+ */
+void plugin_trap_entered(CPUState *cpu);
+
+/*
+ * PLAN 04 §2.2: "every declared register whose value differs from a snapshot
+ * taken before `do_syscall` (taken only when a plugin `after` is armed)"
+ * plugin_syscall_begins() takes the snapshot, where the host, or the
+ * emulator itself (semihosting, PSCI), is about to service the call of the
+ * instruction in flight; a target whose entry to the call changes a register
+ * calls it before that, and the snapshot is taken once.
+ * plugin_regfile_snapshot(): every declared register of @cpu as it stands.
+ * plugin_regfile_diff() takes a snapshot back and gives the registers that
+ * differ from it now, each with its value (the register's low bytes, as
+ * many as a value holds): how many, and the two arrays, the caller's to
+ * free, NULL where there is none.
+ */
+void plugin_syscall_begins(CPUState *cpu);
+GByteArray *plugin_regfile_snapshot(CPUState *cpu);
+unsigned int plugin_regfile_diff(CPUState *cpu, GByteArray *before,
+                                 RegRef **changed,
+                                 uint8_t (**values)[QEMU_PLUGIN_VALUE_MAX]);
+
+/*
+ * PLAN 04 §2.2: "else a read-back of the bytes just transferred"
+ * The bytes of the access stated whole that @cpu's memory callback is
+ * being told of, into @buf: how many were read, all of them or none.
+ */
+unsigned int plugin_mem_read_back(CPUState *cpu, bool store, uint8_t *buf);
 
 void qemu_plugin_atexit_cb(void);
 
@@ -262,6 +400,30 @@ static inline void qemu_plugin_vcpu_mem_cb(CPUState *cpu, uint64_t vaddr,
 static inline void qemu_plugin_flush_cb(void)
 { }
 
+/*
+ * PLAN 04 §2.1: "called by the translators; each a no-op when
+ * `plugin_enabled` is off"
+ * Without plugins no instruction has an `after` to deliver.
+ */
+static inline void plugin_attempt(CPUState *cpu, uint64_t addr, bool store)
+{ }
+
+static inline void plugin_deliver_raise(CPUState *cpu)
+{ }
+
+static inline void plugin_syscall_completed(CPUState *cpu)
+{ }
+
+static inline void plugin_trap_entered(CPUState *cpu)
+{ }
+
+/*
+ * PLAN 04 §2.2: "every declared register whose value differs from a snapshot
+ * taken before `do_syscall` (taken only when a plugin `after` is armed)"
+ */
+static inline void plugin_syscall_begins(CPUState *cpu)
+{ }
+
 static inline void qemu_plugin_atexit_cb(void)
 { }
 
@@ -280,6 +442,16 @@ static inline void qemu_plugin_user_prefork_lock(void)
 
 static inline void qemu_plugin_user_postfork(bool is_child)
 { }
+
+/*
+ * PLAN 04 §2.2: "on the current PC is `REEXEC`; a syscall-type or firing trap
+ * is `TRAP`"
+ * Without plugins no instruction is owed a report.
+ */
+static inline bool plugin_trap_owed(const CPUState *cpu)
+{
+    return false;
+}
 
 #endif /* !CONFIG_PLUGIN */
 

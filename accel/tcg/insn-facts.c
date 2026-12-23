@@ -1993,6 +1993,36 @@ static const char *role_name(uint8_t role)
 }
 
 /*
+ * PLAN 04 §2.4: "enumerate and read the declared regfile (P1's
+ * `insn_facts_regfile_role` table) — one register"
+ */
+const char *insn_facts_regfile_at(unsigned int i, RegRef *reg,
+                                  intptr_t *env_offset)
+{
+    const IFReg *r;
+
+    if (!if_regfile || i >= if_regfile->len) {
+        return NULL;
+    }
+    r = &g_array_index(if_regfile, IFReg, i);
+    *reg = (RegRef) {
+        .arch_id = r->arch_id, .role = r->role, .width = r->width,
+        .extent = r->width,
+    };
+    if (env_offset) {
+        *env_offset = r->offset;
+    }
+    return role_name(r->role);
+}
+
+uint16_t insn_facts_regfile_in_force(unsigned int i, CPUArchState *env)
+{
+    const IFReg *r = &g_array_index(if_regfile, IFReg, i);
+
+    return r->bytes ? MIN(r->bytes(env, r->arch_id), r->width) : r->width;
+}
+
+/*
  * PLAN 04 §2.1: "At run time a translated instruction whose site never
  * stated a word is a statement gap and aborts the translation naming the
  * site (the same refusal as a missing word: the emulator and the statement
@@ -2069,6 +2099,70 @@ const InsnFacts *qemu_plugin_insn_facts(const struct qemu_plugin_insn *insn)
     }
     error_report("insn-facts: an instruction of no current translation");
     abort();
+}
+
+/*
+ * PLAN 04 §2.4: "declaration serves the op-walk, the `after` values and the
+ * register-file records."
+ */
+bool insn_facts_reg_place(const RegRef *reg, intptr_t *env_offset,
+                          uint16_t *width, InsnFactsRegBytes **bytes)
+{
+    const IFReg *r = declared_by_id(reg->role, reg->arch_id);
+
+    *bytes = NULL;
+    if (!r) {
+        return false;
+    }
+    *env_offset = r->offset;
+    *width = r->width;
+    *bytes = r->bytes;
+    return true;
+}
+
+/* The declared PC, where @ts is the env global that holds it. */
+static bool is_pc_global(TCGTemp *ts)
+{
+    const IFReg *r = is_env_global(ts) ? declared_by_offset(ts->mem_offset)
+                                       : NULL;
+
+    return r && r->role == REG_ROLE_PC;
+}
+
+/*
+ * PLAN 04 §2.1: "the target the translator computed for its own block
+ * chaining (03 P1)"
+ */
+InsnFactsExitPc insn_facts_exit_pc(const TCGOp *goto_tb, uint64_t *pc)
+{
+    InsnFactsExitPc found = INSN_FACTS_EXIT_PC_WRITTEN;
+
+    for (TCGOp *op = QTAILQ_NEXT(goto_tb, link);
+         op && op->opc != INDEX_op_exit_tb; op = QTAILQ_NEXT(op, link)) {
+        const TCGOpDef *def = &tcg_op_defs[op->opc];
+        bool mov = op->opc == INDEX_op_mov_i32 || op->opc == INDEX_op_mov_i64;
+
+        for (unsigned int i = 0; i < def->nb_oargs; i++) {
+            TCGTemp *src;
+
+            if (!is_pc_global(arg_temp(op->args[i]))) {
+                continue;
+            }
+            src = mov ? arg_temp(op->args[1]) : NULL;
+            if (!src || src->kind != TEMP_CONST) {
+                return INSN_FACTS_EXIT_PC_UNKNOWN;
+            }
+            /*
+             * The PC the exit leaves in env: a 32-bit global holds the
+             * low 32 bits of a constant TCG keeps sign-extended.
+             * PLAN 04 §2.2: "`target` = the PC now in `env` (every exit"
+             */
+            *pc = src->base_type == TCG_TYPE_I32 ? (uint32_t)src->val
+                                                 : src->val;
+            found = INSN_FACTS_EXIT_PC_CONST;
+        }
+    }
+    return found;
 }
 
 /* Copy the facts of @from into @to, so they outlive the translation. */

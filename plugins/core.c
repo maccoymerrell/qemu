@@ -491,6 +491,12 @@ qemu_plugin_vcpu_syscall(CPUState *cpu, int64_t num, uint64_t a1, uint64_t a2,
     struct qemu_plugin_cb *cb, *next;
     enum qemu_plugin_event ev = QEMU_PLUGIN_EV_VCPU_SYSCALL;
 
+    /*
+     * PLAN 04 §2.2: "a snapshot taken before `do_syscall` (taken only when
+     * a plugin `after` is armed)"
+     * Every target's system call starts here, whoever else is told of it.
+     */
+    plugin_syscall_begins(cpu);
     if (!test_bit(ev, cpu->plugin_state->event_mask)) {
         return;
     }

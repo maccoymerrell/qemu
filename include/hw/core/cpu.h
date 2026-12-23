@@ -540,6 +540,27 @@ struct CPUState {
 #ifdef CONFIG_PLUGIN
     CPUPluginState *plugin_state;
     /*
+     * PLAN 04 §2.2: "whichever runs first disarms it so it delivers once"
+     * The instruction in flight whose `after` is still owed: its record is
+     * stored here at its start and cleared at its delivery.
+     * @plugin_lanes holds the lanes of its vector operands that take part,
+     * read when it began (uint64_t, one per operand); @plugin_attempt is
+     * the access a faulting instruction was making.
+     */
+    const struct qemu_plugin_after *plugin_after;
+    GArray *plugin_lanes;
+    struct {
+        bool valid;
+        bool store;
+        uint64_t addr;
+    } plugin_attempt;
+    /*
+     * PLAN 04 §2.2: "every declared register whose value differs from a
+     * snapshot taken before `do_syscall`"
+     * The snapshot, held from a system call's start to its completion.
+     */
+    GByteArray *plugin_syscall_before;
+    /*
      * PLAN 04 §2.1: "returns the facts up to and including the first
      * `kind != NONE` instruction and, on MIPS, its slot."
      * The facts the last decode asked on this vCPU returned, which stay as

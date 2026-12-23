@@ -438,7 +438,8 @@ void insn_facts_regfile_zero(RegRole role, uint16_t arch_id);
  * is declared with, and 0 where that CPU has no such register.  The
  * declaration is the target's and serves every model and every vector
  * length; a register a CPU lacks is no register of that CPU's file, and one
- * it has narrower is the narrower register wherever its value goes.
+ * it has narrower is the narrower register wherever its value goes
+ * (insn_facts_regfile_in_force(), insn_facts_reg_place()).
  * PLAN 02 §5.2: "shared by a `clone` without a new TLS, absent on MIPS
  * without `UserLocal`"
  * PLAN 02a §10: "Report a value it did not observe as if it had (01
@@ -450,6 +451,31 @@ void insn_facts_regfile_model(RegRole role, uint16_t arch_id,
                               InsnFactsRegBytes *bytes);
 
 /*
+ * Where the declared register file keeps @reg: its env offset and its
+ * width; in @bytes, the function that says how many of its bytes a CPU
+ * has, or NULL for a register every CPU has as it is declared.  False for
+ * a register with no declaration.
+ * PLAN 04 §2.4: "declaration serves the op-walk, the `after` values and the
+ * register-file records."
+ */
+bool insn_facts_reg_place(const RegRef *reg, intptr_t *env_offset,
+                          uint16_t *width, InsnFactsRegBytes **bytes);
+
+/*
+ * The declared register file, in declaration order: register @i as a
+ * RegRef (its extent its width) and, where @env_offset is given, its place
+ * in env.  Returns the name of its role, or NULL past the last register.
+ * insn_facts_regfile_in_force() says how many of the register's bytes,
+ * from the low one, the CPU of @env has now: 0 where it has no such
+ * register.
+ * PLAN 04 §2.4: "enumerate and read the declared regfile (P1's
+ * `insn_facts_regfile_role` table) — one register"
+ */
+const char *insn_facts_regfile_at(unsigned int i, RegRef *reg,
+                                  intptr_t *env_offset);
+uint16_t insn_facts_regfile_in_force(unsigned int i, CPUArchState *env);
+
+/*
  * Whether @role's register @arch_id is among the sources (@write false) or
  * the destinations stated so far: what a site reads of the statement the
  * decode rule's implicit row made before it, such as the mask register of
@@ -458,6 +484,25 @@ void insn_facts_regfile_model(RegRole role, uint16_t arch_id,
  */
 bool insn_facts_stated(InsnFactsCtx *ctx, bool write, RegRole role,
                        uint16_t arch_id);
+
+/*
+ * Where a chained exit goes.  A translator emits `goto_tb`, then the ops
+ * that write the PC, then `exit_tb`, and once the exit is chained the ops
+ * between the two never run: the PC they write is known only here, as the
+ * constant they store to the declared PC.  With no PC write in that run the
+ * translator wrote the PC before the `goto_tb`, and the emulator's state
+ * holds it at the exit.
+ * PLAN 03 §P1: "static_target?: PC                    -- DIRECT kinds only;
+ * translator-resolved"
+ */
+typedef enum InsnFactsExitPc {
+    INSN_FACTS_EXIT_PC_WRITTEN,     /* before the goto_tb: read it at the exit */
+    INSN_FACTS_EXIT_PC_CONST,       /* after it: *@pc is the constant */
+    INSN_FACTS_EXIT_PC_UNKNOWN,     /* after it, and not a constant */
+} InsnFactsExitPc;
+
+struct TCGOp;
+InsnFactsExitPc insn_facts_exit_pc(const struct TCGOp *goto_tb, uint64_t *pc);
 
 /*
  * The op-walk.

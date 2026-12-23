@@ -38,6 +38,12 @@
 #include "exec/replay-core.h"
 #include "system/tcg.h"
 #include "exec/helper-proto-common.h"
+/*
+ * PLAN 04 §2.2: "every declared register whose value differs from a
+ * snapshot taken before `do_syscall`"
+ * The declared register file, for the walk of it.
+ */
+#include "exec/insn-facts.h"
 #include "tb-jmp-cache.h"
 #include "tb-hash.h"
 #include "tb-context.h"
@@ -557,7 +563,433 @@ static void cpu_exec_longjmp_cleanup(CPUState *cpu)
         bql_unlock();
     }
     assert_no_pages_locked();
+    /* PLAN 04 §1.2: "raise delivery into the pending `after`;" */
+    plugin_deliver_raise(cpu);
 }
+
+#ifdef CONFIG_PLUGIN
+/*
+ * Of @n changed registers, those @rec does not state as destinations, moved
+ * to the front of the two arrays: how many.  A register is its place in env.
+ */
+static unsigned int plugin_unstated(const struct qemu_plugin_after *rec,
+                                    RegRef *regs,
+                                    uint8_t (*values)[QEMU_PLUGIN_VALUE_MAX],
+                                    unsigned int n)
+{
+    unsigned int kept = 0;
+
+    for (unsigned int i = 0; i < n; i++) {
+        InsnFactsRegBytes *bytes;
+        bool stated = false;
+        intptr_t offset;
+        uint16_t width;
+
+        insn_facts_reg_place(&regs[i], &offset, &width, &bytes);
+        for (unsigned int d = 0; d < rec->n_dst; d++) {
+            stated |= rec->dst[d].offset == offset;
+        }
+        if (!stated) {
+            regs[kept] = regs[i];
+            memmove(values[kept], values[i], sizeof(values[0]));
+            kept++;
+        }
+    }
+    return kept;
+}
+
+/*
+ * PLAN 04 §2.2: "every declared register whose value differs from a snapshot
+ * taken before `do_syscall` (taken only when a plugin `after` is armed)"
+ * A call that began (plugin_syscall_begins()) is complete where its
+ * instruction is delivered, whichever way that comes about: the host's
+ * service of a system call ends in plugin_syscall_completed(), and a call
+ * the emulator serves itself (semihosting, PSCI) in the delivery that
+ * follows it.  The registers the call changed that @rec does not state go
+ * into @exec, in two arrays that are the caller's to free; the snapshot is
+ * taken back whether or not the instruction retired.
+ */
+static void plugin_call_changed(CPUState *cpu,
+                                const struct qemu_plugin_after *rec,
+                                InsnExec *exec, RegRef **changed,
+                                uint8_t (**values)[QEMU_PLUGIN_VALUE_MAX])
+{
+    unsigned int n;
+
+    *changed = NULL;
+    *values = NULL;
+    if (!cpu->plugin_syscall_before) {
+        return;
+    }
+    n = plugin_regfile_diff(cpu, cpu->plugin_syscall_before, changed, values);
+    cpu->plugin_syscall_before = NULL;
+    if (!exec->raised) {
+        exec->n_changed = plugin_unstated(rec, *changed, *values, n);
+        exec->changed = *changed;
+        exec->changed_values = *values;
+    }
+}
+
+/*
+ * The delivery of the pending `after`: the destinations' values as the
+ * emulator's state holds them now, then the plugin's callback.  The
+ * record is cleared first, so nothing delivers the instruction twice.
+ * PLAN 04 §2.2: "the current value of `facts->dst[i]` read from `env` at its
+ * declared offset,"
+ * An instruction that did not retire delivers no value and no lanes.
+ * The destinations the instruction states have their values read once a
+ * call of its own has written them, as any instruction's; every other
+ * declared register the call changed goes beside them.
+ */
+static void plugin_after_deliver(CPUState *cpu, InsnExec *exec)
+{
+    const struct qemu_plugin_after *rec = cpu->plugin_after;
+    const uint8_t *env = (const uint8_t *)cpu_env(cpu);
+    uint8_t few[4][QEMU_PLUGIN_VALUE_MAX], few_len[4];
+    uint8_t (*values)[QEMU_PLUGIN_VALUE_MAX] = few;
+    uint8_t (*call_values)[QEMU_PLUGIN_VALUE_MAX];
+    RegRef *call_changed;
+    uint8_t *lens = few_len;
+
+    if (rec->n_dst > ARRAY_SIZE(few)) {
+        values = g_malloc(rec->n_dst * sizeof(*values));
+        lens = g_malloc(rec->n_dst);
+    }
+    for (unsigned int i = 0; i < rec->n_dst; i++) {
+        lens[i] = exec->raised ? 0 : rec->dst[i].len;
+        /*
+         * A register is delivered as wide as the CPU has it now, which the
+         * instruction itself may have changed (a vector length, a mode).
+         * PLAN 04 §2.2: "the current value of `facts->dst[i]` read from
+         * `env` at its declared offset,"
+         */
+        if (lens[i] && rec->dst[i].bytes) {
+            lens[i] = MIN(lens[i], rec->dst[i].bytes(cpu_env(cpu),
+                                                     rec->dst[i].arch_id));
+        }
+        memcpy(values[i], env + rec->dst[i].offset, lens[i]);
+    }
+    exec->dst_values = values;
+    exec->dst_value_len = lens;
+    if (rec->n_lane && !exec->raised) {
+        exec->lanes = rec->rule ? (const uint64_t *)cpu->plugin_lanes->data
+                                : rec->lane;
+    }
+    plugin_call_changed(cpu, rec, exec, &call_changed, &call_values);
+    cpu->plugin_after = NULL;
+    rec->cb(cpu->cpu_index, exec, rec->udata);
+    if (values != few) {
+        g_free(values);
+        g_free(lens);
+    }
+    g_free(call_changed);
+    g_free(call_values);
+}
+
+/* PLAN 04 §2.2: "`plugin_gen_insn_end`, after the instruction's own ops" */
+void HELPER(plugin_after)(CPUArchState *env)
+{
+    CPUState *cpu = env_cpu(env);
+    InsnExec exec = {};
+
+    if (cpu->plugin_after) {
+        plugin_after_deliver(cpu, &exec);
+    }
+}
+
+/*
+ * PLAN 02 §1.3: "computed from the active-lane state at this execution
+ * (predicate, mask, `vl`); the opcode kind only says where to read them"
+ * The state is read as the instruction begins: one that writes the mask it
+ * runs under leaves nothing to read it from afterwards.  The target's hook
+ * starts from the lanes the encoding fixes.
+ */
+void HELPER(plugin_arm_lanes)(CPUArchState *env, void *ptr)
+{
+    CPUState *cpu = env_cpu(env);
+    const struct qemu_plugin_after *rec = ptr;
+    uint64_t *lanes;
+
+    if (!cpu->plugin_lanes) {
+        cpu->plugin_lanes = g_array_new(false, true, sizeof(uint64_t));
+    }
+    g_array_set_size(cpu->plugin_lanes, rec->n_lane);
+    lanes = (uint64_t *)cpu->plugin_lanes->data;
+    memcpy(lanes, rec->lane, rec->n_lane * sizeof(uint64_t));
+    cpu->cc->tcg_ops->active_lanes(cpu, rec->rule, rec->n_lane, lanes);
+    cpu->plugin_after = rec;
+}
+
+/*
+ * The exit an instruction takes is where control goes after it.  Only an
+ * instruction that goes one of two ways has a direction to find: where the
+ * translator stated the exit on the taken side of its branch it is taken
+ * whatever its target, and otherwise leaving for anywhere but the next
+ * instruction is.  Every other instruction that ends a block goes where it
+ * goes and is taken, though that be the next instruction.
+ * PLAN 04 §2.2: "reached after the target wrote the PC), `taken = (target !=
+ * the block's fall-through PC)`;"
+ * PLAN 02 §2: "The direction is the one that executed, never inferred from
+ * the successor"
+ * PLAN 02 §2: "**Direct jump, direct call:** taken, and the target."
+ */
+static void plugin_after_at_exit(CPUState *cpu, uint64_t target,
+                                 bool taken_side)
+{
+    const struct qemu_plugin_after *rec = cpu->plugin_after;
+    InsnExec exec = {};
+
+    if (!rec) {
+        return;
+    }
+    if (rec->kind != KIND_NONE) {
+        exec.has_outcome = exec.has_target = true;
+        exec.target = target;
+        exec.taken = !rec->chooses || taken_side || target != rec->next_pc;
+    }
+    plugin_after_deliver(cpu, &exec);
+}
+
+void HELPER(plugin_after_exit)(CPUArchState *env, uint32_t taken_side)
+{
+    CPUState *cpu = env_cpu(env);
+
+    if (cpu->plugin_after) {
+        plugin_after_at_exit(cpu, cpu->cc->get_pc(cpu), taken_side);
+    }
+}
+
+void HELPER(plugin_after_jump)(CPUArchState *env, uint64_t target,
+                               uint32_t taken_side)
+{
+    plugin_after_at_exit(env_cpu(env), target, taken_side);
+}
+
+/*
+ * PLAN 04 §2.2: "else a read-back of the bytes just transferred"
+ * The access stated whole that @cpu's callback is being told of is where
+ * and as long as the statement left with the vCPU.  It is read where it
+ * is plain memory the vCPU has just reached: asking raises nothing and
+ * reads no device.
+ * PLAN 02 §1.2: "wider accesses keep address and size and carry no value"
+ */
+unsigned int plugin_mem_read_back(CPUState *cpu, bool store, uint8_t *buf)
+{
+    MMUAccessType type = store ? MMU_DATA_STORE : MMU_DATA_LOAD;
+    uint64_t addr = cpu->neg.plugin_mem_value_low;
+    uint64_t size = cpu->neg.plugin_mem_value_high;
+    int mmu_idx = cpu_mmu_index(cpu, false);
+
+    if (size > QEMU_PLUGIN_VALUE_MAX) {
+        return 0;
+    }
+    for (uint64_t done = 0, n; done < size; done += n) {
+        vaddr at = addr + done;
+        void *host;
+
+        n = MIN(size - done, -(at | TARGET_PAGE_MASK));
+        if (probe_access_flags(cpu_env(cpu), at, n, type, mmu_idx, true,
+                               &host, 0) || !host) {
+            return 0;
+        }
+        memcpy(buf + done, host, n);
+    }
+    return size;
+}
+
+void plugin_attempt(CPUState *cpu, uint64_t addr, bool store)
+{
+    cpu->plugin_attempt.valid = true;
+    cpu->plugin_attempt.store = store;
+    cpu->plugin_attempt.addr = addr;
+}
+
+/*
+ * Every exit by longjmp lands here.  The instruction in flight left in one
+ * of three ways, and its `after` says which:
+ *  - it did not retire: it raised, or the emulator gave the attempt up to
+ *    make it again (an atomic step, a recompile), which is delivered as
+ *    the same thing, so that what the attempt reported does not stand.  A
+ *    faulting access is recorded where the fault is raised; with an
+ *    instruction in flight it is that instruction's own, whatever
+ *    permission it went by.
+ *  - it retired into its trap: only an instruction of syscall kind does
+ *    (02 §3.2), and from any other the same exception is a fault.  The
+ *    delivery waits for the trap to be taken: in user mode the host
+ *    services the call, and in system mode the exception's entry puts the
+ *    handler in place (plugin_trap_entered()).
+ *  - it completed and left by the emulator's own exit (a halt).
+ * A target whose part is not there delivers nothing.
+ * PLAN 04 §2.2: "lands in `cpu_exec`'s `sigsetjmp` frame. There,
+ * `plugin_deliver_raise(cpu)`: if"
+ * PLAN 03 §P2: "In user mode a `SYSCALL`'s `after` fires once the"
+ */
+void plugin_deliver_raise(CPUState *cpu)
+{
+    const struct qemu_plugin_after *rec = cpu->plugin_after;
+    const TCGCPUOps *ops = cpu->cc->tcg_ops;
+    bool attempted = cpu->plugin_attempt.valid;
+    InsnExec exec = {};
+    int kind = RAISE_REEXEC;
+
+    cpu->plugin_attempt.valid = false;
+    if (!rec) {
+        return;
+    }
+    if (attempted) {
+        exec.has_attempt = true;
+        exec.attempt.dir = cpu->plugin_attempt.store ? ACCESS_STORE
+                                                     : ACCESS_LOAD;
+        exec.attempt.addr = cpu->plugin_attempt.addr;
+    } else if (ops->exception_class) {
+        kind = ops->exception_class(cpu);
+    } else {
+        cpu->plugin_after = NULL;
+        return;
+    }
+    if (kind == RAISE_TRAP && rec->kind != KIND_SYSCALL) {
+        kind = RAISE_REEXEC;
+    }
+    /*
+     * PLAN 02 §3.2: "The instruction retires and ends its block; its own
+     * architectural writes"
+     */
+    if (kind == RAISE_TRAP) {
+        return;
+    }
+    if (kind >= 0) {
+        exec.raised = true;
+        exec.raise_kind = kind;
+    }
+    plugin_after_deliver(cpu, &exec);
+}
+
+/*
+ * PLAN 04 §2.2: "every declared register whose value differs from a snapshot
+ * taken before `do_syscall` (taken only when a plugin `after` is armed)"
+ * The snapshot is of the registers as the instruction left them.  A target
+ * whose own entry to the call changes a register calls this before it does,
+ * and the call made where every target's system call starts then finds the
+ * snapshot held and keeps it.  The delivery of the call's instruction takes
+ * the snapshot back, and a call that ends with no instruction left to deliver
+ * lets it go (plugin_syscall_completed(), an exit among them), so a snapshot
+ * held here is this call's.
+ */
+void plugin_syscall_begins(CPUState *cpu)
+{
+    if (cpu->plugin_after && !cpu->plugin_syscall_before) {
+        cpu->plugin_syscall_before = plugin_regfile_snapshot(cpu);
+    }
+}
+
+/*
+ * The snapshot is every declared register, in the order declared: how many
+ * of its bytes the CPU has at this instant (two bytes; 0: it has no such
+ * register), then its bytes as it is declared.
+ */
+GByteArray *plugin_regfile_snapshot(CPUState *cpu)
+{
+    const uint8_t *env = (const uint8_t *)cpu_env(cpu);
+    GByteArray *held = g_byte_array_new();
+    intptr_t offset;
+    RegRef reg;
+
+    for (unsigned int i = 0; insn_facts_regfile_at(i, &reg, &offset); i++) {
+        uint16_t has = insn_facts_regfile_in_force(i, cpu_env(cpu));
+
+        g_byte_array_append(held, (const uint8_t *)&has, sizeof(has));
+        g_byte_array_append(held, env + offset, reg.width);
+    }
+    return held;
+}
+
+/*
+ * PLAN 04 §2.2: "The same `regfile_diff` serves the `SIGNAL`/`SIGRETURN`
+ * events (P3)."
+ */
+unsigned int plugin_regfile_diff(CPUState *cpu, GByteArray *before,
+                                 RegRef **changed,
+                                 uint8_t (**values)[QEMU_PLUGIN_VALUE_MAX])
+{
+    const uint8_t *env = (const uint8_t *)cpu_env(cpu);
+    const uint8_t *was = before->data;
+    GArray *regs = g_array_new(false, false, sizeof(RegRef));
+    GByteArray *bytes = g_byte_array_new();
+    uint8_t value[QEMU_PLUGIN_VALUE_MAX];
+    intptr_t offset;
+    unsigned int n;
+    RegRef reg;
+
+    /*
+     * Each register as wide as the CPU has it now: it changed where those
+     * bytes did or their number did, and one the CPU has not is no register
+     * that changed.
+     * PLAN 01 §3.10: "64-byte (512-bit) value/register-snapshot width"
+     */
+    for (unsigned int i = 0; insn_facts_regfile_at(i, &reg, &offset); i++) {
+        uint16_t declared = reg.width, had;
+
+        memcpy(&had, was, sizeof(had));
+        was += sizeof(had);
+        reg.width = reg.extent = insn_facts_regfile_in_force(i, cpu_env(cpu));
+        if (reg.width &&
+            (reg.width != had || memcmp(was, env + offset, reg.width))) {
+            memset(value, 0, sizeof(value));
+            memcpy(value, env + offset, MIN(reg.width, sizeof(value)));
+            g_array_append_val(regs, reg);
+            g_byte_array_append(bytes, value, sizeof(value));
+        }
+        was += declared;
+    }
+    g_byte_array_free(before, true);
+    n = regs->len;
+    *changed = (RegRef *)g_array_free(regs, n == 0);
+    *values = (void *)g_byte_array_free(bytes, n == 0);
+    return n;
+}
+
+/*
+ * PLAN 04 §2.2: "it fires the pending `after` of the syscall instruction with
+ * `dst_values` = `regfile_diff(cpu,"
+ * The delivery takes the call's snapshot back (plugin_after_deliver()); one
+ * held with no instruction left to deliver is let go.
+ * PLAN 03 §P2: "in user mode a SYSCALL's target is NONE: the OS is outside"
+ */
+void plugin_syscall_completed(CPUState *cpu)
+{
+    InsnExec exec = { .has_outcome = true };
+
+    if (cpu->plugin_after) {
+        plugin_after_deliver(cpu, &exec);
+    } else if (cpu->plugin_syscall_before) {
+        g_byte_array_free(cpu->plugin_syscall_before, true);
+        cpu->plugin_syscall_before = NULL;
+    }
+}
+
+#ifndef CONFIG_USER_ONLY
+/*
+ * PLAN 03 §P2: "kind != NONE: where control went (SYSCALL/ERET: the
+ * handler/return target;"
+ * In system mode an instruction that retired into its trap is delivered
+ * once the exception's entry is made: control went to the handler, and the
+ * registers it states hold what it and the entry left.  A trap the
+ * emulator serves itself (semihosting) enters no handler, and control goes
+ * on after the instruction, which is not taken.
+ */
+void plugin_trap_entered(CPUState *cpu)
+{
+    const struct qemu_plugin_after *rec = cpu->plugin_after;
+    InsnExec exec = { .has_outcome = true, .has_target = true };
+
+    if (rec) {
+        exec.target = cpu->cc->get_pc(cpu);
+        exec.taken = rec->chooses || exec.target != rec->next_pc;
+        plugin_after_deliver(cpu, &exec);
+    }
+}
+#endif
+#endif /* CONFIG_PLUGIN */
 
 void cpu_exec_step_atomic(CPUState *cpu)
 {
@@ -745,6 +1177,8 @@ static inline bool cpu_handle_exception(CPUState *cpu, int *ret)
         bql_lock();
         tcg_ops->do_interrupt(cpu);
         bql_unlock();
+        /* PLAN 04 §1.2: "raise delivery into the pending `after`;" */
+        plugin_trap_entered(cpu);
         cpu->exception_index = -1;
 
         if (unlikely(cpu->singlestep_enabled)) {

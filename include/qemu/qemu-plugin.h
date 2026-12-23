@@ -563,6 +563,45 @@ struct qemu_plugin_hwaddr;
  */
 QEMU_PLUGIN_API
 unsigned int qemu_plugin_mem_size_shift(qemu_plugin_meminfo_t info);
+
+/*
+ * PLAN 02 §1.2: "One access per architectural access, with its true
+ * address and size"
+ */
+/**
+ * qemu_plugin_mem_size() - get size of access in bytes
+ * @info: opaque memory transaction handle
+ *
+ * An access the architecture makes whole and the emulator in pieces (a
+ * 32-byte vector operand, an 80-bit value, a state area) is reported
+ * once, with a size qemu_plugin_mem_size_shift() cannot say.  This is the
+ * size of any access: 0 for an operation by address.
+ *
+ * Returns: size of access in bytes
+ */
+QEMU_PLUGIN_API
+uint32_t qemu_plugin_mem_size(qemu_plugin_meminfo_t info);
+
+/*
+ * PLAN 04 §2.8: "upstream, extended: the value up to 64 bytes, `size = 0`
+ * for an address-only operation"
+ */
+/**
+ * qemu_plugin_mem_get_bytes() - the datum of an access reported whole
+ * @info: opaque memory transaction handle
+ * @buf: where to write it, QEMU_PLUGIN_VALUE_MAX bytes
+ *
+ * An access the architecture makes whole and the emulator in pieces has
+ * no qemu_plugin_mem_value: its bytes are read back from guest memory
+ * for the callback that asks, where memory still holds them and they are
+ * at most QEMU_PLUGIN_VALUE_MAX.
+ *
+ * Returns: the number of bytes written to @buf, the size of the access;
+ * 0 where it has no value; -1 for every other access, whose value is
+ * the one qemu_plugin_mem_get_value() returns.
+ */
+QEMU_PLUGIN_API
+int qemu_plugin_mem_get_bytes(qemu_plugin_meminfo_t info, uint8_t *buf);
 /**
  * qemu_plugin_mem_is_sign_extended() - was the access sign extended
  * @info: opaque memory transaction handle
@@ -587,6 +626,23 @@ bool qemu_plugin_mem_is_big_endian(qemu_plugin_meminfo_t info);
  */
 QEMU_PLUGIN_API
 bool qemu_plugin_mem_is_store(qemu_plugin_meminfo_t info);
+
+/*
+ * PLAN 04 §2.8: "upstream, extended: the value up to 64 bytes, `size = 0`
+ * for an address-only operation"
+ */
+/**
+ * qemu_plugin_mem_is_address_only() - did the operation move no datum
+ * @info: opaque memory transaction handle
+ *
+ * An operation by address (a prefetch, a cache or TLB maintenance
+ * operation) reports the address it names and transfers nothing: its size
+ * is 0, whatever qemu_plugin_mem_size_shift() says, and it has no value.
+ *
+ * Returns: true if it did, otherwise false
+ */
+QEMU_PLUGIN_API
+bool qemu_plugin_mem_is_address_only(qemu_plugin_meminfo_t info);
 
 /**
  * qemu_plugin_mem_get_value() - return last value loaded/stored
@@ -1217,6 +1273,16 @@ typedef struct InsnExec {
     const uint8_t *dst_value_len;
     const uint64_t *absent;     /* bitset over dst; NULL: none (02 §6.3) */
     const uint64_t *lanes;      /* active-lane mask per operand, or NULL */
+    /*
+     * A system call the host serviced: every declared register whose value
+     * the call changed and that is no stated destination; those have their
+     * values above.
+     * PLAN 03 §P2: "host has completed the call; its `dst_values` are the
+     * registers the host changed."
+     */
+    uint16_t n_changed;
+    const RegRef *changed;
+    const uint8_t (*changed_values)[QEMU_PLUGIN_VALUE_MAX];
 } InsnExec;
 
 typedef void (*qemu_plugin_after_insn_cb_t)(unsigned int vcpu_index,

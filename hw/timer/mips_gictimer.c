@@ -39,6 +39,19 @@ static void gic_vptimer_expire(MIPSGICTimerState *gictimer, uint32_t vp_index,
     }
     gictimer->cb(gictimer->opaque, vp_index);
     gic_vptimer_update(gictimer, vp_index, now);
+    /*
+     * PLAN 02a §6: "A timer callback never re-arms at a time that is not
+     * strictly later than when it fired"
+     * The match served here is the one at @now.  Where the counter still
+     * equals the compare value the update has armed the timer for @now
+     * again, and where the clock stands at @now (the count of instructions
+     * with none left to run, or a clock held still) it would be served for
+     * ever.  The next match is a whole wrap of the counter away.
+     */
+    if (timer_expire_time_ns(gictimer->vptimers[vp_index].qtimer) <= now) {
+        timer_mod(gictimer->vptimers[vp_index].qtimer,
+                  now + (UINT64_C(1) << 32) * TIMER_PERIOD);
+    }
 }
 
 static void gic_vptimer_cb(void *opaque)

@@ -19,9 +19,12 @@
 // referenced, header (`header.cst[.codec]`) written at `finish` with the encoding maps, the
 // header fields and the templates-section trailer (counts)"
 //
-// The body's records and the mappings member are the entry path's.
+// The entry path follows them: what an execution of a block states is staged as fields,
+// and a section carries the fields whose values are not the ones a reader already holds.
+// PLAN format §5: "delta = current_value - baseline, modulo 2**512"
 
 #include <algorithm>
+#include <array>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -29,9 +32,13 @@
 #include <iterator>
 #include <limits>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
+// PLAN 03 §T9: "`Entry.ctx.thread, space` differing from the previous entry's"
+#include "champsim_tracer_context.h"
 #include "champsim_tracer_encode_cst.h"
 #include "champsim_tracer_window.h"
 
@@ -288,6 +295,10 @@ const RegName REG_NAMES[] = {
 
 // ---- bytes ----
 
+// A field's value: up to 512 bits, least significant limb first.
+// PLAN format §5: "Scalar values are little-endian unsigned integers with a 512-bit cap."
+using Wide = std::array<uint64_t, 8>;
+
 // A run of a member's bytes in the making.
 // PLAN format §Intro: "All multi-byte fixed-width integers are little-endian. Variable-width
 // integers use DWARF-style LEB128:"
@@ -340,6 +351,28 @@ struct Out {
                 limbs[i] = limbs[i] >> 7 | above;
                 more = more || limbs[i] != 0;
             }
+            bytes.push_back(more ? byte | 0x80 : byte);
+        }
+    }
+
+    // The same bytes for a signed value: the last byte's 0x40 bit is its sign.
+    // PLAN format §Step6: "delta : SLEB_WIDE (up to 512 bits, signed; same shape as
+    // ULEB_WIDE but the high bit of the last byte's payload extends the sign)"
+    void swide(Wide value)
+    {
+        uint64_t sign = value.back() >> 63 ? ~uint64_t(0) : 0;
+
+        for (bool more = true; more;) {
+            uint8_t byte = value[0] & 0x7f;
+            bool rest_is_sign = true;
+
+            for (size_t i = 0; i < value.size(); i++) {
+                uint64_t above = i + 1 < value.size() ? value[i + 1] : sign;
+
+                value[i] = value[i] >> 7 | above << 57;
+                rest_is_sign = rest_is_sign && value[i] == sign;
+            }
+            more = !(rest_is_sign && bool(byte & 0x40) == (sign != 0));
             bytes.push_back(more ? byte | 0x80 : byte);
         }
     }
@@ -637,7 +670,7 @@ TraceISA isa_of(const std::string &target_name)
 }
 
 // What the options let the body carry.  CST_FLAG_PROFILE and CST_FLAG_FAULT state what the
-// entry path writes, a profile block and a nesting depth, and are set with it.
+// entry path wrote, a profile block and a nesting depth, and are set where the header is.
 // PLAN format §2: "The MEM_DATA / REG_DATA / PHYSADDR / FAULT bits are advisory hints about
 // field families"
 uint8_t header_flags(const Options &options)
@@ -662,30 +695,488 @@ std::string now_utc()
     return text;
 }
 
-// PLAN format §f: "num_templates ULEB equals the member's payload count"
-// PLAN 03 §T9: "`target_pc[]` in first-seen order; profile `taken_cp[k] = count`,
-// `nottaken_cp[k] = runs − count`, `exec_cp = runs`"
-void trailer(Out &out, const std::vector<const Template *> &written)
+// ---- field state ----
+
+Wide wide_of(uint64_t value)
 {
-    out.uleb(written.size());
-    for (const Template *t : written) {
-        out.uleb(t->id);
-        out.uleb(t->targets.size());
-        for (const auto &target : t->targets) {
-            out.uleb(target.first);
+    Wide wide{};
+
+    wide[0] = value;
+    return wide;
+}
+
+// PLAN format §Step6: "Each `bytes[width]` payload is little-endian (the producer normalises
+// from target byte order before write)"
+Wide wide_of(const uint8_t *bytes, size_t len)
+{
+    Wide wide{};
+
+    for (size_t i = 0; i < len && i < 8 * wide.size(); i++) {
+        wide[i / 8] |= uint64_t(bytes[i]) << (8 * (i % 8));
+    }
+    return wide;
+}
+
+// PLAN format §5: "delta = current_value - baseline, modulo 2**512"
+Wide minus(const Wide &a, const Wide &b)
+{
+    Wide out;
+    bool borrow = false;
+
+    for (size_t i = 0; i < out.size(); i++) {
+        out[i] = a[i] - b[i] - borrow;
+        borrow = a[i] < b[i] || (a[i] == b[i] && borrow);
+    }
+    return out;
+}
+
+// The cells of one layer: the last value written at (template, position, field).
+// PLAN format §5: "Scalar delta records update persistent field state. State is keyed by
+// ``(template_id, ins_pos, field_id)``"
+using Layer = std::unordered_map<uint32_t, std::unordered_map<uint64_t, Wide>>;
+
+// The layer a section writes and the one it falls back to: none for the correct path, the
+// correct path's for the wrong path.
+// PLAN 04 §3.10: "one table per field id for the correct path, one overlay for the wrong path,
+// lookup `wp → cp → default`, the overlay cleared per chain"
+struct Layers {
+    Layer *top;
+    const Layer *under;
+};
+
+const Wide *cell(const Layer &layer, uint32_t tid, uint64_t key)
+{
+    auto cells = layer.find(tid);
+
+    if (cells == layer.end()) {
+        return nullptr;
+    }
+    auto at = cells->second.find(key);
+    return at == cells->second.end() ? nullptr : &at->second;
+}
+
+// One value an execution states: a field of an instruction, or of the block at the position
+// past its last instruction.
+struct Fact {
+    uint32_t ipos;
+    uint32_t fid;
+    Wide value;
+};
+
+uint32_t slot_fid(SlotFamily family, unsigned int slot)
+{
+    return FID_SLOTS + slot * SLOT_FAMILIES + family;
+}
+
+// The index of the block's terminator, or the block's length where it has none yet.
+size_t terminator_index(const Template &t)
+{
+    const Insn *term = t.terminator();
+
+    return std::find(t.insns.begin(), t.insns.end(), term) - t.insns.begin();
+}
+
+// The canonical flags byte of a flags-register value, on the ISAs that have the register.
+// PLAN 04 §3.10: "`METAFLAGS` from the `FLAGS`-role destination's value by the per-ISA bit map
+// of reference.rst"
+bool metaflags(TraceISA isa, uint64_t flags, uint8_t *byte)
+{
+    struct Bit {
+        unsigned int from;
+        MetaFlag to;
+    };
+    static const Bit x86[] = {
+        { 0, CST_METAFLAGS_C }, { 2, CST_METAFLAGS_P }, { 6, CST_METAFLAGS_Z },
+        { 7, CST_METAFLAGS_N }, { 11, CST_METAFLAGS_V },
+    };
+    static const Bit aarch64[] = {
+        { 31, CST_METAFLAGS_N }, { 30, CST_METAFLAGS_Z }, { 29, CST_METAFLAGS_C },
+        { 28, CST_METAFLAGS_V },
+    };
+    const Bit *map = isa == TRACE_ISA_X86 ? x86 : aarch64;
+    size_t n = isa == TRACE_ISA_X86 ? std::size(x86) : std::size(aarch64);
+
+    if (isa != TRACE_ISA_X86 && isa != TRACE_ISA_AARCH64) {
+        return false;
+    }
+    *byte = 0;
+    for (size_t i = 0; i < n; i++) {
+        *byte |= when(flags >> map[i].from & 1, map[i].to);
+    }
+    return true;
+}
+
+// The lanes of an operand one access fills or drains: the next active lanes of the operand
+// that no earlier access of this execution took, as many as the access holds elements.  Where
+// the operand is a register stated once more as memory fills it, `period` is the lanes memory
+// holds for it, and each lane taken brings the active lanes a multiple of that above it: an
+// element memory holds once fills them all.
+// PLAN format §5.1: "bit ``j`` set iff lane ``j`` of the value-receiving vector register takes
+// its value from this particular load."
+uint64_t take_lanes(uint64_t *left, const Access &a, const Vec &vec, unsigned int period)
+{
+    unsigned int elements = vec.elem_width ? std::max<uint32_t>(1, a.size / vec.elem_width) : 1;
+    uint64_t taken = 0;
+
+    for (; elements != 0 && *left != 0; elements--) {
+        for (uint64_t lane = *left & -*left; lane != 0; lane = period < 64 ? lane << period : 0) {
+            taken |= *left & lane;
+        }
+        *left &= ~taken;
+    }
+    return taken;
+}
+
+// The operand an access moves the lanes of: the one its position names, or, where that is a
+// register stated once more and none of its lanes is left, the nearest before it that has one.
+// Registers an execution fills one after another are stated once more with the first of them
+// last, and their positions name that one.
+// PLAN format §6: "Among the memops that feed (or drain) the same register, the ``r``-th in
+// slot order takes that register's ``r``-th active lane"
+size_t moved_operand(const std::vector<uint64_t> &left, size_t operand, size_t n_regs)
+{
+    while (operand > n_regs && operand < left.size() && left[operand] == 0) {
+        operand--;
+    }
+    return operand;
+}
+
+// What an execution of a block states, for the section that carries it.
+struct Staged {
+    std::vector<Fact> facts;
+    bool depth_stated = false;              // the block ran below an exception
+};
+
+// What is captured of a block: the memory data and the register values of its path.
+struct Capture {
+    bool memdata;
+    bool regdata;
+    bool physaddr;
+};
+
+// The memory accesses of one executed instruction, slot by slot in each direction.
+// PLAN 03 §T9: "`N_LOADS`/`N_STORES`, `LOAD/STORE_ADDR{k}`, `_SIZE{k}`, `_DATA{k}` (memdata; none
+// for an `absent` read), `_PPAGE{k}` (physaddr)"
+// PLAN format §5.3: "an address and a size are recorded whether or not the value could be"
+// PLAN format §5.2: "The access these publish is ADDRESS-ONLY: it occupies a ``LOAD_ADDR`` slot
+// and counts in ``N_LOADS``, and its width is 0 with no datum"
+void stage_accesses(std::vector<Fact> &facts, uint32_t ipos, const Insn &insn,
+                    const EntryInsn &ran, Capture capture)
+{
+    unsigned int n[2] = { 0, 0 };
+    size_t n_src = insn.src.size(), n_regs = n_src + insn.dst.size();
+    bool lanes = insn.has_vec && ran.lanes.size() == insn.vec.lanes_per_operand.size();
+    std::vector<uint64_t> left(ran.lanes.begin(), ran.lanes.end());
+
+    for (const Access &a : ran.accesses) {
+        bool store = a.dir == ACCESS_STORE;
+        unsigned int k = n[store];
+        unsigned int positions = store ? insn.n_stores : insn.n_loads;
+
+        // PLAN format §5.1: "is a count of *slots present in this entry*, so it never exceeds"
+        if (k == CST_FID_SLOT_COUNT) {
+            continue;
+        }
+        n[store]++;
+        facts.push_back({ ipos, slot_fid(store ? SLOT_STORE_ADDR : SLOT_LOAD_ADDR, k),
+                          wide_of(a.addr) });
+        facts.push_back({ ipos, slot_fid(store ? SLOT_STORE_SIZE : SLOT_LOAD_SIZE, k),
+                          wide_of(a.size) });
+        if (capture.memdata && !a.absent && a.value_len != 0) {
+            facts.push_back({ ipos, slot_fid(store ? SLOT_STORE_DATA : SLOT_LOAD_DATA, k),
+                              wide_of(a.value, a.value_len) });
+        }
+        // PLAN format §5.3.1: "the **physical PAGE base** of the access — the physical address
+        // masked to the 4 KiB page granule"
+        if (capture.physaddr && a.has_phys_page) {
+            facts.push_back({ ipos, slot_fid(store ? SLOT_STORE_PPAGE : SLOT_LOAD_PPAGE, k),
+                              wide_of(a.phys_page & ~uint64_t(0xfff)) });
+        }
+        if (lanes && positions != 0) {
+            size_t position = std::min(k, positions - 1) + (store ? insn.n_loads : 0);
+            size_t named = position < insn.vec.pos_operand.size()
+                               ? insn.vec.pos_operand[position] : left.size();
+            size_t operand = moved_operand(left, named, n_regs);
+
+            if (operand < left.size()) {
+                SlotFamily family = store ? SLOT_STORE_DATA_LANE_MASK : SLOT_LOAD_DATA_LANE_MASK;
+                unsigned int held = insn.vec.lanes_per_operand[operand];
+                unsigned int period = operand < n_regs || held == 0 ? 64 : held;
+
+                facts.push_back({ ipos, slot_fid(family, k),
+                                  wide_of(take_lanes(&left[operand], a, insn.vec, period)) });
+            }
+        }
+    }
+    facts.push_back({ ipos, CST_FID_N_LOADS, wide_of(n[0]) });
+    facts.push_back({ ipos, CST_FID_N_STORES, wide_of(n[1]) });
+    for (size_t k = 0; lanes && k < n_regs && k < CST_FID_SLOT_COUNT; k++) {
+        bool dst = k >= n_src;
+
+        facts.push_back({ ipos, slot_fid(dst ? SLOT_DST_LANE_MASK : SLOT_SRC_LANE_MASK,
+                                         unsigned(dst ? k - n_src : k)),
+                          wide_of(ran.lanes[k]) });
+    }
+}
+
+// PLAN 03 §T9: "`DST_REG{k}` (regdata); the flags register's value also as `METAFLAGS` (02 §9.3)"
+void stage_values(std::vector<Fact> &facts, uint32_t ipos, const Insn &insn,
+                  const EntryInsn &ran, TraceISA isa)
+{
+    for (size_t k = 0; k < insn.dst.size() && k < ran.dst_values.size(); k++) {
+        const Value &v = ran.dst_values[k];
+        uint64_t low = 0;
+        uint8_t byte = 0;
+
+        if (v.len == 0 || k >= CST_FID_SLOT_COUNT) {
+            continue;
+        }
+        facts.push_back({ ipos, slot_fid(SLOT_DST_REG, unsigned(k)), wide_of(v.bytes, v.len) });
+        facts.push_back({ ipos, slot_fid(SLOT_DST_REG_WIDTH, unsigned(k)), wide_of(v.len) });
+        std::memcpy(&low, v.bytes, std::min<size_t>(v.len, sizeof(low)));
+        if (insn.dst[k].id == REG_FLAGS && metaflags(isa, low, &byte)) {
+            facts.push_back({ ipos, CST_FID_METAFLAGS, wide_of(byte) });
         }
     }
 }
 
-// The body's records and the mappings member are not written yet: the body opens and ends
-// with nothing between.  Nothing calls for a record before the entry path lands, and a call
-// that did would otherwise lose a fact without a word.
-// PLAN 02 §8.6: "a trace that lost bytes never presents as complete"
-[[noreturn]] void not_written(const char *record)
+// Every field an execution of a block states, in the order a section carries them.  `flags`
+// are the block's own events (the thread's end, what stopped its wrong path); the unresolved
+// branch and the raised positions are found here.
+// PLAN 04 §3.10: "`BB_START`/`BB_STOP` when the range is partial, `BB_FLAGS`, `BB_FAULT_DEPTH =
+// ctx.depth`, `BB_FAULT_INSN{k}` = the raised positions (j)"
+// PLAN format §5: "Writers MUST emit records in non-descending ``(ipos, fid)`` order."
+Staged stage(const Entry &e, bool wrong_path, uint8_t flags, Capture capture, TraceISA isa)
 {
-    std::fprintf(stderr, "champsim_tracer: the .cst encoder does not write %s yet\n", record);
-    std::abort();
+    const Template &t = *e.tmpl;
+    uint32_t block_pos = uint32_t(t.insns.size());
+    size_t term = terminator_index(t);
+    std::vector<uint32_t> raised;
+    Staged staged;
+    std::vector<Fact> &facts = staged.facts;
+
+    for (uint32_t i = e.first; i < e.last; i++) {
+        const Insn &insn = *t.insns[i];
+        const EntryInsn &ran = e.insn[i - e.first];
+
+        stage_accesses(facts, i, insn, ran, capture);
+        if (capture.regdata) {
+            stage_values(facts, i, insn, ran, isa);
+        }
+        if (ran.raised) {
+            raised.push_back(i);
+        }
+    }
+    // PLAN format §5.6: "A consumer reconstructs the absolute successor as ``branch_pc +
+    // displacement``"
+    // PLAN 03 §T9: "a cut entry whose range includes the terminator carries `BRANCH_UNRESOLVED`
+    // instead"
+    if (term >= e.first && term < e.last) {
+        if (e.outcome) {
+            uint64_t displacement = e.outcome->target - t.insns[term]->pc;
+            Wide target = wide_of(displacement);
+
+            for (size_t i = 1; i < target.size(); i++) {
+                target[i] = int64_t(displacement) < 0 ? ~uint64_t(0) : 0;
+            }
+            facts.push_back({ uint32_t(term), CST_FID_BRANCH_TAKEN, wide_of(e.outcome->taken) });
+            facts.push_back({ uint32_t(term), CST_FID_BRANCH_TARGET, target });
+        } else {
+            flags |= CST_BB_FLAG_BRANCH_UNRESOLVED;
+        }
+    }
+    // PLAN format §j: "one per wrong-path instruction that raised or consumed a value the
+    // session did not read"
+    if (raised.size() > CST_FID_SLOT_COUNT) {
+        raised.resize(CST_FID_SLOT_COUNT);
+    }
+    flags |= when(!raised.empty(), CST_BB_FLAG_SYNTHETIC_FAULT);
+    facts.push_back({ block_pos, CST_FID_BB_START, wide_of(e.first) });
+    facts.push_back({ block_pos, CST_FID_BB_STOP, wide_of(e.last) });
+    facts.push_back({ block_pos, CST_FID_BB_FLAGS, wide_of(flags) });
+    if (!wrong_path) {
+        facts.push_back({ block_pos, CST_FID_BB_FAULT_DEPTH, wide_of(e.ctx.depth) });
+        staged.depth_stated = e.ctx.depth != 0;
+    }
+    facts.push_back({ block_pos, CST_FID_BB_N_FAULTS, wide_of(raised.size()) });
+    for (size_t k = 0; k < raised.size(); k++) {
+        facts.push_back({ block_pos, FID_BB_FAULT_INSNS + uint32_t(k), wide_of(raised[k]) });
+    }
+    std::stable_sort(facts.begin(), facts.end(), [](const Fact &a, const Fact &b) {
+        return a.ipos != b.ipos ? a.ipos < b.ipos : a.fid < b.fid;
+    });
+    return staged;
 }
+
+// The section of a block: a record for every stated field whose value is not the one its cell
+// holds, and the cell then holds it.  A field the execution does not state has no record and
+// keeps its cell.
+// PLAN format §5.7: "A writer MUST emit a record whenever a block's value for one of these
+// fields differs from that cell's current value"
+// PLAN format §5: "WP records lookup the WP overlay first, fall back to the CP overlay on miss,
+// then to the field's template default."
+Out section_of(const Template &t, const std::vector<Fact> &facts, Layers layers)
+{
+    Out records;
+    Out payload;
+    uint64_t n = 0;
+    uint32_t at = 0;
+
+    for (const Fact &fact : facts) {
+        uint64_t key = uint64_t(fact.ipos) << 32 | fact.fid;
+        const Wide *held = cell(*layers.top, t.id, key);
+        // PLAN format §5: "``CST_FID_BB_STOP`` at ``BLOCK_POS`` it is the referenced template's
+        // own ``num_insns`` (§5.7)"
+        Wide baseline = wide_of(fact.fid == CST_FID_BB_STOP ? t.insns.size() : 0);
+
+        if (!held && layers.under) {
+            held = cell(*layers.under, t.id, key);
+        }
+        if (held) {
+            baseline = *held;
+        }
+        if (fact.value == baseline) {
+            continue;
+        }
+        records.uleb(fact.ipos - at);
+        records.uleb(fact.fid);
+        records.swide(minus(fact.value, baseline));
+        at = fact.ipos;
+        n++;
+        (*layers.top)[t.id][key] = fact.value;
+    }
+    payload.uleb(n);
+    payload.raw(records.bytes);
+    return payload;
+}
+
+// What a reader holds of a block's rows once it has read the block: the fields the execution
+// states, and for every other field of those rows the value its cell keeps.  It is what an
+// IFRAME tells, since an IFRAME is read with nothing held.
+// PLAN format §Step6: "the values reconstructed must match the immediately-preceding ENTRY
+// exactly"
+std::vector<Fact> held_view(const Entry &e, std::vector<Fact> facts, Layers layers)
+{
+    uint32_t block_pos = uint32_t(e.tmpl->insns.size());
+    std::unordered_set<uint64_t> stated;
+
+    for (const Fact &fact : facts) {
+        stated.insert(uint64_t(fact.ipos) << 32 | fact.fid);
+    }
+    for (const Layer *layer : { static_cast<const Layer *>(layers.top), layers.under }) {
+        auto cells = layer ? layer->find(e.tmpl->id) : Layer::const_iterator();
+
+        if (!layer || cells == layer->end()) {
+            continue;
+        }
+        for (const auto &held : cells->second) {
+            uint32_t ipos = uint32_t(held.first >> 32);
+            bool of_block = (ipos >= e.first && ipos < e.last) || ipos == block_pos;
+
+            if (of_block && stated.insert(held.first).second) {
+                facts.push_back({ ipos, uint32_t(held.first), held.second });
+            }
+        }
+    }
+    std::stable_sort(facts.begin(), facts.end(), [](const Fact &a, const Fact &b) {
+        return a.ipos != b.ipos ? a.ipos < b.ipos : a.fid < b.fid;
+    });
+    return facts;
+}
+
+// ---- the profile ----
+
+uint64_t distance(uint64_t a, uint64_t b)
+{
+    return a > b ? a - b : b - a;
+}
+
+// The access-pattern class of one instruction on one path, tallied access by access.
+// PLAN format §6: "Convergence at level 0 (|delta_n| == |delta_{n-1}|) ⇒ REGULAR; convergence
+// at any deeper level ⇒ IRREGULAR."
+// PLAN format §6: "The exact heuristic is a writer-side detail, not a wire contract"
+// This is the per-instruction classifier of that text; the page-keyed one it also names is
+// not kept.
+struct Pattern {
+    static const int LEVELS = 4;            // CST_PAT_POLY_DEPTH
+
+    uint64_t seen = 0;
+    uint64_t last = 0;
+    uint64_t was[LEVELS][2] = {};           // each level's two latest magnitudes, newest first
+    unsigned int have[LEVELS] = {};
+    uint64_t bins[CST_PAT_RANDOM + 1] = {};
+
+    void access(uint64_t addr)
+    {
+        AccessPattern found = CST_PAT_REGULAR;      // the first two accesses of a stream
+        uint64_t now[LEVELS] = {};
+        int levels = 0;
+
+        if (seen != 0) {
+            now[levels++] = distance(addr, last);
+            while (levels < LEVELS && have[levels - 1] != 0) {
+                now[levels] = distance(now[levels - 1], was[levels - 1][0]);
+                levels++;
+            }
+        }
+        if (levels != 0 && have[0] != 0) {
+            bool geometric = false;
+
+            found = CST_PAT_RANDOM;
+            for (int k = 0; k < levels && have[k] != 0; k++) {
+                if (now[k] == was[k][0]) {
+                    found = k == 0 ? CST_PAT_REGULAR : CST_PAT_IRREGULAR;
+                    break;
+                }
+                geometric = geometric ||
+                            (have[k] == 2 && (unsigned __int128)now[k] * was[k][1] ==
+                                                 (unsigned __int128)was[k][0] * was[k][0]);
+            }
+            if (found == CST_PAT_RANDOM && geometric) {
+                found = CST_PAT_IRREGULAR;
+            }
+        }
+        for (int k = 0; k < levels; k++) {
+            was[k][1] = was[k][0];
+            was[k][0] = now[k];
+            have[k] = std::min(have[k] + 1, 2u);
+        }
+        bins[found]++;
+        seen++;
+        last = addr;
+    }
+
+    // The class the stream spent most of its accesses in; of two as frequent, the more regular.
+    AccessPattern dominant() const
+    {
+        AccessPattern best = CST_PAT_NONE;
+
+        for (int c = CST_PAT_REGULAR; seen != 0 && c <= CST_PAT_RANDOM; c++) {
+            if (best == CST_PAT_NONE || bins[c] > bins[best]) {
+                best = AccessPattern(c);
+            }
+        }
+        return best;
+    }
+};
+
+// What the encoder sums of one instruction of a template, per path (0 correct, 1 wrong).
+struct InsnSums {
+    uint64_t memops[2] = {};
+    uint64_t lo[2] = {};
+    uint64_t hi[2] = {};
+    Pattern pattern[2];
+    bool data_is_address[2] = {};
+};
+
+// PLAN 04 §3.10: "per template `exec_cp/wp`, per target `taken/nottaken` from `t.targets` and
+// the wrong-path outcomes it encodes, per insn `memops_*`,"
+struct Sums {
+    uint64_t exec_wp = 0;
+    uint64_t taken_wp = 0;
+    uint64_t nottaken_wp = 0;
+    std::vector<InsnSums> insns;
+};
 
 } // namespace
 
@@ -698,6 +1189,162 @@ struct CstEncoder::Impl {
     // PLAN format §f: "a template present in the member and absent from the trailer, or the
     // reverse, is a malformed trace"
     std::vector<const Template *> written;
+    // The delta state: what a reader holds of every field once it has read what was written.
+    Layer cp;
+    Layer wp;
+    uint32_t prev_template = 0;
+    uint32_t prev_thread = 0;
+    uint32_t prev_space = 0;
+    bool depth_written = false;             // a block ran below an exception: CST_FLAG_FAULT
+    // The sums of the profile block, and the pages the correct path's accesses touched.
+    std::unordered_map<uint32_t, Sums> sums;
+    std::unordered_set<uint64_t> cp_pages;
+
+    Capture capture(bool wrong_path) const
+    {
+        return Capture{ wrong_path ? options.wp_memdata : options.memdata,
+                        wrong_path ? options.wp_regdata : options.regdata, options.physaddr };
+    }
+
+    // PLAN format §6: "set when a loaded/stored value's 4 KiB page is one that a real
+    // CORRECT-PATH mem-op touched"
+    void sum(const Entry &e, bool wrong_path)
+    {
+        Sums &of = sums[e.tmpl->id];
+
+        of.insns.resize(e.tmpl->insns.size());
+        for (uint32_t i = e.first; i < e.last; i++) {
+            InsnSums &s = of.insns[i];
+
+            for (const Access &a : e.insn[i - e.first].accesses) {
+                uint64_t datum = 0;
+
+                s.lo[wrong_path] = s.memops[wrong_path] ? std::min(s.lo[wrong_path], a.addr)
+                                                        : a.addr;
+                s.hi[wrong_path] = s.memops[wrong_path] ? std::max(s.hi[wrong_path], a.addr)
+                                                        : a.addr;
+                s.memops[wrong_path]++;
+                s.pattern[wrong_path].access(a.addr);
+                std::memcpy(&datum, a.value, std::min<size_t>(a.value_len, sizeof(datum)));
+                if (a.value_len != 0 && cp_pages.count(datum >> 12) != 0) {
+                    s.data_is_address[wrong_path] = true;
+                }
+                if (!wrong_path) {
+                    cp_pages.insert(a.addr >> 12);
+                }
+            }
+        }
+        if (wrong_path) {
+            of.exec_wp++;
+            of.taken_wp += e.outcome && e.outcome->taken;
+            of.nottaken_wp += e.outcome && !e.outcome->taken;
+        }
+    }
+
+    // The section of a block against the state a reader holds, which then holds the block.
+    // With `absolute`, the section of an IFRAME instead: the block told whole against nothing
+    // held, which is what it states and, for every field it does not, what the reader holds
+    // of it once it has read the block.
+    Out block(const Entry &e, bool wrong_path, uint8_t flags, Layers layers,
+              const Layers *absolute)
+    {
+        Staged staged = stage(e, wrong_path, flags, capture(wrong_path), isa);
+        Out section = section_of(*e.tmpl, staged.facts, layers);
+
+        depth_written = depth_written || staged.depth_stated;
+        if (!absolute) {
+            return section;
+        }
+        return section_of(*e.tmpl, held_view(e, std::move(staged.facts), layers), *absolute);
+    }
+
+    // The two sections of an entry: its own block, then its wrong path over a layer that holds
+    // nothing when the chain begins.  An IFRAME reads the entry again: the state it leaves is
+    // the state the entry left.
+    // PLAN format §4.2: "The entry has exactly two payload members after the template delta, and
+    // one of them is conditional."
+    // PLAN 03 §T9: "`fetch_faulted` is `WP_FIRST_TARGET_UNAVAIL` on the entry when `blocks` is
+    // empty, else `TRANSLATION_UNAVAIL` on the last block"
+    void sections(Out &out, const Entry &e, bool iframe)
+    {
+        static const std::pmr::vector<Entry> none;
+        const std::pmr::vector<Entry> &blocks = e.wrong_path ? e.wrong_path->blocks : none;
+        bool faulted = e.wrong_path && e.wrong_path->fetch_faulted;
+        uint8_t flags = when(e.thread_end, CST_BB_FLAG_THREAD_END) |
+                        when(faulted && blocks.empty(), CST_BB_FLAG_WP_FIRST_TARGET_UNAVAIL);
+        uint32_t prev = e.tmpl->id;
+        Layer fresh_cp;
+        Layer fresh_wp;
+        Layers fresh_own{ &fresh_cp, nullptr };
+        Layers fresh_over{ &fresh_wp, &fresh_cp };
+        Out chain;
+
+        out.section(block(e, false, flags, Layers{ &cp, nullptr }, iframe ? &fresh_own : nullptr));
+        if (!options.wp) {
+            return;
+        }
+        // PLAN format §4.3: "Template IDs are delta-coded within the chain."
+        // The first is taken from the entry's own template.
+        wp.clear();
+        chain.uleb(blocks.size());
+        for (const Entry &b : blocks) {
+            bool last = &b == &blocks.back();
+
+            chain.sleb(int64_t(b.tmpl->id) - int64_t(prev));
+            prev = b.tmpl->id;
+            chain.section(block(b, true, when(faulted && last, CST_BB_FLAG_TRANSLATION_UNAVAIL),
+                                Layers{ &wp, &cp }, iframe ? &fresh_over : nullptr));
+        }
+        out.section(chain);
+    }
+
+    // PLAN format §f: "num_templates ULEB equals the member's payload count"
+    // PLAN 03 §T9: "`target_pc[]` in first-seen order; profile `taken_cp[k] = count`,
+    // `nottaken_cp[k] = runs − count`, `exec_cp = runs`"
+    // PLAN format §6: "aggregate is attributed to target[0] (no per-target WP"
+    void trailer(Out &out) const
+    {
+        static const Sums none{};
+
+        out.uleb(written.size());
+        for (const Template *t : written) {
+            auto found = sums.find(t->id);
+            const Sums &of = found == sums.end() ? none : found->second;
+
+            out.uleb(t->id);
+            out.uleb(t->targets.size());
+            for (const auto &target : t->targets) {
+                out.uleb(target.first);
+            }
+            out.uleb(t->runs);
+            out.uleb(of.exec_wp);
+            for (size_t k = 0; k < t->targets.size(); k++) {
+                uint64_t count = t->targets[k].second;
+
+                out.uleb(count);
+                out.uleb(t->runs > count ? t->runs - count : 0);
+                out.uleb(k == 0 ? of.taken_wp : 0);
+                out.uleb(k == 0 ? of.nottaken_wp : 0);
+            }
+            for (size_t i = 0; i < t->insns.size(); i++) {
+                static const InsnSums idle{};
+                const InsnSums &s = i < of.insns.size() ? of.insns[i] : idle;
+
+                out.uleb(s.memops[0]);
+                out.uleb(s.memops[1]);
+                out.u8(uint8_t(s.pattern[0].dominant() | s.pattern[1].dominant() << 2 |
+                               when(s.data_is_address[0], CST_PROFILE_ADDR_CP) |
+                               when(s.data_is_address[1], CST_PROFILE_ADDR_WP)));
+                // PLAN format §6: "lo_addr_cp ULEB lowest effective addr touched (CP)"
+                for (int path = 0; path < 2; path++) {
+                    if (s.memops[path] != 0) {
+                        out.uleb(s.lo[path]);
+                        out.uleb(s.hi[path] - s.lo[path]);
+                    }
+                }
+            }
+        }
+    }
 };
 
 // The body and the templates members open on their magics; the records and the templates
@@ -705,7 +1352,8 @@ struct CstEncoder::Impl {
 // PLAN 04 §3.10: "Each member is handed to the writer as a stream."
 // PLAN format §Step5: "The body member is bracketed by two ``CST_MAGIC`` markers; the"
 CstEncoder::CstEncoder(Writer &writer, const Options &options, const std::string &target_name)
-    : impl_(new Impl{ writer, options, isa_of(target_name), Head(), {} })
+    : impl_(new Impl{ writer, options, isa_of(target_name), Head(), {}, {}, {}, 0, 0, 0, false,
+                      {}, {} })
 {
     writer.write(Member::BODY, magic());
     writer.write(Member::TEMPLATES, magic());
@@ -742,8 +1390,11 @@ void CstEncoder::tmpl(const Template &t)
     impl_->written.push_back(&t);
 }
 
-// The templates member closes on its magic, and the header member is written whole.
+// The templates member closes on its magic, and the header member is written whole.  Every
+// trace carries the profile block; the fault bit says a block was written below an exception.
 // PLAN format §Step2: "2.7 simpoint_weight : f64_le ; raw little-endian IEEE-754"
+// PLAN format §2: "The MEM_DATA / REG_DATA / PHYSADDR / FAULT bits are advisory hints about
+// field families"
 void CstEncoder::finish()
 {
     const Head &head = impl_->head;
@@ -754,7 +1405,8 @@ void CstEncoder::finish()
     std::memcpy(&weight_bits, &head.weight, sizeof(weight_bits));
     out.fixed(CST_MAGIC, 4);
     out.u8(impl_->isa);
-    out.u8(header_flags(impl_->options));
+    out.u8(header_flags(impl_->options) | CST_FLAG_PROFILE |
+           when(impl_->depth_written, CST_FLAG_FAULT));
     out.uleb(head.start_insn);
     // A warmup is a SimPoint region's, recorded with its schedule; no other window holds one.
     // PLAN format §3: "it is zero outside simpoint mode and on simpoint runs with no warmup
@@ -770,48 +1422,168 @@ void CstEncoder::finish()
     // PLAN format §Step2: "0 = the boundary sits before the first entry: no warmup applies to
     // the segment"
     out.uleb(0);
-    trailer(out, impl_->written);
+    impl_->trailer(out);
     impl_->writer.write(Member::HEADER, std::move(out.bytes));
 }
 
-void CstEncoder::entry(const Entry &)
+// PLAN format §4.2: "``previous_entry_template`` starts at 0 and updates after each CP entry."
+// PLAN 04 §3.10: "one table per field id for the correct path, one overlay for the wrong path,
+// lookup `wp → cp → default`, the overlay cleared per chain"
+void CstEncoder::entry(const Entry &e)
 {
-    not_written("an entry");
+    Impl &s = *impl_;
+    Out out;
+
+    out.u8(BODY_TAG_ENTRY);
+    out.sleb(int64_t(e.tmpl->id) - int64_t(s.prev_template));
+    s.prev_template = e.tmpl->id;
+    s.sections(out, e, false);
+    s.sum(e, false);
+    for (size_t k = 0; e.wrong_path && k < e.wrong_path->blocks.size(); k++) {
+        s.sum(e.wrong_path->blocks[k], true);
+    }
+    s.writer.write(Member::BODY, std::move(out.bytes));
 }
 
-void CstEncoder::iframe(const Entry &)
+// PLAN 04 §3.10: "an `IFRAME` re-encodes against fresh scratch tables and advances nothing
+// (format §4.5)"
+// PLAN format §4.5: "Inside, every field-delta record is encoded against ``template_default``
+// rather than against the persistent overlay state"
+void CstEncoder::iframe(const Entry &e)
 {
-    not_written("an IFRAME");
+    Impl &s = *impl_;
+    Out out;
+
+    out.u8(BODY_TAG_IFRAME);
+    s.sections(out, e, true);
+    s.writer.write(Member::BODY, std::move(out.bytes));
 }
 
-void CstEncoder::thread_switch(const Thread &)
+// PLAN format §4.1: "``previous_thread_id`` starts at 0. A decoder updates the current thread"
+void CstEncoder::thread_switch(const Thread &thread)
 {
-    not_written("a thread switch");
+    Out out;
+
+    out.u8(BODY_TAG_THREAD_SWITCH);
+    out.sleb(int64_t(thread.id) - int64_t(impl_->prev_thread));
+    impl_->prev_thread = thread.id;
+    impl_->writer.write(Member::BODY, std::move(out.bytes));
 }
 
-void CstEncoder::space_switch(uint32_t, std::optional<uint64_t>)
+// PLAN format §k: "``space_index_delta`` SLEB, then on the index's first sighting ``root`` u64
+// LE"
+void CstEncoder::space_switch(uint32_t space, std::optional<uint64_t> root)
 {
-    not_written("a space switch");
+    Out out;
+
+    out.u8(BODY_TAG_SPACE_SWITCH);
+    out.sleb(int64_t(space) - int64_t(impl_->prev_space));
+    impl_->prev_space = space;
+    if (root) {
+        out.fixed(*root, 8);
+        out.fixed(0, 8);
+    }
+    impl_->writer.write(Member::BODY, std::move(out.bytes));
 }
 
-void CstEncoder::regfile(const Thread &, const RegFile &)
+// PLAN format §Step6: "Each `bytes[width]` payload is little-endian (the producer normalises
+// from target byte order before write)"
+// A register with no value is not in the record.
+void CstEncoder::regfile(const Thread &thread, const RegFile &regs)
 {
-    not_written("a register file");
+    Out out;
+    Out rows;
+    uint64_t n = 0;
+
+    for (const RegValue &r : regs) {
+        if (r.value.len == 0) {
+            continue;
+        }
+        rows.u8(r.reg.id);
+        rows.u8(r.value.len);
+        rows.bytes.insert(rows.bytes.end(), r.value.bytes, r.value.bytes + r.value.len);
+        n++;
+    }
+    out.u8(BODY_TAG_REGFILE);
+    out.uleb(thread.id);
+    out.uleb(n);
+    out.raw(rows.bytes);
+    impl_->writer.write(Member::BODY, std::move(out.bytes));
 }
 
-void CstEncoder::devio_start(const DevioRequest &, const Thread *)
+// PLAN format §i: "owner is never guessed.  The record layout of §4.1b is unchanged"
+void CstEncoder::devio_start(const DevioRequest &req, const Thread *owner)
 {
-    not_written("a device request");
+    Out out;
+
+    out.u8(BODY_TAG_DEVIO_START);
+    out.uleb(req.id);
+    out.u8(req.dir);
+    out.uleb(req.bytes);
+    out.uleb(req.block);
+    out.u8(owner ? 1 : 0);
+    if (owner) {
+        out.uleb(owner->id);
+        out.uleb(owner->space);
+    }
+    impl_->writer.write(Member::BODY, std::move(out.bytes));
 }
 
-void CstEncoder::devio_stop(uint64_t)
+void CstEncoder::devio_stop(uint64_t id)
 {
-    not_written("a device request's completion");
+    Out out;
+
+    out.u8(BODY_TAG_DEVIO_STOP);
+    out.uleb(id);
+    impl_->writer.write(Member::BODY, std::move(out.bytes));
 }
 
-void CstEncoder::mappings(const Mappings &)
+// The mappings member, whole.  Rows that touch, with the same permissions and frames that run
+// on, are one leaf.
+// PLAN format §h: "A leaf is a run of pages with equal permissions and, where known,
+// contiguous physical frames."
+// PLAN format §h: "first page of this leaf minus the end page of the previous leaf (0 for
+// the first)"
+void CstEncoder::mappings(const Mappings &list)
 {
-    not_written("the mappings member");
+    const unsigned int shift = 12;
+    std::vector<Mapping> leaves;
+    uint64_t end = 0;
+    Out out;
+
+    for (Mapping m : list) {
+        m.vaddr >>= shift;
+        m.size >>= shift;
+        if (m.ppage) {
+            m.ppage = *m.ppage >> shift;
+        }
+        if (!leaves.empty()) {
+            Mapping &prev = leaves.back();
+
+            if (prev.vaddr + prev.size == m.vaddr && prev.perms == m.perms &&
+                prev.ppage.has_value() == m.ppage.has_value() &&
+                (!m.ppage || *prev.ppage + prev.size == *m.ppage)) {
+                prev.size += m.size;
+                continue;
+            }
+        }
+        leaves.push_back(m);
+    }
+    out.fixed(CST_MAGIC, 4);
+    out.u8(shift);
+    out.uleb(leaves.size());
+    for (const Mapping &leaf : leaves) {
+        out.uleb(leaf.vaddr - end);
+        out.uleb(leaf.size);
+        out.u8(uint8_t(leaf.perms));
+        out.u8(leaf.ppage ? 1 : 0);
+        if (leaf.ppage) {
+            out.uleb(*leaf.ppage);
+        }
+        end = leaf.vaddr + leaf.size;
+    }
+    out.fixed(CST_MAGIC, 4);
+    impl_->writer.write(Member::MAPPINGS, std::move(out.bytes));
 }
 
 // The body closes on its END record and its second magic, the mark a reader tells a whole

@@ -172,6 +172,11 @@ struct Template {
     uint64_t next_pc() const;
 };
 
+// The first id of a template for code that never executed: the upper half of the id space.
+// PLAN 02 §9.2: "Its id comes from above the executed blocks', so the body is byte-identical
+// with the option on or off"
+constexpr uint32_t STATIC_ID_BASE = 0x80000000u;
+
 // The templates of one segment (03 T2 `TemplateStore`).  A store carries nothing from another
 // segment's, so a SimPoint region's dictionary and history are its own.
 // PLAN 02 §8.3: "carrying nothing from a prior region, no branch history, no dictionary state,
@@ -193,7 +198,7 @@ struct TemplateStore {
 
     uint32_t next_id = 1;                   // executed templates: 1, 2, 3, ...
     // PLAN 03 §T2: "STATIC templates: from a high base, written at close (02 §9.2)"
-    uint32_t next_static_id = 0;            // set to the base when the store is created
+    uint32_t next_static_id = STATIC_ID_BASE;
     uint64_t wp_bytes = 0;                  // size of the wrong-path-minted templates held
     uint64_t wp_limit = 0;                  // the memory limit on them (02 §8.6)
 

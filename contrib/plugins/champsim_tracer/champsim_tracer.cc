@@ -465,6 +465,17 @@ void vcpu_init(qemu_plugin_id_t, unsigned int vcpu)
     }
 }
 
+// The program's exit closes every segment still open.
+// PLAN 02 §8.5: "A segment closes by exactly one of: its budget; END; program exit (user
+// mode);"
+void at_exit(qemu_plugin_id_t, void *)
+{
+    Tracer &state = tracer();
+    std::lock_guard<std::mutex> hold(state.lock);
+
+    close_segment(Close::EXIT);
+}
+
 } // namespace
 
 // The run's state is made at first use and never destroyed, and neither is a vCPU's record:
@@ -505,10 +516,19 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_install(qemu_plugin_id_t id, const qemu_info_
     }
 
     // PLAN 04 §3.1: "`vcpu_tb_trans` (T2.translate + T7.tick registration)"
-    // Every other part's registration is added by the part's own commit, and so is the last
-    // step of 04 §3.1, the first segment of a whole-run capture, which is T7's to open.
+    // Every other part's registration is added by the part's own commit.
     vcpu_board = qemu_plugin_scoreboard_new(sizeof(Vcpu *));
     qemu_plugin_register_vcpu_init_cb(id, vcpu_init);
     qemu_plugin_register_vcpu_tb_trans_cb(id, translate);
+    // PLAN 04 §3.1: "`atexit`/`vm_shutdown`/`vm_reset` (T7 closes)"
+    qemu_plugin_register_atexit_cb(id, at_exit, nullptr);
+    // PLAN 02 §8.1: "With no `trace_window` a user-mode run is traced whole, from process start
+    // to exit."
+    if (!state.options.window) {
+        Window whole;
+
+        whole.stop = NO_STOP;
+        open_segment(whole);
+    }
     return 0;
 }

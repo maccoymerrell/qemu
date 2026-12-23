@@ -72,6 +72,7 @@ if get_option('plugins') and host_os != 'windows'
                            'champsim_tracer/champsim_tracer_encode_cst.cc',
                            'champsim_tracer/champsim_tracer_template.cc',
                            'champsim_tracer/champsim_tracer_vocab.cc',
+                           'champsim_tracer/champsim_tracer_window.cc',
                            'champsim_tracer/champsim_tracer_writer.cc'),
                      include_directories: 'champsim_tracer',
                      cpp_args: ['-idirafter', qemu_headers, '-Wall', '-Wextra'],

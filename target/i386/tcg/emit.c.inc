@@ -6155,6 +6155,15 @@ static void gen_WRxxBASE(DisasContext *s, X86DecodedInsn *decode)
     x86_facts_keeps(REG_ROLE_SYS, X86_SYS_SEG + seg);
     /* Preserve hflags bits by testing CR4 at runtime.  */
     gen_helper_cr4_testbit(tcg_env, tcg_constant_i32(CR4_FSGSBASE_MASK));
+#ifndef CONFIG_USER_ONLY
+    /*
+     * PLAN 04 §2.3: "at kernel privilege: x86 `FS_BASE` write (`wrmsr`,
+     * `wrfsbase`);"
+     */
+    if (s->base.plugin_enabled && !(s->modrm & 8) && CPL(s) != 3) {
+        gen_helper_plugin_fs_write(tcg_env, s->T0);
+    }
+#endif
     tcg_gen_mov_tl(base, s->T0);
 }
 

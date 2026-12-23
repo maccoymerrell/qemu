@@ -26,6 +26,11 @@
 #include "exec/cputlb.h"
 #include "tcg/helper-tcg.h"
 #include "hw/i386/apic.h"
+/*
+ * PLAN 04 §2.3: "at kernel privilege: x86 `FS_BASE` write (`wrmsr`,
+ * `wrfsbase`);"
+ */
+#include "qemu/plugin.h"
 
 void helper_outb(CPUX86State *env, uint32_t port, uint32_t data)
 {
@@ -128,6 +133,17 @@ void helper_write_crN(CPUX86State *env, int reg, target_ulong t0)
     }
 }
 
+/*
+ * PLAN 04 §2.3: "at kernel privilege: x86 `FS_BASE` write (`wrmsr`,
+ * `wrfsbase`);"
+ * WRFSBASE outside user mode, and a load of FS in real mode, before either
+ * writes @now.
+ */
+void helper_plugin_fs_write(CPUX86State *env, target_ulong now)
+{
+    plugin_tp_write(env_cpu(env), env->segs[R_FS].base, now);
+}
+
 void helper_wrmsr(CPUX86State *env)
 {
     uint64_t val;
@@ -218,6 +234,11 @@ void helper_wrmsr(CPUX86State *env)
         env->fmask = val;
         break;
     case MSR_FSBASE:
+        /*
+         * PLAN 04 §2.3: "at kernel privilege: x86 `FS_BASE` write (`wrmsr`,
+         * `wrfsbase`);"
+         */
+        plugin_tp_write(cs, env->segs[R_FS].base, val);
         env->segs[R_FS].base = val;
         break;
     case MSR_GSBASE:

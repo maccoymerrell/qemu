@@ -1137,6 +1137,15 @@ uint64_t insn_facts_code_page(CPUArchState *env, uint64_t addr, void **hostp,
 {
     return get_page_addr_code_hostp(env, addr, hostp);
 }
+
+/*
+ * No translation is decode-only, so none is abandoned.
+ * PLAN 02 §9.2: "Only bytes a fetch could reach are decoded (§6.4); an
+ * address that would fault is skipped and counted."
+ */
+void insn_facts_no_fetch(size_t insns_before)
+{
+}
 #else
 
 /*
@@ -2801,6 +2810,20 @@ uint64_t insn_facts_code_page(CPUArchState *env, uint64_t addr, void **hostp,
         siglongjmp(tcg_ctx->jmp_trans, DECODE_UNFETCHABLE);
     }
     return page;
+}
+
+/*
+ * PLAN 02 §9.2: "Only bytes a fetch could reach are decoded (§6.4); an
+ * address that would fault is skipped and counted."
+ */
+void insn_facts_no_fetch(size_t insns_before)
+{
+    InsnFactsCtx *ctx = tcg_ctx->insn_facts;
+
+    if (ctx && ctx->decode_only) {
+        ctx->decode_whole = insns_before;
+        siglongjmp(tcg_ctx->jmp_trans, DECODE_UNFETCHABLE);
+    }
 }
 
 /*

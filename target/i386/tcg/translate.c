@@ -2964,6 +2964,22 @@ static void gen_movl_seg(DisasContext *s, X86Seg seg_reg, TCGv src, bool inhibit
             s->base.is_jmp = DISAS_EOB_NEXT;
         }
     } else {
+#ifndef CONFIG_USER_ONLY
+        /*
+         * PLAN 02a §3: "**A kernel write of the per-thread pointer register
+         * to a different value**, excluding the architecture's trap-scratch
+         * swaps (02 §5.2)."
+         * Real mode runs at privilege level 0, and its loads of FS write the
+         * base; virtual-8086 mode runs at level 3.
+         */
+        if (seg_reg == R_FS && s->base.plugin_enabled && !VM86(s)) {
+            TCGv base = tcg_temp_new();
+
+            tcg_gen_ext16u_tl(base, src);
+            tcg_gen_shli_tl(base, base, 4);
+            gen_helper_plugin_fs_write(tcg_env, base);
+        }
+#endif
         gen_op_movl_seg_real(s, seg_reg, src);
     }
 
@@ -6858,6 +6874,22 @@ static void i386_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
      * Detect entry into the vsyscall page and invoke the syscall.
      */
     if ((dc->base.pc_next & TARGET_PAGE_MASK) == TARGET_VSYSCALL_PAGE) {
+        /*
+         * PLAN 02 §3.1: "An **instruction-fetch fault** inside a block has
+         * no instruction"
+         * The page has no memory behind it, and nothing is fetched from
+         * it: the OS answers the fetch.  Under a plugin there is therefore
+         * no instruction here to state, whose bytes would be read where
+         * there are none, and the exception leaves the translation as a
+         * fetch fault does.  The page is entered by a branch alone, so
+         * this is a block's first instruction and nothing before it is
+         * owed its execution.
+         */
+        insn_facts_no_fetch(dc->base.num_insns - 1);
+        if (dc->base.plugin_enabled) {
+            assert(dc->base.num_insns == 1);
+            raise_exception(cpu_env(cpu), EXCP_VSYSCALL);
+        }
         gen_exception(dc, EXCP_VSYSCALL);
         dc->base.pc_next = dc->pc + 1;
         return;

@@ -21,6 +21,11 @@
 #include "cpu.h"
 #include "exec/exec-all.h"
 #include "tcg/helper-tcg.h"
+/*
+ * PLAN 02 §4: "every register that differs from the departure state is
+ * recorded as a register-file update"
+ */
+#include "qemu/plugin.h"
 
 void x86_cpu_record_sigsegv(CPUState *cs, vaddr addr,
                             MMUAccessType access_type,
@@ -36,6 +41,11 @@ void x86_cpu_record_sigsegv(CPUState *cs, vaddr addr,
      * place to store the trapno, we cannot let our caller raise the
      * signal and set exception_index to EXCP_INTERRUPT.
      */
+    /*
+     * PLAN 04 §2.3: "`changed` = registers differing from the pre-delivery
+     * snapshot"
+     */
+    plugin_raise_writes(cs, &env->cr[2], sizeof(env->cr[2]));
     env->cr[2] = addr;
     env->error_code = ((access_type == MMU_DATA_STORE) << PG_ERROR_W_BIT)
                     | (maperr ? 0 : PG_ERROR_P_MASK)

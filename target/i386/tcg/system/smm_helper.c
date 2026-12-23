@@ -22,6 +22,11 @@
 #include "exec/helper-proto.h"
 #include "exec/log.h"
 #include "tcg/helper-tcg.h"
+/*
+ * PLAN 04 §2.3: "each target's exception-return instruction helper
+ * (`helper_iret_protected`/`helper_sysret`/`helper_sysexit`,"
+ */
+#include "qemu/plugin.h"
 
 
 /* SMM support */
@@ -313,6 +318,12 @@ void helper_rsm(CPUX86State *env)
     }
     env->hflags2 &= ~HF2_SMM_INSIDE_NMI_MASK;
     env->hflags &= ~HF_SMM_MASK;
+    /*
+     * PLAN 04 §2.3: "each target's exception-return instruction helper"
+     * RSM is the return from the handler a system-management interrupt
+     * entered; the PC it returns to is the code segment's base and EIP.
+     */
+    plugin_exc_return(cs, env->segs[R_CS].base + env->eip);
 
     qemu_log_mask(CPU_LOG_INT, "SMM: after RSM\n");
     log_cpu_state_mask(CPU_LOG_INT, CPU(cpu), CPU_DUMP_CCOP);

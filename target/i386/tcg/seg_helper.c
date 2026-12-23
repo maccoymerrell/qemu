@@ -29,10 +29,23 @@
 #include "seg_helper.h"
 #include "access.h"
 /*
- * PLAN 02a §2: "Nothing an instruction's implementation does beyond the
- * architecture is reported: no merge reads, no temporaries"
+ * PLAN 04 §2.3: "each target's exception-return instruction helper
+ * (`helper_iret_protected`/`helper_sysret`/`helper_sysexit`,"
  */
 #include "qemu/plugin.h"
+
+/*
+ * PLAN 04 §2.3: "after the new state is in place; `user_sp` when the new
+ * privilege is `PRIV_USER`"
+ * The state an exception return put in place leaves the processor at CS's
+ * base plus EIP.
+ */
+static void x86_exc_returned(CPUX86State *env)
+{
+#ifndef CONFIG_USER_ONLY
+    plugin_exc_return(env_cpu(env), env->segs[R_CS].base + env->eip);
+#endif
+}
 
 #ifdef TARGET_X86_64
 #define SET_ESP(val, sp_mask)                                   \
@@ -1154,6 +1167,11 @@ void helper_sysret(CPUX86State *env, int dflag)
                                DESC_S_MASK | (3 << DESC_DPL_SHIFT) |
                                DESC_W_MASK | DESC_A_MASK);
     }
+    /*
+     * PLAN 04 §2.3: "each target's exception-return instruction helper
+     * (`helper_iret_protected`/`helper_sysret`/`helper_sysexit`,"
+     */
+    x86_exc_returned(env);
 }
 
 /* real mode interrupt */
@@ -1425,6 +1443,13 @@ void helper_load_seg(CPUX86State *env, int seg_reg, int selector)
     SegmentCache *dt;
     int index;
     target_ulong ptr;
+#ifndef CONFIG_USER_ONLY
+    /*
+     * PLAN 04 §2.3: "at kernel privilege: x86 `FS_BASE` write (`wrmsr`,
+     * `wrfsbase`);"
+     */
+    target_ulong fs_was = env->segs[R_FS].base;
+#endif
 
     selector &= 0xffff;
     cpl = env->hflags & HF_CPL_MASK;
@@ -1502,6 +1527,42 @@ void helper_load_seg(CPUX86State *env, int seg_reg, int selector)
                 selector, (unsigned long)sc->base, sc->limit, sc->flags);
 #endif
     }
+#ifndef CONFIG_USER_ONLY
+    /*
+     * PLAN 04 §2.3: "at kernel privilege: x86 `FS_BASE` write (`wrmsr`,
+     * `wrfsbase`);"
+     * Loading FS loads its base too, and a kernel switches to a thread whose
+     * base is 0 by loading the null selector.
+     */
+    if (seg_reg == R_FS && cpl != 3) {
+        plugin_tp_write(env_cpu(env), fs_was, env->segs[R_FS].base);
+    }
+#endif
+}
+
+/*
+ * The task switch of a far jump or call.
+ * PLAN 02 §5.2: "Where the kernel writes the per-thread pointer register to a
+ * different value, a switch happened there"
+ * The incoming task's FS is loaded with the rest of its state.  A switch an
+ * interrupt or an IRET makes is the architecture's own saving and restoring
+ * of a context, which its entry or return reports.
+ */
+static void jump_to_task(CPUX86State *env, int tss_selector, uint32_t e1,
+                         uint32_t e2, int source, uint32_t next_eip,
+                         uintptr_t retaddr)
+{
+#ifndef CONFIG_USER_ONLY
+    bool kernel = (env->hflags & HF_CPL_MASK) != 3;
+    target_ulong fs_was = env->segs[R_FS].base;
+#endif
+
+    switch_tss_ra(env, tss_selector, e1, e2, source, next_eip, retaddr);
+#ifndef CONFIG_USER_ONLY
+    if (kernel) {
+        plugin_tp_write(env_cpu(env), fs_was, env->segs[R_FS].base);
+    }
+#endif
 }
 
 /* protected mode jump */
@@ -1570,7 +1631,12 @@ void helper_ljmp_protected(CPUX86State *env, int new_cs, target_ulong new_eip,
             if (dpl < cpl || dpl < rpl) {
                 raise_exception_err_ra(env, EXCP0D_GPF, new_cs & 0xfffc, GETPC());
             }
-            switch_tss_ra(env, new_cs, e1, e2, SWITCH_TSS_JMP, next_eip, GETPC());
+            /*
+             * PLAN 02 §5.2: "Where the kernel writes the per-thread pointer
+             * register to a different value, a switch happened there"
+             */
+            jump_to_task(env, new_cs, e1, e2, SWITCH_TSS_JMP, next_eip,
+                         GETPC());
             break;
         case 4: /* 286 call gate */
         case 12: /* 386 call gate */
@@ -1782,7 +1848,12 @@ void helper_lcall_protected(CPUX86State *env, int new_cs, target_ulong new_eip,
             if (dpl < cpl || dpl < rpl) {
                 raise_exception_err_ra(env, EXCP0D_GPF, new_cs & 0xfffc, GETPC());
             }
-            switch_tss_ra(env, new_cs, e1, e2, SWITCH_TSS_CALL, next_eip, GETPC());
+            /*
+             * PLAN 02 §5.2: "Where the kernel writes the per-thread pointer
+             * register to a different value, a switch happened there"
+             */
+            jump_to_task(env, new_cs, e1, e2, SWITCH_TSS_CALL, next_eip,
+                         GETPC());
             return;
         case 4: /* 286 call gate */
         case 12: /* 386 call gate */
@@ -2018,6 +2089,11 @@ void helper_iret_real(CPUX86State *env, int shift)
     }
     cpu_load_eflags(env, new_eflags, eflags_mask);
     env->hflags2 &= ~HF2_NMI_MASK;
+    /*
+     * PLAN 04 §2.3: "each target's exception-return instruction helper
+     * (`helper_iret_protected`/`helper_sysret`/`helper_sysexit`,"
+     */
+    x86_exc_returned(env);
 }
 
 static inline void validate_seg(CPUX86State *env, X86Seg seg_reg, int cpl)
@@ -2298,6 +2374,11 @@ void helper_iret_protected(CPUX86State *env, int shift, int next_eip)
         helper_ret_protected(env, shift, 1, 0, GETPC());
     }
     env->hflags2 &= ~HF2_NMI_MASK;
+    /*
+     * PLAN 04 §2.3: "each target's exception-return instruction helper
+     * (`helper_iret_protected`/`helper_sysret`/`helper_sysexit`,"
+     */
+    x86_exc_returned(env);
 }
 
 void helper_lret_protected(CPUX86State *env, int shift, int addend)
@@ -2310,6 +2391,15 @@ void helper_sysenter(CPUX86State *env)
     if (env->sysenter_cs == 0) {
         raise_exception_err_ra(env, EXCP0D_GPF, 0, GETPC());
     }
+#ifndef CONFIG_USER_ONLY
+    /*
+     * PLAN 04 §2.3: "each target's synchronous exception delivery (x86
+     * `do_interrupt_all` for faults/traps,"
+     * SYSENTER enters the kernel itself, with no exception: its entry is
+     * made here, and the instruction retires into it.
+     */
+    plugin_exc_departs(env_cpu(env));
+#endif
     env->eflags &= ~(VM_MASK | IF_MASK | RF_MASK);
 
 #ifdef TARGET_X86_64
@@ -2336,6 +2426,9 @@ void helper_sysenter(CPUX86State *env)
                            DESC_W_MASK | DESC_A_MASK);
     env->regs[R_ESP] = env->sysenter_esp;
     env->eip = env->sysenter_eip;
+#ifndef CONFIG_USER_ONLY
+    plugin_exc_entered(env_cpu(env), false);
+#endif
 }
 
 void helper_sysexit(CPUX86State *env, int dflag)
@@ -2375,6 +2468,11 @@ void helper_sysexit(CPUX86State *env, int dflag)
     }
     env->regs[R_ESP] = env->regs[R_ECX];
     env->eip = env->regs[R_EDX];
+    /*
+     * PLAN 04 §2.3: "each target's exception-return instruction helper
+     * (`helper_iret_protected`/`helper_sysret`/`helper_sysexit`,"
+     */
+    x86_exc_returned(env);
 }
 
 target_ulong helper_lsl(CPUX86State *env, target_ulong selector1)

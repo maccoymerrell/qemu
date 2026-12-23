@@ -2002,6 +2002,14 @@ typedef struct CPUArchState {
     int exception_is_int;
     target_ulong exception_next_eip;
     /*
+     * Of an exception an instruction makes to call through the interrupt
+     * table: what a plugin was being told the instruction's accesses with
+     * when it raised, which its delivery's are told with too.
+     * PLAN 02a §2: "**Each memory access as it happens**: address, size,
+     * direction, and the value moved"
+     */
+    void *exception_mem;
+    /*
      * Of a debug exception: whether it is a trap, which reports what has
      * completed and resumes after it, or a fault, whose instruction executes
      * again.  Its conditions share one vector, and DR6 keeps what earlier

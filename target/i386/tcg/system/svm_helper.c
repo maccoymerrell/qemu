@@ -170,6 +170,25 @@ static inline bool virtual_gif_set(CPUX86State *env)
     return !virtual_gif_enabled(env) || (env->int_ctl & V_GIF_MASK);
 }
 
+/*
+ * VMRUN of a control block the processor refuses, seen before or after the
+ * guest's state is @entered.  VMRUN has run: the host goes on after it, by
+ * the #VMEXIT of the guest it entered.
+ * PLAN 02 §3.2: "The instruction retires and ends its block; its own
+ * architectural writes"
+ */
+static G_NORETURN void vmrun_refused(CPUX86State *env, bool entered,
+                                     uintptr_t retaddr)
+{
+    CPUState *cs = env_cpu(env);
+
+    if (!entered) {
+        plugin_exc_return(cs, env->segs[R_CS].base + env->eip);
+    }
+    plugin_exc_departs(cs);
+    cpu_vmexit(env, SVM_EXIT_ERR, 0, retaddr);
+}
+
 void helper_vmrun(CPUX86State *env, int aflag, int next_eip_addend)
 {
     CPUState *cs = env_cpu(env);
@@ -290,21 +309,26 @@ void helper_vmrun(CPUX86State *env, int aflag, int next_eip_addend)
     uint64_t iopm_base_pa = x86_ldq_phys(cs, env->vm_vmcb +
                                  offsetof(struct vmcb, control.iopm_base_pa));
 
+    /*
+     * A control block the processor refuses ends the instruction as well.
+     * PLAN 02 §3.2: "The instruction retires and ends its block; its own
+     * architectural writes"
+     */
     if ((msrpm_base_pa & ~0xfff) >= (1ull << cpu->phys_bits) - SVM_MSRPM_SIZE) {
-        cpu_vmexit(env, SVM_EXIT_ERR, 0, GETPC());
+        vmrun_refused(env, false, GETPC());
     }
 
     if ((iopm_base_pa & ~0xfff) >= (1ull << cpu->phys_bits) - SVM_IOPM_SIZE) {
-        cpu_vmexit(env, SVM_EXIT_ERR, 0, GETPC());
+        vmrun_refused(env, false, GETPC());
     }
 
     env->nested_pg_mode = 0;
 
     if (!cpu_svm_has_intercept(env, SVM_EXIT_VMRUN)) {
-        cpu_vmexit(env, SVM_EXIT_ERR, 0, GETPC());
+        vmrun_refused(env, false, GETPC());
     }
     if (asid == 0) {
-        cpu_vmexit(env, SVM_EXIT_ERR, 0, GETPC());
+        vmrun_refused(env, false, GETPC());
     }
 
     if (nested_ctl & SVM_NPT_ENABLED) {
@@ -326,19 +350,19 @@ void helper_vmrun(CPUX86State *env, int aflag, int next_eip_addend)
 
     new_cr0 = x86_ldq_phys(cs, env->vm_vmcb + offsetof(struct vmcb, save.cr0));
     if (new_cr0 & SVM_CR0_RESERVED_MASK) {
-        cpu_vmexit(env, SVM_EXIT_ERR, 0, GETPC());
+        vmrun_refused(env, false, GETPC());
     }
     if ((new_cr0 & CR0_NW_MASK) && !(new_cr0 & CR0_CD_MASK)) {
-        cpu_vmexit(env, SVM_EXIT_ERR, 0, GETPC());
+        vmrun_refused(env, false, GETPC());
     }
     new_cr3 = x86_ldq_phys(cs, env->vm_vmcb + offsetof(struct vmcb, save.cr3));
     if ((env->efer & MSR_EFER_LMA) &&
             (new_cr3 & ((~0ULL) << cpu->phys_bits))) {
-        cpu_vmexit(env, SVM_EXIT_ERR, 0, GETPC());
+        vmrun_refused(env, false, GETPC());
     }
     new_cr4 = x86_ldq_phys(cs, env->vm_vmcb + offsetof(struct vmcb, save.cr4));
     if (new_cr4 & cr4_reserved_bits(env)) {
-        cpu_vmexit(env, SVM_EXIT_ERR, 0, GETPC());
+        vmrun_refused(env, false, GETPC());
     }
     /* clear exit_info_2 so we behave like the real hardware */
     x86_stq_phys(cs,
@@ -392,12 +416,16 @@ void helper_vmrun(CPUX86State *env, int aflag, int next_eip_addend)
     new_dr7 = x86_ldq_phys(cs, env->vm_vmcb + offsetof(struct vmcb, save.dr7));
     new_dr6 = x86_ldq_phys(cs, env->vm_vmcb + offsetof(struct vmcb, save.dr6));
 
+    /*
+     * PLAN 02 §3.2: "The instruction retires and ends its block; its own
+     * architectural writes"
+     */
 #ifdef TARGET_X86_64
     if (new_dr7 & DR_RESERVED_MASK) {
-        cpu_vmexit(env, SVM_EXIT_ERR, 0, GETPC());
+        vmrun_refused(env, false, GETPC());
     }
     if (new_dr6 & DR_RESERVED_MASK) {
-        cpu_vmexit(env, SVM_EXIT_ERR, 0, GETPC());
+        vmrun_refused(env, false, GETPC());
     }
 #endif
 
@@ -405,7 +433,7 @@ void helper_vmrun(CPUX86State *env, int aflag, int next_eip_addend)
     env->dr[6] = new_dr6;
 
     if (is_efer_invalid_state(env)) {
-        cpu_vmexit(env, SVM_EXIT_ERR, 0, GETPC());
+        vmrun_refused(env, false, GETPC());
     }
 
     switch (x86_ldub_phys(cs,
@@ -428,6 +456,15 @@ void helper_vmrun(CPUX86State *env, int aflag, int next_eip_addend)
         env->hflags2 |= HF2_VGIF_MASK;
     }
 
+    /*
+     * The guest's state is in place: VMRUN is the return to it from the
+     * host, the level its #VMEXIT entered.
+     * PLAN 02 §5.6: "is that thread's work one level deeper. Work entered
+     * asynchronously"
+     * PLAN 04 §2.3: "each target's exception-return instruction helper"
+     */
+    plugin_exc_return(cs, env->segs[R_CS].base + env->eip);
+
     /* maybe we need to inject an event */
     event_inj = x86_ldl_phys(cs, env->vm_vmcb + offsetof(struct vmcb,
                                                  control.event_inj));
@@ -448,7 +485,17 @@ void helper_vmrun(CPUX86State *env, int aflag, int next_eip_addend)
             env->exception_next_eip = -1;
             qemu_log_mask(CPU_LOG_TB_IN_ASM, "INTR");
             /* XXX: is it always correct? */
+            /*
+             * An interrupt the host injects is delivered to the guest here,
+             * as each kind of event is: VMRUN has completed by now, and is no
+             * instruction that raised.
+             * PLAN 04 §2.3: "the same delivery functions for asynchronous
+             * classes; the vCPU records `{departure_pc, root, thread
+             * pointer}`"
+             */
+            plugin_exc_departs(cs);
             do_interrupt_x86_hardirq(env, vector, 1);
+            plugin_exc_entered(cs, true);
             break;
         case SVM_EVTINJ_TYPE_NMI:
             cs->exception_index = EXCP02_NMI;
@@ -456,18 +503,29 @@ void helper_vmrun(CPUX86State *env, int aflag, int next_eip_addend)
             env->exception_is_int = 0;
             env->exception_next_eip = env->eip;
             qemu_log_mask(CPU_LOG_TB_IN_ASM, "NMI");
-            cpu_loop_exit(cs);
+            plugin_exc_departs(cs);
+            do_interrupt_x86_hardirq(env, EXCP02_NMI, 1);
+            plugin_exc_entered(cs, true);
             break;
         case SVM_EVTINJ_TYPE_EXEPT:
             if (vector == EXCP02_NMI || vector >= 31)  {
-                cpu_vmexit(env, SVM_EXIT_ERR, 0, GETPC());
+                vmrun_refused(env, true, GETPC());
             }
             cs->exception_index = vector;
             env->error_code = event_inj_err;
             env->exception_is_int = 0;
+            /*
+             * PLAN 02a §3: "**Synchronous exception entry**, with its kind
+             * (re-executing fault or advance-past trap) and the PC it will
+             * resume at"
+             * The control block does not say which condition a debug exception
+             * the host injects is of.  It is taken at the guest's PC as it
+             * stands, before anything there has executed: a trap's place.
+             */
+            env->exception_is_trap = vector == EXCP01_DB;
             env->exception_next_eip = -1;
             qemu_log_mask(CPU_LOG_TB_IN_ASM, "EXEPT");
-            cpu_loop_exit(cs);
+            x86_cpu_do_interrupt(cs);
             break;
         case SVM_EVTINJ_TYPE_SOFT:
             cs->exception_index = vector;
@@ -475,14 +533,16 @@ void helper_vmrun(CPUX86State *env, int aflag, int next_eip_addend)
             env->exception_is_int = 1;
             env->exception_next_eip = env->eip;
             qemu_log_mask(CPU_LOG_TB_IN_ASM, "SOFT");
-            cpu_loop_exit(cs);
+            x86_cpu_do_interrupt(cs);
             break;
         default:
-            cpu_vmexit(env, SVM_EXIT_ERR, 0, GETPC());
+            vmrun_refused(env, true, GETPC());
             break;
         }
         qemu_log_mask(CPU_LOG_TB_IN_ASM, " %#x %#x\n", cs->exception_index,
                       env->error_code);
+        /* delivered: none is left for the execution loop to deliver again */
+        cs->exception_index = -1;
     }
 }
 
@@ -494,8 +554,9 @@ void helper_vmmcall(CPUX86State *env)
 
 void helper_vmload(CPUX86State *env, int aflag)
 {
+    CPUState *cs = env_cpu(env);
     int mmu_idx = MMU_PHYS_IDX;
-    target_ulong addr;
+    target_ulong addr, fs_was;
     /*
      * PLAN 02a §2: "Nothing an instruction's implementation does beyond the
      * architecture is reported: no merge reads, no temporaries"
@@ -519,8 +580,17 @@ void helper_vmload(CPUX86State *env, int aflag)
         mmu_idx = MMU_NESTED_IDX;
     }
 
+    fs_was = env->segs[R_FS].base;
     svm_load_seg_cache(env, mmu_idx,
                        addr + offsetof(struct vmcb, save.fs), R_FS);
+    /*
+     * PLAN 02a §3: "**A kernel write of the per-thread pointer register to a
+     * different value**, excluding the architecture's trap-scratch swaps
+     * (02 §5.2)."
+     * The base is written here: a load below that faults leaves it so, and
+     * the VMLOAD that executes again writes the same value.
+     */
+    plugin_tp_write(cs, fs_was, env->segs[R_FS].base);
     svm_load_seg_cache(env, mmu_idx,
                        addr + offsetof(struct vmcb, save.gs), R_GS);
     svm_load_seg(env, mmu_idx,
@@ -960,14 +1030,4 @@ void do_vmexit(CPUX86State *env)
 
 
     /* FIXME: Checks the reloaded host state for consistency. */
-
-    /*
-     * EFLAGS.TF causes a #DB trap after the VMRUN completes on the host
-     * side (i.e., after the #VMEXIT from the guest). Since we're running
-     * in the main loop, call do_interrupt_all directly.
-     */
-    if ((env->eflags & TF_MASK) != 0) {
-        env->dr[6] |= DR6_BS;
-        do_interrupt_all(X86_CPU(cs), EXCP01_DB, 0, 0, env->eip, 0);
-    }
 }

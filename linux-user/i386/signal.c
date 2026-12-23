@@ -22,6 +22,10 @@
 #include "signal-common.h"
 #include "linux-user/trace.h"
 #include "user/tswap-target.h"
+/*
+ * PLAN 04 §2.3: "`do_sigreturn`/`do_rt_sigreturn` after the restore"
+ */
+#include "qemu/plugin.h"
 
 /* from the Linux kernel - /arch/x86/include/uapi/asm/sigcontext.h */
 
@@ -759,6 +763,17 @@ static bool restore_sigcontext(CPUX86State *env, struct target_sigcontext *sc)
 
     tmpflags = tswapl(sc->eflags);
     env->eflags = (env->eflags & ~0x40DD5) | (tmpflags & 0x40DD5);
+    /*
+     * PLAN 04 §2.2: "the read goes through `cpu_compute_eflags`"
+     * PLAN 02 §3.4: "No register change the consumer cannot see is ever
+     * left out"
+     * That read adds the lazily kept flags to env->eflags, and those are
+     * still the flags the handler ended with: they take the restored ones,
+     * as cpu_exec() would give them, or a flag the return clears reads set.
+     */
+    CC_SRC = env->eflags & (CC_O | CC_S | CC_Z | CC_A | CC_P | CC_C);
+    CC_OP = CC_OP_EFLAGS;
+    env->df = 1 - (2 * ((env->eflags >> 10) & 1));
 
     fpstate_addr = tswapl(sc->fpstate);
     if (fpstate_addr == 0) {
@@ -822,8 +837,21 @@ long do_sigreturn(CPUX86State *env)
 }
 #endif
 
+/*
+ * PLAN 04 §2.3: "`do_sigreturn`/`do_rt_sigreturn` after the restore"
+ * The call retired where it was made, and is delivered so before the
+ * registers it leaves are replaced: what the OS then changes is the
+ * event's, for the instruction the thread returns to.  A frame that cannot
+ * be read restores nothing, and the call is delivered where any is.  A
+ * context that is refused part-way has changed registers all the same, and
+ * they are queued before the signal that answers it is delivered.
+ * PLAN 02 §3.4: "Each is recorded as a register-file update of every
+ * register the OS changed, plus the redirect to its target."
+ */
 long do_rt_sigreturn(CPUX86State *env)
 {
+    CPUState *cs = env_cpu(env);
+    GByteArray *before;
     abi_ulong frame_addr;
     struct rt_sigframe *frame;
     sigset_t set;
@@ -832,22 +860,40 @@ long do_rt_sigreturn(CPUX86State *env)
     trace_user_do_rt_sigreturn(env, frame_addr);
     if (!lock_user_struct(VERIFY_READ, frame, frame_addr, 1))
         goto badframe;
+    plugin_syscall_completed(cs);
+    before = plugin_regfile_snapshot(cs);
     target_to_host_sigset(&set, &frame->uc.tuc_sigmask);
     set_sigmask(&set);
 
     if (!restore_sigcontext(env, &frame->uc.tuc_mcontext)) {
-        goto badframe;
+        /*
+         * PLAN 02 §3.4: "Each is recorded as a register-file update of
+         * every register the OS changed, plus the redirect to its target."
+         * Linux answers a return it refuses with 0, over what it had
+         * restored; the loop writes no result behind a context replaced.
+         */
+        env->regs[R_EAX] = 0;
+        plugin_os_transfer(cs, EVENT_SIGRETURN, env->eip, before);
+        unlock_user_struct(frame, frame_addr, 0);
+        force_sig(TARGET_SIGSEGV);
+        return -QEMU_ESIGRETURN;
     }
 
     target_restore_altstack(&frame->uc.tuc_stack, env);
 
+    plugin_os_transfer(cs, EVENT_SIGRETURN, env->eip, before);
     unlock_user_struct(frame, frame_addr, 0);
     return -QEMU_ESIGRETURN;
 
 badframe:
+    /*
+     * PLAN 04 §2.3: "`do_sigreturn`/`do_rt_sigreturn` after the restore"
+     * Nothing was restored: the call answers 0, as Linux answers it, and
+     * is delivered with that result where any call is.
+     */
     unlock_user_struct(frame, frame_addr, 0);
     force_sig(TARGET_SIGSEGV);
-    return -QEMU_ESIGRETURN;
+    return 0;
 }
 
 #ifndef TARGET_X86_64

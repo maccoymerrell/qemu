@@ -215,6 +215,21 @@ static const char *x86_plugin_state(CPUState *cs, unsigned int *priv,
 }
 
 /*
+ * PLAN 04 §2.3: "at kernel privilege: x86 `FS_BASE` write (`wrmsr`,
+ * `wrfsbase`);"
+ * The thread pointer is FS's base and the stack pointer RSP.
+ */
+static void x86_plugin_context(CPUState *cs, uint64_t *pc, uint64_t *tp,
+                               uint64_t *sp)
+{
+    CPUX86State *env = cpu_env(cs);
+
+    *pc = env->eip + env->segs[R_CS].base;
+    *tp = env->segs[R_FS].base;
+    *sp = env->regs[R_ESP];
+}
+
+/*
  * PLAN 04 §2.4: "`vaddr_is_kernel(cpu, vaddr)`: the target's own kernel/user
  * split of the virtual address space"
  * In long mode the split is the canonical halves.  Outside it the
@@ -260,6 +275,7 @@ static const TCGCPUOps x86_tcg_ops = {
      */
     .plugin_state = x86_plugin_state,
     .vaddr_is_kernel = x86_vaddr_is_kernel,
+    .plugin_context = x86_plugin_context,
     .probe_translate = x86_probe_translate,
     .probe_translate_idx = x86_probe_translate_idx,
     .walk_page_tables = x86_walk_page_tables,

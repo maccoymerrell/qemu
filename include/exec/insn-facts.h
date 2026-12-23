@@ -564,6 +564,17 @@ uint64_t insn_facts_code_page(CPUArchState *env, uint64_t addr, void **hostp,
                               size_t insns_before);
 
 /*
+ * The translation in progress has come to a PC where no instruction is
+ * fetched: the page is the guest's by its flags and the OS answers a fetch
+ * from it.  A decode-only translation is abandoned there, its block the
+ * @insns_before instructions it had whole; any other returns, and its
+ * translator leaves as the fetch does.
+ * PLAN 02 §9.2: "Only bytes a fetch could reach are decoded (§6.4); an
+ * address that would fault is skipped and counted."
+ */
+void insn_facts_no_fetch(size_t insns_before);
+
+/*
  * Whether @role's register @arch_id is among the sources (@write false) or
  * the destinations stated so far: what a site reads of the statement the
  * decode rule's implicit row made before it, such as the mask register of

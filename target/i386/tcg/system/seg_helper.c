@@ -26,6 +26,11 @@
 #include "exec/cpu_ldst.h"
 #include "tcg/helper-tcg.h"
 #include "../seg_helper.h"
+/*
+ * PLAN 04 §2.3: "each target's synchronous exception delivery (x86
+ * `do_interrupt_all` for faults/traps,"
+ */
+#include "qemu/plugin.h"
 
 void helper_syscall(CPUX86State *env, int next_eip_addend)
 {
@@ -34,6 +39,13 @@ void helper_syscall(CPUX86State *env, int next_eip_addend)
     if (!(env->efer & MSR_EFER_SCE)) {
         raise_exception_err_ra(env, EXCP06_ILLOP, 0, GETPC());
     }
+    /*
+     * PLAN 04 §2.3: "each target's synchronous exception delivery (x86
+     * `do_interrupt_all` for faults/traps,"
+     * SYSCALL enters the kernel itself, with no exception: its entry is
+     * made here, and the instruction retires into it.
+     */
+    plugin_exc_departs(env_cpu(env));
     selector = (env->star >> 32) & 0xffff;
 #ifdef TARGET_X86_64
     if (env->hflags & HF_LMA_MASK) {
@@ -80,6 +92,7 @@ void helper_syscall(CPUX86State *env, int next_eip_addend)
                                DESC_W_MASK | DESC_A_MASK);
         env->eip = (uint32_t)env->star;
     }
+    plugin_exc_entered(env_cpu(env), false);
 }
 
 void handle_even_inj(CPUX86State *env, int intno, int is_int,
@@ -110,19 +123,83 @@ void handle_even_inj(CPUX86State *env, int intno, int is_int,
     }
 }
 
+/*
+ * The single-step trap of an instruction that ends outside a translated
+ * block: a HLT that was woken, and a VMRUN whose guest has left.
+ * PLAN 04 §2.3: "each target's synchronous exception delivery (x86
+ * `do_interrupt_all` for faults/traps,"
+ * It is a delivery of its own, whatever state the end put in place before.
+ */
+static void deliver_step_trap(X86CPU *cpu)
+{
+    CPUState *cs = CPU(cpu);
+    CPUX86State *env = &cpu->env;
+    int pending = cs->exception_index;
+
+    env->dr[6] |= DR6_BS;
+    cs->exception_index = EXCP01_DB;
+    env->exception_is_trap = true;
+    plugin_exc_departs(cs);
+    do_interrupt_all(cpu, EXCP01_DB, 0, 0, env->eip, 0);
+    plugin_exc_entered(cs, false);
+    cs->exception_index = pending;
+}
+
 void x86_cpu_do_interrupt(CPUState *cs)
 {
     X86CPU *cpu = X86_CPU(cs);
     CPUX86State *env = &cpu->env;
 
     if (cs->exception_index == EXCP_VMEXIT) {
+        /*
+         * A #VMEXIT delivers what the guest's control block intercepts to
+         * the host, whose state it puts in place: asynchronously where that
+         * is an interrupt (the exit codes INTR, NMI, SMI, INIT and VINTR).
+         * PLAN 04 §2.3: "the same delivery functions for asynchronous
+         * classes; the vCPU records `{departure_pc, root, thread pointer}`"
+         */
+        uint64_t code = x86_ldq_phys(cs, env->vm_vmcb +
+                                     offsetof(struct vmcb,
+                                              control.exit_code));
+
         assert(env->old_exception == -1);
+        plugin_exc_departs(cs);
         do_vmexit(env);
+        plugin_exc_entered(cs, code >= SVM_EXIT_INTR &&
+                               code <= SVM_EXIT_VINTR);
+        /*
+         * EFLAGS.TF causes a #DB trap after the VMRUN completes on the host
+         * side (i.e., after the #VMEXIT from the guest).
+         * PLAN 02 §3.3: "a level is entered where one is saved and left at
+         * the return that consumes it."
+         * A VMMCALL that left the guest went to the host, and is delivered
+         * before the trap enters its handler; the delivery may run guest
+         * code, which takes the lock itself.
+         */
+        if (env->eflags & TF_MASK) {
+            bql_unlock();
+            plugin_trap_entered(cs);
+            bql_lock();
+            deliver_step_trap(cpu);
+        }
     } else {
+        void *mem = env->exception_mem;
+
+        /*
+         * PLAN 04 §2.3: "each target's synchronous exception delivery (x86
+         * `do_interrupt_all` for faults/traps,"
+         * PLAN 02a §2: "**Each memory access as it happens**: address, size,
+         * direction, and the value moved"
+         */
+        plugin_exc_departs(cs);
+        env->exception_mem = NULL;
+        qemu_plugin_mem_release(cs, mem);
         do_interrupt_all(cpu, cs->exception_index,
                          env->exception_is_int,
                          env->error_code,
                          env->exception_next_eip, 0);
+        qemu_plugin_disable_mem_helpers(cs);
+        plugin_exc_entered(cs, false);
         /* successfully delivered */
         env->old_exception = -1;
     }
@@ -146,8 +223,7 @@ bool x86_cpu_exec_halt(CPUState *cpu)
 
     /* Complete HLT instruction.  */
     if (env->eflags & TF_MASK) {
-        env->dr[6] |= DR6_BS;
-        do_interrupt_all(x86_cpu, EXCP01_DB, 0, 0, env->eip, 0);
+        deliver_step_trap(x86_cpu);
     }
     return true;
 }
@@ -167,10 +243,24 @@ bool x86_cpu_exec_interrupt(CPUState *cs, int interrupt_request)
     X86CPU *cpu = X86_CPU(cs);
     CPUX86State *env = &cpu->env;
     int intno;
+    bool async;
 
     interrupt_request = x86_cpu_pending_interrupt(cs, interrupt_request);
     if (!interrupt_request) {
         return false;
+    }
+
+    /*
+     * PLAN 04 §2.3: "the same delivery functions for asynchronous classes;
+     * the vCPU records `{departure_pc, root, thread pointer}`"
+     * The asynchronous deliveries are the external and virtual interrupts,
+     * NMI, machine check and SMI (SMM is firmware entered asynchronously).
+     */
+    async = interrupt_request & (CPU_INTERRUPT_HARD | CPU_INTERRUPT_VIRQ |
+                                 CPU_INTERRUPT_NMI | CPU_INTERRUPT_MCE |
+                                 CPU_INTERRUPT_SMI);
+    if (async) {
+        plugin_exc_departs(cs);
     }
 
     /* Don't process multiple interrupt requests in a single call.
@@ -219,6 +309,9 @@ bool x86_cpu_exec_interrupt(CPUState *cs, int interrupt_request)
         cs->interrupt_request &= ~CPU_INTERRUPT_VIRQ;
         env->int_ctl &= ~V_IRQ_MASK;
         break;
+    }
+    if (async) {
+        plugin_exc_entered(cs, true);
     }
 
     /* Ensure that no TB jump will be modified as the program flow was changed.  */

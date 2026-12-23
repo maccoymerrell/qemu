@@ -29,6 +29,11 @@
 #include "kvm/kvm_i386.h"
 #endif
 #include "qemu/log.h"
+/*
+ * PLAN 04 §2.3: "the committed root write: x86 `cpu_x86_update_cr3`; Arm
+ * `TTBR0_EL1` write"
+ */
+#include "qemu/plugin.h"
 #ifdef CONFIG_TCG
 #include "tcg/insn-start-words.h"
 /*
@@ -196,12 +201,26 @@ uint64_t x86_cr3_root(CPUX86State *env)
    the PDPT */
 void cpu_x86_update_cr3(CPUX86State *env, target_ulong new_cr3)
 {
+#ifndef CONFIG_USER_ONLY
+    /*
+     * PLAN 04 §2.3: "the committed root write: x86 `cpu_x86_update_cr3`; Arm
+     * `TTBR0_EL1` write"
+     * A write of the PCID alone, or of the root CR3 holds, changes no root.
+     */
+    uint64_t was = x86_cr3_root(env);
+#endif
+
     env->cr[3] = new_cr3;
     if (env->cr[0] & CR0_PG_MASK) {
         qemu_log_mask(CPU_LOG_MMU,
                         "CR3 update: CR3=" TARGET_FMT_lx "\n", new_cr3);
         tlb_flush(env_cpu(env));
     }
+#ifndef CONFIG_USER_ONLY
+    if (x86_cr3_root(env) != was) {
+        plugin_as_change(env_cpu(env));
+    }
+#endif
 }
 
 void cpu_x86_update_cr4(CPUX86State *env, uint32_t new_cr4)

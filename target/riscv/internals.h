@@ -248,4 +248,22 @@ static inline target_ulong adjust_addr_virt(CPURISCVState *env,
     return adjust_addr_body(env, addr, true);
 }
 
+#ifndef CONFIG_USER_ONLY
+/*
+ * satp as the stage-1 walk reads it: its mode, and the address of the root
+ * table it names.
+ * PLAN 04 §2.4: "force), programmed, `SCTLR_EL1.M`; RISC-V `priv`,
+ * `satp.PPN << 12`, programmed = `satp.MODE != 0`"
+ */
+static inline int riscv_satp_mode(CPURISCVState *env, uint64_t *root)
+{
+    if (riscv_cpu_mxl(env) == MXL_RV32) {
+        *root = (uint64_t)get_field(env->satp, SATP32_PPN) << PGSHIFT;
+        return get_field(env->satp, SATP32_MODE);
+    }
+    *root = (uint64_t)get_field(env->satp, SATP64_PPN) << PGSHIFT;
+    return get_field(env->satp, SATP64_MODE);
+}
+#endif
+
 #endif

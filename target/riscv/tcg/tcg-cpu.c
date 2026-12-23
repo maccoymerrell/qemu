@@ -405,6 +405,47 @@ static void riscv_active_lanes(CPUState *cs, const uint16_t *rule,
     }
 }
 
+#ifndef CONFIG_USER_ONLY
+/*
+ * PLAN 04 §2.4: "force), programmed, `SCTLR_EL1.M`; RISC-V `priv`,
+ * `satp.PPN << 12`, programmed = `satp.MODE != 0`"
+ * PLAN 04 §2.4: "or `priv == M`, paging = `satp.MODE != 0 && priv != M`; MIPS
+ * `KSU`, `PWBase` when"
+ * RISC-V's privilege numbers are a PRIV as they stand: U is 0.  Every hart
+ * has the root register.
+ */
+static const char *riscv_plugin_state(CPUState *cs, unsigned int *priv,
+                                      uint64_t *root, bool *programmed,
+                                      bool *paging)
+{
+    CPURISCVState *env = cpu_env(cs);
+    int mode = riscv_satp_mode(env, root);
+
+    *priv = env->priv;
+    *programmed = mode != VM_1_10_MBARE || env->priv == PRV_M;
+    *paging = mode != VM_1_10_MBARE && env->priv != PRV_M;
+    return NULL;
+}
+
+/*
+ * PLAN 04 §2.4: "`vaddr_is_kernel(cpu, vaddr)`: the target's own kernel/user
+ * split of the virtual address space"
+ * The split is the sign of the address under the mode satp names.  With
+ * translation off there is no address space to split, and an address is the
+ * kernel's when the code that runs is not U-mode's.
+ */
+static bool riscv_vaddr_is_kernel(CPUState *cs, vaddr addr)
+{
+    CPURISCVState *env = cpu_env(cs);
+    uint64_t root;
+
+    if (riscv_satp_mode(env, &root) == VM_1_10_MBARE || env->priv == PRV_M) {
+        return env->priv != PRV_U;
+    }
+    return extract64(addr, riscv_cpu_sxl(env) == MXL_RV32 ? 31 : 63, 1);
+}
+#endif
+
 static const TCGCPUOps riscv_tcg_ops = {
     .initialize = riscv_translate_init,
     .translate_code = riscv_translate_code,
@@ -419,6 +460,15 @@ static const TCGCPUOps riscv_tcg_ops = {
 
 #ifndef CONFIG_USER_ONLY
     .tlb_fill = riscv_cpu_tlb_fill,
+    /*
+     * PLAN 04 §2.4: "One `TCGCPUOps` hook per fact; `plugins/api.c` wraps
+     * each into the `qemu_plugin_*` function of 03"
+     */
+    .plugin_state = riscv_plugin_state,
+    .vaddr_is_kernel = riscv_vaddr_is_kernel,
+    .probe_translate = riscv_probe_translate,
+    .probe_translate_idx = riscv_probe_translate_idx,
+    .walk_page_tables = riscv_walk_page_tables,
     .cpu_exec_interrupt = riscv_cpu_exec_interrupt,
     .cpu_exec_halt = riscv_cpu_has_work,
     .do_interrupt = riscv_cpu_do_interrupt,

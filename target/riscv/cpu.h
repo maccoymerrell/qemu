@@ -595,6 +595,23 @@ void riscv_cpu_do_transaction_failed(CPUState *cs, hwaddr physaddr,
                                      int mmu_idx, MemTxAttrs attrs,
                                      MemTxResult response, uintptr_t retaddr);
 hwaddr riscv_cpu_get_phys_page_debug(CPUState *cpu, vaddr addr);
+/*
+ * PLAN 04 §2.4: "walk of the real page tables at the `mmu_idx` of `priv` —
+ * each target's own translate function"
+ * PLAN 04 §2.4: "level, Arm stage-1 of the regime, RISC-V Sv39/48/57 by
+ * `satp.MODE`, MIPS the walker's tables)"
+ */
+bool riscv_probe_translate(CPUState *cs, vaddr addr, MMUAccessType access,
+                           unsigned int priv, hwaddr *paddr, int *prot,
+                           MemTxAttrs *attrs);
+bool riscv_probe_translate_idx(CPUState *cs, vaddr addr, MMUAccessType access,
+                               int mmu_idx, hwaddr *paddr, int *prot,
+                               MemTxAttrs *attrs);
+void riscv_walk_page_tables(CPUState *cs, uint64_t root,
+                            void (*leaf)(uint64_t vaddr, uint64_t size,
+                                         unsigned int perms, bool has_ppage,
+                                         uint64_t ppage, void *opaque),
+                            void *opaque);
 bool riscv_cpu_exec_interrupt(CPUState *cs, int interrupt_request);
 void riscv_cpu_swap_hypervisor_regs(CPURISCVState *env);
 int riscv_cpu_claim_interrupts(RISCVCPU *cpu, uint64_t interrupts);

@@ -94,14 +94,20 @@ bool cpu_get_fcfien(CPURISCVState *env)
     }
 }
 
-bool cpu_get_bcfien(CPURISCVState *env)
+/*
+ * Whether code at privilege @priv has shadow stacks.
+ * PLAN 02 §9.6: "in system mode a page is present when the live page
+ * tables translate it"
+ * A page belongs to one privilege, which need not be the one running.
+ */
+static bool riscv_get_bcfien(CPURISCVState *env, int priv)
 {
     /* no cfi extension, return false */
     if (!env_archcpu(env)->cfg.ext_zicfiss) {
         return false;
     }
 
-    switch (env->priv) {
+    switch (priv) {
     case PRV_U:
         /*
          * If S is not implemented then shadow stack for U can't be turned on
@@ -121,6 +127,11 @@ bool cpu_get_bcfien(CPURISCVState *env)
     default:
         g_assert_not_reached();
     }
+}
+
+bool cpu_get_bcfien(CPURISCVState *env)
+{
+    return riscv_get_bcfien(env, env->priv);
 }
 
 bool riscv_env_smode_dbltrp_enabled(CPURISCVState *env, bool virt)
@@ -1260,6 +1271,25 @@ static bool check_svukte_addr(CPURISCVState *env, vaddr addr)
 }
 
 /*
+ * Whose walk of the page tables it is.
+ * PLAN 04 §2.4: "forbids accessed/dirty writeback and TLB install (the
+ * `in_debug`-style flag each already has or"
+ * The hart's own access is checked as the architecture checks it, and sets
+ * the accessed and dirty bits.  A debugger's look is at what is mapped,
+ * whatever the guest may do with it: no check of privilege, of permission
+ * or of an accessed bit stops it.  A query answers what an access would
+ * meet, and is checked as the access is.  Neither of the two writes an
+ * entry, and neither reads one through a device.
+ * PLAN 02a §4: "through the live context as a debugger reads them,
+ * unaffected by the guest's own access"
+ */
+typedef enum RISCVWalk {
+    RISCV_WALK_ACCESS,
+    RISCV_WALK_DEBUG,
+    RISCV_WALK_QUERY,
+} RISCVWalk;
+
+/*
  * get_physical_address - get the physical address for this virtual address
  *
  * Do a page table walk to obtain the physical address corresponding to a
@@ -1279,14 +1309,14 @@ static bool check_svukte_addr(CPURISCVState *env, vaddr addr)
  * @first_stage: Are we in first stage translation?
  *               Second stage is used for hypervisor guest translation
  * @two_stage: Are we going to perform two stage translation
- * @is_debug: Is this access from a debugger or the monitor?
+ * @walk: Whose walk this is
  */
 static int get_physical_address(CPURISCVState *env, hwaddr *physical,
                                 int *ret_prot, vaddr addr,
                                 target_ulong *fault_pte_addr,
                                 int access_type, int mmu_idx,
                                 bool first_stage, bool two_stage,
-                                bool is_debug, bool is_probe)
+                                RISCVWalk walk, bool is_probe)
 {
     /*
      * NOTE: the env->pc value visible here will not be
@@ -1304,7 +1334,8 @@ static int get_physical_address(CPURISCVState *env, hwaddr *physical,
     bool is_sstack_idx = ((mmu_idx & MMU_IDX_SS_WRITE) == MMU_IDX_SS_WRITE);
     bool sstack_page = false;
 
-    if (do_svukte_check(env, first_stage, mode, virt) &&
+    if (walk != RISCV_WALK_DEBUG &&
+        do_svukte_check(env, first_stage, mode, virt) &&
         !check_svukte_addr(env, addr)) {
         return TRANSLATE_FAIL;
     }
@@ -1434,11 +1465,16 @@ static int get_physical_address(CPURISCVState *env, hwaddr *physical,
             int vbase_prot;
             hwaddr vbase;
 
-            /* Do the second stage translation on the base PTE address. */
+            /*
+             * Do the second stage translation on the base PTE address, as
+             * the walk it is done for.
+             * PLAN 04 §2.4: "walk of the real page tables at the `mmu_idx`
+             * of `priv` — each target's own translate function"
+             */
             int vbase_ret = get_physical_address(env, &vbase, &vbase_prot,
                                                  base, NULL, MMU_DATA_LOAD,
                                                  MMUIdx_U, false, true,
-                                                 is_debug, false);
+                                                 walk, false);
 
             if (vbase_ret != TRANSLATE_SUCCESS) {
                 if (fault_pte_addr) {
@@ -1460,7 +1496,23 @@ static int get_physical_address(CPURISCVState *env, hwaddr *physical,
             return TRANSLATE_PMP_FAIL;
         }
 
-        if (riscv_cpu_mxl(env) == MXL_RV32) {
+        /*
+         * PLAN 04 §2.4: "`probe_translate(cpu, vaddr, access ∈ {FETCH, DATA},
+         * priv, &paddr, &prot)`: one side-effect-free"
+         * No walk but the hart's own reads an entry through a device, which
+         * would see an access the machine did not make.
+         */
+        if (walk != RISCV_WALK_ACCESS) {
+            bool rv32 = riscv_cpu_mxl(env) == MXL_RV32;
+            const void *host = cpu_ram_ptr(cs, pte_addr, attrs, rv32 ? 4 : 8,
+                                           NULL);
+
+            if (!host) {
+                return TRANSLATE_FAIL;
+            }
+            pte = rv32 ? ldl_le_p(host) : ldq_le_p(host);
+            res = MEMTX_OK;
+        } else if (riscv_cpu_mxl(env) == MXL_RV32) {
             pte = address_space_ldl(cs->as, pte_addr, attrs, &res);
         } else {
             pte = address_space_ldq(cs->as, pte_addr, attrs, &res);
@@ -1607,7 +1659,15 @@ static int get_physical_address(CPURISCVState *env, hwaddr *physical,
         prot |= PAGE_EXEC;
     }
 
-    if (pte & PTE_U) {
+    /*
+     * PLAN 02a §4: "through the live context as a debugger reads them,
+     * unaffected by the guest's own access"
+     * A debugger's look is not stopped by whose page it is, by what the page
+     * permits or by an accessed bit, and sets none.
+     */
+    if (walk == RISCV_WALK_DEBUG) {
+        prot = PAGE_READ | PAGE_WRITE | PAGE_EXEC;
+    } else if (pte & PTE_U) {
         if (mode != PRV_U) {
             if (!mmuidx_sum(mmu_idx)) {
                 return TRANSLATE_FAIL;
@@ -1634,7 +1694,7 @@ static int get_physical_address(CPURISCVState *env, hwaddr *physical,
      * If ADUE is enabled, set accessed and dirty bits.
      * Otherwise raise an exception if necessary.
      */
-    if (adue) {
+    if (adue || walk == RISCV_WALK_DEBUG) {
         updated_pte |= PTE_A | (access_type == MMU_DATA_STORE ? PTE_D : 0);
     } else if (!(pte & PTE_A) ||
                (access_type == MMU_DATA_STORE && !(pte & PTE_D))) {
@@ -1642,7 +1702,7 @@ static int get_physical_address(CPURISCVState *env, hwaddr *physical,
     }
 
     /* Page table updates need to be atomic with MTTCG enabled */
-    if (updated_pte != pte && !is_debug) {
+    if (updated_pte != pte && walk == RISCV_WALK_ACCESS) {
         if (!adue) {
             return TRANSLATE_FAIL;
         }
@@ -1761,19 +1821,285 @@ hwaddr riscv_cpu_get_phys_page_debug(CPUState *cs, vaddr addr)
     int prot;
     int mmu_idx = riscv_env_mmu_index(&cpu->env, false);
 
+    /*
+     * PLAN 04 §2.4: "`qemu_plugin_read_memory_vaddr` (upstream):
+     * `cpu_memory_rw_debug`; on Arm, `get_S1prot` skips the"
+     * The debug read is a debugger's look on every target: SUM, the user bit
+     * and a page's permissions restrict the guest's accesses to the page,
+     * and not what reads it from outside the machine.
+     */
     if (get_physical_address(env, &phys_addr, &prot, addr, NULL, 0, mmu_idx,
-                             true, env->virt_enabled, true, false)) {
+                             true, env->virt_enabled, RISCV_WALK_DEBUG,
+                             false)) {
         return -1;
     }
 
     if (env->virt_enabled) {
         if (get_physical_address(env, &phys_addr, &prot, phys_addr, NULL,
-                                 0, MMUIdx_U, false, true, true, false)) {
+                                 0, MMUIdx_U, false, true, RISCV_WALK_DEBUG,
+                                 false)) {
             return -1;
         }
     }
 
     return phys_addr & TARGET_PAGE_MASK;
+}
+
+/*
+ * PLAN 04 §2.4: "`probe_translate(cpu, vaddr, access ∈ {FETCH, DATA}, priv,
+ * &paddr, &prot)`: one side-effect-free"
+ * PLAN 04 §2.4: "forbids accessed/dirty writeback and TLB install (the
+ * `in_debug`-style flag each already has or"
+ *
+ * The walk riscv_cpu_tlb_fill() makes, both stages and the PMP check, made
+ * as a query: it writes no accessed or dirty bit, reads no entry through a
+ * device and raises nothing.  It is made at the MMU index of @priv; a data
+ * access at the hart's own privilege is made at the hart's own index, where
+ * SUM and MPRV count as they do for the access asked about.  A hart has one
+ * address space, which every access reaches.
+ * A privilege under the hart's own is asked of the levels the hart goes
+ * back to: a virtual machine's two stages where it was entered from one, as
+ * a hypervisor's own load as its guest (HLV) is.
+ */
+bool riscv_probe_translate(CPUState *cs, vaddr addr, MMUAccessType access,
+                           unsigned int priv, hwaddr *paddr, int *prot,
+                           MemTxAttrs *attrs)
+{
+    CPURISCVState *env = cpu_env(cs);
+    bool virt = env->virt_enabled;
+    int mmu_idx;
+
+    /*
+     * PLAN 02 §5.6: "Firmware or hypervisor work entered synchronously from a
+     * traced thread (SBI calls, `hvc`/`smc`) is that thread's work one level
+     * deeper."
+     * The trap that entered the level left where it came from in its status
+     * register, for the return: hstatus.SPV for a hypervisor, mstatus.MPV for
+     * the machine mode.
+     */
+    if (priv < env->priv && !virt && riscv_has_ext(env, RVH)) {
+        virt = env->priv == PRV_M ? get_field(env->mstatus, MSTATUS_MPV)
+                                  : get_field(env->hstatus, HSTATUS_SPV);
+    }
+    mmu_idx = priv | (virt ? MMU_2STAGE_BIT : 0);
+    if (access != MMU_INST_FETCH && priv == env->priv) {
+        mmu_idx = riscv_env_mmu_index(env, false);
+    }
+    return riscv_probe_translate_idx(cs, addr, access, mmu_idx, paddr, prot,
+                                     attrs);
+}
+
+/*
+ * The same walk at the MMU index an access was made at: a hypervisor's
+ * load or store as its guest (HLV, HSV) goes through the guest's two stages
+ * from a mode that is not virtualized.
+ * PLAN 02 §1: "in system mode with
+ * `physaddr=1` the physical page it touched"
+ */
+bool riscv_probe_translate_idx(CPUState *cs, vaddr addr, MMUAccessType access,
+                               int mmu_idx, hwaddr *paddr, int *prot,
+                               MemTxAttrs *attrs)
+{
+    CPURISCVState *env = cpu_env(cs);
+    int stage2, pmp, ret;
+
+    *attrs = MEMTXATTRS_UNSPECIFIED;
+    ret = get_physical_address(env, paddr, prot, addr, NULL, access, mmu_idx,
+                               true, mmuidx_2stage(mmu_idx), RISCV_WALK_QUERY,
+                               false);
+    if (ret == TRANSLATE_SUCCESS && mmuidx_2stage(mmu_idx)) {
+        ret = get_physical_address(env, paddr, &stage2, *paddr, NULL, access,
+                                   MMUIdx_U, false, true, RISCV_WALK_QUERY,
+                                   false);
+        *prot &= stage2;
+    }
+    if (ret == TRANSLATE_SUCCESS) {
+        ret = get_physical_address_pmp(env, &pmp, *paddr, 1, access,
+                                       mmuidx_priv(mmu_idx));
+        *prot &= pmp;
+    }
+    return ret == TRANSLATE_SUCCESS;
+}
+
+/*
+ * PLAN 04 §2.4: "`walk_page_tables(cpu, root, cb)`: per target, a leaf walk
+ * of the tables at `root` (x86 4/5"
+ * PLAN 04 §2.4: "level, Arm stage-1 of the regime, RISC-V Sv39/48/57 by
+ * `satp.MODE`, MIPS the walker's tables)"
+ *
+ * The stage-1 tables as satp's mode lays them out (Sv32 too, on a 32-bit
+ * hart).  A leaf is an entry a translation ends at, and an entry
+ * get_physical_address() fails every access at is none: the tests here are
+ * its own.  A table is read where it is RAM and never through a device.
+ * PLAN 02 §9.6: "in system mode a page is present when the live page
+ * tables translate it"
+ * Under a second stage a table's address is the guest's and is translated
+ * first, and a leaf's frame, the guest's too, is not given as a physical
+ * one.
+ */
+typedef struct RISCVLeafWalk {
+    CPURISCVState *env;
+    void (*leaf)(uint64_t vaddr, uint64_t size,
+                 unsigned int perms, bool has_ppage,
+                 uint64_t ppage, void *opaque);
+    void *opaque;
+    int ptidxbits;
+    int ptesize;
+    int va_bits;
+    bool two_stage;
+    bool adue;                  /* the hart sets accessed and dirty bits */
+    uint64_t reserved;          /* the bits no valid entry of the hart sets */
+} RISCVLeafWalk;
+
+/*
+ * The QEMU_PLUGIN_PERM_* permissions of the page a valid @pte with a
+ * permission ends a translation at, or 0 where every access faults: a
+ * combination that is reserved, or an accessed bit that is clear and that
+ * nothing but a fault's handler sets.  Write alone is a shadow-stack page
+ * where the privilege the page belongs to has shadow stacks: a load reads
+ * it and an ordinary store faults.
+ * PLAN 02 §9.6: "(an absent page faults, and that fault is a real event the
+ * trace records)"
+ * A page whose dirty bit is clear and that nothing but a fault's handler
+ * sets is one a store faults at: it has no write.
+ * PLAN 02 §9.6: "pages are mapped at that moment, and so which accesses
+ * would page-fault"
+ */
+static unsigned int riscv_leaf_perms(const RISCVLeafWalk *w, uint64_t pte)
+{
+    unsigned int perms = pte & PTE_U ? QEMU_PLUGIN_PERM_U : 0;
+
+    if (!w->adue && !(pte & PTE_A)) {
+        return 0;
+    }
+    if ((pte & (PTE_R | PTE_W | PTE_X)) == PTE_W) {
+        return riscv_get_bcfien(w->env, pte & PTE_U ? PRV_U : PRV_S)
+               ? perms | QEMU_PLUGIN_PERM_R : 0;
+    }
+    if ((pte & PTE_W) && !(pte & PTE_R)) {
+        return 0;
+    }
+    perms |= pte & PTE_R ? QEMU_PLUGIN_PERM_R : 0;
+    perms |= (pte & PTE_W) && (w->adue || (pte & PTE_D))
+             ? QEMU_PLUGIN_PERM_W : 0;
+    perms |= pte & PTE_X ? QEMU_PLUGIN_PERM_X : 0;
+    return perms;
+}
+
+/*
+ * The frame the page at index @i of its table has by the leaf @pte, or
+ * false where the entry names none: a frame not aligned to its level, or a
+ * NAPOT entry of another size than 64 KiB or above the last level.  The 16
+ * entries of a 64 KiB group are one value, and each page takes the low bits
+ * of its frame from its own address.
+ * PLAN 02 §9.6: "the physical frames allocated to them are included"
+ */
+static bool riscv_leaf_frame(const RISCVLeafWalk *w, uint64_t pte, int level,
+                             uint64_t i, uint64_t *ppn)
+{
+    if (pte & PTE_N) {
+        if (level > 0 || extract64(*ppn, 0, 4) != 8) {
+            return false;
+        }
+        *ppn = deposit64(*ppn, 0, 4, i);
+    }
+    return !(*ppn & ((1ULL << (level * w->ptidxbits)) - 1));
+}
+
+static void riscv_walk_table(const RISCVLeafWalk *w, hwaddr table, int level,
+                             uint64_t base)
+{
+    int shift = PGSHIFT + level * w->ptidxbits, prot;
+    const uint8_t *host;
+
+    if (w->two_stage &&
+        get_physical_address(w->env, &table, &prot, table, NULL, MMU_DATA_LOAD,
+                             MMUIdx_U, false, true, RISCV_WALK_QUERY,
+                             false) != TRANSLATE_SUCCESS) {
+        return;
+    }
+    host = cpu_ram_ptr(env_cpu(w->env), table, MEMTXATTRS_UNSPECIFIED,
+                       w->ptesize << w->ptidxbits, NULL);
+    if (!host) {
+        return;
+    }
+    for (uint64_t i = 0; i < (1ULL << w->ptidxbits); i++, host += w->ptesize) {
+        uint64_t pte = w->ptesize == 4 ? ldl_le_p(host) : ldq_le_p(host);
+        uint64_t ppn = w->ptesize == 4 ? pte >> PTE_PPN_SHIFT
+                                       : (pte & PTE_PPN_MASK) >> PTE_PPN_SHIFT;
+        uint64_t vaddr = base | (i << shift);
+        unsigned int perms;
+
+        /* An entry the hart may not read is one no translation passes. */
+        if (!(pte & PTE_V) || (pte & w->reserved) ||
+            get_physical_address_pmp(w->env, &prot, table + i * w->ptesize,
+                                     w->ptesize, MMU_DATA_LOAD,
+                                     PRV_S) != TRANSLATE_SUCCESS) {
+            continue;
+        }
+        if (!(pte & (PTE_R | PTE_W | PTE_X))) {
+            /* D, A, U and the attributes are reserved in a table's entry */
+            if (level > 0 && !(pte & (PTE_D | PTE_A | PTE_U | PTE_ATTR))) {
+                riscv_walk_table(w, ppn << PGSHIFT, level - 1, vaddr);
+            }
+            continue;
+        }
+        perms = riscv_leaf_perms(w, pte);
+        if (!perms || !riscv_leaf_frame(w, pte, level, i, &ppn)) {
+            continue;
+        }
+        if (w->ptesize == 8) {
+            vaddr = sextract64(vaddr, 0, w->va_bits);
+        }
+        w->leaf(vaddr, 1ULL << shift, perms, !w->two_stage, ppn << PGSHIFT,
+                w->opaque);
+    }
+}
+
+void riscv_walk_page_tables(CPUState *cs, uint64_t root,
+                            void (*leaf)(uint64_t vaddr, uint64_t size,
+                                         unsigned int perms, bool has_ppage,
+                                         uint64_t ppage, void *opaque),
+                            void *opaque)
+{
+    CPURISCVState *env = cpu_env(cs);
+    const RISCVCPUConfig *cfg = riscv_cpu_cfg(env);
+    RISCVLeafWalk w = {
+        .env = env, .leaf = leaf, .opaque = opaque, .ptidxbits = 9,
+        .ptesize = 8, .two_stage = env->virt_enabled,
+        /* as get_physical_address() decides it for a first stage */
+        .adue = (cfg->ext_svadu ? !!(env->menvcfg & MENVCFG_ADUE)
+                                : !cfg->ext_svade) &&
+                (!env->virt_enabled || (env->henvcfg & HENVCFG_ADUE)),
+        .reserved = PTE_RESERVED | (cfg->ext_svnapot ? 0 : PTE_N),
+    };
+    uint64_t named;
+    int levels;
+
+    if (!(env->menvcfg & MENVCFG_PBMTE) ||
+        (env->virt_enabled && !(env->henvcfg & HENVCFG_PBMTE))) {
+        w.reserved |= PTE_PBMT;
+    }
+    switch (riscv_satp_mode(env, &named)) {
+    case VM_1_10_SV32:
+        levels = 2;
+        w.ptidxbits = 10;
+        w.ptesize = 4;
+        break;
+    case VM_1_10_SV39:
+        levels = 3;
+        break;
+    case VM_1_10_SV48:
+        levels = 4;
+        break;
+    case VM_1_10_SV57:
+        levels = 5;
+        break;
+    default:
+        return;
+    }
+    w.va_bits = PGSHIFT + levels * w.ptidxbits;
+    riscv_walk_table(&w, root, levels - 1, 0);
 }
 
 void riscv_cpu_do_transaction_failed(CPUState *cs, hwaddr physaddr,
@@ -1889,10 +2215,16 @@ bool riscv_cpu_tlb_fill(CPUState *cs, vaddr address, int size,
 
     pmu_tlb_fill_incr_ctr(cpu, access_type);
     if (two_stage_lookup) {
-        /* Two stage lookup */
+        /*
+         * Two stage lookup
+         * PLAN 04 §2.4: "(`get_physical_address` on x86/RISC-V/MIPS,
+         * `get_phys_addr` on Arm) called with a flag that"
+         * The fill is the hart's own access, in each of its three walks.
+         */
         ret = get_physical_address(env, &pa, &prot, address,
                                    &env->guest_phys_fault_addr, access_type,
-                                   mmu_idx, true, true, false, probe);
+                                   mmu_idx, true, true, RISCV_WALK_ACCESS,
+                                   probe);
 
         /*
          * A G-stage exception may be triggered during two state lookup.
@@ -1915,7 +2247,7 @@ bool riscv_cpu_tlb_fill(CPUState *cs, vaddr address, int size,
 
             ret = get_physical_address(env, &pa, &prot2, im_address, NULL,
                                        access_type, MMUIdx_U, false, true,
-                                       false, probe);
+                                       RISCV_WALK_ACCESS, probe);
 
             qemu_log_mask(CPU_LOG_MMU,
                           "%s 2nd-stage address=%" VADDR_PRIx
@@ -1950,10 +2282,14 @@ bool riscv_cpu_tlb_fill(CPUState *cs, vaddr address, int size,
             }
         }
     } else {
-        /* Single stage lookup */
+        /*
+         * Single stage lookup
+         * PLAN 04 §2.4: "(`get_physical_address` on x86/RISC-V/MIPS,
+         * `get_phys_addr` on Arm) called with a flag that"
+         */
         ret = get_physical_address(env, &pa, &prot, address, NULL,
-                                   access_type, mmu_idx, true, false, false,
-                                   probe);
+                                   access_type, mmu_idx, true, false,
+                                   RISCV_WALK_ACCESS, probe);
 
         qemu_log_mask(CPU_LOG_MMU,
                       "%s address=%" VADDR_PRIx " ret %d physical "

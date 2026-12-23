@@ -31,8 +31,11 @@
 # PLAN validation §1: "correct path: the committed instruction stream with register writes,
 # memory accesses and CSR reads"
 # gem5's execution trace of a program it ran in syscall-emulation mode is the correct path as a
-# third machine ran it: one stream, each instruction with the one result and the one memory
-# address its line gives.
+# third machine ran it: one stream.  Of a RISC-V program each instruction has the one result
+# and the one memory address its line gives.  Of an x86-64 program the lines are micro-ops, and
+# the result of a micro-op that sets flags is one of gem5's flag registers: what an instruction
+# wrote is read from the register lines gem5 prints beside the trace, and each pass of the
+# micro-ops of a repeated string instruction is an execution of its own.
 # PLAN validation §1: "correct path on all four; **the only arbiter of wrong-path content**"
 #
 # Exit status: 0 every difference is recorded; 1 a disagreement; 2 the harness could not
@@ -859,10 +862,18 @@ SPIKE_RISCV = [
 
 # --- gem5's execution trace ----------------------------------------------------------------------
 
-# A line of the trace (--debug-flags=ExecAll): the CPU and the thread, the PC, and after it
-# `[@symbol] : disassembly : class : D=<result> A=<address> flags=(...)`.  The line that only
+# PLAN validation §1: "the micro-op view of what a real out-of-order core reads and writes"
+# A line of the trace (--debug-flags=ExecAll): the tick, the CPU and the thread, the PC, and
+# after it `[@symbol][.micro-op] : disassembly : class : D=<result> A=<address> flags=(...)`,
+# the disassembly of an x86 micro-op behind the name of its instruction.  The line that only
 # heads the micro-ops of an instruction ends at its disassembly.
-GEM5_LINE = re.compile(r'\s*\d+: (\S+: A\d+ T\d+) : 0x([0-9a-f]+)(\s.*\s:\s.*)')
+GEM5_LINE = re.compile(r'\s*(\d+): (\S+: A\d+ T\d+) : 0x([0-9a-f]+)(.*\s:\s.*)')
+# A register write, which gem5 prints beside the trace where the flag of the register's class
+# is on (--debug-flags=ExecAll,IntRegs,CCRegs): the tick, the class, the register's number in
+# its class, and the value.
+# PLAN validation §3: "PIN, Spike and gem5 need their own setup (a reader per source's trace
+# format, the same binary and inputs, the pins of 01 §3.9)"
+GEM5_SET = re.compile(r'\s*(\d+): \S+: Setting (\w+) register \S+ \((\d+)\) to (\w+)\.')
 GEM5_X = ('zero ra sp gp tp t0 t1 t2 s0 s1 a0 a1 a2 a3 a4 a5 a6 a7 s2 s3 s4 s5 s6 s7 s8 s9 s10 '
           's11 t3 t4 t5 t6').split()
 GEM5_F = ('ft0 ft1 ft2 ft3 ft4 ft5 ft6 ft7 fs0 fs1 fa0 fa1 fa2 fa3 fa4 fa5 fa6 fa7 fs2 fs3 fs4 '
@@ -881,8 +892,23 @@ def gem5_register(name):
     return 'REG_FPR%d' % GEM5_F.index(name) if name in GEM5_F else None
 
 
-# What a line states is read by its flags.  Its result is the value of the register printed
-# first, the destination; a write of the zero register is not taken from it, whose result
+# PLAN validation §3: "access addresses and sizes, values where both carry them, branch
+# direction and target"
+def gem5_stated(pc, results):
+    """(the flags, the result, the address) of one line, read off its last field; None for
+    what the line does not give."""
+    flags = re.search(r'flags=\((.*?)\)', results)
+    if not flags:
+        raise Failure('gem5\'s trace has a line without its flags at 0x%x: is this '
+                      '--debug-flags=ExecAll output?' % pc)
+    result, address = (int(found.group(1), 16) if found else None for found in
+                       (re.search(r'D=(0x[0-9a-f]+)', results),
+                        re.search(r'A=(0x[0-9a-f]+)', results)))
+    return set(flags.group(1).split('|')), result, address
+
+
+# What a RISC-V line states is read by its flags.  Its result is the value of the register
+# printed first, the destination; a write of the zero register is not taken from it: its result
 # there is the value computed and not the register's.  A store-conditional has its line
 # whether it stored or not, and its result says which.  An atomic read-modify-write's line
 # gives its load and not its store, and the line of a vector instruction or of one of its
@@ -892,17 +918,12 @@ def gem5_register(name):
 # signed.
 # PLAN validation §1: "the referee's workaround table for a Capstone or LLVM defect, in the
 # validator's cell for a PIN, Spike or gem5 normalisation"
-def gem5_fold(step, disassembly, results):
-    """One line's facts into the step of its instruction; the fields it leaves unstated."""
-    flags = re.search(r'flags=\((.*?)\)', results)
-    if not flags:
-        raise Failure('gem5\'s trace has a line without its flags at 0x%x: is this '
-                      '--debug-flags=ExecAll output?' % step.pc)
-    flags = set(flags.group(1).split('|'))
-    result, address = (int(found.group(1), 16) if found else None for found in
-                       (re.search(r'D=(0x[0-9a-f]+)', results),
-                        re.search(r'A=(0x[0-9a-f]+)', results)))
-    mnemonic, _, operands = disassembly.partition(' ')
+def gem5_riscv_fold(step, texts, written):
+    """One line's facts into the step of its instruction; the fields it leaves unstated.  The
+    register lines are not read for RISC-V, and `written` is empty."""
+    assert not written
+    flags, result, address = gem5_stated(step.pc, texts[-1])
+    mnemonic, _, operands = texts[0].partition(' ')
     register = gem5_register(GEM5_UNPRINTED.get(mnemonic, operands.split(',')[0].strip()))
     if 'IsVector' in flags and register is None:
         return {'writes', 'loads', 'stores'}
@@ -922,29 +943,98 @@ def gem5_fold(step, disassembly, results):
     return {'stores'} if 'IsAtomic' in flags else set()
 
 
-def read_gem5(lines):
+# x86-64's general registers in the trace's names, by number.
+# PLAN 04 §3.2: "the architected `SP`, `LR`, frame pointer → their singletons"
+X86_GPR = {4: 'REG_SP', 5: 'REG_FP_REG'}
+# gem5 keeps x86's flags in five registers of a class of their own: the status flags in the
+# first two, DF in the third, and two that are its microcode's.  The trace has the status
+# flags as REG_FLAGS and DF, which no status flag is ordered against, among the system
+# registers.
+# PLAN 04 §3.2: "`vcsr`/MSACSR → `REG_VCSR`, every other `SYS → REG_SYS`"
+GEM5_X86_FLAGS = {0: 'REG_FLAGS', 1: 'REG_FLAGS', 2: 'REG_SYS'}
+# A string instruction under a repeat prefix, as gem5 names it: its micro-ops loop.
+# PLAN 02 §1.4: "One body entry per iteration, everywhere: correct path and wrong path alike"
+GEM5_X86_REPEATED = re.compile(r'(MOVS|STOS|LODS|CMPS|SCAS|INS|OUTS)_[EN]_')
+
+
+# What an x86 line states is read by its flags and by the register lines of its tick.  A
+# load's line gives its address, and a store's its address and its datum; `cda` only checks
+# the address a later micro-op stores to.  A register line is of a general register (those
+# past the sixteenth are the microcode's own), whole as the micro-op left it, so the last one
+# of an instruction is the register after it; or of a flag register, whose value is a piece of
+# the flags and is not read.  CMPS reads two elements in an order the architecture does not
+# fix: gem5's micro-ops read the one at rsi first, the trace has the one at rdi first, and the
+# two are put in the trace's order.
+# PLAN validation §1: "the referee's workaround table for a Capstone or LLVM defect, in the
+# validator's cell for a PIN, Spike or gem5 normalisation"
+def gem5_x86_fold(step, texts, written):
+    """One line's facts into the step of its instruction: `texts` are its fields behind the
+    PC (of a micro-op: the instruction's name, the disassembly, the class, the results) and
+    `written` the registers logged at its tick, as (class, number, value)."""
+    flags, result, address = gem5_stated(step.pc, texts[-1])
+    if address is not None and 'IsLoad' in flags:
+        step.loads.insert(0 if texts[0].startswith('CMPS') else len(step.loads), address)
+    elif address is not None and 'IsStore' in flags and texts[-3].split()[0] != 'cda':
+        step.stores.append((address, None, result))
+    for kind, number, value in written:
+        name = None
+        if kind == 'integer' and number < 16:
+            name = X86_GPR.get(number, 'REG_GPR%d' % number)
+        elif kind == 'condition_code':
+            name, value = GEM5_X86_FLAGS.get(number), None
+        if name:
+            step.writes[:] = [w for w in step.writes if w[0] != name] + [(name, value)]
+    return set()
+
+
+# gem5's trace of one ISA: how a line's facts are folded into the step of its instruction;
+# the instructions whose micro-ops loop, each pass an execution of its own (None: none); and
+# whether what an instruction wrote is read from the register lines.  The loader sets
+# registers at the tick of the first instruction, whose own are then not told from its.
+# PLAN validation §3: "PIN, Spike and gem5 need their own setup (a reader per source's trace
+# format, the same binary and inputs, the pins of 01 §3.9)"
+Dialect = collections.namedtuple('Dialect', 'fold repeated logged')
+GEM5_OF_RISCV = Dialect(gem5_riscv_fold, None, False)
+GEM5_OF_X86 = Dialect(gem5_x86_fold, GEM5_X86_REPEATED, True)
+
+
+# PLAN 02 §1.4: "One body entry per iteration, everywhere: correct path and wrong path alike"
+def read_gem5(dialect, lines):
     """The one stream of gem5's execution trace: an instruction for every line that is not of
-    a micro-op, with what its line and the lines of its micro-ops state."""
-    steps, unstated, threads = [], [], set()
+    a micro-op, with what its line and the lines of its micro-ops state, and one more for
+    every further pass of the micro-ops of an instruction that repeats."""
+    steps, unstated, threads, written, last = [], [], set(), [], -1
     for line in lines:
+        found = GEM5_SET.match(line)
+        if found and dialect.logged:
+            tick, kind, number, value = found.groups()
+            written.append((tick, kind, int(number), int(value, 16)))
         found = GEM5_LINE.match(line)
         if not found:
             continue
-        threads.add(found.group(1))
-        pc = int(found.group(2), 16)
-        _, disassembly, *results = re.split(r'\s+:\s+', found.group(3))
-        if len(results) < 2 or 'IsMicroop' not in results[1]:
+        threads.add(found.group(2))
+        pc = int(found.group(3), 16)
+        where, *texts = re.split(r'\s+:\s+', found.group(4))
+        micro = len(texts) > 2 and 'IsMicroop' in texts[-1]
+        index = int(where.rpartition('.')[2]) if micro and dialect.repeated else -1
+        again = micro and dialect.repeated and index <= last and dialect.repeated.match(texts[0])
+        if not micro or again:
             steps.append(Step(pc=pc, word=None, size=None, opcode=None, kind=None, writes=[],
                               loads=[], stores=[], went=None, taken=None))
             unstated.append(set())
         elif not steps or steps[-1].pc != pc:
             raise Failure('gem5\'s trace has a micro-op at 0x%x and no instruction before it'
                           % pc)
-        if len(results) > 1:
-            unstated[-1] |= gem5_fold(steps[-1], disassembly, results[1])
+        last = index
+        if len(texts) > 2:
+            # a register set at another tick is no micro-op's: a system call's result
+            mine = [w[1:] for w in written if w[0] == found.group(1)]
+            unstated[-1] |= dialect.fold(steps[-1], texts, mine)
+            written = []
     if len(threads) != 1:
         raise Failure('the text holds the execution trace of %d threads: is this gem5 '
                       '--debug-flags=ExecAll output of one thread?' % len(threads))
+    unstated[0] |= {'writes'} if dialect.logged else set()
     # where control went after an instruction is the PC of the next one
     after = [following.pc for following in steps[1:]] + [None]
     return Content(None, {0: [step._replace(went=went, **dict.fromkeys(silent))
@@ -969,6 +1059,33 @@ GEM5_RISCV = [
         'a CSR instruction writes its CSR (02 §1.1); gem5\'s line gives the result in rd'),
 ]
 
+# The recorded differences from gem5's execution trace of an x86-64 program.
+# PLAN validation §3: "A difference not on this list is a defect in the tracer until shown
+# otherwise and recorded here."
+GEM5_X86 = [
+    Row('silent', 'stream', 'GEN_OP_SYSCALL', 'present', NOTHING,
+        'gem5\'s execution trace has no line for a SYSCALL of a program whose system calls it '
+        'emulates; the trace records it as the instruction that retired (02 §3.2)'),
+    Row('choice', 'writes', X86_STRING, r'REG_GPR[0167]=0x[0-9a-f]+|REG_FLAGS', NOTHING,
+        'the destinations of a string instruction are every register it may write, each with '
+        'its value after the instruction, and under a repeat prefix with a count of zero it '
+        'writes none (02 §1.1, §1.4); gem5 logs a register where a micro-op wrote it'),
+    Row('defect', 'writes', 'GEN_OP_MOV|GEN_OP_XOR', NOTHING, 'REG_FLAGS|REG_SYS',
+        'STC, CLC, SAHF and CMC (an exclusive-or of the carry) write status flags and STD and '
+        'CLD the direction flag, none of them the other; gem5\'s microcode writes every flag '
+        'register back as it read it'),
+    Row('defect', 'loads', 'GEN_OP_PREFETCH', r'\d+:0x[0-9a-f]+', NOTHING,
+        'a software prefetch carries a synthesized effective address (02 §1.2); gem5 has '
+        'PREFETCHNTA unimplemented and runs nothing for it'),
+    Row('silent', 'writes', 'GEN_OP_VEC_.*', r'REG_VEC\d+=0x[0-9a-f]+', NOTHING,
+        'the register lines read are of gem5\'s integer and flag classes, and a vector '
+        'register is of neither'),
+    Row('choice', 'loads|stores', 'GEN_OP_VEC_.*', r'\d+:0x[0-9a-f]+(=0x[0-9a-f]+)?',
+        r'\d+:0x[0-9a-f]+(=0x[0-9a-f]+)?',
+        'one access per architectural access (02 §1.2); gem5 moves a 128-bit operand as two '
+        'micro-ops of 64 bits, in an order of its own'),
+]
+
 
 # Spike's log and gem5's execution trace are text as they stand.
 # PLAN validation §4: "one comparison harness with a reader per source: correct path and
@@ -977,12 +1094,21 @@ def plain_text(args):
     return lines_in(args.reference)
 
 
-# A source: how its trace is brought to text, how the text is read, its recorded rows by ISA,
-# and whether what it holds is of the body (the trace is then decoded whole).
-Source = collections.namedtuple('Source', 'text read rows body')
-SOURCES = {'golden': Source(golden_text, read_golden, GOLDEN_ROWS, False),
-           'spike': Source(plain_text, read_spike, {'riscv64': SPIKE_RISCV}, True),
-           'gem5': Source(plain_text, read_gem5, {'riscv64': GEM5_RISCV}, True)}
+# A source: how its trace is brought to text, whether what it holds is of the body (the trace
+# is then decoded whole), and its reading of each ISA it is read of: the reader of the text
+# and the rows recorded.
+# PLAN validation §3: "each such difference is written down once (the adjudication list below)
+# and then expected"
+Reading = collections.namedtuple('Reading', 'read rows')
+Source = collections.namedtuple('Source', 'text body isas')
+SOURCES = {
+    'golden': Source(golden_text, False, {isa: Reading(read_golden, rows)
+                                          for isa, rows in GOLDEN_ROWS.items()}),
+    'spike': Source(plain_text, True, {'riscv64': Reading(read_spike, SPIKE_RISCV)}),
+    'gem5': Source(plain_text, True, {
+        'riscv64': Reading(lambda text: read_gem5(GEM5_OF_RISCV, text), GEM5_RISCV),
+        'x86_64': Reading(lambda text: read_gem5(GEM5_OF_X86, text), GEM5_X86)}),
+}
 
 
 # --- the comparison ------------------------------------------------------------------------------
@@ -1209,7 +1335,8 @@ def report(rows, by_row, open_diffs, limit):
 # PLAN validation §4: "one comparison harness with a reader per source: correct path and
 # wrong-path content from each tool's own trace format"
 def read_both(args, source):
-    """(the trace's content, the reference's) from the files or the decoders given."""
+    """(the trace's content, the reference's, the rows recorded for the source and the
+    trace's ISA) from the files or the decoders given."""
     if args.tsv:
         trace = read_trace(lines_in(args.tsv), source.body)
     elif args.trace and args.cst_decode:
@@ -1218,13 +1345,17 @@ def read_both(args, source):
                            source.body)
     else:
         raise Failure('give TRACE.cst with --cst-decode, or --tsv FILE')
+    reading = source.isas.get(trace.dictionary.isa)
+    if reading is None:
+        raise Failure('the trace is of %s, of which the harness has no reader of this source'
+                      % trace.dictionary.isa)
     if args.reference_text:
-        reference = source.read(lines_in(args.reference_text))
+        reference = reading.read(lines_in(args.reference_text))
     elif args.reference:
-        reference = source.read(source.text(args))
+        reference = reading.read(source.text(args))
     else:
         raise Failure('give REFERENCE, or --reference-text FILE')
-    return trace, reference
+    return trace, reference, reading.rows
 
 
 def main():
@@ -1232,7 +1363,8 @@ def main():
     parser.add_argument('trace', nargs='?', help='TRACE.cst (needs --cst-decode)')
     parser.add_argument('reference', nargs='?', help='the source\'s trace of the same program: '
                         'the golden tracer\'s .cst, Spike\'s log (spike -l --log-commits), or '
-                        'gem5\'s execution trace (--debug-flags=ExecAll)')
+                        'gem5\'s execution trace (--debug-flags=ExecAll; of an x86-64 '
+                        'program, ExecAll,IntRegs,CCRegs)')
     parser.add_argument('--against', required=True, choices=sorted(SOURCES))
     parser.add_argument('--cst-decode', help='the cst_decode of the build under test')
     parser.add_argument('--reference-decode', help='the source\'s own decoder (golden)')
@@ -1242,8 +1374,7 @@ def main():
     args = parser.parse_args()
     source = SOURCES[args.against]
     try:
-        trace, reference = read_both(args, source)
-        rows = source.rows.get(trace.dictionary.isa, [])
+        trace, reference, rows = read_both(args, source)
         by_row, open_diffs = score(trace, reference, rows)
     except Failure as failure:
         print('cst_compare: cannot compare: %s' % failure, file=sys.stderr)

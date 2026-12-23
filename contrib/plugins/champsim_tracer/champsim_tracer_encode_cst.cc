@@ -768,6 +768,18 @@ uint32_t slot_fid(SlotFamily family, unsigned int slot)
     return FID_SLOTS + slot * SLOT_FAMILIES + family;
 }
 
+// Whether `fid` is the datum of a memory access: a slot of the load or the store data family.
+// PLAN format §5.3: "by the absence of the ``LOAD_DATA[k]`` / ``STORE_DATA[k]`` field, never
+// by its content"
+bool is_datum(uint32_t fid)
+{
+    if (fid < FID_SLOTS || fid >= CST_FID_INSN_BYTES_LO) {
+        return false;
+    }
+    uint32_t family = (fid - FID_SLOTS) % SLOT_FAMILIES;
+    return family == SLOT_LOAD_DATA || family == SLOT_STORE_DATA;
+}
+
 // The index of the block's terminator, or the block's length where it has none yet.
 size_t terminator_index(const Template &t)
 {
@@ -1010,7 +1022,8 @@ Staged stage(const Entry &e, bool wrong_path, uint8_t flags, Capture capture, Tr
 
 // The section of a block: a record for every stated field whose value is not the one its cell
 // holds, and the cell then holds it.  A field the execution does not state has no record and
-// keeps its cell.
+// keeps its cell.  A datum no cell holds yet has its record whatever its value: that its cell
+// exists is how a reader tells an access with a datum of zero from one with none.
 // PLAN format §5.7: "A writer MUST emit a record whenever a block's value for one of these
 // fields differs from that cell's current value"
 // PLAN format §5: "WP records lookup the WP overlay first, fall back to the CP overlay on miss,
@@ -1035,7 +1048,9 @@ Out section_of(const Template &t, const std::vector<Fact> &facts, Layers layers)
         if (held) {
             baseline = *held;
         }
-        if (fact.value == baseline) {
+        // PLAN format §5.3: "by the absence of the ``LOAD_DATA[k]`` / ``STORE_DATA[k]`` field,
+        // never by its content"
+        if (fact.value == baseline && (held || !is_datum(fact.fid))) {
             continue;
         }
         records.uleb(fact.ipos - at);

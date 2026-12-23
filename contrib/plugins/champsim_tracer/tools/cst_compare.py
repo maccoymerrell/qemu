@@ -12,19 +12,24 @@
 #
 # The harness reads the trace under test through cst_decode and a reference through the reader
 # of its source, brings both to one record, and compares them 1-to-1 on the content both hold.
-# This file holds the dictionary's comparison: an instruction both dictionaries hold (the same
-# bytes at the same PC) is compared field by field, and a block both hold by its extent.  A
-# difference is covered by the rows recorded for the source and the ISA (a correct choice of
-# the tracer, a defect of the reference) or it is a disagreement, and a disagreement fails the
-# run.
+# Of the dictionary: an instruction both dictionaries hold (the same bytes at the same PC) is
+# compared field by field, and a block both hold by its extent.  Of the body: the instructions
+# a thread executed, in order, each with the registers it wrote, the memory it read and wrote
+# and where control went.  A difference is covered by the rows recorded for the source and the
+# ISA (a correct choice of the tracer, a defect of the reference, a matter the reference's
+# trace is silent on) or it is a disagreement, and a disagreement fails the run.
 # PLAN validation §3: "a run passes when every difference is a recorded choice and fails on any
 # other"
 #
-# The golden tracer is the one source read here.  It is a flawed reference: nothing below
-# resolves a difference toward it.  Its trace is read through its own decoder's raw view, which
-# names every field of the wire by the trace's own maps.
+# Two sources are read here.  The golden tracer is a flawed reference: nothing below resolves a
+# difference toward it.  Its trace is read through its own decoder's raw view, which names
+# every field of the wire by the trace's own maps, for its dictionary.
 # PLAN validation §1: "a difference from the golden is adjudicated on correctness, never
 # resolved toward the golden"
+# Spike's commit log is the correct path of a RISC-V program as another emulator ran it: the
+# user-mode lines of its one hart are one stream, and it holds no dictionary.
+# PLAN validation §1: "correct path: the committed instruction stream with register writes,
+# memory accesses and CSR reads"
 #
 # Exit status: 0 every difference is recorded; 1 a disagreement; 2 the harness could not
 # compare (a decoder that fails, a view it cannot read, no content in common).
@@ -32,6 +37,7 @@
 import argparse
 import bisect
 import collections
+import itertools
 import re
 import subprocess
 import sys
@@ -57,6 +63,19 @@ Block = collections.namedtuple('Block', 'start insns fall_through')
 # a source holds both whole and cut.
 Dictionary = collections.namedtuple('Dictionary', 'isa insns blocks')
 
+# One instruction a thread executed: its PC, its bytes as the instruction word and their
+# number, its opcode and branch type by name where the source names them, the registers it
+# wrote as (name, value), value None where the source carries none, the addresses it read, its
+# stores as (address, size, value), the PC control went to after it and whether it was taken
+# (each None where the source does not say).
+# PLAN validation §3: "aligns the two streams instruction by instruction (by PC and order
+# within a thread)"
+Step = collections.namedtuple('Step', 'pc word size opcode kind writes loads stores went taken')
+
+# What a reader brings a source to: its dictionary (None: the source holds none) and its
+# streams, the steps of each thread in order.
+Content = collections.namedtuple('Content', 'dictionary streams')
+
 # One field on which the trace and the reference differ, on an instruction of the opcode
 # `name` (or on a block): the values only the trace holds and the values only the reference
 # holds.  A dependency's field names what depends: `dst_dep:<register>`,
@@ -66,14 +85,16 @@ Diff = collections.namedtuple('Diff', 'field name trace ref')
 # A row records part of a difference: on the fields and for the opcodes its patterns match, the
 # values the trace may hold beyond the reference and the values the reference may hold beyond
 # the trace, each as a pattern a value matches whole.  `what` says whose the difference is: a
-# `choice` of the tracer or a `defect` of the reference.  A difference is recorded when rows
-# cover every value of it; a row never makes a difference required.
+# `choice` of the tracer, a `defect` of the reference, or a matter the reference's trace is
+# `silent` on.  A difference is recorded when rows cover every value of it; a row never makes a
+# difference required.
 # PLAN validation §3: "each such difference is written down once (the adjudication list below)
 # and then expected"
 Row = collections.namedtuple('Row', 'what field opcodes trace ref why')
 
 NOTHING = r'(?!)'       # a pattern no value matches
 TRACE_ISAS = {1: 'x86_64', 2: 'aarch64', 3: 'riscv64', 4: 'mipsel'}
+MASK = (1 << 64) - 1
 
 
 # --- the dependency map, by name -----------------------------------------------------------------
@@ -141,24 +162,29 @@ def names(column):
 
 
 # PLAN 04 §4.2: "objdump-style text and a machine-readable `--format=tsv` for the validator"
-def read_trace(lines):
-    """The dictionary of cst_decode's tsv rows."""
-    isa, rows, masks = None, collections.OrderedDict(), collections.defaultdict(dict)
-    blocks = collections.defaultdict(set)
-    for line in lines:
-        c = line.split('\t')
+def read_dictionary(rows):
+    """(the dictionary of cst_decode's tsv rows, each instruction by (template, index), the
+    body's first entry row where the rows reach one): the rows are read up to that entry and
+    no further."""
+    isa, held, masks = None, collections.OrderedDict(), collections.defaultdict(dict)
+    blocks, first = collections.defaultdict(set), []
+    for row in rows:
+        c = row.split('\t')
         if c[:2] == ['header', 'isa']:
             isa = TRACE_ISAS.get(int(c[2]))
         elif c[0] == 'template':
             blocks[int(c[2], 16)].add(Block(int(c[2], 16), int(c[3]), int(c[4], 16)))
         elif c[0] == 'insn':
-            rows[(c[1], c[2])] = c
+            held[(c[1], c[2])] = c
         elif c[0] == 'dep':
             masks[(c[1], c[2])][(c[3], int(c[4]))] = int(c[5], 16)
+        elif c[0] == 'entry':
+            first.append(row)
+            break
     if isa is None:
         raise Failure('the rows carry no header: is this cst_decode --format=tsv output?')
-    insns = {}
-    for where, c in rows.items():
+    insns, placed = {}, {}
+    for where, c in held.items():
         srcs, dsts, loads, stores = names(c[8]), names(c[9]), int(c[10]), int(c[11])
         halves = int(c[15], 16) if c[15] else 0
         carried = (REGISTER_HALF if halves & 1 else ()) + (ADDRESS_HALF if halves & 2 else ())
@@ -168,7 +194,86 @@ def read_trace(lines):
                     imm=int(c[12]) if c[12] else None,
                     deps=dependencies(srcs, dsts, loads, stores, masks[where], carried))
         insns.setdefault((insn.pc, insn.raw), insn)
-    return Dictionary(isa, insns, blocks)
+        placed[where] = insn
+    return Dictionary(isa, insns, blocks), placed, first
+
+
+# PLAN format §f: "A decoder reads the header (maps, trailer), then the templates member,
+# joining by ``template_id``"
+def read_trace(rows, body):
+    """The content of cst_decode's tsv rows, read once as they come: the dictionary, which the
+    decoder prints whole before the body, and the correct path's streams where `body` asks
+    for them.  The rows are read to their end either way."""
+    rows = iter(rows)
+    dictionary, placed, first = read_dictionary(rows)
+    streams = collections.OrderedDict()
+    for thread, step in trace_steps(itertools.chain(first, rows), placed, body):
+        streams.setdefault(thread, []).append(step)
+    return Content(dictionary, streams)
+
+
+# PLAN 03 §T9: "`BRANCH_TAKEN`, `BRANCH_TARGET` (target − terminator pc) on the terminator's
+# position"
+# PLAN 03 §T9: "`DST_REG_WIDTH{k}` (the wire carries the static width per entry)"
+# PLAN 02 §0: "A fact the tracer could not see is recorded as absent or unresolved, never
+# guessed and never a placeholder"
+def trace_step(insn, cells):
+    """One executed instruction of the trace, from its dictionary row and its cells
+    {(family, slot): value}.  A destination whose width reads 0 has no value in the entry,
+    and none is read for it: the zero in its value cell is the decoder's."""
+    def accesses(side):
+        return [(cells.get((side + '_ADDR', k)), cells.get((side + '_SIZE', k)),
+                 cells.get((side + '_DATA', k)))
+                for k in range(cells.get(('N_%sS' % side, 0), 0))]
+
+    def value(k):
+        return cells.get(('DST_REG', k)) if cells.get(('DST_REG_WIDTH', k)) else None
+    went, taken = cells.get(('BRANCH_TARGET', 0)), cells.get(('BRANCH_TAKEN', 0))
+    return Step(pc=insn.pc, word=int.from_bytes(bytes.fromhex(insn.raw), 'little'),
+                size=len(insn.raw) // 2, opcode=insn.opcode, kind=insn.kind,
+                writes=[(name, value(k)) for k, name in enumerate(insn.dsts)],
+                loads=[address for address, _, _ in accesses('LOAD')], stores=accesses('STORE'),
+                went=None if went is None else (insn.pc + went) & MASK,
+                taken=None if taken is None else bool(taken))
+
+
+# PLAN format §4.2a: "The instruction count an entry contributes to the trace is
+# ``bb_stop - bb_start``, not ``num_insns``."
+def entry_steps(entry, cells, placed):
+    """(thread, Step) of each instruction an entry runs: `entry` is its row's (seq, template,
+    thread, start, stop), `cells` its correct-path cells by instruction."""
+    seq, template, thread, start, stop = entry
+    for index in range(start, stop):
+        if (template, str(index)) not in placed:
+            raise Failure('entry %d runs instruction %d of template %s, which the '
+                          'dictionary does not hold' % (seq, index, template))
+        yield thread, trace_step(placed[(template, str(index))], cells[index])
+
+
+def trace_steps(rows, placed, body):
+    """(thread, Step) of cst_decode's entry and cell rows, the correct path's, an entry's as
+    its rows end; `placed` is the dictionary's instructions by (template, index).  Nothing
+    where `body` asks for none: the rows are passed over then, and read to their end all the
+    same, since a dictionary row among them is one the dictionary read lacks."""
+    entry, cells = None, None
+    for row in rows:
+        kind = row.partition('\t')[0]
+        if kind in ('template', 'insn', 'dep'):
+            raise Failure('a %s row follows the first entry: the rows are not in the order '
+                          'cst_decode prints them' % kind)
+        if not body or kind not in ('entry', 'cell'):
+            continue
+        c = row.split('\t')
+        if kind == 'cell':
+            if c[2] == '-1':
+                cells[int(c[3])][(c[5], int(c[6]))] = int(c[7], 16)
+            continue
+        if entry:
+            yield from entry_steps(entry, cells, placed)
+        entry = (int(c[1]), c[2], int(c[3]), int(c[5]), int(c[6]))
+        cells = collections.defaultdict(dict)
+    if entry:
+        yield from entry_steps(entry, cells, placed)
 
 
 # --- the golden tracer's trace -------------------------------------------------------------------
@@ -259,10 +364,14 @@ def read_golden(lines):
             masks.update(((family, at), int(value, 16))
                          for at, value in enumerate(v for v in values.split(', ') if v))
     close()
-    return Dictionary(None, insns, blocks)
+    # PLAN validation §1: "a flawed reference for the whole shape: templates, entries, wrong
+    # paths, context records, options"
+    return Content(Dictionary(None, insns, blocks), {})
 
 
 def golden_text(args):
+    if not args.reference_decode:
+        raise Failure('the golden tracer\'s trace needs --reference-decode, its own decoder')
     # one body entry is enough: the dictionary is printed before the body
     return lines_of([args.reference_decode, '--format=raw', '--max', '1', args.reference])
 
@@ -402,10 +511,127 @@ GOLDEN_RISCV = GOLDEN_COMMON + [
 
 GOLDEN_ROWS = {'riscv64': GOLDEN_RISCV}
 
-# A source: how its trace is brought to text, how the text is read, and its recorded rows by
-# ISA.
-Source = collections.namedtuple('Source', 'text read rows')
-SOURCES = {'golden': Source(golden_text, read_golden, GOLDEN_ROWS)}
+
+# --- Spike's commit log --------------------------------------------------------------------------
+
+# A commit line: the hart, the privilege the instruction ran at, its PC, its word, and what it
+# wrote and touched.
+SPIKE_LINE = re.compile(r'core\s+(\d+): (\d) 0x([0-9a-f]+) \(0x([0-9a-f]+)\)(.*)')
+# The vector configuration an instruction ran under, which Spike puts before what it wrote:
+# e<element width> m<group multiplier> l<vl>.
+SPIKE_SHAPE = re.compile(r'e\d+|mf?\d+|l\d+')
+SPIKE_REGISTER = re.compile(r'[xfv]\d+|c\d+_\w+')
+
+# Spike's names in the trace's: the integer registers, and the CSRs the tracer's register map
+# gives an id of their own, by CSR number.
+# PLAN 04 §3.2: "`GPR n → REG_GPR{n}` (RISC-V `x0`, MIPS `$zero`, AArch64 `xzr` → `REG_ZERO`;
+# the architected `SP`, `LR`, frame pointer → their singletons)"
+SPIKE_GPR = {0: 'REG_ZERO', 1: 'REG_LR', 2: 'REG_SP', 8: 'REG_FP_REG'}
+# PLAN 04 §3.2: "RISC-V `vstart → REG_VSTART`, `vcsr`/MSACSR → `REG_VCSR`, every other `SYS →
+# REG_SYS`."
+SPIKE_CSR = {0x001: 'REG_FCSR', 0x002: 'REG_FCSR', 0x003: 'REG_FCSR', 0x008: 'REG_VSTART',
+             0x009: 'REG_VCSR', 0x00a: 'REG_VCSR', 0x00f: 'REG_VCSR', 0x100: 'REG_FLAGS',
+             0x300: 'REG_FLAGS', 0xc20: 'REG_VCTRL', 0xc21: 'REG_VCTRL'}
+
+
+def spike_register(token):
+    if token[0] == 'c':
+        return SPIKE_CSR.get(int(token[1:].split('_')[0]), 'REG_SYS')
+    number = int(token[1:])
+    if token[0] == 'x':
+        return SPIKE_GPR.get(number, 'REG_GPR%d' % number)
+    return ('REG_FPR%d' if token[0] == 'f' else 'REG_VEC%d') % number
+
+
+# PLAN validation §1: "correct path: the committed instruction stream with register writes,
+# memory accesses and CSR reads"
+def spike_step(pc, word, tokens):
+    """One commit line as a step.  A register is followed by its value; `mem` by an address,
+    and for a store by the datum, printed as wide as the access."""
+    writes, loads, stores, at = [], [], [], 0
+    while at < len(tokens):
+        token = tokens[at]
+        if token == 'mem' and at + 2 < len(tokens) and tokens[at + 2].startswith('0x'):
+            datum = tokens[at + 2]
+            stores.append((int(tokens[at + 1], 16), (len(datum) - 2) // 2, int(datum, 16)))
+            at += 3
+        elif token == 'mem' and at + 1 < len(tokens):
+            loads.append(int(tokens[at + 1], 16))
+            at += 2
+        elif SPIKE_REGISTER.fullmatch(token) and at + 1 < len(tokens):
+            writes.append((spike_register(token), int(tokens[at + 1], 16)))
+            at += 2
+        elif SPIKE_SHAPE.fullmatch(token):
+            at += 1
+        else:
+            raise Failure('Spike\'s log has a token the reader does not know at 0x%x: %s'
+                          % (pc, token))
+    return Step(pc=pc, word=word, size=4 if word & 3 == 3 else 2, opcode=None, kind=None,
+                writes=writes, loads=loads, stores=stores, went=None, taken=None)
+
+
+def read_spike(lines):
+    """The one stream of Spike's commit log (spike -l --log-commits): its user-mode lines, in
+    order.  The lines of other privileges are the proxy kernel's own."""
+    steps, harts = [], set()
+    for line in lines:
+        found = SPIKE_LINE.match(line)
+        if found and found.group(2) == '0':
+            harts.add(found.group(1))
+            steps.append(spike_step(int(found.group(3), 16), int(found.group(4), 16),
+                                    found.group(5).split()))
+    if len(harts) != 1:
+        raise Failure('the log holds the user-mode commits of %d harts: is this spike '
+                      '--log-commits output of one hart?' % len(harts))
+    # where control went after an instruction is the PC of the next one
+    after = [step._replace(went=following.pc) for step, following in zip(steps, steps[1:])]
+    return Content(None, {0: after + steps[-1:]})
+
+
+def spike_text(args):
+    return lines_in(args.reference)
+
+
+# The recorded differences from Spike's commit log, each adjudicated from the plan and the
+# architecture.
+SPIKE_RISCV = [
+    Row('silent', 'stream', 'GEN_OP_SYSCALL', 'present', NOTHING,
+        'Spike\'s commit log lists the instructions that committed, and an environment call '
+        'traps; the trace records it as the instruction that retired, with the registers the '
+        'OS changed (02 §3.2)'),
+    Row('choice', 'writes', ANY, 'REG_ZERO=0x0', NOTHING,
+        'the zero register is a real register: a write of it is recorded (02 §1.1)'),
+    Row('choice', 'writes', ANY, 'REG_FLAGS', NOTHING,
+        'an instruction that changes FP or vector state sets mstatus.FS or VS to Dirty, and '
+        'every architectural write is a destination (02 §1.1); Spike logs no write of mstatus '
+        'for it'),
+    Row('choice', 'writes', 'GEN_OP_VEC_.*', r'REG_VEC\d+=0x[0-9a-f]+', NOTHING,
+        'the destinations are every register the instruction may write, each with its value '
+        'after the instruction: the whole of a group under any vtype, and a register whose '
+        'elements were all masked off (02 §1.1); Spike logs a register where it wrote an '
+        'element'),
+    Row('choice', 'writes', 'GEN_OP_MOV', r'REG_VCTRL=0x[0-9a-f]+', NOTHING,
+        'vsetvli and its kin write vl and vtype, and every architectural write is a '
+        'destination (02 §1.1); Spike logs the one whose value changed'),
+    Row('choice', 'writes', ANY, NOTHING, 'REG_VSTART=0x0',
+        'the reset of vstart by a vector instruction is the bound of 01 §3.10 (02 §1.3)'),
+    Row('choice', 'writes', 'GEN_OP_FP_.*|GEN_OP_VEC_.*', NOTHING, 'REG_FCSR',
+        'the accumulated exception flags are the bound of 01 §3.10, not a write of every FP '
+        'instruction (02 §1.3)'),
+    Row('choice', 'loads', 'GEN_OP_PREFETCH', r'\d+:0x[0-9a-f]+', NOTHING,
+        'a software prefetch carries a synthesized effective address (02 §1.2); it reads no '
+        'memory, and Spike logs none'),
+    # PLAN 02 §1.2: "A block zero (DC ZVA, CBO.ZERO) is one block-sized store."
+    Row('choice', 'stores', 'GEN_OP_STORE', r'\d+:0x[0-9a-f]+/64=0x0', NOTHING,
+        'a block zero is one block-sized store (02 §1.2); Spike clears cbo.zero\'s block in '
+        'its own memory and logs no write for it'),
+]
+
+# A source: how its trace is brought to text, how the text is read, its recorded rows by ISA,
+# and whether what it holds is of the body (the trace is then decoded whole).
+Source = collections.namedtuple('Source', 'text read rows body')
+SOURCES = {'golden': Source(golden_text, read_golden, GOLDEN_ROWS, False),
+           'spike': Source(spike_text, read_spike, {'riscv64': SPIKE_RISCV}, True)}
 
 
 # --- the comparison ------------------------------------------------------------------------------
@@ -465,6 +691,108 @@ def compare(ours, theirs):
     return out
 
 
+# A register whose generic id gathers several architectural registers is compared by name: the
+# value a source gives under the name is of one of them.
+# PLAN 01 §3.4: "two architectural registers share one generic ID **exactly when a consumer
+# ordering one against the other is right, and get separate IDs when it is not**"
+BY_NAME = ('REG_FCSR', 'REG_VCSR', 'REG_FLAGS', 'REG_SYS')
+
+
+# PLAN validation §3: "opcode class, operand sets, access addresses and sizes, values where
+# both carry them, branch direction and target"
+def compare_steps(ours, theirs):
+    """Every field on which one executed instruction differs between the trace and the
+    reference: the registers written (`NAME=0x<value>`), the loads (`<k>:0x<address>`), the
+    stores (`<k>:0x<address>/<size>=0x<value>`), where control went, and the direction where
+    the next PC shows one (a branch to its own fall-through has a direction it does not
+    show).  A value is compared where both carry it."""
+    bare = set(BY_NAME) | {name for step in (ours, theirs) for name, value in step.writes
+                           if value is None}
+    valued = all(datum is not None for step in (ours, theirs) for _, _, datum in step.stores)
+
+    def writes(step):
+        return [name if name in bare else '%s=0x%x' % (name, value)
+                for name, value in step.writes]
+
+    def stores(step):
+        return ['%d:0x%x/%d' % (k, address, size) + ('=0x%x' % datum if valued else '')
+                for k, (address, size, datum) in enumerate(step.stores)]
+
+    def loads(step):
+        return ['%d:0x%x' % (k, address) for k, address in enumerate(step.loads)]
+
+    out = differ('writes', ours.opcode, writes(ours), writes(theirs))
+    out += differ('loads', ours.opcode, loads(ours), loads(theirs))
+    out += differ('stores', ours.opcode, stores(ours), stores(theirs))
+    if ours.went is not None and theirs.went is not None:
+        out += differ('went', ours.opcode, [hex(ours.went)], [hex(theirs.went)])
+        if ours.taken is not None and ours.went != ours.pc + ours.size:
+            out += differ('taken', ours.opcode, [ours.taken],
+                          [theirs.went != theirs.pc + theirs.size])
+    return out
+
+
+# PLAN validation §3: "aligns the two streams instruction by instruction (by PC and order
+# within a thread)"
+def walk(ours, theirs):
+    """(the steps both streams hold, paired in order; the steps one of them holds alone, each
+    a difference of the field `stream`).  A step only the trace holds is passed over, so the
+    walk goes on wherever a row records why the reference has none; past a step only the
+    reference holds there is no going on, and what is left of it is one difference."""
+    pairs, lone, at = [], [], 0
+    for step in ours:
+        if at < len(theirs) and (step.pc, step.word) == (theirs[at].pc, theirs[at].word):
+            pairs.append((step, theirs[at]))
+            at += 1
+        else:
+            lone.append((step, Diff('stream', step.opcode, frozenset(['present']), frozenset())))
+    if at < len(theirs):
+        left = frozenset(['%d left from here' % (len(theirs) - at)])
+        lone.append((theirs[at], Diff('stream', 'reference', frozenset(), left)))
+    if not pairs:
+        raise Failure('the trace\'s stream and the reference\'s hold no instruction in common')
+    return pairs, lone
+
+
+# PLAN validation §3: "a run passes when every difference is a recorded choice and fails on any
+# other"
+def dictionary_diffs(ours, theirs):
+    """[(subject, difference)] over the instructions both dictionaries hold and the blocks of
+    the trace from a start the reference holds a block from."""
+    if not any(key in theirs.insns for key in ours.insns):
+        raise Failure('the trace and the reference hold no instruction in common: there is '
+                      'nothing to compare')
+    found = [(insn, diff) for key, insn in ours.insns.items() if key in theirs.insns
+             for diff in compare(insn, theirs.insns[key])]
+    found += [(block, block_diff(block, theirs))
+              for start in ours.blocks if start in theirs.blocks
+              for block in sorted(ours.blocks[start] - theirs.blocks[start])]
+    for what, mine, other in (('instructions', ours.insns, theirs.insns),
+                              ('blocks', set().union(*ours.blocks.values()),
+                               set().union(*theirs.blocks.values()))):
+        print('%s: %d in the trace, %d in the reference, %d in both'
+              % (what, len(mine), len(other), sum(key in other for key in mine)))
+    return found
+
+
+# PLAN validation §3: "aligns the two streams instruction by instruction (by PC and order
+# within a thread)"
+def stream_diffs(ours, theirs):
+    """[(subject, difference)] over the threads both hold a stream of."""
+    if not set(ours) & set(theirs):
+        raise Failure('the reference holds a stream of thread %s and the trace of %s: there '
+                      'is nothing to compare (was the trace decoded with its body?)'
+                      % (sorted(theirs), sorted(ours)))
+    found = []
+    for thread in sorted(set(ours) & set(theirs)):
+        pairs, lone = walk(ours[thread], theirs[thread])
+        found += lone + [(mine, diff) for mine, other in pairs
+                         for diff in compare_steps(mine, other)]
+        print('thread %d: %d executed in the trace, %d in the reference, %d in both'
+              % (thread, len(ours[thread]), len(theirs[thread]), len(pairs)))
+    return found
+
+
 def covered(diff, rows):
     """The rows that together cover the difference; [] when they do not."""
     rows = [r for r in rows if re.fullmatch(r.field, diff.field) and
@@ -479,30 +807,26 @@ def covered(diff, rows):
     return [r for r in rows if r in used]
 
 
+# PLAN validation §3: "each such difference is written down once (the adjudication list below)
+# and then expected"
 def score(trace, reference, rows):
-    """(recorded differences by row, disagreements) over the content both dictionaries hold."""
-    by_row, open_diffs = collections.Counter(), []
-    pairs = [(insn, compare(insn, reference.insns[key])) for key, insn in trace.insns.items()
-             if key in reference.insns]
-    pairs += [(block, [block_diff(block, reference)])
-              for start in trace.blocks if start in reference.blocks
-              for block in sorted(trace.blocks[start] - reference.blocks[start])]
-    for subject, diffs in pairs:
-        for diff in diffs:
-            mine = covered(diff, rows)
-            by_row.update(mine)
-            if not mine:
-                open_diffs.append((subject, diff))
+    """(recorded differences by row, disagreements) over the content both hold."""
+    by_row, open_diffs, found = collections.Counter(), [], []
+    if reference.dictionary is not None:
+        found += dictionary_diffs(trace.dictionary, reference.dictionary)
+    if reference.streams:
+        found += stream_diffs(trace.streams, reference.streams)
+    for subject, diff in found:
+        mine = covered(diff, rows)
+        by_row.update(mine)
+        if not mine:
+            open_diffs.append((subject, diff))
     return by_row, open_diffs
 
 
-def report(trace, reference, rows, by_row, open_diffs, limit):
-    for what, mine, theirs in (('instructions', trace.insns, reference.insns),
-                               ('blocks', set().union(*trace.blocks.values()),
-                                set().union(*reference.blocks.values()))):
-        both = sum(key in theirs for key in mine)
-        print('%s: %d in the trace, %d in the reference, %d in both'
-              % (what, len(mine), len(theirs), both))
+# PLAN validation §3: "a run passes when every difference is a recorded choice and fails on any
+# other"
+def report(rows, by_row, open_diffs, limit):
     for row in rows:
         if row in by_row:
             print('%-7s %6d  %s on %s: %s' % (row.what, by_row[row], row.field, row.opcodes,
@@ -514,41 +838,42 @@ def report(trace, reference, rows, by_row, open_diffs, limit):
         if d in shown or len(shown) >= limit:
             continue
         shown.add(d)
-        where = '0x%x %s' % (subject.pc, subject.raw) if isinstance(subject, Insn) else \
-            'the block at 0x%x' % subject.start
+        where = 'the block at 0x%x' % subject.start if isinstance(subject, Block) else \
+            '0x%x %s' % (subject.pc, getattr(subject, 'raw', None) or '%x' % subject.word)
         print('DISAGREE %-16s %-18s x%-5d trace-only {%s} reference-only {%s}  first at %s'
               % (d.field, d.name, classes[d], ','.join(sorted(d.trace)),
                  ','.join(sorted(d.ref)), where))
 
 
+# PLAN validation §4: "one comparison harness with a reader per source: correct path and
+# wrong-path content from each tool's own trace format"
 def read_both(args, source):
-    """(the trace's dictionary, the reference's) from the files or the decoders given."""
+    """(the trace's content, the reference's) from the files or the decoders given."""
     if args.tsv:
-        trace = read_trace(lines_in(args.tsv))
+        trace = read_trace(lines_in(args.tsv), source.body)
     elif args.trace and args.cst_decode:
-        trace = read_trace(lines_of([args.cst_decode, '--format=tsv', '--templates-only',
-                                     args.trace]))
+        whole = [] if source.body else ['--templates-only']
+        trace = read_trace(lines_of([args.cst_decode, '--format=tsv'] + whole + [args.trace]),
+                           source.body)
     else:
         raise Failure('give TRACE.cst with --cst-decode, or --tsv FILE')
     if args.reference_text:
         reference = source.read(lines_in(args.reference_text))
-    elif args.reference and args.reference_decode:
+    elif args.reference:
         reference = source.read(source.text(args))
     else:
-        raise Failure('give REFERENCE with --reference-decode, or --reference-text FILE')
-    if not any(key in reference.insns for key in trace.insns):
-        raise Failure('the trace and the reference hold no instruction in common: there is '
-                      'nothing to compare')
+        raise Failure('give REFERENCE, or --reference-text FILE')
     return trace, reference
 
 
 def main():
     parser = argparse.ArgumentParser(description='Compare a trace with a reference source.')
     parser.add_argument('trace', nargs='?', help='TRACE.cst (needs --cst-decode)')
-    parser.add_argument('reference', nargs='?', help='the source\'s trace of the same program')
+    parser.add_argument('reference', nargs='?', help='the source\'s trace of the same program: '
+                        'the golden tracer\'s .cst, or Spike\'s log (spike -l --log-commits)')
     parser.add_argument('--against', required=True, choices=sorted(SOURCES))
     parser.add_argument('--cst-decode', help='the cst_decode of the build under test')
-    parser.add_argument('--reference-decode', help='the source\'s own decoder')
+    parser.add_argument('--reference-decode', help='the source\'s own decoder (golden)')
     parser.add_argument('--tsv', help='the trace already decoded (--format=tsv), as a file')
     parser.add_argument('--reference-text', help='the reference already brought to text')
     parser.add_argument('--limit', type=int, default=60, help='disagreement classes to print')
@@ -556,12 +881,12 @@ def main():
     source = SOURCES[args.against]
     try:
         trace, reference = read_both(args, source)
+        rows = source.rows.get(trace.dictionary.isa, [])
+        by_row, open_diffs = score(trace, reference, rows)
     except Failure as failure:
         print('cst_compare: cannot compare: %s' % failure, file=sys.stderr)
         return 2
-    rows = source.rows.get(trace.isa, [])
-    by_row, open_diffs = score(trace, reference, rows)
-    report(trace, reference, rows, by_row, open_diffs, args.limit)
+    report(rows, by_row, open_diffs, args.limit)
     return 1 if open_diffs else 0
 
 

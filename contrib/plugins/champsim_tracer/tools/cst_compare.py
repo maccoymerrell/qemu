@@ -35,7 +35,9 @@
 # and the one memory address its line gives.  Of an x86-64 program the lines are micro-ops, and
 # the result of a micro-op that sets flags is one of gem5's flag registers: what an instruction
 # wrote is read from the register lines gem5 prints beside the trace, and each pass of the
-# micro-ops of a repeated string instruction is an execution of its own.
+# micro-ops of a repeated string instruction is an execution of its own.  Of an AArch64 or a
+# MIPS program, too, what an instruction wrote is read from the register lines; of a MIPS
+# program, control goes where a branch or jump sent it after the delay slot that follows it.
 # PLAN validation §1: "correct path on all four; **the only arbiter of wrong-path content**"
 # PIN runs an x86-64 program on the processor itself, and tools/cst_pin.cc under it writes a
 # line for every execution of an instruction: the correct path as the hardware ran it, a
@@ -82,12 +84,16 @@ Dictionary = collections.namedtuple('Dictionary', 'isa insns blocks')
 # wrote as (name, value), value None where the source carries none and a Part where it carries
 # the value in part, its loads as (address, size), size None where the source gives none, its
 # stores as (address, size, value), the PC control went to after it and whether it was taken
-# (each None where the source does not say).  The registers written, the loads or the stores
-# are None as a whole where the source does not state them for the instruction, which is not
-# the empty list of an instruction it states to have none.
+# (each None where the source does not say), and the PC its block falls through to, past the
+# delay slot where one follows (the trace's: a reference's steps have none).  The registers
+# written, the loads or the stores are None as a whole where the source does not state them
+# for the instruction, which is not the empty list of an instruction it states to have none.
 # PLAN validation §3: "aligns the two streams instruction by instruction (by PC and order
 # within a thread)"
-Step = collections.namedtuple('Step', 'pc word size opcode kind writes loads stores went taken')
+# PLAN 03 §1: "of a template is the PC after the terminator, after the delay slot where
+# there is one"
+Step = collections.namedtuple('Step', 'pc word size opcode kind writes loads stores went taken '
+                              'fall', defaults=(None,))
 
 # A value a source carries in part: `known` has the bits it states.
 Part = collections.namedtuple('Part', 'value known')
@@ -183,17 +189,18 @@ def names(column):
 
 # PLAN 04 §4.2: "objdump-style text and a machine-readable `--format=tsv` for the validator"
 def read_dictionary(rows):
-    """(the dictionary of cst_decode's tsv rows, each instruction by (template, index), the
-    body's first entry row where the rows reach one): the rows are read up to that entry and
-    no further."""
+    """(the dictionary of cst_decode's tsv rows, each instruction and the fall-through of its
+    template by (template, index), the body's first entry row where the rows reach one): the
+    rows are read up to that entry and no further."""
     isa, held, masks = None, collections.OrderedDict(), collections.defaultdict(dict)
-    blocks, first = collections.defaultdict(set), []
+    blocks, falls, first = collections.defaultdict(set), {}, []
     for row in rows:
         c = row.split('\t')
         if c[:2] == ['header', 'isa']:
             isa = TRACE_ISAS.get(int(c[2]))
         elif c[0] == 'template':
             blocks[int(c[2], 16)].add(Block(int(c[2], 16), int(c[3]), int(c[4], 16)))
+            falls[c[1]] = int(c[4], 16)
         elif c[0] == 'insn':
             held[(c[1], c[2])] = c
         elif c[0] == 'dep':
@@ -214,7 +221,7 @@ def read_dictionary(rows):
                     imm=int(c[12]) if c[12] else None,
                     deps=dependencies(srcs, dsts, loads, stores, masks[where], carried))
         insns.setdefault((insn.pc, insn.raw), insn)
-        placed[where] = insn
+        placed[where] = (insn, falls[where[0]])
     return Dictionary(isa, insns, blocks), placed, first
 
 
@@ -237,10 +244,11 @@ def read_trace(rows, body):
 # PLAN 03 §T9: "`DST_REG_WIDTH{k}` (the wire carries the static width per entry)"
 # PLAN 02 §0: "A fact the tracer could not see is recorded as absent or unresolved, never
 # guessed and never a placeholder"
-def trace_step(insn, cells):
-    """One executed instruction of the trace, from its dictionary row and its cells
-    {(family, slot): value}.  A destination whose width reads 0 has no value in the entry,
-    and none is read for it: the zero in its value cell is the decoder's."""
+def trace_step(insn, cells, fall):
+    """One executed instruction of the trace, from its dictionary row, its cells
+    {(family, slot): value} and the fall-through of its template.  A destination whose width
+    reads 0 has no value in the entry, and none is read for it: the zero in its value cell is
+    the decoder's."""
     def accesses(side):
         return [(cells.get((side + '_ADDR', k)), cells.get((side + '_SIZE', k)),
                  cells.get((side + '_DATA', k)))
@@ -255,7 +263,7 @@ def trace_step(insn, cells):
                 loads=[(address, size) for address, size, _ in accesses('LOAD')],
                 stores=accesses('STORE'),
                 went=None if went is None else (insn.pc + went) & MASK,
-                taken=None if taken is None else bool(taken))
+                taken=None if taken is None else bool(taken), fall=fall)
 
 
 # PLAN format §4.2a: "The instruction count an entry contributes to the trace is
@@ -268,7 +276,8 @@ def entry_steps(entry, cells, placed):
         if (template, str(index)) not in placed:
             raise Failure('entry %d runs instruction %d of template %s, which the '
                           'dictionary does not hold' % (seq, index, template))
-        yield thread, trace_step(placed[(template, str(index))], cells[index])
+        insn, fall = placed[(template, str(index))]
+        yield thread, trace_step(insn, cells[index], fall)
 
 
 def trace_steps(rows, placed, body):
@@ -1492,16 +1501,64 @@ def gem5_a64_fold(step, texts, written):
     return {'stores'} if 'IsAtomic' in flags and texts[0].startswith('cas') else set()
 
 
+# MIPS's general registers in the trace's names, by number.
+# PLAN 04 §3.2: "`GPR n → REG_GPR{n}` (RISC-V `x0`, MIPS `$zero`, AArch64 `xzr` → `REG_ZERO`;
+# the architected `SP`, `LR`, frame pointer → their singletons)"
+MIPS_GPR = {0: 'REG_ZERO', 29: 'REG_SP', 30: 'REG_FP_REG', 31: 'REG_LR'}
+# gem5 numbers the accumulators after the 32 general registers, LO before HI; the first is
+# MIPS32's own HI and LO.
+# PLAN 04 §3.2: "MIPS `HI/LO n → REG_ACCHI{n}/REG_ACC{n}`, `DSPControl → REG_DSPCTRL`"
+GEM5_MIPS_HILO = {32: 'REG_ACC0', 33: 'REG_ACCHI0'}
+# The loads and stores of the bytes from an address to the edge of its word.
+GEM5_MIPS_PARTIAL = ('lwl', 'lwr', 'swl', 'swr')
+
+
+# What a MIPS line states is read by its flags and by the register lines of its tick.  A
+# load's line gives its address, and a store's its address and its datum, the bytes stored.
+# Of a load or a store of the bytes from its address to the edge of its word (LWL, LWR, SWL,
+# SWR) the line gives the aligned word, its address and of a store the word as the store left
+# it: what it accessed is not told from them, and is left unstated.  A store-conditional has
+# its line whether it stored or not, and the status it wrote, the one register of its tick,
+# says which.  A register line is of a general register or of HI or LO, whole as the
+# instruction left it; gem5 logs no write of $zero.
+# PLAN validation §1: "the referee's workaround table for a Capstone or LLVM defect, in the
+# validator's cell for a PIN, Spike or gem5 normalisation"
+def gem5_mips_fold(step, texts, written):
+    """One line's facts into the step of its instruction: `texts` are its fields behind the
+    PC (the disassembly, the class, the results) and `written` the registers logged at its
+    tick, as (class, name, number, value).  The fields it leaves unstated."""
+    flags, result, address = gem5_stated(step.pc, texts[-1])
+    for kind, _, number, value in written:
+        name = None
+        if kind == 'integer':
+            name = (MIPS_GPR.get(number, 'REG_GPR%d' % number) if number < 32
+                    else GEM5_MIPS_HILO.get(number))
+        if name:
+            step.writes.append((name, value))
+    if texts[0].partition(' ')[0] in GEM5_MIPS_PARTIAL:
+        return {'loads' if 'IsLoad' in flags else 'stores'}
+    if 'IsStoreConditional' in flags:
+        step.stores.extend([(address, None, None)] if [v for _, v in step.writes] == [1]
+                           else [])
+    elif 'IsStore' in flags:
+        step.stores.append((address, None, result))
+    elif 'IsLoad' in flags:
+        step.loads.append((address, None))
+    return set()
+
+
 # gem5's trace of one ISA: how a line's facts are folded into the step of its instruction;
-# the instructions whose micro-ops loop, each pass an execution of its own (None: none); and
-# whether what an instruction wrote is read from the register lines.  The loader sets
-# registers at the tick of the first instruction, whose own are then not told from its.
+# the instructions whose micro-ops loop, each pass an execution of its own (None: none);
+# whether what an instruction wrote is read from the register lines; and whether a delay slot
+# follows every control instruction.  The loader sets registers at the tick of the first
+# instruction, whose own are then not told from its.
 # PLAN validation §3: "PIN, Spike and gem5 need their own setup (a reader per source's trace
 # format, the same binary and inputs, the pins of 01 §3.9)"
-Dialect = collections.namedtuple('Dialect', 'fold repeated logged')
-GEM5_OF_RISCV = Dialect(gem5_riscv_fold, None, False)
-GEM5_OF_X86 = Dialect(gem5_x86_fold, GEM5_X86_REPEATED, True)
-GEM5_OF_A64 = Dialect(gem5_a64_fold, None, True)
+Dialect = collections.namedtuple('Dialect', 'fold repeated logged slotted')
+GEM5_OF_RISCV = Dialect(gem5_riscv_fold, None, False, False)
+GEM5_OF_X86 = Dialect(gem5_x86_fold, GEM5_X86_REPEATED, True, False)
+GEM5_OF_A64 = Dialect(gem5_a64_fold, None, True, False)
+GEM5_OF_MIPS = Dialect(gem5_mips_fold, None, True, True)
 
 
 # PLAN 02 §1.4: "One body entry per iteration, everywhere: correct path and wrong path alike"
@@ -1509,7 +1566,7 @@ def read_gem5(dialect, lines):
     """The one stream of gem5's execution trace: an instruction for every line that is not of
     a micro-op, with what its line and the lines of its micro-ops state, and one more for
     every further pass of the micro-ops of an instruction that repeats."""
-    steps, unstated, threads, written, last = [], [], set(), [], -1
+    steps, unstated, slots, threads, written, last = [], [], [], set(), [], -1
     for line in lines:
         found = GEM5_SET.match(line)
         if found and dialect.logged:
@@ -1528,6 +1585,7 @@ def read_gem5(dialect, lines):
             steps.append(Step(pc=pc, word=None, size=None, opcode=None, kind=None, writes=[],
                               loads=[], stores=[], went=None, taken=None))
             unstated.append(set())
+            slots.append(dialect.slotted and 'IsControl' in gem5_stated(pc, texts[-1])[0])
         elif not steps or steps[-1].pc != pc:
             raise Failure('gem5\'s trace has a micro-op at 0x%x and no instruction before it'
                           % pc)
@@ -1541,8 +1599,12 @@ def read_gem5(dialect, lines):
         raise Failure('the text holds the execution trace of %d threads: is this gem5 '
                       '--debug-flags=ExecAll output of one thread?' % len(threads))
     unstated[0] |= {'writes'} if dialect.logged else set()
-    # where control went after an instruction is the PC of the next one
-    after = [following.pc for following in steps[1:]] + [None]
+    # where control went after an instruction is the PC of the next one, and after one its
+    # delay slot follows, of the one after the slot: gem5 annuls no slot, for it runs no
+    # branch-likely that is not taken (its MIPS Branch format sends one back to itself)
+    # PLAN 02 §2: "The slot is part of the branch's block, recorded in the order [branch,"
+    after = [steps[k + 1 + slot].pc if k + 1 + slot < len(steps) else None
+             for k, slot in enumerate(slots)]
     return Content(None, {0: [step._replace(went=went, **dict.fromkeys(silent))
                               for step, went, silent in zip(steps, after, unstated)]})
 
@@ -1604,6 +1666,23 @@ GEM5_A64 = [
     Row('silent', 'writes', ANY, r'REG_VEC\d+=0x[0-9a-f]+', NOTHING,
         'the register lines read are of gem5\'s integer and flag classes, and a vector '
         'register is of neither'),
+]
+
+# The recorded differences from gem5's execution trace of a MIPS program.
+# PLAN validation §3: "A difference not on this list is a defect in the tracer until shown
+# otherwise and recorded here."
+GEM5_MIPS = [
+    Row('silent', 'stream', 'GEN_OP_SYSCALL', 'present', NOTHING,
+        'gem5\'s execution trace has no line for a SYSCALL of a program whose system calls it '
+        'emulates; the trace records it as the instruction that retired (02 §3.2)'),
+    Row('choice', 'writes', ANY, 'REG_ZERO=0x0', NOTHING,
+        'the zero register is a real register: a write of it is recorded (02 §1.1)'),
+    Row('defect', 'loads', 'GEN_OP_PREFETCH', r'\d+:0x[0-9a-f]+', NOTHING,
+        'a software prefetch carries a synthesized effective address (02 §1.2); gem5 has PREF '
+        'unimplemented for MIPS and runs nothing for it'),
+    Row('defect', 'loads', 'GEN_OP_CACHE_FLUSH', r'\d+:0x[0-9a-f]+', NOTHING,
+        'a cache operation by address carries a synthesized effective address (02 §1.2); gem5 '
+        'has SYNCI unimplemented and runs nothing for it'),
 ]
 
 # --- the PIN tool's lines ------------------------------------------------------------------------
@@ -1747,7 +1826,8 @@ SOURCES = {
     'gem5': Source(plain_text, True, {
         'riscv64': Reading(lambda text: read_gem5(GEM5_OF_RISCV, text), GEM5_RISCV, BY_NAME),
         'x86_64': Reading(lambda text: read_gem5(GEM5_OF_X86, text), GEM5_X86, BY_NAME),
-        'aarch64': Reading(lambda text: read_gem5(GEM5_OF_A64, text), GEM5_A64, GATHERED)}),
+        'aarch64': Reading(lambda text: read_gem5(GEM5_OF_A64, text), GEM5_A64, GATHERED),
+        'mipsel': Reading(lambda text: read_gem5(GEM5_OF_MIPS, text), GEM5_MIPS, BY_NAME)}),
     'pin': Source(plain_text, True, {'x86_64': Reading(read_pin, PIN_X86, ())}),
 }
 
@@ -1855,9 +1935,8 @@ def compare_steps(ours, theirs, by_name):
             out += differ(field, ours.opcode, *held(mine, other))
     if ours.went is not None and theirs.went is not None:
         out += differ('went', ours.opcode, [hex(ours.went)], [hex(theirs.went)])
-        if ours.taken is not None and ours.went != ours.pc + ours.size:
-            out += differ('taken', ours.opcode, [ours.taken],
-                          [theirs.went != ours.pc + ours.size])
+        if ours.taken is not None and ours.went != ours.fall:
+            out += differ('taken', ours.opcode, [ours.taken], [theirs.went != ours.fall])
     return out
 
 
@@ -2013,8 +2092,9 @@ def main():
     parser.add_argument('trace', nargs='?', help='TRACE.cst (needs --cst-decode)')
     parser.add_argument('reference', nargs='?', help='the source\'s trace of the same program: '
                         'the golden tracer\'s .cst, Spike\'s log (spike -l --log-commits), '
-                        'gem5\'s execution trace (--debug-flags=ExecAll; of an x86-64 '
-                        'program, ExecAll,IntRegs,CCRegs), or the lines tools/cst_pin.cc '
+                        'gem5\'s execution trace (--debug-flags=ExecAll; of an x86-64 or '
+                        'AArch64 program, ExecAll,IntRegs,CCRegs; of a MIPS program, '
+                        'ExecAll,IntRegs), or the lines tools/cst_pin.cc '
                         'wrote under PIN')
     parser.add_argument('--against', required=True, choices=sorted(SOURCES))
     parser.add_argument('--cst-decode', help='the cst_decode of the build under test')

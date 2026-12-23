@@ -698,6 +698,15 @@ inline FieldIds build_field_ids(const Maps &maps)
 
 // --- what the walk produces --------------------------------------------------------------------
 
+// The ISAs whose integer flags register gives the canonical flags byte.  The header's isa is
+// the one identifier a trace does not resolve through a map: 1 is x86-64 and 2 is AArch64.
+// PLAN format §2: "On ISAs with an integer flags register (x86, AArch64), every insn whose
+// template writes that register also emits a canonical"
+inline bool isa_has_flags(uint8_t isa)
+{
+    return isa == 1 || isa == 2;
+}
+
 // PLAN format §Step2: "Decode in order; the leading magic doubles as a sanity check."
 struct Header {
     uint32_t magic = 0;
@@ -1818,7 +1827,11 @@ private:
             }
             flags_written |= ids_.reg_flags && in.dst[k] == *ids_.reg_flags;
         }
-        if ((h_.flags & ids_.reg_data) && flags_written) {
+        // The generic id REG_FLAGS names a register on every ISA (RISC-V's mstatus); the
+        // byte exists where that register is an integer flags register.
+        // PLAN format §2: "on ISAs with no integer flags reg (RISC-V, MIPS) the FID never
+        // appears."
+        if ((h_.flags & ids_.reg_data) && flags_written && isa_has_flags(h_.isa)) {
             push(b, t, layers, i, F_METAFLAGS, 0);
         }
         if (in.flags & ids_.vec) {

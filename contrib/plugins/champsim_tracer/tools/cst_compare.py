@@ -758,7 +758,249 @@ GOLDEN_X86 = GOLDEN_COMMON + [
         'could state the clearing of'),
 ]
 
-GOLDEN_ROWS = {'riscv64': GOLDEN_RISCV, 'x86_64': GOLDEN_X86}
+A64_VEC = r'REG_VEC\d+'
+A64_PRED = r'REG_PRED\d+'
+A64_ALIAS = 'GEN_OP_AND|GEN_OP_INT_SUB|GEN_OP_INT_ADD|GEN_OP_OR'
+A64_ATOMIC = 'GEN_OP_INT_ADD|GEN_OP_AND|GEN_OP_OR|GEN_OP_XOR|GEN_OP_XCHG'
+A64_SVE = 'GEN_OP_VEC_.*|GEN_OP_INT_ADD|GEN_OP_MOV'
+A64_MAP = r'\w+_dep:.*'
+
+# PLAN validation §3: "each such difference is written down once (the adjudication list below)
+# and then expected"
+GOLDEN_A64 = GOLDEN_COMMON + [
+    # the opcode class
+    Row('choice', 'opcode', A64_ALIAS, A64_ALIAS, 'GEN_OP_TEST|GEN_OP_CMP|GEN_OP_MOV|GEN_OP_NOT',
+        'the opcode is the word of the decode rule: tst, cmp, cmn, the register mov and mvn '
+        'are the ands, subs, adds, orr, add and orn they are encoded as, and an alias is not '
+        'treated specially (02 §1.1, 04 §2.1)'),
+    Row('choice', 'opcode', 'GEN_OP_BITMANIP', 'GEN_OP_BITMANIP',
+        'GEN_OP_SHL|GEN_OP_SHR|GEN_OP_MOVSX|GEN_OP_MOVZX',
+        'a shift by an immediate and a sign or zero extension are the bit-field moves ubfm and '
+        'sbfm they are encoded as; the golden takes the class from a decoder\'s alias'),
+    Row('choice', 'opcode', 'GEN_OP_BITMANIP', 'GEN_OP_BITMANIP', 'GEN_OP_MOV',
+        'a pointer authentication code is computed from the pointer, its modifier and a key '
+        'and inserted into the pointer\'s upper bits: a bit-field manipulation, no move'),
+    Row('defect', 'opcode', 'GEN_OP_BITMANIP', 'GEN_OP_BITMANIP',
+        'GEN_OP_VEC_LOGIC|GEN_OP_VEC_SHUF',
+        'reference.rst: counting and rearranging the bits of a general register is BITMANIP; '
+        'the golden gives clz, rbit and rev vector classes'),
+    Row('choice', 'opcode', 'GEN_OP_XOR', 'GEN_OP_XOR', 'GEN_OP_BITMANIP',
+        'cfinv inverts the carry flag, the exclusive-or of the flags with a constant; '
+        'reference.rst keeps BITMANIP for counting and rearranging the bits of a register'),
+    Row('choice', 'opcode', 'GEN_OP_SHR', 'GEN_OP_SHR', 'GEN_OP_BITMANIP',
+        'extr shifts a pair of registers right as x86 shrd does, and a word is stated with the '
+        'same rule on every ISA (04 §2.1)'),
+    Row('defect', 'opcode', 'GEN_OP_INT_ADD', 'GEN_OP_INT_ADD',
+        'GEN_OP_LOAD|GEN_OP_STORE|GEN_OP_VEC_LOAD|GEN_OP_VEC_STORE',
+        'reference.rst: a load or store that writes its base back is the add of the base, and '
+        'a memory set advances its pointer and its count as x86 stos does; the golden\'s '
+        'dictionary keeps the class of the data motion'),
+    Row('choice', 'opcode', 'GEN_OP_LOAD|GEN_OP_STORE', 'GEN_OP_LOAD|GEN_OP_STORE',
+        'GEN_OP_VEC_LOAD|GEN_OP_VEC_STORE',
+        'a load or store of an FP/SIMD register moves one datum at one word of its decode '
+        'rule, as RISC-V fld is a LOAD (reference.rst); the vector classes are the '
+        'element-wise accesses'),
+    Row('defect', 'opcode', 'GEN_OP_MOV|GEN_OP_STORE|GEN_OP_INT_ADD',
+        'GEN_OP_MOV|GEN_OP_STORE|GEN_OP_INT_ADD', 'GEN_OP_UNKNOWN',
+        'the golden\'s decoder has no class for mrs and msr, the memory copies and dc zva; '
+        'every instruction the emulator executes is classified (01 §0)'),
+    Row('defect', 'opcode', 'GEN_OP_INT_ADD|GEN_OP_MOV', 'GEN_OP_INT_ADD|GEN_OP_MOV',
+        'GEN_OP_VEC_LOGIC',
+        'incw adds a multiple of the vector length to a general register, cntd moves one into '
+        'it, and rdffr and setffr move the first-fault register: none is a bitwise operation '
+        'on vector registers'),
+    Row('defect', 'opcode', 'GEN_OP_VEC_(ADD|MUL|LOGIC)', 'GEN_OP_VEC_(ADD|MUL|LOGIC)',
+        'GEN_OP_INT_ADD|GEN_OP_INT_MUL|GEN_OP_AND|GEN_OP_OR|GEN_OP_XOR|GEN_OP_FP_ADD',
+        'an operation on vector registers is the vector class of what it does; the golden '
+        'gives the vector add, mul, bic, orr of an immediate, eorbt and fadda the scalar '
+        'class of their mnemonic'),
+    Row('choice', 'opcode', 'GEN_OP_VEC_ADD', 'GEN_OP_VEC_ADD', 'GEN_OP_VEC_SHUF',
+        'a saturating narrow computes each element and is a vector word with no class of its '
+        'own: the nearest vector class (T1), no permute'),
+    Row('choice', 'opcode', 'GEN_OP_VEC_SUB', 'GEN_OP_VEC_SUB', 'GEN_OP_VEC_LOGIC',
+        'a vector compare is a vector word with no class of its own and takes the subtract a '
+        'compare is (T1)'),
+    Row('defect', 'opcode', 'GEN_OP_VEC_MOV', 'GEN_OP_VEC_MOV',
+        'GEN_OP_VEC_LOGIC|GEN_OP_VEC_SHUF',
+        'ptrue writes a constant pattern into a predicate and index a series into a vector: '
+        'moves of a constant, neither a bitwise operation nor a permute'),
+    Row('defect', 'opcode', 'GEN_OP_VEC_SHUF', 'GEN_OP_VEC_SHUF',
+        'GEN_OP_VEC_MOV|GEN_OP_VEC_LOGIC',
+        'reference.rst: an element insert or extract and a blend are VEC_SHUF; the golden '
+        'gives umov, ins and sel the move or logic class'),
+    Row('choice', 'opcode', 'GEN_OP_VEC_PREFETCH', 'GEN_OP_VEC_PREFETCH', 'GEN_OP_PREFETCH',
+        'an SVE prefetch is governed by a predicate, element by element: the vector class'),
+    # the instruction flags and the immediate
+    Row('defect', 'flags', ANY, 'CST_INSN_FLAG_HAS_IMM', NOTHING,
+        'the golden carries no immediate for the amount of a shifted or extended register, a '
+        'conditional compare\'s flags, svc\'s number, an FP or vector constant and the SVE '
+        'counts and offsets; the encoding holds one'),
+    Row('defect', 'flags', 'GEN_OP_FENCE|GEN_OP_CACHE_FLUSH', 'CST_INSN_FLAG_ATOMIC', NOTHING,
+        'reference.rst gives every fence and cache-line flush the atomic flag; the golden\'s '
+        'trace leaves it off dmb, dsb, isb, dc cvau and ic ivau'),
+    Row('defect', 'flags', ANY, 'CST_INSN_FLAG_VEC|CST_INSN_FLAG_LANE_PARALLEL', NOTHING,
+        'the vector flag is on every instruction with a vector or predicate register operand '
+        'and the lane-parallel one where each lane of the result is of the same lane of the '
+        'sources (03 P1); the golden leaves them off FP-register forms and several vector '
+        'ones'),
+    Row('choice', 'flags', ANY, NOTHING, 'CST_INSN_FLAG_LANE_PARALLEL',
+        'lane j of the result is of lane j of every source only where the operation works '
+        'element by element on operands of one layout and writes a vector register (format '
+        '§3): a reduction, a table lookup, a permute and a load or store of structures are '
+        'not; the golden sets the flag on them'),
+    Row('choice', 'flags', 'GEN_OP_INT_ADD|GEN_OP_STORE', NOTHING, 'CST_INSN_FLAG_BRANCH_COND',
+        'a memory copy or set has the self-loop kind, which carries no conditional flag '
+        '(02 §2)'),
+    Row('choice', 'imm', 'GEN_OP_BITMANIP', r'\d+', r'\d+',
+        'a bit-field move states immr, the rotate its encoding holds; the golden states the '
+        'shift amount of the alias its decoder prints'),
+    # PLAN 03 §P1: "bits index src[], then load positions, then imm"
+    Row('choice', 'imm', 'GEN_OP_MOV', ANY, r'\d+',
+        'the immediate of movk is its sixteen bits in their place; the golden states the '
+        'field'),
+    Row('choice', 'imm', 'GEN_OP_BRANCH', r'\d+', r'-?\d+',
+        'a test-and-branch\'s immediate is the number of the bit it tests, and its offset is '
+        'in the static target the branch carries; the golden states the offset'),
+    # the memory positions
+    Row('defect', 'loads|stores', A64_ATOMIC, '1', '0',
+        'an atomic read-modify-write, a swap and a compare-and-swap load and store one datum '
+        '(02 §1.5); the golden states no position for them'),
+    Row('choice', 'loads', 'GEN_OP_STORE', '0', '1',
+        'a store-exclusive reads no memory; the golden states the load of the emulator\'s '
+        'compare-and-swap (02 §1.1: nothing the emulator does to implement an instruction is '
+        'an operand)'),
+    Row('defect', 'loads|stores', 'GEN_OP_VEC_LOAD|GEN_OP_VEC_STORE|GEN_OP_VEC_PREFETCH',
+        r'\d+', '0',
+        'an SVE load, store or prefetch accesses memory element by element, and the positions '
+        'are the most it may perform, up to the wire\'s room (02a §1); the golden states none'),
+    Row('choice', 'loads', 'GEN_OP_LOAD|GEN_OP_STORE', '1', '0',
+        'MTE tag storage is no data memory, and a tag load or store reaches it at an '
+        'address: ldg, stg, st2g and dc gva state one position there, which moves no datum, '
+        'as an operation by address does (02a §1); the golden states none'),
+    Row('defect', 'stores', 'GEN_OP_STORE', '1', '32|64',
+        'a block zero is one block-sized store (02 §1.2); the golden states the positions '
+        'its emulator stored the block in, 32 or 64'),
+    # the registers
+    Row('choice', 'dsts', ANY, NOTHING, 'REG_PC',
+        'a branch\'s write of the PC is its resolved target and a trap\'s redirect is the '
+        'trap\'s; the golden names REG_PC where the emulator ends a block (02 §1.1)'),
+    # PLAN 02 §3.2: "the registers it changed (the return value and whatever else it wrote)
+    # are recorded as the syscall's destinations"
+    Row('choice', 'dsts', 'GEN_OP_SYSCALL', 'REG_GPR0', NOTHING,
+        'in user mode the register the OS answers a system call in is the call\'s '
+        'destination; the golden names none'),
+    Row('choice', 'srcs', 'GEN_OP_BRANCH', NOTHING, 'REG_PC',
+        'a direct branch\'s target is the static target its template carries, and the PC is a '
+        'source only of the link value a call writes; the golden lists it on every '
+        'PC-relative branch'),
+    Row('choice', 'dsts', 'GEN_OP_FP_.*|GEN_OP_VEC_.*', NOTHING, 'REG_FCSR',
+        'the accumulated exception flags are the bound of 01 §3.10, not a write of every FP '
+        'instruction (02 §1.3)'),
+    Row('choice', 'srcs|dsts', ANY, 'REG_ZERO', NOTHING,
+        'the zero register is a real register: a read or a write of it is recorded (02 §1.1)'),
+    Row('defect', r'dst_dep:.*', ANY, 'REG_ZERO', NOTHING,
+        'the golden leaves xzr out of what a result depends on'),
+    # PLAN 02 §1.1: "the zero register (`x0`, `$zero`, `xzr`) is a real register the
+    # architecture names, so a read or write of it is recorded"
+    Row('choice', r'(store_data|load_addr|store_addr)_dep:.*', ANY, 'REG_ZERO', NOTHING,
+        'an instruction that states the zero register as a source names it in every row of '
+        'the map it writes (maintainer, 2026-11-25)'),
+    Row('choice', 'srcs|dsts|' + A64_MAP, ANY, 'REG_SYS', NOTHING,
+        'a pointer authentication reads its key, and irg and the tag instructions read the '
+        'tag-generation controls and irg writes its seed: system registers software writes '
+        'at any time, so a dependency on the last writer is real (02 §1.1)'),
+    Row('defect', 'srcs|dsts|' + A64_MAP, 'GEN_OP_MOV',
+        'REG_FCSR|REG_TLS|REG_VCTRL|REG_CTRL|' + GPR, NOTHING,
+        'mrs and msr move between a general register and a system register: FPCR and FPSR '
+        'under the FP control\'s id, TPIDR_EL0 the thread pointer, the registers that '
+        'configure the system under the control id; the golden states neither the register '
+        'nor the dependency'),
+    # PLAN 02 §2: "**Exception return:** `eret`, `sret`, `mret`, `iret`, `sysret`, `sysexit`."
+    Row('choice', 'kind', 'GEN_OP_RET', 'BRANCH_ERET', 'BRANCH_INDIRECT',
+        'an exception return is its own kind (02 §2); the golden has no flavour for it'),
+    Row('choice', 'flags', 'GEN_OP_RET', NOTHING, 'CST_INSN_FLAG_RETURN',
+        'eret returns from no call: the return flag is the architected hint of a function '
+        'return (02 §2), and the golden\'s one flavour gives it to both'),
+    Row('defect', 'dsts', 'GEN_OP_RET', 'REG_FLAGS|REG_SP', NOTHING,
+        'eret restores the flags from the saved status and leaves the handler\'s stack '
+        'pointer for that of the level it returns to; the golden lists no destination'),
+    Row('defect', 'srcs', 'GEN_OP_RET', 'REG_SP|REG_SYS', NOTHING,
+        'eret takes the PC from ELR and the state from SPSR, and the handler\'s stack '
+        'pointer it leaves is kept for the next entry; the golden lists no source'),
+    # PLAN 02 §3.2: "its own architectural writes (x86 `SYSCALL` writes RCX and R11) are its
+    # destinations in either mode"
+    Row('defect', 'srcs', 'GEN_OP_SYSCALL', 'REG_FLAGS|REG_PC|REG_SP|REG_SYS', NOTHING,
+        'an exception the instruction takes saves its address in ELR and the flags with the '
+        'rest of the state in SPSR, and keeps the stack pointer of the level it leaves; the '
+        'golden lists no source'),
+    Row('defect', 'dsts', 'GEN_OP_SYSCALL', 'REG_SP|REG_SYS', NOTHING,
+        'svc writes ELR, SPSR and ESR of the level it is taken to and takes that level\'s '
+        'stack pointer (02 §3.2); the golden names REG_PC alone'),
+    Row('defect', 'opcode', 'GEN_OP_FENCE', 'GEN_OP_FENCE', 'GEN_OP_NOP',
+        'csdb is the barrier that consumption of speculative data ends at, a fence; the '
+        'golden reads the hint space as no operation'),
+    Row('defect', 'srcs|dsts', 'GEN_OP_BITMANIP', 'REG_LR|REG_SP', NOTHING,
+        'the pointer authentications of the hint space name their registers by the encoding: '
+        'paciasp and autiasp sign and check the link register with the stack pointer as the '
+        'modifier, and xpaclri strips the link register; the golden states no operand for '
+        'them'),
+    Row('defect', r'dst_dep:.*', 'GEN_OP_FP_MOV|GEN_OP_FP_CVT', A64_VEC + '|' + GPR, NOTHING,
+        'a move or conversion between a general and an FP register depends on its source; '
+        'the golden lists the source and leaves it out of the map'),
+    # PLAN 02a §1: "A read-modify-write that keeps part of a register (a merge) names the old
+    # value as a read"
+    Row('choice', 'srcs|dst_dep:' + A64_VEC, 'GEN_OP_FP_.*', A64_VEC, NOTHING,
+        'a scalar FP result keeps the lanes above it of the register it is merged into where '
+        'FPCR.NEP is set when the instruction executes: on a processor with FEAT_AFP that '
+        'register is a source the result depends on, whatever the bit is at translation '
+        '(02a §1); the golden states the merge under neither value of the bit'),
+    Row('defect', 'srcs|dst_dep:' + A64_VEC, 'GEN_OP_FP_MOV', 'REG_FCSR', NOTHING,
+        'fabs and fneg read the FP control on such a processor: FPCR.NEP says whether the '
+        'result is merged and FPCR.AH whether a NaN\'s sign changes; the golden states it '
+        'for arithmetic alone'),
+    Row('choice', 'srcs|dsts|' + A64_MAP, 'GEN_OP_INT_ADD|GEN_OP_STORE', 'REG_FLAGS', NOTHING,
+        'a memory copy or set writes NZCV in its prologue and reads it after: the flags say '
+        'which of the two algorithms the registers are in'),
+    Row('defect', r'dst_dep:' + GPR, 'GEN_OP_BRANCH', NOTHING, GPR,
+        'the link value is the address after the instruction and does not depend on the '
+        'register the target comes from'),
+    Row('choice', 'srcs|dsts|' + A64_MAP, A64_SVE, 'REG_VCTRL|' + A64_PRED, NOTHING,
+        'an SVE instruction reads the vector length and the first-fault register that decide '
+        'how many elements it processes (02 §1.3) and the predicate that governs it, and a '
+        'first-fault load and setffr write the first-fault register; the golden states none'),
+    Row('defect', 'srcs|dsts|' + A64_MAP, 'GEN_OP_VEC_.*', A64_VEC + '|' + GPR, NOTHING,
+        'a write that keeps part of a register reads its old value (02a §1: an element '
+        'insert, a merging form), a table lookup reads its table, and an SVE load, store or '
+        'prefetch names its registers; the golden states none of these'),
+    Row('defect', 'srcs|dst_dep:.*', 'GEN_OP_VEC_.*', NOTHING, A64_VEC,
+        'the golden lists the destination of a vector instruction that writes it whole (add, '
+        'mul, a compare, tbl, sel) as a source'),
+    # the dependency map
+    Row('defect', A64_MAP, ANY, 'imm', NOTHING,
+        'the wire gives the immediate a bit in every mask (format §3); the golden does not '
+        'set it'),
+    Row('defect', DEPENDS, A64_ATOMIC, 'load0', GPR,
+        'an atomic read-modify-write, a swap and a compare-and-swap return the datum they '
+        'load and store what they compute from it; the golden states the register from the '
+        'operands and no load'),
+    Row('choice', r'dst_dep:' + GPR, 'GEN_OP_LOAD', 'load0', GPR,
+        'the register a tag load fills depends on the tag at the position it states, whose '
+        'address is formed from the base; the golden names the base and no position'),
+    Row('choice', DEPENDS, 'GEN_OP_STORE', GPR, 'load0',
+        'a store-exclusive\'s status follows from the reservation on its address and its data '
+        'from its register, not from a load it does not perform (02 §1.1)'),
+    Row('defect', r'store_data_dep:\d+', 'GEN_OP_INT_ADD|GEN_OP_STORE', 'load0', NOTHING,
+        'a memory copy stores the datum it loads; the golden leaves the load out'),
+    Row('defect', r'(load_addr|store_addr)_dep:\d+', 'GEN_OP_INT_ADD|GEN_OP_STORE', GPR,
+        NOTHING,
+        'a memory copy or set forms its addresses from the pointer and the count; the golden '
+        'leaves the count out'),
+    Row('defect', r'dst_dep:' + GPR, 'GEN_OP_INT_ADD|GEN_OP_STORE', NOTHING, GPR,
+        'the golden\'s map gives each register a memory copy writes all of its operands; the '
+        'source pointer does not feed the destination pointer'),
+]
+
+GOLDEN_ROWS = {'riscv64': GOLDEN_RISCV, 'x86_64': GOLDEN_X86, 'aarch64': GOLDEN_A64}
 
 
 # --- Spike's commit log --------------------------------------------------------------------------

@@ -3247,6 +3247,22 @@ static void riscv_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cs)
 
 static void riscv_tr_tb_start(DisasContextBase *db, CPUState *cpu)
 {
+#ifndef CONFIG_USER_ONLY
+    DisasContext *ctx = container_of(db, DisasContext, base);
+
+    /*
+     * PLAN lessons §2: "RISC-V instruction-count trigger arms a past deadline
+     * and miscounts privilege"
+     * A block under the trigger is one instruction, so its start is the
+     * instruction's.  A pending trigger fires here, in the instruction's place
+     * and before anything a plugin has put on it, as a trigger of the
+     * address-match types fires before its block is entered; and what matches
+     * where an instruction is fetched is what its retirement is a match of.
+     */
+    if (ctx->itrigger) {
+        gen_helper_itrigger_fetch(tcg_env);
+    }
+#endif
 }
 
 static void riscv_tr_insn_start(DisasContextBase *dcbase, CPUState *cpu)

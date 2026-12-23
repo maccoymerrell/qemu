@@ -45,6 +45,10 @@
 #include "exec/insn-facts.h"
 #ifndef CONFIG_USER_ONLY
 #include "hw/boards.h"
+/*
+ * PLAN 04 §2.6: "re-derive each architectural counter from the frozen clock"
+ */
+#include "system/cpu-timers.h"
 #endif
 
 /* Hash that stores user set extensions */
@@ -459,6 +463,18 @@ static void riscv_plugin_context(CPUState *cs, uint64_t *pc, uint64_t *tp,
     *tp = env->gpr[4];
     *sp = env->gpr[2];
 }
+
+/*
+ * PLAN 04 §2.6: "re-derive each architectural counter from the frozen clock"
+ * The cycle and instruction counters read the emulator's tick counter
+ * (csr.c, pmu.c), and the timer a guest holds them against keeps the virtual
+ * clock.  From the first time the clock goes on after standing still the
+ * tick counter is a function of the clock, so the two stop and go on as one.
+ */
+static void riscv_spec_clock_resync(CPUState *cs)
+{
+    cpu_ticks_follow_clock();
+}
 #endif
 
 static const TCGCPUOps riscv_tcg_ops = {
@@ -485,6 +501,11 @@ static const TCGCPUOps riscv_tcg_ops = {
     .probe_translate = riscv_probe_translate,
     .probe_translate_idx = riscv_probe_translate_idx,
     .walk_page_tables = riscv_walk_page_tables,
+    /*
+     * PLAN 04 §2.6: "`TCGCPUOps::spec_clock_resync(cpu)`, run at every thaw
+     * of either freeze, idempotent"
+     */
+    .spec_clock_resync = riscv_spec_clock_resync,
     .cpu_exec_interrupt = riscv_cpu_exec_interrupt,
     .cpu_exec_halt = riscv_cpu_has_work,
     .do_interrupt = riscv_cpu_do_interrupt,

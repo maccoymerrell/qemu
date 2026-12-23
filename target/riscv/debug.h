@@ -148,9 +148,13 @@ void riscv_cpu_debug_excp_handler(CPUState *cs);
 bool riscv_cpu_debug_check_breakpoint(CPUState *cs);
 bool riscv_cpu_debug_check_watchpoint(CPUState *cs, CPUWatchpoint *wp);
 
-void riscv_trigger_realize(CPURISCVState *env);
 void riscv_trigger_reset_hold(CPURISCVState *env);
 
 bool riscv_itrigger_enabled(CPURISCVState *env);
-void riscv_itrigger_update_priv(CPURISCVState *env);
+/*
+ * PLAN lessons §2: "RISC-V instruction-count trigger arms a past deadline and
+ * miscounts privilege"
+ * A trap is taken from the level the hart is at.
+ */
+void riscv_itrigger_trap(CPURISCVState *env);
 #endif /* RISCV_DEBUG_H */

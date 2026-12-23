@@ -145,6 +145,12 @@ DEF_HELPER_1(tlb_flush, void, env)
 DEF_HELPER_1(tlb_flush_all, void, env)
 DEF_HELPER_4(ctr_add_entry, void, env, tl, tl, tl)
 /* Native Debug */
+/*
+ * PLAN lessons §2: "RISC-V instruction-count trigger arms a past deadline and
+ * miscounts privilege"
+ * Before an instruction, and at its retirement.
+ */
+DEF_HELPER_1(itrigger_fetch, void, env)
 DEF_HELPER_1(itrigger_match, void, env)
 #endif
 

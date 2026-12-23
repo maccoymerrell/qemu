@@ -34,7 +34,13 @@ static bool trans_wrs_sto(DisasContext *ctx, arg_wrs_sto *a)
     tcg_gen_movi_tl(load_res, -1);
 
     gen_update_pc(ctx, ctx->cur_insn_len);
-    tcg_gen_exit_tb(NULL, 0);
+    /*
+     * PLAN lessons §2: "RISC-V instruction-count trigger arms a past deadline
+     * and miscounts privilege"
+     * A block's exit is where its instruction retires, and the trigger matches
+     * there.
+     */
+    exit_tb(ctx);
     ctx->base.is_jmp = DISAS_NORETURN;
 
     return true;

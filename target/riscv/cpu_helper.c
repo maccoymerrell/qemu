@@ -229,7 +229,12 @@ void cpu_get_tb_cpu_state(CPURISCVState *env, vaddr *pc,
              ? EXT_STATUS_DIRTY : EXT_STATUS_DISABLED;
     }
 
-    if (cpu->cfg.debug && !icount_enabled()) {
+    /*
+     * PLAN lessons §2: "RISC-V instruction-count trigger arms a past deadline
+     * and miscounts privilege"
+     * The trigger counts by one means whatever the clock.
+     */
+    if (cpu->cfg.debug) {
         flags = FIELD_DP32(flags, TB_FLAGS, ITRIGGER, env->itrigger_enabled);
     }
 #endif
@@ -1168,10 +1173,6 @@ void riscv_cpu_set_mode(CPURISCVState *env, target_ulong newpriv, bool virt_en)
     g_assert(newpriv <= PRV_M && newpriv != PRV_RESERVED);
 
     if (newpriv != env->priv || env->virt_enabled != virt_en) {
-        if (icount_enabled()) {
-            riscv_itrigger_update_priv(env);
-        }
-
         riscv_pmu_update_fixed_ctrs(env, newpriv, virt_en);
     }
 
@@ -2671,6 +2672,17 @@ void riscv_cpu_do_interrupt(CPUState *cs)
      * The interrupts are the asynchronous causes.
      */
     plugin_exc_departs(cs);
+
+    /*
+     * PLAN lessons §2: "RISC-V instruction-count trigger arms a past deadline
+     * and miscounts privilege"
+     * A trap is one match of an instruction-count trigger enabled at the level
+     * it is taken from.  A semihosting call is the host's service of an
+     * instruction, and no trap.
+     */
+    if (env->itrigger_enabled && (async || cause != RISCV_EXCP_SEMIHOST)) {
+        riscv_itrigger_trap(env);
+    }
 
     if (cpu->cfg.ext_smrnmi && env->rnmip && async) {
         riscv_do_nmi(env, cause | ((target_ulong)1U << (mxlen - 1)),

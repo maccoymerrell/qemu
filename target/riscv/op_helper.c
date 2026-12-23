@@ -586,6 +586,13 @@ void helper_wfi(CPURISCVState *env)
                (prv_u || (prv_s && get_field(env->hstatus, HSTATUS_VTW)))) {
         riscv_raise_exception(env, RISCV_EXCP_VIRT_INSTRUCTION_FAULT, GETPC());
     } else {
+        /*
+         * PLAN lessons §2: "RISC-V instruction-count trigger arms a past
+         * deadline and miscounts privilege"
+         * A wfi that halts the hart has retired, and no exit of its block
+         * follows it.
+         */
+        helper_itrigger_match(env);
         cs->halted = 1;
         cs->exception_index = EXCP_HLT;
         cpu_loop_exit(cs);

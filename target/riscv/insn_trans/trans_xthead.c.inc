@@ -1102,7 +1102,13 @@ static void gen_th_sync_local(DisasContext *ctx)
      * by exiting the translation block.
      */
     gen_update_pc(ctx, ctx->cur_insn_len);
-    tcg_gen_exit_tb(NULL, 0);
+    /*
+     * PLAN lessons §2: "RISC-V instruction-count trigger arms a past deadline
+     * and miscounts privilege"
+     * A block's exit is where its instruction retires, and the trigger matches
+     * there.
+     */
+    exit_tb(ctx);
     ctx->base.is_jmp = DISAS_NORETURN;
 }
 

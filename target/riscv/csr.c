@@ -1264,7 +1264,13 @@ static target_ulong riscv_pmu_ctr_get_fixed_counters_val(CPURISCVState *env,
         if (icount_enabled()) {
                 curr_val = inst ? icount_get_raw() : icount_get();
         } else {
-            curr_val = cpu_get_host_ticks();
+            /*
+             * PLAN 04 §2.6: "the instrumentation's wall time never reaches
+             * the guest clock"
+             * The emulator's tick counter stands still where the machine's
+             * clock does; the host's own cycle counter never does.
+             */
+            curr_val = cpu_get_ticks();
         }
 
         goto done;

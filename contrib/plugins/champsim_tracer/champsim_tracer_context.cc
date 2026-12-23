@@ -10,8 +10,8 @@
  */
 
 // What is written of T4: the list of address spaces, the minting of a thread with its
-// register file, the gate of a run with no marker window, and the events of user mode.  The
-// content gate, the system-mode events and the return to user land with the markers.
+// register file, the content gate, and the events of user mode.  The system-mode events and
+// the return to user land with the system-mode arms.
 
 #include "champsim_tracer_context.h"
 
@@ -114,16 +114,59 @@ uint32_t space_index(uint64_t root)
     return static_cast<uint32_t>(known - spaces.begin());
 }
 
+// The run's end stops a thread where it stands: what its vCPU has open is sealed there, as the
+// thread's last.
+// PLAN 02 §0: "Whatever takes execution away mid-block (a fault, an interrupt, an address-space
+// change, a close with no boundary coming, a wrong-path fetch fault) ends the entry there."
+void end_work(unsigned int vcpu)
+{
+    Vcpu &self = vcpu_of(vcpu);
+
+    self.build.thread_ends = true;
+    seal(vcpu, SealHow::CUT);
+}
+
+// A read that fails, where nothing is mapped at the address, is no START there.
+bool maps_start(uint64_t vaddr)
+{
+    const CstMarkerSeq &start = tracer().markers[0];
+    GByteArray *read = g_byte_array_new();
+    bool same = qemu_plugin_read_memory_vaddr(vaddr, read, start.len) &&
+                read->len == start.len && std::memcmp(read->data, start.bytes, start.len) == 0;
+
+    g_byte_array_free(read, TRUE);
+    return same;
+}
+
+// The latched addresses are copied under the Tracer's lock and read outside it.  A user-mode
+// debug read takes the emulator's lock on the guest's map, which a translation holds while it
+// calls T2, and T2 takes the Tracer's lock: a read made under it waits on a translation that
+// waits on it.  A latch that changes after the copy owes this vCPU another refresh.
+// PLAN 03 §4: "guarded by one lock held for the duration of a mutation, never across a session"
+bool content_gate()
+{
+    Tracer &state = tracer();
+    std::vector<uint64_t> latched;
+
+    {
+        std::lock_guard<std::mutex> hold(state.lock);
+        latched.assign(state.latches.vaddrs.begin(), state.latches.vaddrs.end());
+    }
+    return state.latches.policy == Policy::TRACE_ALL
+               ? !latched.empty()
+               : std::any_of(latched.begin(), latched.end(), maps_start);
+}
+
 // With no marker window there is nothing to gate on: every context of the run is the traced
-// program's.  A marker window gates by content, and until the markers land it gates
-// everything out.
+// program's.  A marker window gates by content.
 // PLAN 02 §8.4: "In a user-mode window that is not a marker window, the marker bytes are
 // ordinary instructions"
 void refresh(unsigned int vcpu)
 {
-    const Options &options = tracer().options;
+    Tracer &state = tracer();
+    Context &ctx = vcpu_of(vcpu).ctx;
 
-    vcpu_of(vcpu).ctx.gated = !(options.window && options.window->mode == WindowMode::MARKER);
+    ctx.gated = !marker_window(state.options) || content_gate();
 }
 
 // PLAN 04 §3.5: "the per-type arms of 03 T4.apply, in that order, each one block of code"

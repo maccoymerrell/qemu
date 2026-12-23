@@ -271,6 +271,10 @@ void decode_rest(std::unique_lock<std::mutex> &hold, unsigned int vcpu, const In
 // the block, so no cut is kept: the position continues it.
 // PLAN 03 §T4: "if `was && !gated`: seal `open` as CUT (unresolved; the block departed into
 // an untraced span)"
+// START's own block is one: the window's first entry is the next.  An END in it ends the run at
+// its terminator all the same.
+// PLAN 02 §0: "A window opens at the block entry at which the position (§8.2) crosses its
+// start, so a window's first entry is a whole block (§8.5)."
 void untraced(std::unique_lock<std::mutex> &hold, unsigned int vcpu, const Insn *insn,
               const InsnExec *exec)
 {
@@ -279,11 +283,67 @@ void untraced(std::unique_lock<std::mutex> &hold, unsigned int vcpu, const Insn 
     if (self.build.open) {
         seal_locked(hold, vcpu, SealHow::CUT);
     }
-    advance(self.build, insn, exec);
     self.accesses.clear();
+    if (advance(self.build, insn, exec) && self.refresh_owed && end_closes(hold, vcpu)) {
+        close_at_end(hold, vcpu);
+    }
+}
+
+// An instruction of a gated context goes into the entry its block has open, or opens one; the
+// one that ends its block closes the entry, with where control went.
+// PLAN 03 §T3: "`how ∈ {TERMINATOR, CUT}`; a CUT entry has no `outcome` and no wrong path."
+void traced(std::unique_lock<std::mutex> &hold, unsigned int vcpu, const Insn *insn,
+            const InsnExec *exec)
+{
+    const bool regdata = tracer().options.regdata;
+    Vcpu &self = vcpu_of(vcpu);
+
+    if (!self.build.open) {
+        decode_rest(hold, vcpu, insn);
+        open_entry(self);
+    }
+    record(self, insn, exec, regdata);
+    if (!advance(self.build, insn, exec)) {
+        return;
+    }
+    self.build.open->outcome = outcome_of(insn, exec);
+    // Where an END in the block closes the last window, the entry is its thread's last.
+    // PLAN 03 §T7: "every thread still live ends here (`thread_end` on its final entry)"
+    const bool closes = end_closes(hold, vcpu);
+
+    self.build.thread_ends = self.build.thread_ends || closes;
+    seal_locked(hold, vcpu, SealHow::TERMINATOR);
+    // What a completed system call changed beside its stated destinations has no place in the
+    // block's template: it follows the call's entry as its thread's update.
+    // PLAN 02 §3.2: "return value and whatever else it wrote) are recorded as the syscall's
+    // destinations"
+    if (exec->n_changed != 0 && regdata) {
+        emit::regfile(*self.ctx.thread,
+                      register_rows(exec->changed, exec->changed_values, exec->n_changed));
+    }
+    // PLAN 02 §8.5: "END closes on the whole block it fired in"
+    if (closes) {
+        close_at_end(hold, vcpu);
+    }
 }
 
 } // namespace
+
+// It is what `locate` will find of the instruction at `pc`, before it runs: an instruction that
+// raised is made again where the position expects it, and a branch left ahead of its slot at the
+// branch.
+// PLAN 02 §2: "fault in a slot re-executes the branch: neither retires, and the entry's range"
+// PLAN 03 §T7: "open the segment now; this block is traced whole (entries begin at its first
+// instruction)"
+bool begins_block(Vcpu &self, uint64_t pc)
+{
+    const VcpuBuild &build = self.build;
+    const bool goes_on = build.index != 0 && pc == build.expect;
+    const bool again = build.index > 1 && build.branch != nullptr && pc == build.branch->pc;
+    const auto cuts = build.cuts.find(self.ctx.thread);
+
+    return !goes_on && !again && (cuts == build.cuts.end() || cuts->second.count(pc) == 0);
+}
 
 // PLAN 02 §2: "fault in a slot re-executes the branch: neither retires, and the entry's range"
 void branch_restarts(VcpuBuild &build)
@@ -374,6 +434,13 @@ void after(unsigned int vcpu, const InsnExec *exec, void *udata)
     Vcpu &self = vcpu_of(vcpu);
     VcpuBuild &build = self.build;
     const Insn *insn = static_cast<const Insn *>(udata);
+
+    // The run ended with the block the vCPU ran the closing END in: what the translation block
+    // holds behind that block is executed until the emulator stops the vCPU, and not recorded.
+    // PLAN 02 §8.5: "END closes on the whole block it fired in"
+    if (self.ended) {
+        return;
+    }
     std::unique_lock<std::mutex> hold(state.lock, std::defer_lock);
     size_t queued = 0;
     const Event *events = qemu_plugin_drain_cpu_events(vcpu, &queued);
@@ -408,22 +475,26 @@ void after(unsigned int vcpu, const InsnExec *exec, void *udata)
         untraced(hold, vcpu, insn, exec);
         return;
     }
-    if (!build.open) {
-        decode_rest(hold, vcpu, insn);
-        open_entry(self);
+    traced(hold, vcpu, insn, exec);
+}
+
+// The marker is T7's only where the instruction retired: one that raised ran no sequence.
+// PLAN 03 §T7: "START's `after` (correct path, `k` is the last instruction of the sequence)"
+void after_start(unsigned int vcpu, const InsnExec *exec, void *udata)
+{
+    after(vcpu, exec, udata);
+    if (!exec->raised) {
+        marker_start(vcpu, static_cast<const Insn *>(udata));
     }
-    record(self, insn, exec, state.options.regdata);
-    if (advance(build, insn, exec)) {
-        build.open->outcome = outcome_of(insn, exec);
-        seal_locked(hold, vcpu, SealHow::TERMINATOR);
-        // What a completed system call changed beside its stated destinations has no place in
-        // the block's template: it follows the call's entry as its thread's update.
-        // PLAN 02 §3.2: "return value and whatever else it wrote) are recorded as the syscall's
-        // destinations"
-        if (exec->n_changed != 0 && state.options.regdata) {
-            emit::regfile(*self.ctx.thread, register_rows(exec->changed, exec->changed_values,
-                                                          exec->n_changed));
-        }
+}
+
+// PLAN 03 §T7: "END's `after` (correct path, `gated`): close the window at the end of the
+// block END fired in"
+void after_end(unsigned int vcpu, const InsnExec *exec, void *udata)
+{
+    after(vcpu, exec, udata);
+    if (!exec->raised) {
+        marker_end(vcpu, static_cast<const Insn *>(udata));
     }
 }
 

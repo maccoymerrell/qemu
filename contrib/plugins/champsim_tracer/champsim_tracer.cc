@@ -523,21 +523,13 @@ void at_exit(qemu_plugin_id_t, void *)
     Tracer &state = tracer();
     std::lock_guard<std::mutex> hold(state.lock);
 
-    // No block boundary is coming for a thread the exit stops: what each vCPU has open is
-    // sealed where it stands, as its thread's last.  The thread that made the exit call was
-    // delivered it, and has nothing open.
-    // PLAN 04 §3.7: "`close_segment` with no boundary coming (SHUTDOWN/RESET/CEILING) seals
-    // every vCPU's `open` as CUT first."
-    // PLAN 03 §T7: "every thread still live ends here (`thread_end` on its final entry)"
-    for (int vcpu = 0; vcpu < qemu_plugin_num_vcpus(); vcpu++) {
-        Vcpu *record = *static_cast<Vcpu **>(qemu_plugin_scoreboard_find(vcpu_board, vcpu));
-
-        if (record != nullptr) {
-            record->build.thread_ends = true;
-            seal(vcpu, SealHow::CUT);
-        }
+    // With no segment open nothing is: a refusal exits here with its vCPUs still running.
+    if (state.segments.empty()) {
+        return;
     }
-    close_segment(Close::EXIT);
+    // The emulator has stopped every vCPU ahead of this call, and none runs the tracer again.
+    // The thread that made the exit call was delivered it, and has nothing open.
+    end_run(Close::EXIT);
 }
 
 } // namespace
@@ -557,6 +549,12 @@ Vcpu &vcpu_of(unsigned int vcpu)
     return **static_cast<Vcpu **>(qemu_plugin_scoreboard_find(vcpu_board, vcpu));
 }
 
+// PLAN 04 §3.5: "T7 sets the flag on every vCPU at each latch change"
+Vcpu *vcpu_record(unsigned int vcpu)
+{
+    return *static_cast<Vcpu **>(qemu_plugin_scoreboard_find(vcpu_board, vcpu));
+}
+
 } // namespace champsim_tracer
 
 // PLAN 02a §8: "the plugin's refusals happen before the first vCPU runs"
@@ -566,6 +564,7 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_install(qemu_plugin_id_t id, const qemu_info_
     using namespace champsim_tracer;
     Tracer &state = tracer();
 
+    state.id = id;
     state.system = info->system_emulation;
     state.target_name = info->target_name;
     state.command = command_line();
@@ -586,6 +585,11 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_install(qemu_plugin_id_t id, const qemu_info_
     qemu_plugin_register_vcpu_tb_trans_cb(id, translate);
     // PLAN 04 §3.1: "`atexit`/`vm_shutdown`/`vm_reset` (T7 closes)"
     qemu_plugin_register_atexit_cb(id, at_exit, nullptr);
+    // A system-mode capture has a marker window, or was refused above.
+    // PLAN 04 §3.1: "nosplit sequences (T7 markers, system mode or `marker` window)"
+    if (marker_window(state.options)) {
+        register_markers();
+    }
     // PLAN 02 §8.1: "With no `trace_window` a user-mode run is traced whole, from process start
     // to exit."
     if (!state.options.window) {

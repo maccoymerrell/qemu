@@ -11,6 +11,7 @@
 
 #include "champsim_tracer_emit.h"
 
+#include <algorithm>
 #include <iterator>
 #include <memory>
 
@@ -191,9 +192,21 @@ void devio_stop(uint64_t id)
 
 // PLAN 03 §T7: "the encoder writes the end of the body, the templates not yet written (STATIC
 // ones included) and the header"
-// Nothing more will be decoded for the segment, so every block is as long as it will be.
+// Nothing more will be decoded for the segment, so every block is as long as it will be.  The
+// last entry that waits of a thread is its last in the segment.
+// PLAN format §4.2a: "The segment close stamps it on the final entry it emits for a context —
+// the pending block the close put on the wire at its measured extent."
 void flush(Segment &segment)
 {
+    for (auto &held : segment.emit.waiting) {
+        std::deque<Waiting> &records = held.second;
+        auto last = std::find_if(records.rbegin(), records.rend(),
+                                 [](const Waiting &record) { return record.entry.has_value(); });
+
+        if (last != records.rend()) {
+            last->entry->thread_end = true;
+        }
+    }
     drain(segment, true);
 }
 

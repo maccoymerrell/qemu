@@ -42,6 +42,7 @@
 namespace champsim_tracer {
 
 struct Thread;      // T4, champsim_tracer_context.h
+struct Vcpu;        // T7, champsim_tracer_window.h
 
 using Arena = std::pmr::memory_resource;
 
@@ -158,12 +159,20 @@ void mem(unsigned int vcpu, qemu_plugin_meminfo_t info, uint64_t vaddr, void *ud
 //
 // 03 T3.1 to T3.5, in order: apply the events queued since the last delivery; open or
 // continue an entry; append the instruction's accesses, values and lanes; at the terminator
-// take the outcome and seal.  An instruction that raised is no part of the entry, and what it
-// attempted is dropped.  The vCPU's position in its block is kept for every instruction that
-// retires, and an ungated context returns once it is: where execution leaves a block the next
-// instruction to arrive is not the one the position expects, and the entry is sealed there as
-// cut, with the block kept as cut there for its thread.
+// take the outcome, resolve with T7 an END owed to the block (end_closes) and seal; the run
+// ends there where that END closed the last window (close_at_end).  An instruction that raised
+// is no part of the entry, and what it attempted is dropped.  The vCPU's position in its block
+// is kept for every instruction that retires, and an ungated context returns once it is: where
+// execution leaves a block the next instruction to arrive is not the one the position expects,
+// and the entry is sealed there as cut, with the block kept as cut there for its thread.
 void after(unsigned int vcpu, const InsnExec *exec, void *udata);
+
+// `after` for the instruction that ends a whole START or END sequence in its translation (T2.6),
+// followed, once the instruction has retired, by T7's marker.  `udata` is the instruction.
+// PLAN 04 §3.7: "invoked from T3.after when the instruction `(template, k)` recorded by T2.6
+// retires on the correct path"
+void after_start(unsigned int vcpu, const InsnExec *exec, void *udata);
+void after_end(unsigned int vcpu, const InsnExec *exec, void *udata);
 
 // How an entry is sealed.
 // PLAN 03 §T3: "a CUT entry has no `outcome` and no wrong path"
@@ -181,6 +190,12 @@ void seal(unsigned int vcpu, SealHow how);
 // to the branch.
 // PLAN 02 §2: "fault in a slot re-executes the branch: neither retires, and the entry's range"
 void branch_restarts(VcpuBuild &build);
+
+// Whether the vCPU's thread begins a block at `pc`, where its next translation block starts: it
+// goes on neither the block it is in nor one it was cut in.
+// PLAN 03 §T7: "open the segment now; this block is traced whole (entries begin at its first
+// instruction)"
+bool begins_block(Vcpu &self, uint64_t pc);
 
 } // namespace champsim_tracer
 

@@ -340,6 +340,36 @@ Template *TemplateStore::find_or_create(uint64_t start_pc, bool slot, const Deco
     return tmpl;
 }
 
+namespace {
+// The `after` callback for the instruction last decoded: the marker's, where it ends a whole
+// START or END sequence of the translation, which is then the instructions before it by whole
+// slots; plain T3.after otherwise.  Each slot must be one instruction of the slot's width, so
+// bytes that decode otherwise (another mode, another length) are no marker.
+// PLAN 03 §T2: "the test is a comparison of this block's byte stream against them, and nothing
+// is kept across translation blocks; a match registers the matching instruction index for T7"
+qemu_plugin_after_insn_cb_t marker_ending(const std::vector<const Insn *> &decoded)
+{
+    const Tracer &state = tracer();
+
+    if (!marker_window(state.options)) {
+        return after;
+    }
+    for (int which = 0; which < 2; which++) {
+        const CstMarkerSeq &seq = state.markers[which];
+        bool whole = decoded.size() >= seq.insns;
+        for (size_t s = 0; whole && s < seq.insns; s++) {
+            const std::vector<uint8_t> &bytes = decoded[decoded.size() - seq.insns + s]->bytes;
+            whole = bytes.size() == seq.insn_bytes &&
+                    std::equal(bytes.begin(), bytes.end(), seq.bytes + s * seq.insn_bytes);
+        }
+        if (whole) {
+            return which == 0 ? after_start : after_end;
+        }
+    }
+    return after;
+}
+} // namespace
+
 void translate(qemu_plugin_id_t, struct qemu_plugin_tb *tb)
 {
     Tracer &state = tracer();
@@ -360,11 +390,22 @@ void translate(qemu_plugin_id_t, struct qemu_plugin_tb *tb)
         // the block.
         // PLAN 03 §T2: "register `after` and memory callbacks on the instruction with `key =
         // (template.id, index)`"
-        qemu_plugin_register_after_insn_cb(insn, after, const_cast<Insn *>(logged));
+        // PLAN 03 §T2: "Marker test (T7.marker): the START and END sequences arrive whole
+        // inside one translation block (P7)"
+        qemu_plugin_register_after_insn_cb(insn, marker_ending(decoded),
+                                           const_cast<Insn *>(logged));
         qemu_plugin_register_vcpu_mem_cb(insn, mem, QEMU_PLUGIN_CB_NO_REGS, QEMU_PLUGIN_MEM_RW,
                                          const_cast<Insn *>(logged));
     }
     place(decoded);
+    // PLAN 04 §3.7: "the `vcpu_tb_exec` callback registered per translation block with `udata =
+    // n_insns`"
+    const BlockHead &head =
+        *state.heads.insert(BlockHead{ qemu_plugin_tb_vaddr(tb), qemu_plugin_tb_n_insns(tb) })
+             .first;
+
+    qemu_plugin_register_vcpu_tb_exec_cb(tb, tick, QEMU_PLUGIN_CB_NO_REGS,
+                                         const_cast<BlockHead *>(&head));
 }
 
 // PLAN 04 §2.1: "returns the facts up to and including the first `kind != NONE` instruction

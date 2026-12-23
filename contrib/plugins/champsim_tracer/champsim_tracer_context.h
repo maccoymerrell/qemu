@@ -140,10 +140,33 @@ uint32_t space_index(uint64_t root);
 
 // Recompute the vCPU's content gate: under TRACE_ALL any latch gates every context; otherwise
 // the context is gated when the START sequence's bytes are readable at a latched address.
-// It runs at every AS_CHANGE, at vCPU start, and at the vCPU's next tick after a latch change.
+// It runs at every AS_CHANGE, at vCPU start, and at the vCPU's next tick after a latch change,
+// on the vCPU itself.  The caller does not hold the Tracer's lock: the reads are made outside
+// it, and it is taken only to copy the latched addresses and to change the thread.
 // PLAN 04 §3.5: "so the read always runs on the owning vCPU through its own live context, with
 // no cross-vCPU call"
 void refresh(unsigned int vcpu);
+
+// Whether the content gate is up for the context of the vCPU making the call, as the latched
+// addresses stand: what refresh sets the gate to under a marker window.  The caller does not
+// hold the Tracer's lock.
+// PLAN 03 §T4: "`gated = (policy == TRACE_ALL && vaddrs ≠ ∅) || ∃ v ∈ LatchSet.vaddrs :
+// read_memory_vaddr(v, buf, len(START)) && buf == START_pattern`"
+bool content_gate();
+
+// The vCPU's work ends with the run.  No boundary is coming for the block it is in, so what it
+// has open is sealed where it stands, as its thread's last; and work held in a span reaches no
+// return to user, so it goes to its thread, whose last its last entry is.  The caller holds the
+// Tracer's lock and the vCPU is stopped.
+// PLAN 02 §5.2: "Kernel work that reaches no return to user is a thread of its own."
+// PLAN 03 §T7: "every thread still live ends here (`thread_end` on its final entry)"
+void end_work(unsigned int vcpu);
+
+// Whether the context of the vCPU making the call holds the START sequence at `vaddr`: the
+// debug read of the sequence's length there, compared with its bytes.
+// PLAN 04 §3.5: "the debug read of `len(START)` bytes at each latched vaddr through
+// `qemu_plugin_read_memory_vaddr`"
+bool maps_start(uint64_t vaddr);
 
 // Apply one event of the instrument's queue to the vCPU's context.  The caller holds the
 // Tracer's lock.

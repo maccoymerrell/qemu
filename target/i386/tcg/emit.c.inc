@@ -69,9 +69,23 @@ static inline TCGv_i32 tcg_constant8u_i32(uint8_t val)
     return tcg_constant_i32(val);
 }
 
-static void gen_NM_exception(DisasContext *s)
+/*
+ * The device-not-available trap of an instruction the state of the FPU and
+ * vector unit keeps from executing: CR0.TS, which an operating system sets
+ * to restore a thread's state at its first use of the unit, or CR0.EM where
+ * the instruction traps under it.  The state is no fact of the instruction,
+ * which executes at the same PC once its trap is served: where the
+ * instruction is being stated its translation goes on behind the trap, where
+ * nothing runs, so that what is stated of it is what it does where it
+ * executes.
+ * Returns whether the translation of the instruction goes on.
+ * PLAN 02a §1: "the facts that do not change between executions"
+ * PLAN 02a §1: "Static facts list what MAY occur (registers, dependencies)"
+ */
+static bool gen_NM_exception(DisasContext *s)
 {
     gen_exception(s, EXCP07_PREX);
+    return tcg_ctx->insn_facts != NULL;
 }
 
 static void gen_lea_modrm(DisasContext *s, X86DecodedInsn *decode)
@@ -86,6 +100,12 @@ static void gen_lea_modrm(DisasContext *s, X86DecodedInsn *decode)
         int opn = decode->op[2].n;
         TCGv ofs = tcg_temp_new();
 
+        /*
+         * The bit offset enters the address: its register is one of those
+         * the address is formed from.
+         * PLAN 02a §1: "for each load, which registers its address depends on"
+         */
+        x86_facts_reg(s, false, REG_ROLE_GPR, opn, 0, true);
         /* Extract memory displacement from the second operand.  */
         assert(decode->op[2].unit == X86_OP_INT && decode->op[2].ot != MO_8);
         tcg_gen_sextract_tl(ofs, cpu_regs[opn], 3, poslen - 3);
@@ -362,6 +382,15 @@ static void gen_writeback(DisasContext *s, X86DecodedInsn *decode, int opn, TCGv
         }
         break;
     case X86_OP_MMX:
+        /*
+         * A write of an MMX register sets the sign and the exponent of the
+         * x87 register it is the fraction of to ones.
+         * PLAN 02 §1.1: "Every architectural write is a destination."
+         */
+        if (!op->has_ea) {
+            tcg_gen_st16_i32(tcg_constant_i32(0xffff), tcg_env,
+                             offsetof(CPUX86State, fpregs[op->n].d.high));
+        }
         break;
     case X86_OP_SSE:
         if (!op->has_ea && (s->prefix & PREFIX_VEX) && op->ot <= MO_128) {
@@ -511,8 +540,50 @@ static const SSEFunc_0_epp fns_3dnow[] = {
     [0xbf] = gen_helper_pavgusb,
 };
 
+/*
+ * What each 3DNow! operation is, for its statement (ChampSim Tracer, P1): the
+ * outcomes the tables name, by the suffix byte that indexes fns_3dnow.  An
+ * operation with none is an addition in the vocabulary's terms; d3binary is
+ * one that reads its destination.  And its element: the whole register where
+ * it adds across one or exchanges its halves.
+ * PLAN 02a §1: "the element width and lane count of each vector operand"
+ * PLAN 02a §1: "the emulator states, from its own decode rule, the facts
+ * that do not change between executions"
+ */
+static const uint64_t outs_3dnow[ARRAY_SIZE(fns_3dnow)] = {
+    [0x0c] = X86_OUT_e32 | X86_OUT_d3cvt,
+    [0x0d] = X86_OUT_e32 | X86_OUT_d3cvt,
+    [0x1c] = X86_OUT_e32 | X86_OUT_d3cvt,
+    [0x1d] = X86_OUT_e32 | X86_OUT_d3cvt,
+    [0x8a] = X86_OUT_e64 | X86_OUT_d3binary,
+    [0x8e] = X86_OUT_e64 | X86_OUT_d3binary,
+    [0x90] = X86_OUT_e32 | X86_OUT_d3cmp | X86_OUT_d3binary,
+    [0x94] = X86_OUT_e32 | X86_OUT_d3min | X86_OUT_d3binary,
+    [0x96] = X86_OUT_e32 | X86_OUT_d3div,
+    [0x97] = X86_OUT_e32 | X86_OUT_d3sqrt,
+    [0x9a] = X86_OUT_e32 | X86_OUT_d3sub | X86_OUT_d3binary,
+    [0x9e] = X86_OUT_e32 | X86_OUT_d3binary,
+    [0xa0] = X86_OUT_e32 | X86_OUT_d3cmp | X86_OUT_d3binary,
+    [0xa4] = X86_OUT_e32 | X86_OUT_d3max | X86_OUT_d3binary,
+    [0xa6] = X86_OUT_e32 | X86_OUT_d3mul | X86_OUT_d3binary,
+    [0xa7] = X86_OUT_e32 | X86_OUT_d3mul | X86_OUT_d3binary,
+    [0xb6] = X86_OUT_e32 | X86_OUT_d3mul | X86_OUT_d3binary,
+    [0xaa] = X86_OUT_e32 | X86_OUT_d3sub | X86_OUT_d3binary,
+    [0xae] = X86_OUT_e64 | X86_OUT_d3binary,
+    [0xb0] = X86_OUT_e32 | X86_OUT_d3cmp | X86_OUT_d3binary,
+    [0xb4] = X86_OUT_e32 | X86_OUT_d3mul | X86_OUT_d3binary,
+    [0xb7] = X86_OUT_e16 | X86_OUT_d3mul | X86_OUT_d3binary,
+    [0xbb] = X86_OUT_e64 | X86_OUT_d3shuf,
+    [0xbf] = X86_OUT_e8 | X86_OUT_d3binary,
+};
+
 static void gen_3dnow(DisasContext *s, X86DecodedInsn *decode)
 {
+    /*
+     * The byte that ends the instruction is its opcode, no immediate.
+     * PLAN 03 §P1: "bits index src[], then load positions, then imm"
+     */
+    s->facts_note |= X86_NOTE_NO_IMM;
     uint8_t b = decode->immediate;
     SSEFunc_0_epp fn = b < ARRAY_SIZE(fns_3dnow) ? fns_3dnow[b] : NULL;
 
@@ -520,8 +591,15 @@ static void gen_3dnow(DisasContext *s, X86DecodedInsn *decode)
         gen_illegal_opcode(s);
         return;
     }
-    if (s->flags & HF_TS_MASK) {
-        gen_NM_exception(s);
+    /*
+     * What the operation is: its outcomes.
+     * PLAN 02a §1: "the emulator states, from its own decode rule, the facts
+     * that do not change between executions"
+     */
+    for (uint64_t left = outs_3dnow[b]; left; left &= left - 1) {
+        x86_facts_outcome(s, left & -left);
+    }
+    if ((s->flags & HF_TS_MASK) && !gen_NM_exception(s)) {
         return;
     }
     if (s->flags & HF_EM_MASK) {
@@ -551,6 +629,13 @@ static inline void gen_unary_fp_sse(DisasContext *s, X86DecodedInsn *decode,
 {
     if ((s->prefix & (PREFIX_REPZ | PREFIX_REPNZ)) != 0) {
         SSEFunc_0_eppp fn = s->prefix & PREFIX_REPZ ? ss : sd;
+        /*
+         * The scalar helper, and its element.
+         * PLAN 02a §1: "the emulator states, from its own decode rule, the
+         * facts that do not change between executions"
+         */
+        x86_facts_outcome(s, X86_OUT_scalar);
+        x86_facts_outcome(s, fn == ss ? X86_OUT_e32 : X86_OUT_e64);
         if (!fn) {
             gen_illegal_opcode(s);
             return;
@@ -561,6 +646,12 @@ static inline void gen_unary_fp_sse(DisasContext *s, X86DecodedInsn *decode,
         ps = s->vex_l ? ps_ymm : ps_xmm;
         pd = s->vex_l ? pd_ymm : pd_xmm;
         fn = s->prefix & PREFIX_DATA ? pd : ps;
+        /*
+         * The element is the one of the helper chosen.
+         * PLAN 02a §1: "the element width and lane count of each vector
+         * operand"
+         */
+        x86_facts_outcome(s, fn == pd ? X86_OUT_e64 : X86_OUT_e32);
         if (!fn) {
             gen_illegal_opcode(s);
             return;
@@ -595,10 +686,23 @@ static inline void gen_fp_sse(DisasContext *s, X86DecodedInsn *decode,
     SSEFunc_0_eppp ps, pd, fn;
     if ((s->prefix & (PREFIX_REPZ | PREFIX_REPNZ)) != 0) {
         fn = s->prefix & PREFIX_REPZ ? ss : sd;
+        /*
+         * The scalar helper, and its element.
+         * PLAN 02a §1: "the emulator states, from its own decode rule, the
+         * facts that do not change between executions"
+         */
+        x86_facts_outcome(s, X86_OUT_scalar);
+        x86_facts_outcome(s, fn == ss ? X86_OUT_e32 : X86_OUT_e64);
     } else {
         ps = s->vex_l ? ps_ymm : ps_xmm;
         pd = s->vex_l ? pd_ymm : pd_xmm;
         fn = s->prefix & PREFIX_DATA ? pd : ps;
+        /*
+         * The element is the one of the helper chosen.
+         * PLAN 02a §1: "the element width and lane count of each vector
+         * operand"
+         */
+        x86_facts_outcome(s, fn == pd ? X86_OUT_e64 : X86_OUT_e32);
     }
     if (fn) {
         fn(tcg_env, OP_PTR0, OP_PTR1, OP_PTR2);
@@ -625,12 +729,18 @@ FP_SSE(VMIN, min)
 FP_SSE(VDIV, div)
 FP_SSE(VMAX, max)
 
+/*
+ * The element of an FMA is the one of the helper chosen (ChampSim Tracer, P1).
+ * PLAN 02a §1: "the element width and lane count of each vector operand"
+ */
 #define FMA_SSE_PACKED(uname, ptr0, ptr1, ptr2, even, odd)                         \
 static void gen_##uname##Px(DisasContext *s, X86DecodedInsn *decode)               \
 {                                                                                  \
     SSEFunc_0_eppppii xmm = s->vex_w ? gen_helper_fma4pd_xmm : gen_helper_fma4ps_xmm; \
     SSEFunc_0_eppppii ymm = s->vex_w ? gen_helper_fma4pd_ymm : gen_helper_fma4ps_ymm; \
     SSEFunc_0_eppppii fn = s->vex_l ? ymm : xmm;                                   \
+    x86_facts_outcome(s, xmm == gen_helper_fma4pd_xmm ? X86_OUT_e64                \
+                                                     : X86_OUT_e32);               \
                                                                                    \
     fn(tcg_env, OP_PTR0, ptr0, ptr1, ptr2,                                         \
        tcg_constant_i32(even),                                                     \
@@ -642,6 +752,10 @@ FMA_SSE_PACKED(uname, ptr0, ptr1, ptr2, flags, flags)                           
 static void gen_##uname##Sx(DisasContext *s, X86DecodedInsn *decode)               \
 {                                                                                  \
     SSEFunc_0_eppppi fn = s->vex_w ? gen_helper_fma4sd : gen_helper_fma4ss;        \
+    x86_facts_outcome(s, fn == gen_helper_fma4sd ? X86_OUT_e64                     \
+                                                : X86_OUT_e32);                    \
+    /* the scalar helper; its row has operand 0's own value */                 \
+    x86_facts_outcome(s, X86_OUT_scalar);                                      \
                                                                                    \
     fn(tcg_env, OP_PTR0, ptr0, ptr1, ptr2,                                         \
        tcg_constant_i32(flags));                                                   \
@@ -700,9 +814,22 @@ static inline void gen_unary_fp32_sse(DisasContext *s, X86DecodedInsn *decode,
         if (!ss) {
             goto illegal_op;
         }
+        /*
+         * The scalar helper, of single precision.
+         * PLAN 02a §1: "the emulator states, from its own decode rule, the
+         * facts that do not change between executions"
+         */
+        x86_facts_outcome(s, X86_OUT_scalar);
+        x86_facts_outcome(s, X86_OUT_e32);
         ss(tcg_env, OP_PTR0, OP_PTR1, OP_PTR2);
     } else {
         SSEFunc_0_epp fn = s->vex_l ? ps_ymm : ps_xmm;
+        /*
+         * Single precision.
+         * PLAN 02a §1: "the element width and lane count of each vector
+         * operand"
+         */
+        x86_facts_outcome(s, X86_OUT_e32);
         if (!fn) {
             goto illegal_op;
         }
@@ -736,6 +863,11 @@ static inline void gen_horizontal_fp_sse(DisasContext *s, X86DecodedInsn *decode
     ps = s->vex_l ? ps_ymm : ps_xmm;
     pd = s->vex_l ? pd_ymm : pd_xmm;
     fn = s->prefix & PREFIX_DATA ? pd : ps;
+    /*
+     * The element is the one of the helper chosen.
+     * PLAN 02a §1: "the element width and lane count of each vector operand"
+     */
+    x86_facts_outcome(s, fn == pd ? X86_OUT_e64 : X86_OUT_e32);
     fn(tcg_env, OP_PTR0, OP_PTR1, OP_PTR2);
 }
 #define HORIZONTAL_FP_SSE(uname, lname)                                            \
@@ -754,6 +886,13 @@ static inline void gen_ternary_sse(DisasContext *s, X86DecodedInsn *decode,
 {
     SSEFunc_0_epppp fn = s->vex_l ? ymm : xmm;
     TCGv_ptr ptr3 = tcg_temp_new_ptr();
+
+    /*
+     * The byte that ends a VEX form names the fourth input, a register the
+     * row states, and is no immediate.
+     * PLAN 03 §P1: "bits index src[], then load positions, then imm"
+     */
+    s->facts_note |= X86_NOTE_NO_IMM;
 
     /* The format of the fourth input is Lx */
     tcg_gen_addi_ptr(ptr3, tcg_env, ZMM_OFFSET(op3));
@@ -965,8 +1104,42 @@ BINARY_INT_SSE(PUNPCKHQDQ, punpckhqdq)
 BINARY_INT_SSE(VPACKUSDW,  packusdw)
 BINARY_INT_SSE(VPERMILPS,  vpermilps)
 BINARY_INT_SSE(VPERMILPD,  vpermilpd)
-BINARY_INT_SSE(VMASKMOVPS, vpmaskmovd)
-BINARY_INT_SSE(VMASKMOVPD, vpmaskmovq)
+
+/*
+ * A masked load reads through its helper, which loads the elements the
+ * mask selects: the operand is not loaded first (decode_vector_mem).
+ * PLAN 02 §1.2: "One access per architectural access, with its true
+ * address and size"
+ */
+static void gen_VMASKMOVPS(DisasContext *s, X86DecodedInsn *decode)
+{
+    /*
+     * The elements the mask selects, loaded by the helper.
+     * PLAN 04 §2.1: "one load or store position the instruction performs
+     * inside a helper, invisible to the op-walk"
+     */
+    x86_facts_areas(s, ACCESS_LOAD, 4, vector_len(s, decode) / 4);
+    if (s->vex_l) {
+        gen_helper_vpmaskmovd_ymm(tcg_env, OP_PTR0, OP_PTR1, s->A0);
+    } else {
+        gen_helper_vpmaskmovd_xmm(tcg_env, OP_PTR0, OP_PTR1, s->A0);
+    }
+}
+
+static void gen_VMASKMOVPD(DisasContext *s, X86DecodedInsn *decode)
+{
+    /*
+     * The elements the mask selects, loaded by the helper.
+     * PLAN 04 §2.1: "one load or store position the instruction performs
+     * inside a helper, invisible to the op-walk"
+     */
+    x86_facts_areas(s, ACCESS_LOAD, 8, vector_len(s, decode) / 8);
+    if (s->vex_l) {
+        gen_helper_vpmaskmovq_ymm(tcg_env, OP_PTR0, OP_PTR1, s->A0);
+    } else {
+        gen_helper_vpmaskmovq_xmm(tcg_env, OP_PTR0, OP_PTR1, s->A0);
+    }
+}
 
 BINARY_INT_SSE(PMULDQ,    pmuldq)
 
@@ -992,6 +1165,12 @@ UNARY_CMP_SSE(VTESTPD,    vtestpd)
 static inline void gen_unary_int_sse(DisasContext *s, X86DecodedInsn *decode,
                                      SSEFunc_0_epp xmm, SSEFunc_0_epp ymm)
 {
+    /*
+     * Operand 2 alone is read: the table declares some of these two-operand.
+     * PLAN 01 §3.4: "a false dependency edge costs a consumer as much as a
+     * missing one"
+     */
+    s->facts_note |= X86_NOTE_UNREAD;
     if (!s->vex_l) {
         xmm(tcg_env, OP_PTR0, OP_PTR2);
     } else {
@@ -1090,6 +1269,11 @@ static inline void gen_vexw_avx(DisasContext *s, X86DecodedInsn *decode,
     SSEFunc_0_eppp d = s->vex_l ? d_ymm : d_xmm;
     SSEFunc_0_eppp q = s->vex_l ? q_ymm : q_xmm;
     SSEFunc_0_eppp fn = s->vex_w ? q : d;
+    /*
+     * The element is the one of the helper chosen.
+     * PLAN 02a §1: "the element width and lane count of each vector operand"
+     */
+    x86_facts_outcome(s, fn == q ? X86_OUT_e64 : X86_OUT_e32);
     fn(tcg_env, OP_PTR0, OP_PTR1, OP_PTR2);
 }
 
@@ -1104,19 +1288,62 @@ static void gen_##uname(DisasContext *s, X86DecodedInsn *decode)                
 VEXW_AVX(VPSLLV,    vpsllv)
 VEXW_AVX(VPSRLV,    vpsrlv)
 VEXW_AVX(VPSRAV,    vpsrav)
-VEXW_AVX(VPMASKMOV, vpmaskmov)
+
+/*
+ * VPMASKMOVD and VPMASKMOVQ are the masked loads of VMASKMOVPS and
+ * VMASKMOVPD, told apart by VEX.W.
+ * PLAN 02 §1.2: "One access per architectural access, with its true
+ * address and size"
+ */
+static void gen_VPMASKMOV(DisasContext *s, X86DecodedInsn *decode)
+{
+    if (s->vex_w) {
+        /*
+         * Quadword elements.
+         * PLAN 02a §1: "the element width and lane count of each vector
+         * operand"
+         */
+        x86_facts_outcome(s, X86_OUT_e64);
+        gen_VMASKMOVPD(s, decode);
+    } else {
+        /*
+         * Doubleword elements.
+         * PLAN 02a §1: "the element width and lane count of each vector
+         * operand"
+         */
+        x86_facts_outcome(s, X86_OUT_e32);
+        gen_VMASKMOVPS(s, decode);
+    }
+}
 
 /* Same as above, but with extra arguments to the helper.  */
 static inline void gen_vsib_avx(DisasContext *s, X86DecodedInsn *decode,
                                 SSEFunc_0_eppptit d_xmm, SSEFunc_0_eppptit q_xmm,
-                                SSEFunc_0_eppptit d_ymm, SSEFunc_0_eppptit q_ymm)
+                                SSEFunc_0_eppptit d_ymm, SSEFunc_0_eppptit q_ymm,
+                                int index_el)
 {
     SSEFunc_0_eppptit d = s->vex_l ? d_ymm : d_xmm;
     SSEFunc_0_eppptit q = s->vex_l ? q_ymm : q_xmm;
     SSEFunc_0_eppptit fn = s->vex_w ? q : d;
+    /*
+     * The element is the one of the helper chosen.
+     * PLAN 02a §1: "the element width and lane count of each vector operand"
+     */
+    x86_facts_outcome(s, fn == q ? X86_OUT_e64 : X86_OUT_e32);
     TCGv_i32 scale = tcg_constant_i32(decode->mem.scale);
     TCGv_ptr index = tcg_temp_new_ptr();
     TCGv mask = tcg_constant_tl(MAKE_64BIT_MASK(0, 8 << s->aflag));
+    int el = fn == q ? 8 : 4;
+
+    /*
+     * The elements gathered: as many as the wider of the data and the index
+     * element allows, each loaded by the helper.
+     * PLAN 04 §2.1: "one load or store position the instruction performs
+     * inside a helper, invisible to the op-walk"
+     */
+    s->facts_gather = index_el;
+    x86_facts_areas(s, ACCESS_LOAD, el,
+                    vector_len(s, decode) / MAX(el, index_el));
 
     /* Pass third input as (index, base, scale) */
     tcg_gen_addi_ptr(index, tcg_env, ZMM_OFFSET(decode->mem.index));
@@ -1131,15 +1358,20 @@ static inline void gen_vsib_avx(DisasContext *s, X86DecodedInsn *decode,
         tcg_gen_gvec_dup_imm(MO_64, ymmh_ofs, 16, 16, 0);
     }
 }
-#define VSIB_AVX(uname, lname)                                                     \
+/*
+ * @index_el: the element of the index vector (ChampSim Tracer, P1).
+ * PLAN 02a §1: "the element width and lane count of each vector operand"
+ */
+#define VSIB_AVX(uname, lname, index_el)                                           \
 static void gen_##uname(DisasContext *s, X86DecodedInsn *decode)                   \
 {                                                                                  \
     gen_vsib_avx(s, decode,                                                        \
                  gen_helper_##lname##d_xmm, gen_helper_##lname##q_xmm,             \
-                 gen_helper_##lname##d_ymm, gen_helper_##lname##q_ymm);            \
+                 gen_helper_##lname##d_ymm, gen_helper_##lname##q_ymm,             \
+                 index_el);                                                        \
 }
-VSIB_AVX(VPGATHERD, vpgatherd)
-VSIB_AVX(VPGATHERQ, vpgatherq)
+VSIB_AVX(VPGATHERD, vpgatherd, 4)
+VSIB_AVX(VPGATHERQ, vpgatherq, 8)
 
 static void gen_AAA(DisasContext *s, X86DecodedInsn *decode)
 {
@@ -1173,6 +1405,13 @@ static void gen_AAS(DisasContext *s, X86DecodedInsn *decode)
 
 static void gen_ADC(DisasContext *s, X86DecodedInsn *decode)
 {
+    /*
+     * The flags reach the result: under a dynamic cc_op through a helper,
+     * which no op shows.
+     * PLAN 04 §2.1: "an architectural dependency the implementation does not
+     * exhibit"
+     */
+    s->facts_note |= X86_NOTE_CARRY;
     MemOp ot = decode->op[1].ot;
     TCGv c_in = tcg_temp_new();
 
@@ -1247,6 +1486,13 @@ static void gen_ADCOX(DisasContext *s, X86DecodedInsn *decode, int cc_op)
 
 static void gen_ADCX(DisasContext *s, X86DecodedInsn *decode)
 {
+    /*
+     * The flags reach the result: under a dynamic cc_op through a helper,
+     * which no op shows.
+     * PLAN 04 §2.1: "an architectural dependency the implementation does not
+     * exhibit"
+     */
+    s->facts_note |= X86_NOTE_CARRY;
     gen_ADCOX(s, decode, CC_OP_ADCX);
 }
 
@@ -1265,6 +1511,13 @@ static void gen_ADD(DisasContext *s, X86DecodedInsn *decode)
 
 static void gen_ADOX(DisasContext *s, X86DecodedInsn *decode)
 {
+    /*
+     * The flags reach the result: under a dynamic cc_op through a helper,
+     * which no op shows.
+     * PLAN 04 §2.1: "an architectural dependency the implementation does not
+     * exhibit"
+     */
+    s->facts_note |= X86_NOTE_CARRY;
     gen_ADCOX(s, decode, CC_OP_ADOX);
 }
 
@@ -1370,6 +1623,17 @@ static void gen_BLSR(DisasContext *s, X86DecodedInsn *decode)
 
 static void gen_BOUND(DisasContext *s, X86DecodedInsn *decode)
 {
+    /*
+     * PLAN 04 §2.1: "the kind, flags and, for a DIRECT kind, the target the
+     * translator computed for its own block chaining (03 P1)"
+     */
+    x86_facts_branch(s, KIND_SYSCALL, FLAG_CONDITIONAL);
+    /*
+     * The two bounds the helper loads.
+     * PLAN 04 §2.1: "one load or store position the instruction performs
+     * inside a helper, invisible to the op-walk"
+     */
+    x86_facts_areas(s, ACCESS_LOAD, 1 << decode->op[1].ot, 2);
     TCGv_i32 op = tcg_temp_new_i32();
     tcg_gen_trunc_tl_i32(op, s->T0);
     if (decode->op[1].ot == MO_16) {
@@ -1382,6 +1646,12 @@ static void gen_BOUND(DisasContext *s, X86DecodedInsn *decode)
 /* Non-standard convention - on entry T0 is zero-extended input, T1 is the output.  */
 static void gen_BSF(DisasContext *s, X86DecodedInsn *decode)
 {
+    /*
+     * ZF is of the source (x86_facts_compared).
+     * PLAN 04 §2.1: "an architectural dependency the implementation does not
+     * exhibit"
+     */
+    s->facts_note |= X86_NOTE_SCAN;
     MemOp ot = decode->op[0].ot;
 
     /* Only the Z bit is defined and it is related to the input.  */
@@ -1401,6 +1671,12 @@ static void gen_BSF(DisasContext *s, X86DecodedInsn *decode)
 /* Non-standard convention - on entry T0 is zero-extended input, T1 is the output.  */
 static void gen_BSR(DisasContext *s, X86DecodedInsn *decode)
 {
+    /*
+     * ZF is of the source (x86_facts_compared).
+     * PLAN 04 §2.1: "an architectural dependency the implementation does not
+     * exhibit"
+     */
+    s->facts_note |= X86_NOTE_SCAN;
     MemOp ot = decode->op[0].ot;
 
     /* Only the Z bit is defined and it is related to the input.  */
@@ -1568,29 +1844,587 @@ static void gen_BZHI(DisasContext *s, X86DecodedInsn *decode)
 
 static void gen_CALL(DisasContext *s, X86DecodedInsn *decode)
 {
+    /*
+     * PLAN 04 §2.1: "the kind, flags and, for a DIRECT kind, the target the
+     * translator computed for its own block chaining (03 P1)"
+     */
+    x86_facts_branch(s, KIND_DIRECT, FLAG_CALL);
     gen_push_v(s, eip_next_tl(s));
     gen_JMP(s, decode);
 }
 
 static void gen_CALL_m(DisasContext *s, X86DecodedInsn *decode)
 {
+    /*
+     * Where the call goes is no datum of the return address pushed.
+     * PLAN 01 §3.4: "a false dependency edge costs a consumer as much as a
+     * missing one"
+     */
+    s->facts_note |= X86_NOTE_CALL;
+    /*
+     * PLAN 04 §2.1: "the kind, flags and, for a DIRECT kind, the target the
+     * translator computed for its own block chaining (03 P1)"
+     */
+    x86_facts_branch(s, KIND_INDIRECT, FLAG_CALL);
     gen_push_v(s, eip_next_tl(s));
     gen_JMP_m(s, decode);
 }
 
+/*
+ * What a register a far transfer loads is made of: registers the instruction
+ * reads, and words it loads, by load position.
+ * PLAN 03 §P1: "bits index src[], then load positions, then imm"
+ */
+typedef struct X86FarFrom {
+    InsnFactsMask reg, word;
+} X86FarFrom;
+
+static void x86_far_reg(X86FarFrom *from, RegRole role, int id)
+{
+    insn_facts_mask_set(&from->reg,
+                        insn_facts_index(tcg_ctx->insn_facts, false, role, id));
+}
+
+/*
+ * A register a far transfer loads.  Its new value is the word of the far
+ * pointer or of the stack frame read at load position @word (none: -1), or
+ * one the processor has in its own tables, or where @kept its old one; and
+ * @choice is what decides which: the registers and the words read that
+ * select the transfer made.  Nothing else the instruction reads reaches it.
+ * PLAN 01 §3.4: "a false dependency edge costs a consumer as much as a
+ * missing one"
+ */
+static void x86_facts_far_dst(RegRole role, int id, X86FarFrom choice,
+                              bool kept, int word)
+{
+    InsnFactsCtx *ctx = tcg_ctx->insn_facts;
+
+    if (kept) {
+        x86_far_reg(&choice, role, id);
+    }
+    if (word >= 0) {
+        insn_facts_mask_set(&choice.word, word);
+    }
+    insn_facts_dep(ctx, insn_facts_index(ctx, true, role, id), &choice.reg,
+                   &choice.word);
+}
+
+/*
+ * Whether the far transfer being translated may switch tasks, copy a call
+ * gate's parameters or return into virtual-8086 mode: one QEMU makes by its
+ * protected-mode helper (X86_OUT_protected), outside long mode, which has
+ * none of the three.
+ */
+static bool x86_far_legacy(DisasContext *s)
+{
+    return !LMA(s) && (s->facts_out & X86_OUT_protected);
+}
+
+/*
+ * The registers of a task, but CS, which every far transfer loads.  A far
+ * transfer to a task state segment or through a task gate, and the IRET of
+ * a nested task, put another task's in place of them, which no word the
+ * instruction reads holds; any other keeps them, as @choice decides.  An
+ * IRET loads the flags itself (@flags false): they are its to state.
+ * PLAN 02a §1: "every architectural register the instruction may read and
+ * every one it may write"
+ */
+static void x86_facts_task(DisasContext *s, X86FarFrom choice, bool flags)
+{
+    static const RegRef other[] = {
+        { .role = REG_ROLE_FLAGS, .arch_id = INSN_FACTS_REG_eflags },
+        { .role = REG_ROLE_SYS, .arch_id = X86_SYS_DF, .extent = 4 },
+        x86_ldtr, x86_tr,
+        { .role = REG_ROLE_SYS, .arch_id = X86_SYS_CR + 0 },
+        { .role = REG_ROLE_SYS, .arch_id = X86_SYS_CR + 3 },
+        { .role = REG_ROLE_SYS, .arch_id = X86_SYS_DR + 6 },
+        { .role = REG_ROLE_SYS, .arch_id = X86_SYS_DR + 7 },
+    };
+    RegRef reg[8 + 6 + ARRAY_SIZE(other)];
+    int n = 0;
+
+    if (!x86_far_legacy(s)) {
+        return;
+    }
+    for (int i = 0; i < 8; i++) {
+        reg[n++] = (RegRef) { .role = REG_ROLE_GPR, .arch_id = i };
+    }
+    for (int i = 0; i < 6; i++) {
+        if (i != R_CS) {
+            reg[n++] = (RegRef) { .role = REG_ROLE_SYS,
+                                  .arch_id = X86_SYS_SEG + i,
+                                  .extent = X86_SEG_BYTES };
+        }
+    }
+    for (int i = flags ? 0 : 2; i < ARRAY_SIZE(other); i++) {
+        reg[n++] = other[i];
+    }
+    for (int i = 0; i < n; i++) {
+        int extent = reg[i].extent ? reg[i].extent : 8;
+
+        x86_facts_reg(s, false, reg[i].role, reg[i].arch_id, extent, false);
+        x86_facts_reg(s, true, reg[i].role, reg[i].arch_id, extent, false);
+    }
+    for (int i = 0; i < n; i++) {
+        x86_facts_far_dst(reg[i].role, reg[i].arch_id, choice, true, -1);
+    }
+}
+
+/*
+ * What a far call or jump takes CS from: the selector, the second of the
+ * @pointer_loads words a memory operand had read or the immediate, which is
+ * where the instruction goes and no value it reads; and, made by the
+ * protected-mode helper, the @descriptors it looks up after them: the one
+ * the selector names, which in long mode takes two where it is a call gate,
+ * and the code segment's a gate names.
+ * PLAN 02a §1: "their number stated by the rule as the most the instruction
+ * may perform"
+ */
+static X86FarFrom x86_far_selector(DisasContext *s, unsigned int pointer_loads,
+                                   unsigned int *descriptors)
+{
+    X86FarFrom selector = {};
+
+    *descriptors = 0;
+    if (s->facts_out & X86_OUT_protected) {
+        *descriptors = LMA(s) ? 3 : 2;
+        x86_facts_descriptors(*descriptors);
+    }
+    if (pointer_loads) {
+        insn_facts_mask_set(&selector.word, 1);
+    }
+    for (unsigned int i = 0; i < *descriptors; i++) {
+        insn_facts_mask_set(&selector.word, pointer_loads + i);
+    }
+    return selector;
+}
+
+/*
+ * A far jump.  CS is the selector's, and what the selector names decides
+ * whether the task's registers stay.
+ * PLAN 01 §3.4: "a false dependency edge costs a consumer as much as a
+ * missing one"
+ */
+static void x86_facts_far_jmp(DisasContext *s, unsigned int pointer_loads)
+{
+    unsigned int descriptors;
+    X86FarFrom selector = x86_far_selector(s, pointer_loads, &descriptors);
+
+    x86_facts_task(s, selector, true);
+    x86_facts_far_dst(REG_ROLE_SYS, X86_SYS_SEG + R_CS, selector, false, -1);
+}
+
+/*
+ * The parameters a call gate can name: its count is a field of five bits.
+ * PLAN 02a §1: "their number stated by the rule as the most the instruction
+ * may perform"
+ */
+#define X86_GATE_PARAMS 31
+
+/*
+ * Where a far call through a gate reads the stack of the inner ring it goes
+ * to: the stack pointer in the task state and, outside long mode, the stack
+ * segment's selector beside it and the descriptor that one names.  Returns
+ * how many loads they are.
+ * PLAN 04 §2.1: "one load or store position the instruction performs inside
+ * a helper, invisible to the op-walk"
+ */
+static unsigned int x86_facts_inner_stack(DisasContext *s)
+{
+    if (LMA(s)) {
+        x86_facts_at(&x86_tr, 1, ACCESS_LOAD, 8, 1, NULL);
+        return 1;
+    }
+    x86_facts_at(&x86_tr, 1, ACCESS_LOAD, 4, 1, NULL);
+    x86_facts_at(&x86_tr, 1, ACCESS_LOAD, 2, 1, NULL);
+    x86_facts_descriptors(1);
+    return 3;
+}
+
+/*
+ * What a far call's helper does.  It pushes CS and the return address, and
+ * the real-mode one no more.  The protected-mode one, through a call gate
+ * to an inner ring, pushes SS and the stack pointer before them, on the
+ * stack the task state names for that ring, and outside long mode copies the
+ * gate's parameters between the two pairs, each read from the stack it left.
+ * So a word pushed is one of those registers or a parameter read, as the
+ * selector, its descriptors and the privilege the call is made at (CS's)
+ * decide; they decide too whether the stack pointer and SS keep to their old
+ * values or are the inner stack's; and CS is the selector's.
+ * PLAN 04 §2.1: "one load or store position the instruction performs
+ * inside a helper, invisible to the op-walk"
+ * PLAN 02a §1: "their number stated by the rule as the most the instruction
+ * may perform"
+ */
+static void x86_facts_far_call(DisasContext *s, unsigned int pointer_loads)
+{
+    static const RegRef pushed[] = {
+        { .role = REG_ROLE_PC, .arch_id = INSN_FACTS_REG_pc },
+        { .role = REG_ROLE_SYS, .arch_id = X86_SYS_SEG + R_CS },
+        { .role = REG_ROLE_GPR, .arch_id = R_ESP },
+        { .role = REG_ROLE_SYS, .arch_id = X86_SYS_SEG + R_SS },
+    };
+    InsnFactsCtx *ctx = tcg_ctx->insn_facts;
+    bool gate = s->facts_out & X86_OUT_protected;
+    unsigned int bytes = 1 << s->dflag, words = gate ? 4 : 2;
+    unsigned int params = x86_far_legacy(s) ? X86_GATE_PARAMS : 0;
+    unsigned int at, stack = 0;
+    X86FarFrom selector = x86_far_selector(s, pointer_loads, &at), inner = {};
+    InsnFactsMask address = {}, data = {};
+
+    insn_facts_mask_set(&address,
+                        insn_facts_index(ctx, false, REG_ROLE_GPR, R_ESP));
+    for (unsigned int i = 0; i < words; i++) {
+        insn_facts_mask_set(&data,
+                            insn_facts_index(ctx, false, pushed[i].role,
+                                             pushed[i].arch_id));
+    }
+    at += pointer_loads;
+    if (gate) {
+        inner = selector;
+        x86_far_reg(&inner, REG_ROLE_SYS, X86_SYS_SEG + R_CS);
+        stack = x86_facts_inner_stack(s);
+    }
+    for (unsigned int i = 0; gate && i < at; i++) {
+        if (insn_facts_mask_test(&selector.word, i)) {
+            insn_facts_mask_set(&data, INSN_FACTS_DATA_LOADS + i);
+        }
+    }
+    for (unsigned int p = 0; p < params; p++) {
+        insn_facts_helper_access(ctx, ACCESS_LOAD, bytes, &address, NULL, 0);
+        insn_facts_mask_set(&data, INSN_FACTS_DATA_LOADS + at + stack + p);
+    }
+    for (unsigned int p = 0; p < words + params; p++) {
+        insn_facts_helper_access(ctx, ACCESS_STORE, bytes, &address, &data, 0);
+    }
+    x86_facts_task(s, selector, true);
+    x86_facts_far_dst(REG_ROLE_GPR, R_ESP, inner, true, gate ? at : -1);
+    if (gate) {
+        for (unsigned int i = 1; i < stack; i++) {
+            insn_facts_mask_set(&inner.word, at + i);
+        }
+        x86_facts_far_dst(REG_ROLE_SYS, X86_SYS_SEG + R_SS, inner, true, -1);
+    }
+    x86_facts_far_dst(REG_ROLE_SYS, X86_SYS_SEG + R_CS, selector, false, -1);
+}
+
+/*
+ * A segment register a far transfer may load or keep: read and written.
+ * PLAN 02a §1: "every architectural register the instruction may read and
+ * every one it may write"
+ */
+static void x86_facts_seg_kept(DisasContext *s, int seg)
+{
+    x86_facts_reg(s, false, REG_ROLE_SYS, X86_SYS_SEG + seg, X86_SEG_BYTES,
+                  false);
+    x86_facts_reg(s, true, REG_ROLE_SYS, X86_SYS_SEG + seg, X86_SEG_BYTES,
+                  false);
+}
+
+/*
+ * What a return in protected mode reads: the @words every one pops, CS the
+ * second, and CS's descriptor, which CS is made of; and on a return to an
+ * outer ring, which the outermost has none of, and by every IRET of 64-bit
+ * code, the stack pointer and SS, and SS's descriptor.  Those two are their
+ * words' or keep their old values, as the privilege the return is made at
+ * (CS's) and the one CS's word names decide.  The same two decide whether
+ * the other segments stay: one of an inner ring's is cleared as that ring
+ * is left.
+ * PLAN 04 §2.1: "one load or store position the instruction performs
+ * inside a helper, invisible to the op-walk"
+ * PLAN 02a §1: "their number stated by the rule as the most the instruction
+ * may perform"
+ */
+static void x86_facts_far_ret(DisasContext *s, unsigned int words)
+{
+    static const int data[] = { R_ES, R_DS, R_FS, R_GS };
+    unsigned int bytes = 1 << s->dflag;
+    X86FarFrom code = {}, outer = {};
+
+    x86_facts_at_reg(ACCESS_LOAD, bytes, words, R_ESP);
+    x86_facts_descriptors(1);
+    insn_facts_mask_set(&code.word, words);
+    x86_facts_far_dst(REG_ROLE_SYS, X86_SYS_SEG + R_CS, code, false, 1);
+    x86_facts_far_dst(REG_ROLE_GPR, R_ESP, outer, true, -1);
+    if (CPL(s) == 3 && !(words == 3 && CODE64(s))) {
+        return;
+    }
+    x86_facts_at_reg(ACCESS_LOAD, bytes, 2, R_ESP);
+    x86_facts_descriptors(1);
+    x86_facts_seg_kept(s, R_SS);
+    x86_far_reg(&outer, REG_ROLE_SYS, X86_SYS_SEG + R_CS);
+    insn_facts_mask_set(&outer.word, 1);
+    for (int i = 0; CPL(s) != 3 && i < ARRAY_SIZE(data); i++) {
+        x86_facts_seg_kept(s, data[i]);
+        x86_facts_far_dst(REG_ROLE_SYS, X86_SYS_SEG + data[i], outer, true,
+                          -1);
+    }
+    x86_facts_far_dst(REG_ROLE_GPR, R_ESP, outer, true, words + 1);
+    insn_facts_mask_set(&outer.word, words + 3);
+    x86_facts_far_dst(REG_ROLE_SYS, X86_SYS_SEG + R_SS, outer, true,
+                      words + 2);
+}
+
+/*
+ * The IRET of protected mode outside long mode.  It may return into
+ * virtual-8086 mode, which the flags' word asks for: the stack pointer, SS
+ * and the four data segments follow the three words, with no descriptor
+ * between.  And where the flags it began with say the task is a nested one
+ * it is a task switch and pops nothing: the task state names the task to go
+ * back to.  So what each of its loads is depends on those two and on the
+ * privilege the CS word names: CS is the second, with the descriptor read
+ * fourth where one is, and any other register popped is one of the few loads
+ * that may be its word.  Returned is the register that says whether the task
+ * is nested.
+ * PLAN 02a §1: "their number stated by the rule as the most the instruction
+ * may perform"
+ * PLAN 01 §3.4: "a false dependency edge costs a consumer as much as a
+ * missing one"
+ */
+static X86FarFrom x86_facts_iret_legacy(DisasContext *s)
+{
+    static const struct {
+        RegRef reg;
+        unsigned int loads;
+    } popped[] = {
+        { { .role = REG_ROLE_GPR, .arch_id = R_ESP }, 0x18 },
+        { { .role = REG_ROLE_SYS, .arch_id = X86_SYS_SEG + R_SS }, 0x70 },
+        { { .role = REG_ROLE_SYS, .arch_id = X86_SYS_SEG + R_ES }, 0x20 },
+        { { .role = REG_ROLE_SYS, .arch_id = X86_SYS_SEG + R_DS }, 0x40 },
+        { { .role = REG_ROLE_SYS, .arch_id = X86_SYS_SEG + R_FS }, 0x80 },
+        { { .role = REG_ROLE_SYS, .arch_id = X86_SYS_SEG + R_GS }, 0x100 },
+    };
+    /* how many of @from may form the address of each load but the first */
+    static const unsigned int n_from[] = { 2, 1, 3, 1, 1, 3, 1, 1 };
+    const RegRef from[] = { popped[0].reg, x86_gdtr, x86_ldtr };
+    const RegRef first[] = { popped[0].reg, x86_tr };
+    unsigned int bytes = 1 << s->dflag;
+    X86FarFrom nested = {}, choice;
+
+    x86_facts_at(first, ARRAY_SIZE(first), ACCESS_LOAD, bytes, 1, NULL);
+    for (int i = 0; i < ARRAY_SIZE(n_from); i++) {
+        x86_facts_at(from, n_from[i], ACCESS_LOAD, n_from[i] == 1 ? bytes : 8,
+                     1, NULL);
+    }
+    x86_far_reg(&nested, REG_ROLE_FLAGS, INSN_FACTS_REG_eflags);
+    x86_facts_task(s, nested, false);
+    choice = nested;
+    x86_far_reg(&choice, REG_ROLE_SYS, X86_SYS_SEG + R_CS);
+    insn_facts_mask_set(&choice.word, 1);
+    insn_facts_mask_set(&choice.word, 2);
+    x86_facts_far_dst(REG_ROLE_SYS, X86_SYS_SEG + R_CS, choice, false, 3);
+    for (int i = 0; i < ARRAY_SIZE(popped); i++) {
+        for (int l = 3; l < 9; l++) {
+            if (extract32(popped[i].loads, l, 1)) {
+                x86_facts_far_dst(popped[i].reg.role, popped[i].reg.arch_id,
+                                  choice, true, l);
+            }
+        }
+    }
+    return nested;
+}
+
+/*
+ * The frame an IRET's helper pops, each register taking its own word of it:
+ * the return address, CS and the flags, and the real-mode one no more.  The
+ * privilege a protected-mode one is made at decides which flags it loads.
+ * PLAN 04 §2.1: "one load or store position the instruction performs
+ * inside a helper, invisible to the op-walk"
+ */
+static void x86_facts_iret(DisasContext *s)
+{
+    X86FarFrom nested = {}, level = {};
+
+    if (!(s->facts_out & X86_OUT_protected)) {
+        x86_facts_at_reg(ACCESS_LOAD, 1 << s->dflag, 3, R_ESP);
+        x86_facts_far_dst(REG_ROLE_SYS, X86_SYS_SEG + R_CS, nested, false, 1);
+        x86_facts_far_dst(REG_ROLE_GPR, R_ESP, nested, true, -1);
+    } else {
+        if (x86_far_legacy(s)) {
+            nested = x86_facts_iret_legacy(s);
+        } else {
+            x86_facts_far_ret(s, 3);
+        }
+        x86_far_reg(&level, REG_ROLE_SYS, X86_SYS_SEG + R_CS);
+    }
+    x86_facts_far_dst(REG_ROLE_FLAGS, INSN_FACTS_REG_eflags, level, true, 2);
+    x86_facts_far_dst(REG_ROLE_SYS, X86_SYS_DF, nested, false, 2);
+}
+
+#ifndef CONFIG_USER_ONLY
+/* The words an interrupt pushes, in order, and DF, a bit of the flags' word. */
+enum { X86_INT_SS = 4, X86_INT_SP, X86_INT_FLAGS, X86_INT_DF = 9 };
+
+static const RegRef x86_int_pushed[] = {
+    { .role = REG_ROLE_SYS, .arch_id = X86_SYS_SEG + R_GS },
+    { .role = REG_ROLE_SYS, .arch_id = X86_SYS_SEG + R_FS },
+    { .role = REG_ROLE_SYS, .arch_id = X86_SYS_SEG + R_DS },
+    { .role = REG_ROLE_SYS, .arch_id = X86_SYS_SEG + R_ES },
+    { .role = REG_ROLE_SYS, .arch_id = X86_SYS_SEG + R_SS },
+    { .role = REG_ROLE_GPR, .arch_id = R_ESP },
+    { .role = REG_ROLE_FLAGS, .arch_id = INSN_FACTS_REG_eflags, .extent = 8 },
+    { .role = REG_ROLE_SYS, .arch_id = X86_SYS_SEG + R_CS },
+    { .role = REG_ROLE_PC, .arch_id = INSN_FACTS_REG_pc },
+    { .role = REG_ROLE_SYS, .arch_id = X86_SYS_DF, .extent = 4 },
+};
+
+/*
+ * The pushes of an interrupt, the words from @first on: each is its own
+ * register, but in protected mode outside long mode, where SS and the stack
+ * pointer are pushed only as the ring changes and a word may be any of them.
+ * In real mode the stack is SS's and the stack pointer's.
+ * PLAN 01 §3.4: "a false dependency edge costs a consumer as much as a
+ * missing one"
+ */
+static void x86_facts_int_pushes(DisasContext *s, int first)
+{
+    bool fixed = LMA(s) || !PE(s) || VM86(s);
+    unsigned int bytes = LMA(s) ? 8 : PE(s) ? 4 : 2;
+
+    for (int p = first; p < X86_INT_DF; p++) {
+        InsnFactsMask data = {};
+
+        for (int i = first; i < X86_INT_DF; i++) {
+            if (i == p || !fixed) {
+                x86_facts_src(&data, x86_int_pushed[i].role,
+                              x86_int_pushed[i].arch_id);
+            }
+        }
+        if (p == X86_INT_FLAGS || !fixed) {
+            x86_facts_src(&data, REG_ROLE_SYS, X86_SYS_DF);
+        }
+        x86_facts_at(&x86_int_pushed[PE(s) ? X86_INT_SP : X86_INT_SS],
+                     PE(s) ? 1 : 2, ACCESS_STORE, bytes, 1, &data);
+    }
+}
+
+/*
+ * What an interrupt of protected mode loads but CS: the flags, some cleared;
+ * the stack pointer and SS, an inner ring's or the old ones; from
+ * virtual-8086 mode the data segments, cleared; and through a task gate,
+ * which only outside long mode there is, the registers of another task.  So
+ * @choice, what CS is made of, decides for each.  The inner ring's stack is
+ * read after the @loads before it.
+ * PLAN 02a §1: "every architectural register the instruction may read and
+ * every one it may write"
+ */
+static void x86_facts_int_ring(DisasContext *s, X86FarFrom choice,
+                               unsigned int loads)
+{
+    InsnFactsCtx *ctx = tcg_ctx->insn_facts;
+    unsigned int stack = x86_facts_inner_stack(s);
+
+    x86_facts_outcome(s, X86_OUT_protected);
+    x86_facts_task(s, choice, true);
+    x86_facts_far_dst(REG_ROLE_FLAGS, INSN_FACTS_REG_eflags, choice, true, -1);
+    for (int i = 0; VM86(s) && i < X86_INT_SS; i++) {
+        insn_facts_only(ctx, insn_facts_index(ctx, true, REG_ROLE_SYS,
+                                              x86_int_pushed[i].arch_id),
+                        &choice.reg, &choice.word);
+    }
+    for (unsigned int i = 0; i < stack; i++) {
+        insn_facts_mask_set(&choice.word, loads + i);
+    }
+    x86_facts_far_dst(REG_ROLE_SYS, X86_SYS_SEG + R_SS, choice, true, -1);
+    x86_facts_far_dst(REG_ROLE_GPR, R_ESP, choice, true, -1);
+}
+#endif
+
+/*
+ * What INT n, INT3, INTO and INT1 do, where the machine is the traced one:
+ * the calls through the interrupt table they are.  In protected mode they
+ * read the vector's gate, of sixteen bytes in long mode, the code segment's
+ * descriptor and the stack of an inner ring, as a far call through a gate
+ * does, and push SS, the stack pointer, the flags, CS and the return
+ * address, and before them from virtual-8086 mode the data segments.  In
+ * real mode they read CS and the offset, and push the last three.  CS is the
+ * gate's, as the privilege the call is made at (CS's) allows.  An INTO
+ * (@conditional) does it where the flags say, and else keeps all.
+ * PLAN 02 §3.2: "The instruction retires and ends its block; its own
+ * architectural writes (x86 `SYSCALL` writes RCX and R11) are its
+ * destinations in either mode."
+ */
+static void x86_facts_interrupt(DisasContext *s, bool conditional)
+{
+#ifndef CONFIG_USER_ONLY
+    static const RegRef idtr = {
+        .role = REG_ROLE_SYS, .arch_id = X86_SYS_IDTR, .extent = 10,
+    };
+    bool ring = PE(s);
+    int first = VM86(s) ? 0 : X86_INT_SS, written = ring ? first : X86_INT_SP;
+    unsigned int loads = ring && !LMA(s) ? 1 : 2;
+    X86FarFrom choice = {};
+
+    /* all but the return address is loaded anew; SS stays in real mode */
+    insn_facts_operands(tcg_ctx->insn_facts, x86_int_pushed + first,
+                        ARRAY_SIZE(x86_int_pushed) - first,
+                        x86_int_pushed + written, X86_INT_DF - 1 - written);
+    if (conditional) {
+        x86_far_reg(&choice, REG_ROLE_FLAGS, INSN_FACTS_REG_eflags);
+    }
+    if (!ring) {
+        x86_facts_far_dst(REG_ROLE_FLAGS, INSN_FACTS_REG_eflags, choice, true,
+                          -1);
+        x86_facts_far_dst(REG_ROLE_GPR, R_ESP, choice, true, -1);
+    }
+    x86_facts_at(&idtr, 1, ACCESS_LOAD, ring ? 8 : 2, loads, NULL);
+    if (ring) {
+        x86_facts_descriptors(1);
+        loads += 1;
+        x86_far_reg(&choice, REG_ROLE_SYS, X86_SYS_SEG + R_CS);
+    }
+    for (unsigned int i = 0; i < loads; i++) {
+        insn_facts_mask_set(&choice.word, i);
+    }
+    x86_facts_far_dst(REG_ROLE_SYS, X86_SYS_SEG + R_CS, choice, conditional,
+                      -1);
+    if (ring) {
+        x86_facts_int_ring(s, choice, loads);
+    }
+    x86_facts_int_pushes(s, ring ? first : X86_INT_FLAGS);
+#endif
+}
+
 static void gen_CALLF(DisasContext *s, X86DecodedInsn *decode)
 {
+    /*
+     * PLAN 04 §2.1: "the kind, flags and, for a DIRECT kind, the target the
+     * translator computed for its own block chaining (03 P1)"
+     */
+    x86_facts_branch(s, KIND_DIRECT, FLAG_CALL);
     gen_far_call(s);
+    /*
+     * PLAN 04 §2.1: "one load or store position the instruction performs
+     * inside a helper, invisible to the op-walk"
+     */
+    x86_facts_far_call(s, 0);
 }
 
 static void gen_CALLF_m(DisasContext *s, X86DecodedInsn *decode)
 {
+    /*
+     * Where the call goes is no datum of the return address pushed.
+     * PLAN 01 §3.4: "a false dependency edge costs a consumer as much as a
+     * missing one"
+     */
+    s->facts_note |= X86_NOTE_CALL;
+    /*
+     * PLAN 04 §2.1: "the kind, flags and, for a DIRECT kind, the target the
+     * translator computed for its own block chaining (03 P1)"
+     */
+    x86_facts_branch(s, KIND_INDIRECT, FLAG_CALL);
     MemOp ot = decode->op[1].ot;
 
     gen_op_ld_v(s, ot, s->T0, s->A0);
     gen_add_A0_im(s, 1 << ot);
     gen_op_ld_v(s, MO_16, s->T1, s->A0);
     gen_far_call(s);
+    /*
+     * The far pointer is the two words read above.
+     * PLAN 04 §2.1: "one load or store position the instruction performs
+     * inside a helper, invisible to the op-walk"
+     */
+    x86_facts_far_call(s, 2);
 }
 
 static void gen_CBW(DisasContext *s, X86DecodedInsn *decode)
@@ -1631,6 +2465,13 @@ static void gen_CMC(DisasContext *s, X86DecodedInsn *decode)
 
 static void gen_CMOVcc(DisasContext *s, X86DecodedInsn *decode)
 {
+    /*
+     * The flags reach the result: under a dynamic cc_op through a helper,
+     * which no op shows.
+     * PLAN 04 §2.1: "an architectural dependency the implementation does not
+     * exhibit"
+     */
+    s->facts_note |= X86_NOTE_CARRY;
     gen_cmovcc(s, decode->b & 0xf, s->T0, s->T1);
 }
 
@@ -1745,6 +2586,12 @@ static void gen_CMPS(DisasContext *s, X86DecodedInsn *decode)
 
 static void gen_CMPXCHG(DisasContext *s, X86DecodedInsn *decode)
 {
+    /*
+     * The flags are of rAX and the destination (x86_facts_compared).
+     * PLAN 04 §2.1: "an architectural dependency the implementation does not
+     * exhibit"
+     */
+    s->facts_note |= X86_NOTE_CMPXCHG;
     MemOp ot = decode->op[2].ot;
     TCGv cmpv = tcg_temp_new();
     TCGv oldv = tcg_temp_new();
@@ -1796,6 +2643,12 @@ static void gen_CMPXCHG(DisasContext *s, X86DecodedInsn *decode)
 
 static void gen_CMPXCHG16B(DisasContext *s, X86DecodedInsn *decode)
 {
+    /*
+     * ZF is of rDX:rAX and the destination (x86_facts_compared).
+     * PLAN 04 §2.1: "an architectural dependency the implementation does not
+     * exhibit"
+     */
+    s->facts_note |= X86_NOTE_CMPXCHG_WIDE;
 #ifdef TARGET_X86_64
     MemOp mop = MO_TE | MO_128 | MO_ALIGN;
     TCGv_i64 t0, t1;
@@ -1841,6 +2694,12 @@ static void gen_CMPXCHG16B(DisasContext *s, X86DecodedInsn *decode)
 
 static void gen_CMPXCHG8B(DisasContext *s, X86DecodedInsn *decode)
 {
+    /*
+     * ZF is of rDX:rAX and the destination (x86_facts_compared).
+     * PLAN 04 §2.1: "an architectural dependency the implementation does not
+     * exhibit"
+     */
+    s->facts_note |= X86_NOTE_CMPXCHG_WIDE;
     TCGv_i64 cmp, val, old;
     TCGv Z;
 
@@ -1907,10 +2766,29 @@ static void gen_CRC32(DisasContext *s, X86DecodedInsn *decode)
 
 static void gen_CVTPI2Px(DisasContext *s, X86DecodedInsn *decode)
 {
-    gen_helper_enter_mmx(tcg_env);
+    /*
+     * With its integers in memory it uses no MMX register, and the processor
+     * leaves the x87 state as it was.
+     * PLAN 02 §1.1: "Every architectural write is a destination."
+     */
+    if (!decode->op[2].has_ea) {
+        gen_helper_enter_mmx(tcg_env);
+    }
     if (s->prefix & PREFIX_DATA) {
+        /*
+         * Double precision.
+         * PLAN 02a §1: "the element width and lane count of each vector
+         * operand"
+         */
+        x86_facts_outcome(s, X86_OUT_e64);
         gen_helper_cvtpi2pd(tcg_env, OP_PTR0, OP_PTR2);
     } else {
+        /*
+         * Single precision.
+         * PLAN 02a §1: "the element width and lane count of each vector
+         * operand"
+         */
+        x86_facts_outcome(s, X86_OUT_e32);
         gen_helper_cvtpi2ps(tcg_env, OP_PTR0, OP_PTR2);
     }
 }
@@ -1919,8 +2797,20 @@ static void gen_CVTPx2PI(DisasContext *s, X86DecodedInsn *decode)
 {
     gen_helper_enter_mmx(tcg_env);
     if (s->prefix & PREFIX_DATA) {
+        /*
+         * Double precision.
+         * PLAN 02a §1: "the element width and lane count of each vector
+         * operand"
+         */
+        x86_facts_outcome(s, X86_OUT_e64);
         gen_helper_cvtpd2pi(tcg_env, OP_PTR0, OP_PTR2);
     } else {
+        /*
+         * Single precision.
+         * PLAN 02a §1: "the element width and lane count of each vector
+         * operand"
+         */
+        x86_facts_outcome(s, X86_OUT_e32);
         gen_helper_cvtps2pi(tcg_env, OP_PTR0, OP_PTR2);
     }
 }
@@ -1929,8 +2819,20 @@ static void gen_CVTTPx2PI(DisasContext *s, X86DecodedInsn *decode)
 {
     gen_helper_enter_mmx(tcg_env);
     if (s->prefix & PREFIX_DATA) {
+        /*
+         * Double precision.
+         * PLAN 02a §1: "the element width and lane count of each vector
+         * operand"
+         */
+        x86_facts_outcome(s, X86_OUT_e64);
         gen_helper_cvttpd2pi(tcg_env, OP_PTR0, OP_PTR2);
     } else {
+        /*
+         * Single precision.
+         * PLAN 02a §1: "the element width and lane count of each vector
+         * operand"
+         */
+        x86_facts_outcome(s, X86_OUT_e32);
         gen_helper_cvttps2pi(tcg_env, OP_PTR0, OP_PTR2);
     }
 }
@@ -1972,21 +2874,31 @@ static void gen_DEC(DisasContext *s, X86DecodedInsn *decode)
 
 static void gen_DIV(DisasContext *s, X86DecodedInsn *decode)
 {
+    /*
+     * The byte form works in AX, the others in rDX:rAX: the case taken says
+     * which (X86_OUT_byte, X86_OUT_wide).
+     * PLAN 02 §1.1: "every register it may read and every register it may
+     * write"
+     */
     MemOp ot = decode->op[1].ot;
 
     switch(ot) {
     case MO_8:
+        x86_facts_outcome(s, X86_OUT_byte);
         gen_helper_divb_AL(tcg_env, s->T0);
         break;
     case MO_16:
+        x86_facts_outcome(s, X86_OUT_wide);
         gen_helper_divw_AX(tcg_env, s->T0);
         break;
     default:
     case MO_32:
+        x86_facts_outcome(s, X86_OUT_wide);
         gen_helper_divl_EAX(tcg_env, s->T0);
         break;
 #ifdef TARGET_X86_64
     case MO_64:
+        x86_facts_outcome(s, X86_OUT_wide);
         gen_helper_divq_EAX(tcg_env, s->T0);
         break;
 #endif
@@ -2000,6 +2912,12 @@ static void gen_EMMS(DisasContext *s, X86DecodedInsn *decode)
 
 static void gen_ENTER(DisasContext *s, X86DecodedInsn *decode)
 {
+    /*
+     * Of its two immediates the first is stated: the frame, taken from the
+     * stack pointer.
+     * PLAN 03 §P1: "bits index src[], then load positions, then imm"
+     */
+    s->facts_note |= X86_NOTE_ENTER;
    gen_enter(s, decode->op[1].imm, decode->op[2].imm);
 }
 
@@ -2018,20 +2936,32 @@ static void gen_EXTRQ_r(DisasContext *s, X86DecodedInsn *decode)
 
 static void gen_FXRSTOR(DisasContext *s, X86DecodedInsn *decode)
 {
-    if ((s->flags & HF_EM_MASK) || (s->flags & HF_TS_MASK)) {
-        gen_NM_exception(s);
-    } else {
-        gen_helper_fxrstor(tcg_env, s->A0);
+    if (((s->flags & HF_EM_MASK) || (s->flags & HF_TS_MASK)) &&
+        !gen_NM_exception(s)) {
+        return;
     }
+    /*
+     * The area the helper loads.
+     * PLAN 04 §2.1: "one load or store position the instruction performs
+     * inside a helper, invisible to the op-walk"
+     */
+    x86_facts_area(s, ACCESS_LOAD, 512);
+    gen_helper_fxrstor(tcg_env, s->A0);
 }
 
 static void gen_FXSAVE(DisasContext *s, X86DecodedInsn *decode)
 {
-    if ((s->flags & HF_EM_MASK) || (s->flags & HF_TS_MASK)) {
-        gen_NM_exception(s);
-    } else {
-        gen_helper_fxsave(tcg_env, s->A0);
+    if (((s->flags & HF_EM_MASK) || (s->flags & HF_TS_MASK)) &&
+        !gen_NM_exception(s)) {
+        return;
     }
+    /*
+     * The area the helper stores.
+     * PLAN 04 §2.1: "one load or store position the instruction performs
+     * inside a helper, invisible to the op-walk"
+     */
+    x86_facts_area(s, ACCESS_STORE, 512);
+    gen_helper_fxsave(tcg_env, s->A0);
 }
 
 static void gen_HLT(DisasContext *s, X86DecodedInsn *decode)
@@ -2046,21 +2976,31 @@ static void gen_HLT(DisasContext *s, X86DecodedInsn *decode)
 
 static void gen_IDIV(DisasContext *s, X86DecodedInsn *decode)
 {
+    /*
+     * The byte form works in AX, the others in rDX:rAX: the case taken says
+     * which (X86_OUT_byte, X86_OUT_wide).
+     * PLAN 02 §1.1: "every register it may read and every register it may
+     * write"
+     */
     MemOp ot = decode->op[1].ot;
 
     switch(ot) {
     case MO_8:
+        x86_facts_outcome(s, X86_OUT_byte);
         gen_helper_idivb_AL(tcg_env, s->T0);
         break;
     case MO_16:
+        x86_facts_outcome(s, X86_OUT_wide);
         gen_helper_idivw_AX(tcg_env, s->T0);
         break;
     default:
     case MO_32:
+        x86_facts_outcome(s, X86_OUT_wide);
         gen_helper_idivl_EAX(tcg_env, s->T0);
         break;
 #ifdef TARGET_X86_64
     case MO_64:
+        x86_facts_outcome(s, X86_OUT_wide);
         gen_helper_idivq_EAX(tcg_env, s->T0);
         break;
 #endif
@@ -2132,11 +3072,18 @@ static void gen_IMUL3(DisasContext *s, X86DecodedInsn *decode)
 
 static void gen_IMUL(DisasContext *s, X86DecodedInsn *decode)
 {
+    /*
+     * The byte form works in AX, the others in rDX:rAX: the case taken says
+     * which (X86_OUT_byte, X86_OUT_wide).
+     * PLAN 02 §1.1: "every register it may read and every register it may
+     * write"
+     */
     MemOp ot = decode->op[1].ot;
     TCGv cc_src_rhs;
 
     switch (ot) {
     case MO_8:
+        x86_facts_outcome(s, X86_OUT_byte);
         /* s->T0 already sign-extended */
         tcg_gen_ext8s_tl(s->T1, s->T1);
         tcg_gen_mul_tl(s->T0, s->T0, s->T1);
@@ -2147,6 +3094,7 @@ static void gen_IMUL(DisasContext *s, X86DecodedInsn *decode)
         break;
 
     case MO_16:
+        x86_facts_outcome(s, X86_OUT_wide);
         /* s->T0 already sign-extended */
         tcg_gen_ext16s_tl(s->T1, s->T1);
         tcg_gen_mul_tl(s->T0, s->T0, s->T1);
@@ -2159,6 +3107,7 @@ static void gen_IMUL(DisasContext *s, X86DecodedInsn *decode)
         break;
 
     case MO_32:
+        x86_facts_outcome(s, X86_OUT_wide);
 #ifdef TARGET_X86_64
         /* s->T0 already sign-extended */
         tcg_gen_ext32s_tl(s->T1, s->T1);
@@ -2171,6 +3120,7 @@ static void gen_IMUL(DisasContext *s, X86DecodedInsn *decode)
         break;
 
     case MO_64:
+        x86_facts_outcome(s, X86_OUT_wide);
 #endif
         tcg_gen_muls2_tl(s->T0, cpu_regs[R_EDX], s->T0, s->T1);
         tcg_gen_mov_tl(cpu_regs[R_EAX], s->T0);
@@ -2249,11 +3199,23 @@ static void gen_INSERTQ_r(DisasContext *s, X86DecodedInsn *decode)
 
 static void gen_INT(DisasContext *s, X86DecodedInsn *decode)
 {
+    /*
+     * PLAN 04 §2.1: "the kind, flags and, for a DIRECT kind, the target the
+     * translator computed for its own block chaining (03 P1)"
+     */
+    x86_facts_branch(s, KIND_SYSCALL, 0);
+    x86_facts_interrupt(s, false);
     gen_interrupt(s, decode->immediate);
 }
 
 static void gen_INT1(DisasContext *s, X86DecodedInsn *decode)
 {
+    /*
+     * PLAN 04 §2.1: "the kind, flags and, for a DIRECT kind, the target the
+     * translator computed for its own block chaining (03 P1)"
+     */
+    x86_facts_branch(s, KIND_SYSCALL, 0);
+    x86_facts_interrupt(s, false);
     gen_update_cc_op(s);
     gen_update_eip_next(s);
     gen_helper_icebp(tcg_env);
@@ -2262,11 +3224,23 @@ static void gen_INT1(DisasContext *s, X86DecodedInsn *decode)
 
 static void gen_INT3(DisasContext *s, X86DecodedInsn *decode)
 {
+    /*
+     * PLAN 04 §2.1: "the kind, flags and, for a DIRECT kind, the target the
+     * translator computed for its own block chaining (03 P1)"
+     */
+    x86_facts_branch(s, KIND_SYSCALL, 0);
+    x86_facts_interrupt(s, false);
     gen_interrupt(s, EXCP03_INT3);
 }
 
 static void gen_INTO(DisasContext *s, X86DecodedInsn *decode)
 {
+    /*
+     * PLAN 04 §2.1: "the kind, flags and, for a DIRECT kind, the target the
+     * translator computed for its own block chaining (03 P1)"
+     */
+    x86_facts_branch(s, KIND_SYSCALL, FLAG_CONDITIONAL);
+    x86_facts_interrupt(s, true);
     gen_update_cc_op(s);
     gen_update_eip_cur(s);
     gen_helper_into(tcg_env, cur_insn_len_i32(s));
@@ -2274,18 +3248,38 @@ static void gen_INTO(DisasContext *s, X86DecodedInsn *decode)
 
 static void gen_IRET(DisasContext *s, X86DecodedInsn *decode)
 {
+    /*
+     * PLAN 04 §2.1: "the kind, flags and, for a DIRECT kind, the target the
+     * translator computed for its own block chaining (03 P1)"
+     */
+    x86_facts_branch(s, KIND_ERET, 0);
     if (!PE(s) || VM86(s)) {
         gen_helper_iret_real(tcg_env, tcg_constant_i32(s->dflag - 1));
     } else {
+        /*
+         * PLAN 02a §1: "the emulator states, from its own decode rule, the
+         * facts that do not change between executions"
+         */
+        x86_facts_outcome(s, X86_OUT_protected);
         gen_helper_iret_protected(tcg_env, tcg_constant_i32(s->dflag - 1),
                                   eip_next_i32(s));
     }
+    /*
+     * PLAN 04 §2.1: "one load or store position the instruction performs
+     * inside a helper, invisible to the op-walk"
+     */
+    x86_facts_iret(s);
     assume_cc_op(s, CC_OP_EFLAGS);
     s->base.is_jmp = DISAS_EOB_ONLY;
 }
 
 static void gen_Jcc(DisasContext *s, X86DecodedInsn *decode)
 {
+    /*
+     * PLAN 04 §2.1: "the kind, flags and, for a DIRECT kind, the target the
+     * translator computed for its own block chaining (03 P1)"
+     */
+    x86_facts_branch(s, KIND_DIRECT, FLAG_CONDITIONAL);
     TCGLabel *taken = gen_new_label();
 
     gen_bnd_jmp(s);
@@ -2295,6 +3289,11 @@ static void gen_Jcc(DisasContext *s, X86DecodedInsn *decode)
 
 static void gen_JCXZ(DisasContext *s, X86DecodedInsn *decode)
 {
+    /*
+     * PLAN 04 §2.1: "the kind, flags and, for a DIRECT kind, the target the
+     * translator computed for its own block chaining (03 P1)"
+     */
+    x86_facts_branch(s, KIND_DIRECT, FLAG_CONDITIONAL);
     TCGLabel *taken = gen_new_label();
 
     gen_update_cc_op(s);
@@ -2304,12 +3303,22 @@ static void gen_JCXZ(DisasContext *s, X86DecodedInsn *decode)
 
 static void gen_JMP(DisasContext *s, X86DecodedInsn *decode)
 {
+    /*
+     * PLAN 04 §2.1: "the kind, flags and, for a DIRECT kind, the target the
+     * translator computed for its own block chaining (03 P1)"
+     */
+    x86_facts_branch(s, KIND_DIRECT, 0);
     gen_update_cc_op(s);
     gen_jmp_rel(s, s->dflag, decode->immediate, 0);
 }
 
 static void gen_JMP_m(DisasContext *s, X86DecodedInsn *decode)
 {
+    /*
+     * PLAN 04 §2.1: "the kind, flags and, for a DIRECT kind, the target the
+     * translator computed for its own block chaining (03 P1)"
+     */
+    x86_facts_branch(s, KIND_INDIRECT, 0);
     gen_op_jmp_v(s, s->T0);
     gen_bnd_jmp(s);
     s->base.is_jmp = DISAS_JUMP;
@@ -2317,17 +3326,38 @@ static void gen_JMP_m(DisasContext *s, X86DecodedInsn *decode)
 
 static void gen_JMPF(DisasContext *s, X86DecodedInsn *decode)
 {
+    /*
+     * PLAN 04 §2.1: "the kind, flags and, for a DIRECT kind, the target the
+     * translator computed for its own block chaining (03 P1)"
+     */
+    x86_facts_branch(s, KIND_DIRECT, 0);
     gen_far_jmp(s);
+    /*
+     * PLAN 02a §1: "every architectural register the instruction may read
+     * and every one it may write"
+     */
+    x86_facts_far_jmp(s, 0);
 }
 
 static void gen_JMPF_m(DisasContext *s, X86DecodedInsn *decode)
 {
+    /*
+     * PLAN 04 §2.1: "the kind, flags and, for a DIRECT kind, the target the
+     * translator computed for its own block chaining (03 P1)"
+     */
+    x86_facts_branch(s, KIND_INDIRECT, 0);
     MemOp ot = decode->op[1].ot;
 
     gen_op_ld_v(s, ot, s->T0, s->A0);
     gen_add_A0_im(s, 1 << ot);
     gen_op_ld_v(s, MO_16, s->T1, s->A0);
     gen_far_jmp(s);
+    /*
+     * The far pointer is the two words read above.
+     * PLAN 01 §3.4: "a false dependency edge costs a consumer as much as a
+     * missing one"
+     */
+    x86_facts_far_jmp(s, 2);
 }
 
 static void gen_LAHF(DisasContext *s, X86DecodedInsn *decode)
@@ -2335,6 +3365,12 @@ static void gen_LAHF(DisasContext *s, X86DecodedInsn *decode)
     if (CODE64(s) && !(s->cpuid_ext3_features & CPUID_EXT3_LAHF_LM)) {
         return gen_illegal_opcode(s);
     }
+    /*
+     * Beside the byte of rAX it keeps.
+     * PLAN 02a §1: "for each destination, which sources and which loads it
+     * depends on"
+     */
+    s->facts_note |= X86_NOTE_CARRY;
     gen_compute_eflags(s);
     /* Note: gen_compute_eflags() only gives the condition codes */
     tcg_gen_ori_tl(s->T0, cpu_cc_src, 0x02);
@@ -2383,6 +3419,12 @@ static void gen_LDS(DisasContext *s, X86DecodedInsn *decode)
 
 static void gen_LEA(DisasContext *s, X86DecodedInsn *decode)
 {
+    /*
+     * The address registers are LEA's data.
+     * PLAN 04 §2.1: "an architectural dependency the implementation does not
+     * exhibit"
+     */
+    s->facts_note |= X86_NOTE_LEA;
     TCGv ea = gen_lea_modrm_1(s, decode->mem, false);
     gen_lea_v_seg_dest(s, s->aflag, s->T0, ea, -1, -1);
 }
@@ -2420,6 +3462,11 @@ static void gen_LODS(DisasContext *s, X86DecodedInsn *decode)
 
 static void gen_LOOP(DisasContext *s, X86DecodedInsn *decode)
 {
+    /*
+     * PLAN 04 §2.1: "the kind, flags and, for a DIRECT kind, the target the
+     * translator computed for its own block chaining (03 P1)"
+     */
+    x86_facts_branch(s, KIND_DIRECT, FLAG_CONDITIONAL);
     TCGLabel *taken = gen_new_label();
 
     gen_update_cc_op(s);
@@ -2430,6 +3477,11 @@ static void gen_LOOP(DisasContext *s, X86DecodedInsn *decode)
 
 static void gen_LOOPE(DisasContext *s, X86DecodedInsn *decode)
 {
+    /*
+     * PLAN 04 §2.1: "the kind, flags and, for a DIRECT kind, the target the
+     * translator computed for its own block chaining (03 P1)"
+     */
+    x86_facts_branch(s, KIND_DIRECT, FLAG_CONDITIONAL);
     TCGLabel *taken = gen_new_label();
     TCGLabel *not_taken = gen_new_label();
 
@@ -2442,6 +3494,11 @@ static void gen_LOOPE(DisasContext *s, X86DecodedInsn *decode)
 
 static void gen_LOOPNE(DisasContext *s, X86DecodedInsn *decode)
 {
+    /*
+     * PLAN 04 §2.1: "the kind, flags and, for a DIRECT kind, the target the
+     * translator computed for its own block chaining (03 P1)"
+     */
+    x86_facts_branch(s, KIND_DIRECT, FLAG_CONDITIONAL);
     TCGLabel *taken = gen_new_label();
     TCGLabel *not_taken = gen_new_label();
 
@@ -2505,11 +3562,31 @@ static void gen_MOV(DisasContext *s, X86DecodedInsn *decode)
 
 static void gen_MASKMOV(DisasContext *s, X86DecodedInsn *decode)
 {
+    /*
+     * The memory is written at DS:rDI, through no ModRM operand.
+     * PLAN 04 §2.1: "one load or store position the instruction performs
+     * inside a helper, invisible to the op-walk"
+     */
+    s->facts_note |= X86_NOTE_STORE;
     gen_lea_v_seg(s, cpu_regs[R_EDI], R_DS, s->override);
 
     if (s->prefix & PREFIX_DATA) {
+        /*
+         * The bytes the mask selects, at rDI, which is no datum of them.
+         * PLAN 04 §2.1: "one load or store position the instruction performs
+         * inside a helper, invisible to the op-walk"
+         */
+        x86_facts_at_reg(ACCESS_STORE, 1, 16, R_EDI);
+        x86_facts_not_data(s, REG_ROLE_GPR, R_EDI);
         gen_helper_maskmov_xmm(tcg_env, OP_PTR1, OP_PTR2, s->A0);
     } else {
+        /*
+         * The bytes the mask selects, at rDI, which is no datum of them.
+         * PLAN 04 §2.1: "one load or store position the instruction performs
+         * inside a helper, invisible to the op-walk"
+         */
+        x86_facts_at_reg(ACCESS_STORE, 1, 8, R_EDI);
+        x86_facts_not_data(s, REG_ROLE_GPR, R_EDI);
         gen_helper_maskmov_mmx(tcg_env, OP_PTR1, OP_PTR2, s->A0);
     }
 }
@@ -2532,10 +3609,22 @@ static void gen_MOVD_from(DisasContext *s, X86DecodedInsn *decode)
 
     switch (ot) {
     case MO_32:
+        /*
+         * A doubleword beside the vector.
+         * PLAN 02a §1: "the element width and lane count of each vector
+         * operand"
+         */
+        x86_facts_outcome(s, X86_OUT_e32);
 #ifdef TARGET_X86_64
         tcg_gen_ld32u_tl(s->T0, tcg_env, decode->op[2].offset);
         break;
     case MO_64:
+        /*
+         * A quadword beside the vector.
+         * PLAN 02a §1: "the element width and lane count of each vector
+         * operand"
+         */
+        x86_facts_outcome(s, X86_OUT_e64);
 #endif
         tcg_gen_ld_tl(s->T0, tcg_env, decode->op[2].offset);
         break;
@@ -2554,10 +3643,22 @@ static void gen_MOVD_to(DisasContext *s, X86DecodedInsn *decode)
 
     switch (ot) {
     case MO_32:
+        /*
+         * A doubleword beside the vector.
+         * PLAN 02a §1: "the element width and lane count of each vector
+         * operand"
+         */
+        x86_facts_outcome(s, X86_OUT_e32);
 #ifdef TARGET_X86_64
         tcg_gen_st32_tl(s->T1, tcg_env, lo_ofs);
         break;
     case MO_64:
+        /*
+         * A quadword beside the vector.
+         * PLAN 02a §1: "the element width and lane count of each vector
+         * operand"
+         */
+        x86_facts_outcome(s, X86_OUT_e64);
 #endif
         tcg_gen_st_tl(s->T1, tcg_env, lo_ofs);
         break;
@@ -2577,6 +3678,11 @@ static void gen_MOVMSK(DisasContext *s, X86DecodedInsn *decode)
     ps = s->vex_l ? gen_helper_movmskps_ymm : gen_helper_movmskps_xmm;
     pd = s->vex_l ? gen_helper_movmskpd_ymm : gen_helper_movmskpd_xmm;
     fn = s->prefix & PREFIX_DATA ? pd : ps;
+    /*
+     * The element is the one of the helper chosen.
+     * PLAN 02a §1: "the element width and lane count of each vector operand"
+     */
+    x86_facts_outcome(s, fn == pd ? X86_OUT_e64 : X86_OUT_e32);
     fn(s->tmp2_i32, tcg_env, OP_PTR2);
     tcg_gen_extu_i32_tl(s->T0, s->tmp2_i32);
 }
@@ -2618,10 +3724,17 @@ static void gen_MOVS(DisasContext *s, X86DecodedInsn *decode)
 
 static void gen_MUL(DisasContext *s, X86DecodedInsn *decode)
 {
+    /*
+     * The byte form works in AX, the others in rDX:rAX: the case taken says
+     * which (X86_OUT_byte, X86_OUT_wide).
+     * PLAN 02 §1.1: "every register it may read and every register it may
+     * write"
+     */
     MemOp ot = decode->op[1].ot;
 
     switch (ot) {
     case MO_8:
+        x86_facts_outcome(s, X86_OUT_byte);
         /* s->T0 already zero-extended */
         tcg_gen_ext8u_tl(s->T1, s->T1);
         tcg_gen_mul_tl(s->T0, s->T0, s->T1);
@@ -2632,6 +3745,7 @@ static void gen_MUL(DisasContext *s, X86DecodedInsn *decode)
         break;
 
     case MO_16:
+        x86_facts_outcome(s, X86_OUT_wide);
         /* s->T0 already zero-extended */
         tcg_gen_ext16u_tl(s->T1, s->T1);
         tcg_gen_mul_tl(s->T0, s->T0, s->T1);
@@ -2643,6 +3757,7 @@ static void gen_MUL(DisasContext *s, X86DecodedInsn *decode)
         break;
 
     case MO_32:
+        x86_facts_outcome(s, X86_OUT_wide);
 #ifdef TARGET_X86_64
         /* s->T0 already zero-extended */
         tcg_gen_ext32u_tl(s->T1, s->T1);
@@ -2654,6 +3769,7 @@ static void gen_MUL(DisasContext *s, X86DecodedInsn *decode)
         break;
 
     case MO_64:
+        x86_facts_outcome(s, X86_OUT_wide);
 #endif
         tcg_gen_mulu2_tl(cpu_regs[R_EAX], cpu_regs[R_EDX], s->T0, s->T1);
         decode->cc_dst = cpu_regs[R_EAX];
@@ -2868,10 +3984,22 @@ static inline void gen_pextr(DisasContext *s, X86DecodedInsn *decode, MemOp ot)
         tcg_gen_ld16u_tl(s->T0, tcg_env, vector_elem_offset(&decode->op[1], ot, val));
         break;
     case MO_32:
+        /*
+         * A doubleword beside the vector.
+         * PLAN 02a §1: "the element width and lane count of each vector
+         * operand"
+         */
+        x86_facts_outcome(s, X86_OUT_e32);
 #ifdef TARGET_X86_64
         tcg_gen_ld32u_tl(s->T0, tcg_env, vector_elem_offset(&decode->op[1], ot, val));
         break;
     case MO_64:
+        /*
+         * A quadword beside the vector.
+         * PLAN 02a §1: "the element width and lane count of each vector
+         * operand"
+         */
+        x86_facts_outcome(s, X86_OUT_e64);
 #endif
         tcg_gen_ld_tl(s->T0, tcg_env, vector_elem_offset(&decode->op[1], ot, val));
         break;
@@ -2902,6 +4030,12 @@ static inline void gen_pinsr(DisasContext *s, X86DecodedInsn *decode, MemOp ot)
     int mask = (vec_len >> ot) - 1;
     int val = decode->immediate & mask;
 
+    /*
+     * The other lanes are the vector operand's.
+     * PLAN 02a §1: "A read-modify-write that keeps part of a register (a
+     * merge) names the old value as a read"
+     */
+    s->facts_note |= X86_NOTE_EVERY;
     if (decode->op[1].offset != decode->op[0].offset) {
         assert(vec_len == 16);
         gen_store_sse(s, decode, decode->op[1].offset);
@@ -2915,10 +4049,22 @@ static inline void gen_pinsr(DisasContext *s, X86DecodedInsn *decode, MemOp ot)
         tcg_gen_st16_tl(s->T1, tcg_env, vector_elem_offset(&decode->op[0], ot, val));
         break;
     case MO_32:
+        /*
+         * A doubleword beside the vector.
+         * PLAN 02a §1: "the element width and lane count of each vector
+         * operand"
+         */
+        x86_facts_outcome(s, X86_OUT_e32);
 #ifdef TARGET_X86_64
         tcg_gen_st32_tl(s->T1, tcg_env, vector_elem_offset(&decode->op[0], ot, val));
         break;
     case MO_64:
+        /*
+         * A quadword beside the vector.
+         * PLAN 02a §1: "the element width and lane count of each vector
+         * operand"
+         */
+        x86_facts_outcome(s, X86_OUT_e64);
 #endif
         tcg_gen_st_tl(s->T1, tcg_env, vector_elem_offset(&decode->op[0], ot, val));
         break;
@@ -3056,6 +4202,18 @@ static void gen_POPF(DisasContext *s, X86DecodedInsn *decode)
 {
     MemOp ot;
     int mask = TF_MASK | AC_MASK | ID_MASK | NT_MASK;
+    InsnFactsMask popped = {};
+
+    /*
+     * The direction flag is the datum popped; only what the privilege level
+     * keeps of the other flags is of their old value.
+     * PLAN 01 §3.4: "a false dependency edge costs a consumer as much as a
+     * missing one"
+     */
+    insn_facts_mask_set(&popped, 0);
+    insn_facts_only(tcg_ctx->insn_facts,
+                    insn_facts_index(tcg_ctx->insn_facts, true, REG_ROLE_SYS,
+                                     X86_SYS_DF), NULL, &popped);
 
     if (CPL(s) == 0) {
         mask |= IF_MASK | IOPL_MASK;
@@ -3110,12 +4268,13 @@ static void gen_PSRAW_i(DisasContext *s, X86DecodedInsn *decode)
 {
     int vec_len = vector_len(s, decode);
 
-    if (decode->immediate >= 16) {
-        decode->immediate = 15;
-    }
+    /*
+     * The immediate stays the number the encoding holds.
+     * PLAN 03 §P1: "bits index src[], then load positions, then imm"
+     */
     tcg_gen_gvec_sari(MO_16,
                       decode->op[0].offset, decode->op[1].offset,
-                      decode->immediate, vec_len, vec_len);
+                      MIN(decode->immediate, 15), vec_len, vec_len);
 }
 
 static void gen_PSRLD_i(DisasContext *s, X86DecodedInsn *decode)
@@ -3148,12 +4307,10 @@ static void gen_PSRAD_i(DisasContext *s, X86DecodedInsn *decode)
 {
     int vec_len = vector_len(s, decode);
 
-    if (decode->immediate >= 32) {
-        decode->immediate = 31;
-    }
+    /* PLAN 03 §P1: "bits index src[], then load positions, then imm" */
     tcg_gen_gvec_sari(MO_32,
                       decode->op[0].offset, decode->op[1].offset,
-                      decode->immediate, vec_len, vec_len);
+                      MIN(decode->immediate, 31), vec_len, vec_len);
 }
 
 static void gen_PSRLQ_i(DisasContext *s, X86DecodedInsn *decode)
@@ -3222,6 +4379,11 @@ static void gen_PSLLDQ_i(DisasContext *s, X86DecodedInsn *decode)
 
 static void gen_PUSH(DisasContext *s, X86DecodedInsn *decode)
 {
+    /*
+     * A pushed immediate is the datum of the push.
+     * PLAN 03 §P1: "bits index src[], then load positions, then imm"
+     */
+    s->facts_note |= X86_NOTE_PUSH;
     gen_push_v(s, s->T0);
 }
 
@@ -3249,6 +4411,13 @@ static MemOp gen_shift_count(DisasContext *s, X86DecodedInsn *decode,
         *count = tcg_temp_new();
         tcg_gen_andi_tl(*count, cpu_regs[R_ECX], mask);
         *can_be_zero = true;
+        /*
+         * CL: the count may be zero, and may not be.
+         * PLAN 02 §1.1: "every register it may read and every register it may
+         * write"
+         */
+        x86_facts_outcome(s, X86_OUT_count);
+        x86_facts_outcome(s, X86_OUT_clcount);
         break;
 
     case X86_OP_IMM:
@@ -3258,11 +4427,23 @@ static MemOp gen_shift_count(DisasContext *s, X86DecodedInsn *decode,
         }
         *count = tcg_temp_new();
         tcg_gen_movi_tl(*count, decode->immediate & mask);
+        /*
+         * An immediate that does not mask to zero.
+         * PLAN 02 §1.1: "every register it may read and every register it may
+         * write"
+         */
+        x86_facts_outcome(s, X86_OUT_count);
         break;
 
     case X86_OP_SKIP:
         *count = tcg_temp_new();
         tcg_gen_movi_tl(*count, 1);
+        /*
+         * By one.
+         * PLAN 02 §1.1: "every register it may read and every register it may
+         * write"
+         */
+        x86_facts_outcome(s, X86_OUT_count);
         break;
 
     default:
@@ -3430,6 +4611,13 @@ static void gen_rotc_mod(MemOp ot, TCGv count)
  */
 static void gen_RCL(DisasContext *s, X86DecodedInsn *decode)
 {
+    /*
+     * The flags reach the result: under a dynamic cc_op through a helper,
+     * which no op shows.
+     * PLAN 04 §2.1: "an architectural dependency the implementation does not
+     * exhibit"
+     */
+    s->facts_note |= X86_NOTE_CARRY;
     bool have_1bit_cin, can_be_zero;
     TCGv count;
     TCGLabel *zero_label = NULL;
@@ -3482,6 +4670,13 @@ static void gen_RCL(DisasContext *s, X86DecodedInsn *decode)
 
 static void gen_RCR(DisasContext *s, X86DecodedInsn *decode)
 {
+    /*
+     * The flags reach the result: under a dynamic cc_op through a helper,
+     * which no op shows.
+     * PLAN 04 §2.1: "an architectural dependency the implementation does not
+     * exhibit"
+     */
+    s->facts_note |= X86_NOTE_CARRY;
     bool have_1bit_cin, can_be_zero;
     TCGv count;
     TCGLabel *zero_label = NULL;
@@ -3579,6 +4774,11 @@ static void gen_RDxxBASE(DisasContext *s, X86DecodedInsn *decode)
 
 static void gen_RET(DisasContext *s, X86DecodedInsn *decode)
 {
+    /*
+     * PLAN 04 §2.1: "the kind, flags and, for a DIRECT kind, the target the
+     * translator computed for its own block chaining (03 P1)"
+     */
+    x86_facts_branch(s, KIND_INDIRECT, FLAG_RETURN);
     int16_t adjust = decode->e.op1 == X86_TYPE_I ? decode->immediate : 0;
 
     MemOp ot = gen_pop_T0(s);
@@ -3590,6 +4790,11 @@ static void gen_RET(DisasContext *s, X86DecodedInsn *decode)
 
 static void gen_RETF(DisasContext *s, X86DecodedInsn *decode)
 {
+    /*
+     * PLAN 04 §2.1: "the kind, flags and, for a DIRECT kind, the target the
+     * translator computed for its own block chaining (03 P1)"
+     */
+    x86_facts_branch(s, KIND_INDIRECT, FLAG_RETURN);
     int16_t adjust = decode->e.op1 == X86_TYPE_I ? decode->immediate : 0;
 
     if (!PE(s) || VM86(s)) {
@@ -3608,6 +4813,12 @@ static void gen_RETF(DisasContext *s, X86DecodedInsn *decode)
     } else {
         gen_update_cc_op(s);
         gen_update_eip_cur(s);
+        /*
+         * PLAN 02a §1: "the emulator states, from its own decode rule, the
+         * facts that do not change between executions"
+         */
+        x86_facts_outcome(s, X86_OUT_protected);
+        x86_facts_far_ret(s, 2);
         gen_helper_lret_protected(tcg_env, tcg_constant_i32(s->dflag - 1),
                                   tcg_constant_i32(adjust));
     }
@@ -3743,6 +4954,21 @@ static void gen_RORX(DisasContext *s, X86DecodedInsn *decode)
 #ifndef CONFIG_USER_ONLY
 static void gen_RSM(DisasContext *s, X86DecodedInsn *decode)
 {
+    InsnFactsMask nowhere = {};
+
+    /*
+     * The machine's state comes back from the state save area, the 512
+     * bytes that end the 64 KiB the SMM base opens: one load, at an address
+     * no register of the instruction forms, and the return from the
+     * handler the interrupt entered.
+     * PLAN 02a §2: "an access the emulator performs in pieces is reported as
+     * the one access the architecture performs"
+     * PLAN 04 §2.1: "the kind, flags and, for a DIRECT kind, the target the
+     * translator computed for its own block chaining (03 P1)"
+     */
+    insn_facts_helper_access(tcg_ctx->insn_facts, ACCESS_LOAD, 512, &nowhere,
+                             NULL, 0);
+    x86_facts_branch(s, KIND_ERET, 0);
     gen_helper_rsm(tcg_env);
     assume_cc_op(s, CC_OP_EFLAGS);
     s->base.is_jmp = DISAS_EOB_ONLY;
@@ -3833,6 +5059,13 @@ static void gen_SARX(DisasContext *s, X86DecodedInsn *decode)
 
 static void gen_SBB(DisasContext *s, X86DecodedInsn *decode)
 {
+    /*
+     * The flags reach the result: under a dynamic cc_op through a helper,
+     * which no op shows.
+     * PLAN 04 §2.1: "an architectural dependency the implementation does not
+     * exhibit"
+     */
+    s->facts_note |= X86_NOTE_CARRY;
     MemOp ot = decode->op[0].ot;
     TCGv c_in = tcg_temp_new();
 
@@ -3861,6 +5094,12 @@ static void gen_SCAS(DisasContext *s, X86DecodedInsn *decode)
 
 static void gen_SETcc(DisasContext *s, X86DecodedInsn *decode)
 {
+    /*
+     * A second byte written keeps the one below it, beside the flags.
+     * PLAN 02a §1: "for each destination, which sources and which loads it
+     * depends on"
+     */
+    s->facts_note |= X86_NOTE_CARRY;
     gen_setcc(s, decode->b & 0xf, s->T0);
 }
 
@@ -4081,8 +5320,39 @@ static void gen_SUB(DisasContext *s, X86DecodedInsn *decode)
     prepare_update2_cc(decode, s, CC_OP_SUBB + ot);
 }
 
+/*
+ * PLAN 02 §3.2: "The instruction retires and ends its block; its own
+ * architectural writes (x86 `SYSCALL` writes RCX and R11) are its
+ * destinations in either mode."
+ */
 static void gen_SYSCALL(DisasContext *s, X86DecodedInsn *decode)
 {
+    const RegRef pc = { .role = REG_ROLE_PC, .arch_id = INSN_FACTS_REG_pc };
+    const RegRef flags[] = {
+        { .role = REG_ROLE_FLAGS, .arch_id = INSN_FACTS_REG_eflags }, x86_msr,
+    };
+    const RegRef df[] = {
+        { .role = REG_ROLE_SYS, .arch_id = X86_SYS_DF }, x86_msr,
+    };
+    const RegRef rflags[] = { flags[0], df[0] };
+
+    /*
+     * PLAN 04 §2.1: "the kind, flags and, for a DIRECT kind, the target the
+     * translator computed for its own block chaining (03 P1)"
+     */
+    x86_facts_branch(s, KIND_SYSCALL, 0);
+    /*
+     * The return address, the flags, and the flags less those a
+     * model-specific register masks.
+     * PLAN 01 §3.4: "a false dependency edge costs a consumer as much as a
+     * missing one"
+     */
+    x86_facts_call_segments(false);
+    x86_facts_made(REG_ROLE_GPR, R_ECX, &pc, 1);
+    x86_facts_made(REG_ROLE_GPR, R_R11, rflags, 2);
+    x86_facts_made(REG_ROLE_FLAGS, INSN_FACTS_REG_eflags, flags,
+                   1 + X86_FACTS_N_MSR);
+    x86_facts_made(REG_ROLE_SYS, X86_SYS_DF, df, 1 + X86_FACTS_N_MSR);
     gen_update_cc_op(s);
     gen_update_eip_cur(s);
     gen_helper_syscall(tcg_env, cur_insn_len_i32(s));
@@ -4100,18 +5370,60 @@ static void gen_SYSCALL(DisasContext *s, X86DecodedInsn *decode)
 
 static void gen_SYSENTER(DisasContext *s, X86DecodedInsn *decode)
 {
+    /*
+     * PLAN 04 §2.1: "the kind, flags and, for a DIRECT kind, the target the
+     * translator computed for its own block chaining (03 P1)"
+     */
+    x86_facts_branch(s, KIND_SYSCALL, 0);
+    /*
+     * The stack pointer is a model-specific register's, and some flags are
+     * cleared.
+     * PLAN 01 §3.4: "a false dependency edge costs a consumer as much as a
+     * missing one"
+     */
+    x86_facts_call_segments(true);
+    x86_facts_own(REG_ROLE_FLAGS, INSN_FACTS_REG_eflags);
     gen_helper_sysenter(tcg_env);
     s->base.is_jmp = DISAS_EOB_ONLY;
 }
 
 static void gen_SYSEXIT(DisasContext *s, X86DecodedInsn *decode)
 {
+    const RegRef rcx = { .role = REG_ROLE_GPR, .arch_id = R_ECX };
+
+    /*
+     * PLAN 04 §2.1: "the kind, flags and, for a DIRECT kind, the target the
+     * translator computed for its own block chaining (03 P1)"
+     */
+    x86_facts_branch(s, KIND_ERET, 0);
+    /*
+     * The stack pointer is rCX's, and rDX is where it returns to.
+     * PLAN 01 §3.4: "a false dependency edge costs a consumer as much as a
+     * missing one"
+     */
+    x86_facts_call_segments(false);
+    x86_facts_made(REG_ROLE_GPR, R_ESP, &rcx, 1);
     gen_helper_sysexit(tcg_env, tcg_constant_i32(s->dflag - 1));
     s->base.is_jmp = DISAS_EOB_ONLY;
 }
 
 static void gen_SYSRET(DisasContext *s, X86DecodedInsn *decode)
 {
+    const RegRef r11 = { .role = REG_ROLE_GPR, .arch_id = R_R11 };
+
+    /*
+     * PLAN 04 §2.1: "the kind, flags and, for a DIRECT kind, the target the
+     * translator computed for its own block chaining (03 P1)"
+     */
+    x86_facts_branch(s, KIND_ERET, 0);
+    /*
+     * The flags are R11's, and RCX is where it returns to.
+     * PLAN 01 §3.4: "a false dependency edge costs a consumer as much as a
+     * missing one"
+     */
+    x86_facts_call_segments(false);
+    x86_facts_made(REG_ROLE_FLAGS, INSN_FACTS_REG_eflags, &r11, 1);
+    x86_facts_made(REG_ROLE_SYS, X86_SYS_DF, &r11, 1);
     gen_helper_sysret(tcg_env, tcg_constant_i32(s->dflag - 1));
     if (LMA(s)) {
         assume_cc_op(s, CC_OP_EFLAGS);
@@ -4143,6 +5455,14 @@ static void gen_TZCNT(DisasContext *s, X86DecodedInsn *decode)
 static void gen_UD(DisasContext *s, X86DecodedInsn *decode)
 {
     gen_illegal_opcode(s);
+    /*
+     * UD0, UD1 and UD2 are instructions, which raise by definition:
+     * stated again after the raise took their statement back.
+     * PLAN 02 §2: "`syscall`, `sysenter`, `svc`, `ecall`, `int n`, and
+     * every **unconditional trap**"
+     */
+    x86_facts_begin(s, decode);
+    x86_facts_branch(s, KIND_SYSCALL, 0);
 }
 
 static void gen_VAESIMC(DisasContext *s, X86DecodedInsn *decode)
@@ -4208,6 +5528,16 @@ static void gen_VCMP(DisasContext *s, X86DecodedInsn *decode)
         s->prefix & PREFIX_REPNZ ? 3 /* sd */ :
         !!(s->prefix & PREFIX_DATA) /* pd */ + (s->vex_l << 2);
 
+    /*
+     * The helper picked: double where b is odd, scalar where it is 2 or 3.
+     * PLAN 02a §1: "the emulator states, from its own decode rule, the facts
+     * that do not change between executions"
+     */
+    x86_facts_outcome(s, b & 1 ? X86_OUT_e64 : X86_OUT_e32);
+    if (b == 2 || b == 3) {
+        x86_facts_outcome(s, X86_OUT_scalar);
+    }
+
     gen_helper_cmp_funcs[index][b](tcg_env, OP_PTR0, OP_PTR1, OP_PTR2);
 }
 
@@ -4215,12 +5545,23 @@ static void gen_VCOMI(DisasContext *s, X86DecodedInsn *decode)
 {
     SSEFunc_0_epp fn;
     fn = s->prefix & PREFIX_DATA ? gen_helper_comisd : gen_helper_comiss;
+    /*
+     * The element is the one of the helper chosen.
+     * PLAN 02a §1: "the element width and lane count of each vector operand"
+     */
+    x86_facts_outcome(s, fn == gen_helper_comisd ? X86_OUT_e64 : X86_OUT_e32);
     fn(tcg_env, OP_PTR1, OP_PTR2);
     assume_cc_op(s, CC_OP_EFLAGS);
 }
 
 static void gen_VCVTPD2PS(DisasContext *s, X86DecodedInsn *decode)
 {
+    /*
+     * Operand 2 alone is read.
+     * PLAN 01 §3.4: "a false dependency edge costs a consumer as much as a
+     * missing one"
+     */
+    s->facts_note |= X86_NOTE_UNREAD;
     if (s->vex_l) {
         gen_helper_cvtpd2ps_ymm(tcg_env, OP_PTR0, OP_PTR2);
     } else {
@@ -4230,6 +5571,12 @@ static void gen_VCVTPD2PS(DisasContext *s, X86DecodedInsn *decode)
 
 static void gen_VCVTPS2PD(DisasContext *s, X86DecodedInsn *decode)
 {
+    /*
+     * Operand 2 alone is read.
+     * PLAN 01 §3.4: "a false dependency edge costs a consumer as much as a
+     * missing one"
+     */
+    s->facts_note |= X86_NOTE_UNREAD;
     if (s->vex_l) {
         gen_helper_cvtps2pd_ymm(tcg_env, OP_PTR0, OP_PTR2);
     } else {
@@ -4253,16 +5600,35 @@ static void gen_VCVTPS2PH(DisasContext *s, X86DecodedInsn *decode)
 
 static void gen_VCVTSD2SS(DisasContext *s, X86DecodedInsn *decode)
 {
+    /*
+     * The scalar helper: lane 0 is computed, from lane 0.
+     * PLAN 02a §1: "the emulator states, from its own decode rule, the
+     * facts that do not change between executions"
+     */
+    x86_facts_outcome(s, X86_OUT_scalar);
     gen_helper_cvtsd2ss(tcg_env, OP_PTR0, OP_PTR1, OP_PTR2);
 }
 
 static void gen_VCVTSS2SD(DisasContext *s, X86DecodedInsn *decode)
 {
+    /*
+     * The scalar helper: lane 0 is computed, from lane 0.
+     * PLAN 02a §1: "the emulator states, from its own decode rule, the
+     * facts that do not change between executions"
+     */
+    x86_facts_outcome(s, X86_OUT_scalar);
     gen_helper_cvtss2sd(tcg_env, OP_PTR0, OP_PTR1, OP_PTR2);
 }
 
 static void gen_VCVTSI2Sx(DisasContext *s, X86DecodedInsn *decode)
 {
+    /*
+     * The integer operand and the rounding mode reach the result beside the
+     * copy the ops show.
+     * PLAN 04 §2.1: "an architectural dependency the implementation does not
+     * exhibit"
+     */
+    s->facts_note |= X86_NOTE_EVERY;
     int vec_len = vector_len(s, decode);
     TCGv_i32 in;
 
@@ -4272,8 +5638,22 @@ static void gen_VCVTSI2Sx(DisasContext *s, X86DecodedInsn *decode)
     MemOp ot = decode->op[2].ot;
     if (ot == MO_64) {
         if (s->prefix & PREFIX_REPNZ) {
+            /*
+             * The helper chosen: its element, and whether it rounds.
+             * PLAN 02a §1: "the emulator states, from its own decode rule, the
+             * facts that do not change between executions"
+             */
+            x86_facts_outcome(s, X86_OUT_e64);
+            x86_facts_outcome(s, X86_OUT_rounds);
             gen_helper_cvtsq2sd(tcg_env, OP_PTR0, s->T1);
         } else {
+            /*
+             * The helper chosen: its element, and whether it rounds.
+             * PLAN 02a §1: "the emulator states, from its own decode rule, the
+             * facts that do not change between executions"
+             */
+            x86_facts_outcome(s, X86_OUT_e32);
+            x86_facts_outcome(s, X86_OUT_rounds);
             gen_helper_cvtsq2ss(tcg_env, OP_PTR0, s->T1);
         }
         return;
@@ -4285,8 +5665,21 @@ static void gen_VCVTSI2Sx(DisasContext *s, X86DecodedInsn *decode)
 #endif
 
     if (s->prefix & PREFIX_REPNZ) {
+        /*
+         * The helper chosen: its element, and whether it rounds.
+         * PLAN 02a §1: "the emulator states, from its own decode rule, the
+         * facts that do not change between executions"
+         */
+        x86_facts_outcome(s, X86_OUT_e64);
         gen_helper_cvtsi2sd(tcg_env, OP_PTR0, in);
     } else {
+        /*
+         * The helper chosen: its element, and whether it rounds.
+         * PLAN 02a §1: "the emulator states, from its own decode rule, the
+         * facts that do not change between executions"
+         */
+        x86_facts_outcome(s, X86_OUT_e32);
+        x86_facts_outcome(s, X86_OUT_rounds);
         gen_helper_cvtsi2ss(tcg_env, OP_PTR0, in);
     }
 }
@@ -4301,8 +5694,20 @@ static inline void gen_VCVTtSx2SI(DisasContext *s, X86DecodedInsn *decode,
     MemOp ot = decode->op[0].ot;
     if (ot == MO_64) {
         if (s->prefix & PREFIX_REPNZ) {
+            /*
+             * The element is the one of the helper chosen.
+             * PLAN 02a §1: "the element width and lane count of each vector
+             * operand"
+             */
+            x86_facts_outcome(s, X86_OUT_e64);
             sd2sq(s->T0, tcg_env, OP_PTR2);
         } else {
+            /*
+             * The element is the one of the helper chosen.
+             * PLAN 02a §1: "the element width and lane count of each vector
+             * operand"
+             */
+            x86_facts_outcome(s, X86_OUT_e32);
             ss2sq(s->T0, tcg_env, OP_PTR2);
         }
         return;
@@ -4313,8 +5718,20 @@ static inline void gen_VCVTtSx2SI(DisasContext *s, X86DecodedInsn *decode,
     out = s->T0;
 #endif
     if (s->prefix & PREFIX_REPNZ) {
+        /*
+         * The element is the one of the helper chosen.
+         * PLAN 02a §1: "the element width and lane count of each vector
+         * operand"
+         */
+        x86_facts_outcome(s, X86_OUT_e64);
         sd2si(out, tcg_env, OP_PTR2);
     } else {
+        /*
+         * The element is the one of the helper chosen.
+         * PLAN 02a §1: "the element width and lane count of each vector
+         * operand"
+         */
+        x86_facts_outcome(s, X86_OUT_e32);
         ss2si(out, tcg_env, OP_PTR2);
     }
 #ifdef TARGET_X86_64
@@ -4430,11 +5847,23 @@ static inline void gen_maskmov(DisasContext *s, X86DecodedInsn *decode,
 
 static void gen_VMASKMOVPD_st(DisasContext *s, X86DecodedInsn *decode)
 {
+    /*
+     * The elements the mask selects, stored by the helper.
+     * PLAN 04 §2.1: "one load or store position the instruction performs
+     * inside a helper, invisible to the op-walk"
+     */
+    x86_facts_areas(s, ACCESS_STORE, 8, vector_len(s, decode) / 8);
     gen_maskmov(s, decode, gen_helper_vpmaskmovq_st_xmm, gen_helper_vpmaskmovq_st_ymm);
 }
 
 static void gen_VMASKMOVPS_st(DisasContext *s, X86DecodedInsn *decode)
 {
+    /*
+     * The elements the mask selects, stored by the helper.
+     * PLAN 04 §2.1: "one load or store position the instruction performs
+     * inside a helper, invisible to the op-walk"
+     */
+    x86_facts_areas(s, ACCESS_STORE, 4, vector_len(s, decode) / 4);
     gen_maskmov(s, decode, gen_helper_vpmaskmovd_st_xmm, gen_helper_vpmaskmovd_st_ymm);
 }
 
@@ -4450,18 +5879,6 @@ static void gen_VMOVHPx_ld(DisasContext *s, X86DecodedInsn *decode)
 static void gen_VMOVHPx_st(DisasContext *s, X86DecodedInsn *decode)
 {
     gen_stq_env_A0(s, decode->op[2].offset + offsetof(XMMReg, XMM_Q(1)));
-}
-
-static void gen_VMOVHPx(DisasContext *s, X86DecodedInsn *decode)
-{
-    if (decode->op[0].offset != decode->op[2].offset) {
-        tcg_gen_ld_i64(s->tmp1_i64, tcg_env, decode->op[2].offset + offsetof(XMMReg, XMM_Q(1)));
-        tcg_gen_st_i64(s->tmp1_i64, tcg_env, decode->op[0].offset + offsetof(XMMReg, XMM_Q(1)));
-    }
-    if (decode->op[0].offset != decode->op[1].offset) {
-        tcg_gen_ld_i64(s->tmp1_i64, tcg_env, decode->op[1].offset + offsetof(XMMReg, XMM_Q(0)));
-        tcg_gen_st_i64(s->tmp1_i64, tcg_env, decode->op[0].offset + offsetof(XMMReg, XMM_Q(0)));
-    }
 }
 
 static void gen_VMOVHLPS(DisasContext *s, X86DecodedInsn *decode)
@@ -4513,12 +5930,17 @@ static void gen_VMOVLPx_st(DisasContext *s, X86DecodedInsn *decode)
     tcg_gen_qemu_st_i64(s->tmp1_i64, s->A0, s->mem_index, MO_LEUQ);
 }
 
+/*
+ * A scalar load clears the rest of the register, the upper half too where it
+ * is a VEX one with VEX.L set.
+ * PLAN 02 §1.1: "Every architectural write is a destination."
+ */
 static void gen_VMOVSD_ld(DisasContext *s, X86DecodedInsn *decode)
 {
-    TCGv_i64 zero = tcg_constant_i64(0);
+    int vec_len = vector_len(s, decode);
 
     tcg_gen_qemu_ld_i64(s->tmp1_i64, s->A0, s->mem_index, MO_LEUQ);
-    tcg_gen_st_i64(zero, OP_PTR0, offsetof(ZMMReg, ZMM_Q(1)));
+    tcg_gen_gvec_dup_imm(MO_64, decode->op[0].offset, vec_len, vec_len, 0);
     tcg_gen_st_i64(s->tmp1_i64, OP_PTR0, offsetof(ZMMReg, ZMM_Q(0)));
 }
 
@@ -4549,8 +5971,20 @@ static void gen_VMOVSS_st(DisasContext *s, X86DecodedInsn *decode)
 static void gen_VPMASKMOV_st(DisasContext *s, X86DecodedInsn *decode)
 {
     if (s->vex_w) {
+        /*
+         * Quadword elements.
+         * PLAN 02a §1: "the element width and lane count of each vector
+         * operand"
+         */
+        x86_facts_outcome(s, X86_OUT_e64);
         gen_VMASKMOVPD_st(s, decode);
     } else {
+        /*
+         * Doubleword elements.
+         * PLAN 02a §1: "the element width and lane count of each vector
+         * operand"
+         */
+        x86_facts_outcome(s, X86_OUT_e32);
         gen_VMASKMOVPS_st(s, decode);
     }
 }
@@ -4578,6 +6012,12 @@ static void gen_VROUNDSD(DisasContext *s, X86DecodedInsn *decode)
 {
     TCGv_i32 imm = tcg_constant8u_i32(decode->immediate);
     assert(!s->vex_l);
+    /*
+     * The scalar helper: lane 0 is computed, from lane 0.
+     * PLAN 02a §1: "the emulator states, from its own decode rule, the
+     * facts that do not change between executions"
+     */
+    x86_facts_outcome(s, X86_OUT_scalar);
     gen_helper_roundsd_xmm(tcg_env, OP_PTR0, OP_PTR1, OP_PTR2, imm);
 }
 
@@ -4585,6 +6025,12 @@ static void gen_VROUNDSS(DisasContext *s, X86DecodedInsn *decode)
 {
     TCGv_i32 imm = tcg_constant8u_i32(decode->immediate);
     assert(!s->vex_l);
+    /*
+     * The scalar helper: lane 0 is computed, from lane 0.
+     * PLAN 02a §1: "the emulator states, from its own decode rule, the
+     * facts that do not change between executions"
+     */
+    x86_facts_outcome(s, X86_OUT_scalar);
     gen_helper_roundss_xmm(tcg_env, OP_PTR0, OP_PTR1, OP_PTR2, imm);
 }
 
@@ -4595,6 +6041,11 @@ static void gen_VSHUF(DisasContext *s, X86DecodedInsn *decode)
     ps = s->vex_l ? gen_helper_shufps_ymm : gen_helper_shufps_xmm;
     pd = s->vex_l ? gen_helper_shufpd_ymm : gen_helper_shufpd_xmm;
     fn = s->prefix & PREFIX_DATA ? pd : ps;
+    /*
+     * The element is the one of the helper chosen.
+     * PLAN 02a §1: "the element width and lane count of each vector operand"
+     */
+    x86_facts_outcome(s, fn == pd ? X86_OUT_e64 : X86_OUT_e32);
     fn(OP_PTR0, OP_PTR1, OP_PTR2, imm);
 }
 
@@ -4602,6 +6053,11 @@ static void gen_VUCOMI(DisasContext *s, X86DecodedInsn *decode)
 {
     SSEFunc_0_epp fn;
     fn = s->prefix & PREFIX_DATA ? gen_helper_ucomisd : gen_helper_ucomiss;
+    /*
+     * The element is the one of the helper chosen.
+     * PLAN 02a §1: "the element width and lane count of each vector operand"
+     */
+    x86_facts_outcome(s, fn == gen_helper_ucomisd ? X86_OUT_e64 : X86_OUT_e32);
     fn(tcg_env, OP_PTR1, OP_PTR2);
     assume_cc_op(s, CC_OP_EFLAGS);
 }
@@ -4627,18 +6083,45 @@ static void gen_VZEROUPPER(DisasContext *s, X86DecodedInsn *decode)
 
 static void gen_WAIT(DisasContext *s, X86DecodedInsn *decode)
 {
-    if ((s->flags & (HF_MP_MASK | HF_TS_MASK)) == (HF_MP_MASK | HF_TS_MASK)) {
-        gen_NM_exception(s);
-    } else {
-        /* needs to be treated as I/O because of ferr_irq */
-        translator_io_start(&s->base);
-        gen_helper_fwait(tcg_env);
+    if ((s->flags & (HF_MP_MASK | HF_TS_MASK)) == (HF_MP_MASK | HF_TS_MASK) &&
+        !gen_NM_exception(s)) {
+        return;
     }
+    /* needs to be treated as I/O because of ferr_irq */
+    translator_io_start(&s->base);
+    gen_helper_fwait(tcg_env);
 }
 
 #ifndef CONFIG_USER_ONLY
+/*
+ * WRMSR writes the one model-specific register ECX names.  Each it may write
+ * is made of what it writes and of which, and of its own old value, which it
+ * keeps where it is not the one.
+ * PLAN 02a §1: "A read-modify-write that keeps part of a register (a merge)
+ * names the old value as a read"
+ */
+static void x86_facts_wrmsr(void)
+{
+    static const uint8_t id[] = {
+        X86_SYS_MSR, X86_SYS_SEG + R_FS, X86_SYS_SEG + R_GS,
+        X86_SYS_KERNELGSBASE,
+    };
+
+    for (int i = 0; i < ARRAY_SIZE(id); i++) {
+        RegRef from[] = {
+            { .role = REG_ROLE_GPR, .arch_id = R_ECX },
+            { .role = REG_ROLE_GPR, .arch_id = R_EAX },
+            { .role = REG_ROLE_GPR, .arch_id = R_EDX },
+            { .role = REG_ROLE_SYS, .arch_id = id[i] },
+        };
+
+        x86_facts_made(REG_ROLE_SYS, id[i], from, ARRAY_SIZE(from));
+    }
+}
+
 static void gen_WRMSR(DisasContext *s, X86DecodedInsn *decode)
 {
+    x86_facts_wrmsr();
     gen_update_cc_op(s);
     gen_update_eip_cur(s);
     gen_helper_wrmsr(tcg_env);
@@ -4650,8 +6133,11 @@ static void gen_WRMSR(DisasContext *s, X86DecodedInsn *decode)
 
 static void gen_WRxxBASE(DisasContext *s, X86DecodedInsn *decode)
 {
-    TCGv base = cpu_seg_base[s->modrm & 8 ? R_GS : R_FS];
+    int seg = s->modrm & 8 ? R_GS : R_FS;
+    TCGv base = cpu_seg_base[seg];
 
+    /* the segment's base moves, and its selector and the rest stay */
+    x86_facts_keeps(REG_ROLE_SYS, X86_SYS_SEG + seg);
     /* Preserve hflags bits by testing CR4 at runtime.  */
     gen_helper_cr4_testbit(tcg_env, tcg_constant_i32(CR4_FSGSBASE_MASK));
     tcg_gen_mov_tl(base, s->T0);
@@ -4683,6 +6169,12 @@ static void gen_XADD(DisasContext *s, X86DecodedInsn *decode)
 
 static void gen_XCHG(DisasContext *s, X86DecodedInsn *decode)
 {
+    /*
+     * Locked, it stores no function of the datum it loads.
+     * PLAN 02 §1.5: "an atomic read-modify-write is its arithmetic operation,
+     * an exchange or compare-and-swap is an exchange"
+     */
+    s->facts_note |= X86_NOTE_XCHG;
     if (s->prefix & PREFIX_LOCK) {
         tcg_gen_atomic_xchg_tl(s->T0, s->A0, s->T1,
                                s->mem_index, decode->op[0].ot | MO_LE);
@@ -4730,6 +6222,12 @@ static void gen_XRSTOR(DisasContext *s, X86DecodedInsn *decode)
     TCGv_i64 features = tcg_temp_new_i64();
 
     tcg_gen_concat_tl_i64(features, cpu_regs[R_EAX], cpu_regs[R_EDX]);
+    /*
+     * The header the helper reads.
+     * PLAN 04 §2.1: "one load or store position the instruction performs
+     * inside a helper, invisible to the op-walk"
+     */
+    x86_facts_area(s, ACCESS_LOAD, 64);
     gen_helper_xrstor(tcg_env, s->A0, features);
     if (s->cpuid_7_0_ebx_features & CPUID_7_0_EBX_MPX) {
         /*
@@ -4745,6 +6243,13 @@ static void gen_XSAVE(DisasContext *s, X86DecodedInsn *decode)
     TCGv_i64 features = tcg_temp_new_i64();
 
     tcg_gen_concat_tl_i64(features, cpu_regs[R_EAX], cpu_regs[R_EDX]);
+    /*
+     * The header, read first, and the legacy area and header stored.
+     * PLAN 04 §2.1: "one load or store position the instruction performs
+     * inside a helper, invisible to the op-walk"
+     */
+    x86_facts_area(s, ACCESS_LOAD, 64);
+    x86_facts_area(s, ACCESS_STORE, 576);
     gen_helper_xsave(tcg_env, s->A0, features);
 }
 
@@ -4753,5 +6258,12 @@ static void gen_XSAVEOPT(DisasContext *s, X86DecodedInsn *decode)
     TCGv_i64 features = tcg_temp_new_i64();
 
     tcg_gen_concat_tl_i64(features, cpu_regs[R_EAX], cpu_regs[R_EDX]);
+    /*
+     * The header, read first, and the legacy area and header stored.
+     * PLAN 04 §2.1: "one load or store position the instruction performs
+     * inside a helper, invisible to the op-walk"
+     */
+    x86_facts_area(s, ACCESS_LOAD, 64);
+    x86_facts_area(s, ACCESS_STORE, 576);
     gen_helper_xsave(tcg_env, s->A0, features);
 }

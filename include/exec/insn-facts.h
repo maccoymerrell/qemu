@@ -195,6 +195,34 @@ void insn_facts_only(InsnFactsCtx *ctx, unsigned int dst_index,
                      const InsnFactsMask *load_mask);
 
 /*
+ * The dependencies of whatever the instruction's own ops leave without one.
+ * A target that computes results in helpers states, once for the
+ * instruction, what such a result depends on; the op-walk keeps every
+ * dependency it can see and takes these only where it sees none.
+ *
+ * PLAN 04 §2.1: "an architectural dependency the implementation does not
+ * exhibit"
+ * PLAN 01 §3.4: "a false dependency edge costs a consumer as much as a
+ * missing one"
+ *
+ * One per instruction; a second call is a translator bug and aborts.
+ *
+ * @every: sources every destination and every store's data depend on,
+ *         whatever the ops show for them (a carry-in that comes out of a
+ *         helper); NULL names none
+ * @unshown: sources a destination or a store's data depends on where the
+ *           ops show no source for it and no insn_facts_dep() names it (a
+ *           result a helper computes); NULL names none
+ * @unshown_loads: there, every load position as well
+ * @address: sources the address of a memory position depends on where the
+ *           ops show none (a PC the translator folded into a constant);
+ *           NULL names none
+ */
+void insn_facts_rest(InsnFactsCtx *ctx, const InsnFactsMask *every,
+                     const InsnFactsMask *unshown, bool unshown_loads,
+                     const InsnFactsMask *address);
+
+/*
  * The branch kind and flags and, for a DIRECT kind, the target the
  * translator computed for its own block chaining.
  *
@@ -375,6 +403,19 @@ void insn_facts_imm_feeds_all(InsnFactsCtx *ctx);
  *        outlives the translation
  */
 void insn_facts_site(InsnFactsCtx *ctx, const char *site);
+
+/*
+ * insn_facts_site_is() - the instruction's site is a finer one
+ *
+ * The site named handed the encoding on (a table row to an arm of an opcode
+ * switch): what was stated since stands, and a refusal names @site.
+ *
+ * PLAN 04 §2.1: "is a **statement gap**: the translation aborts naming the
+ * decode site, the register and the PC"
+ *
+ * @site: as for insn_facts_site()
+ */
+void insn_facts_site_is(InsnFactsCtx *ctx, const char *site);
 
 /*
  * insn_facts_undefined() - the site finds the encoding undefined

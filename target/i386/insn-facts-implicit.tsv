@@ -1,0 +1,950 @@
+# PLAN 04 §2.1: "`insn-facts-implicit.tsv` (site → implicit reads, implicit writes, and for each system register the writability decision with its reason; a site with none says `none` explicitly)."
+# site	reads	writes	decisions
+decode_group9.group9_reg#0:multi0F	none	none	none
+decode_group9.cmpxchg8b#0:CMPXCHG8B	GPR:rax,GPR:rdx,GPR:rbx,GPR:rcx,FLAGS:eflags/8	GPR:rax,GPR:rdx,FLAGS:eflags/8	none
+decode_group9.cmpxchg16b#0:CMPXCHG16B	GPR:rax,GPR:rdx,GPR:rbx,GPR:rcx,FLAGS:eflags/8	GPR:rax,GPR:rdx,FLAGS:eflags/8	none
+decode_group15.group15_reg#0:RDxxBASE	SYS:segreg	none	X86_SYS_DF=source: CLD and STD write it at any time, and a string instruction steps by it;X86_SYS_SEG=source: MOV, POP and the far transfers load a segment register at any time, and its base enters an address;X86_SYS_CR=source: MOV to a control register writes it at any time;X86_SYS_DR=source: MOV to a debug register writes it at any time;X86_SYS_MSR=source: WRMSR writes a model-specific register at any time;X86_SYS_XCR0=source: XSETBV writes it at any time;X86_SYS_PKRU=source: WRPKRU writes it at any time;X86_SYS_GDTR=source: LGDT writes it at any time;X86_SYS_IDTR=source: LIDT writes it at any time;X86_SYS_LDTR=source: LLDT writes it at any time;X86_SYS_TR=source: LTR writes it at any time;X86_SYS_KERNELGSBASE=source: SWAPGS and WRMSR write it at any time;X86_SYS_BND=source: BNDMK and BNDMOV write a bound register at any time;X86_SYS_BNDCS=source: XRSTOR writes the bound configuration and status at any time;X86_SYS_FPUS=source: every x87 instruction may move the stack top, tag a register or set a condition code, and the next finds its registers by the stack top
+decode_group15.group15_reg#1:RDxxBASE	SYS:segreg	none	as decode_group15.group15_reg#0:RDxxBASE
+decode_group15.group15_reg#2:WRxxBASE	SYS:segreg	SYS:segreg/8	as decode_group15.group15_reg#0:RDxxBASE
+decode_group15.group15_reg#3:WRxxBASE	SYS:segreg	SYS:segreg/8	as decode_group15.group15_reg#0:RDxxBASE
+decode_group15.group15_reg#4:LFENCE	none	none	none
+decode_group15.group15_reg#5:MFENCE	none	none	none
+decode_group15.group15_reg#6:SFENCE	none	none	none
+decode_group15.group15_mem#0:FXSAVE	FPR:stack/10,SYS:fpus/4,FPCTRL:fpuc/2,FPCTRL:mxcsr,VEC:xmmall/16	none	as decode_group15.group15_reg#0:RDxxBASE
+decode_group15.group15_mem#1:FXRSTOR	none	FPR:stack/10,SYS:fpus/4,FPCTRL:fpuc/2,FPCTRL:mxcsr,VEC:xmmall/16	as decode_group15.group15_reg#0:RDxxBASE
+decode_group15.group15_mem#2:LDMXCSR	none	FPCTRL:mxcsr	none
+decode_group15.group15_mem#3:STMXCSR	FPCTRL:mxcsr	none	none
+decode_group15.group15_mem#4:XSAVE	GPR:rax,GPR:rdx,SYS:xcr0/8,FPR:stack/10,SYS:fpus/4,FPCTRL:fpuc/2,FPCTRL:mxcsr,VEC:xmmall,SYS:bndall,SYS:bndcs/16,SYS:pkru/4	none	as decode_group15.group15_reg#0:RDxxBASE
+decode_group15.group15_mem#5:XRSTOR	GPR:rax,GPR:rdx,SYS:xcr0/8,FPR:stack/10,SYS:fpus/4,FPCTRL:fpuc/2,FPCTRL:mxcsr,VEC:xmmall,SYS:bndall,SYS:bndcs/16,SYS:pkru/4	FPR:stack/10,SYS:fpus/4,FPCTRL:fpuc/2,FPCTRL:mxcsr,VEC:xmmall,SYS:bndall,SYS:bndcs/16,SYS:pkru/4	as decode_group15.group15_reg#0:RDxxBASE
+decode_group15.group15_mem#6:XSAVEOPT	GPR:rax,GPR:rdx,SYS:xcr0/8,FPR:stack/10,SYS:fpus/4,FPCTRL:fpuc/2,FPCTRL:mxcsr,VEC:xmmall,SYS:bndall,SYS:bndcs/16,SYS:pkru/4	none	as decode_group15.group15_reg#0:RDxxBASE
+decode_group15.group15_mem#7:NOP	none	none	none
+decode_group15.group15_mem_66#0:NOP	none	none	none
+decode_group15.group15_mem_66#1:NOP	none	none	none
+decode_group12.opcodes_group12#0:PSRLW_i	none	none	none
+decode_group12.opcodes_group12#1:PSRAW_i	none	none	none
+decode_group12.opcodes_group12#2:PSLLW_i	none	none	none
+decode_group13.opcodes_group13#0:PSRLD_i	none	none	none
+decode_group13.opcodes_group13#1:PSRAD_i	none	none	none
+decode_group13.opcodes_group13#2:PSLLD_i	none	none	none
+decode_group14.opcodes_group14#0:PSRLQ_i	none	none	none
+decode_group14.opcodes_group14#1:PSRLDQ_i	none	none	none
+decode_group14.opcodes_group14#2:PSLLQ_i	none	none	none
+decode_group14.opcodes_group14#3:PSLLDQ_i	none	none	none
+decode_0F6F.opcodes_0F6F#0:MOVDQ	none	none	none
+decode_0F6F.opcodes_0F6F#1:MOVDQ	none	none	none
+decode_0F6F.opcodes_0F6F#2:MOVDQ	none	none	none
+decode_0F70.pshufw#0:PSHUFW	none	none	none
+decode_0F70.pshufw#1:PSHUFD	none	none	none
+decode_0F70.pshufw#2:PSHUFHW	none	none	none
+decode_0F70.pshufw#3:PSHUFLW	none	none	none
+decode_0F78.opcodes_0F78#0:EXTRQ_i	VEC:op0	none	none
+decode_0F78.opcodes_0F78#1:INSERTQ_i	VEC:op0	none	none
+decode_0F7E.opcodes_0F7E#0:MOVD_from	none	none	none
+decode_0F7E.opcodes_0F7E#1:MOVD_from	none	none	none
+decode_0F7E.opcodes_0F7E#2:MOVQ	none	none	none
+decode_0F7F.opcodes_0F7F#0:MOVDQ	none	none	none
+decode_0F7F.opcodes_0F7F#1:MOVDQ	none	none	none
+decode_0F7F.opcodes_0F7F#2:MOVDQ	none	none	none
+decode_0FB8.popcnt#0:POPCNT	none	FLAGS:eflags/8	none
+decode_0FBC.opcodes_0FBC#0:BSF	none	FLAGS:eflags/8	none
+decode_0FBC.opcodes_0FBC#1:BSF	none	FLAGS:eflags/8	none
+decode_0FBC.opcodes_0FBC#2:TZCNT	none	FLAGS:eflags/8	none
+decode_0FBC.opcodes_0FBC#3:BSF	none	FLAGS:eflags/8	none
+decode_0FBD.opcodes_0FBD#0:BSR	none	FLAGS:eflags/8	none
+decode_0FBD.opcodes_0FBD#1:BSR	none	FLAGS:eflags/8	none
+decode_0FBD.opcodes_0FBD#2:LZCNT	none	FLAGS:eflags/8	none
+decode_0FBD.opcodes_0FBD#3:BSR	none	FLAGS:eflags/8	none
+decode_0FD6.movq#0:MOVQ	none	none	none
+decode_0FD6.movq#1:MOVq_dq	none	none	none
+decode_0FD6.movq#2:MOVq_dq	none	none	none
+opcodes_0F38_00toEF#0:PSHUFB	none	none	none
+opcodes_0F38_00toEF#1:PHADDW	none	none	none
+opcodes_0F38_00toEF#2:PHADDD	none	none	none
+opcodes_0F38_00toEF#3:PHADDSW	none	none	none
+opcodes_0F38_00toEF#4:PMADDUBSW	none	none	none
+opcodes_0F38_00toEF#5:PHSUBW	none	none	none
+opcodes_0F38_00toEF#6:PHSUBD	none	none	none
+opcodes_0F38_00toEF#7:PHSUBSW	none	none	none
+opcodes_0F38_00toEF#8:PBLENDVB	VEC:xmm0/o	none	none
+opcodes_0F38_00toEF#9:VCVTPH2PS	FPCTRL:mxcsr	none	none
+opcodes_0F38_00toEF#10:BLENDVPS	VEC:xmm0/o	none	none
+opcodes_0F38_00toEF#11:BLENDVPD	VEC:xmm0/o	none	none
+opcodes_0F38_00toEF#12:VPERMD	none	none	none
+opcodes_0F38_00toEF#13:VPTEST	none	FLAGS:eflags/8	none
+opcodes_0F38_00toEF#14:VPMOVSXBW	none	none	none
+opcodes_0F38_00toEF#15:VPMOVSXBD	none	none	none
+opcodes_0F38_00toEF#16:VPMOVSXBQ	none	none	none
+opcodes_0F38_00toEF#17:VPMOVSXWD	none	none	none
+opcodes_0F38_00toEF#18:VPMOVSXWQ	none	none	none
+opcodes_0F38_00toEF#19:VPMOVSXDQ	none	none	none
+opcodes_0F38_00toEF#20:VPMOVZXBW	none	none	none
+opcodes_0F38_00toEF#21:VPMOVZXBD	none	none	none
+opcodes_0F38_00toEF#22:VPMOVZXBQ	none	none	none
+opcodes_0F38_00toEF#23:VPMOVZXWD	none	none	none
+opcodes_0F38_00toEF#24:VPMOVZXWQ	none	none	none
+opcodes_0F38_00toEF#25:VPMOVZXDQ	none	none	none
+opcodes_0F38_00toEF#26:VPERMD	none	none	none
+opcodes_0F38_00toEF#27:PCMPGTQ	none	none	none
+opcodes_0F38_00toEF#28:PMULLD	none	none	none
+opcodes_0F38_00toEF#29:VPHMINPOSUW	none	none	none
+opcodes_0F38_00toEF#30:VPSRLV	none	none	none
+opcodes_0F38_00toEF#31:VPSRAV	none	none	none
+opcodes_0F38_00toEF#32:VPSLLV	none	none	none
+opcodes_0F38_00toEF#33:VPGATHERD	VEC:op0	VEC:op1=const	none
+opcodes_0F38_00toEF#34:VPGATHERQ	VEC:op0	VEC:op1=const	none
+opcodes_0F38_00toEF#35:VPGATHERD	VEC:op0	VEC:op1=const	none
+opcodes_0F38_00toEF#36:VPGATHERQ	VEC:op0	VEC:op1=const	none
+opcodes_0F38_00toEF#37:VFMADDSUB132Px	FPCTRL:mxcsr,VEC:op0	none	none
+opcodes_0F38_00toEF#38:VFMSUBADD132Px	FPCTRL:mxcsr,VEC:op0	none	none
+opcodes_0F38_00toEF#39:VFMADDSUB213Px	FPCTRL:mxcsr,VEC:op0	none	none
+opcodes_0F38_00toEF#40:VFMSUBADD213Px	FPCTRL:mxcsr,VEC:op0	none	none
+opcodes_0F38_00toEF#41:VFMADDSUB231Px	FPCTRL:mxcsr,VEC:op0	none	none
+opcodes_0F38_00toEF#42:VFMSUBADD231Px	FPCTRL:mxcsr,VEC:op0	none	none
+opcodes_0F38_00toEF#43:PSIGNB	none	none	none
+opcodes_0F38_00toEF#44:PSIGNW	none	none	none
+opcodes_0F38_00toEF#45:PSIGND	none	none	none
+opcodes_0F38_00toEF#46:PMULHRSW	none	none	none
+opcodes_0F38_00toEF#47:VPERMILPS	none	none	none
+opcodes_0F38_00toEF#48:VPERMILPD	none	none	none
+opcodes_0F38_00toEF#49:VTESTPS	none	FLAGS:eflags/8	none
+opcodes_0F38_00toEF#50:VTESTPD	none	FLAGS:eflags/8	none
+opcodes_0F38_00toEF#51:VPBROADCASTD	none	none	none
+opcodes_0F38_00toEF#52:VPBROADCASTQ	none	none	none
+opcodes_0F38_00toEF#53:VBROADCASTx128	none	none	none
+opcodes_0F38_00toEF#54:PABSB	none	none	none
+opcodes_0F38_00toEF#55:PABSW	none	none	none
+opcodes_0F38_00toEF#56:PABSD	none	none	none
+opcodes_0F38_00toEF#57:PMULDQ	none	none	none
+opcodes_0F38_00toEF#58:PCMPEQQ	none	none	none
+opcodes_0F38_00toEF#59:MOVDQ	none	none	none
+opcodes_0F38_00toEF#60:VPACKUSDW	none	none	none
+opcodes_0F38_00toEF#61:VMASKMOVPS	none	none	none
+opcodes_0F38_00toEF#62:VMASKMOVPD	none	none	none
+opcodes_0F38_00toEF#63:VMASKMOVPS_st	none	none	none
+opcodes_0F38_00toEF#64:VMASKMOVPD_st	none	none	none
+opcodes_0F38_00toEF#65:PMINSB	none	none	none
+opcodes_0F38_00toEF#66:PMINSD	none	none	none
+opcodes_0F38_00toEF#67:PMINUW	none	none	none
+opcodes_0F38_00toEF#68:PMINUD	none	none	none
+opcodes_0F38_00toEF#69:PMAXSB	none	none	none
+opcodes_0F38_00toEF#70:PMAXSD	none	none	none
+opcodes_0F38_00toEF#71:PMAXUW	none	none	none
+opcodes_0F38_00toEF#72:PMAXUD	none	none	none
+opcodes_0F38_00toEF#73:VPBROADCASTD	none	none	none
+opcodes_0F38_00toEF#74:VPBROADCASTQ	none	none	none
+opcodes_0F38_00toEF#75:VBROADCASTx128	none	none	none
+opcodes_0F38_00toEF#76:VPBROADCASTB	none	none	none
+opcodes_0F38_00toEF#77:VPBROADCASTW	none	none	none
+opcodes_0F38_00toEF#78:VPMASKMOV	none	none	none
+opcodes_0F38_00toEF#79:VPMASKMOV_st	none	none	none
+opcodes_0F38_00toEF#80:VFMADD132Px	FPCTRL:mxcsr,VEC:op0	none	none
+opcodes_0F38_00toEF#81:VFMADD132Sx	FPCTRL:mxcsr,VEC:op0	none	none
+opcodes_0F38_00toEF#82:VFMSUB132Px	FPCTRL:mxcsr,VEC:op0	none	none
+opcodes_0F38_00toEF#83:VFMSUB132Sx	FPCTRL:mxcsr,VEC:op0	none	none
+opcodes_0F38_00toEF#84:VFNMADD132Px	FPCTRL:mxcsr,VEC:op0	none	none
+opcodes_0F38_00toEF#85:VFNMADD132Sx	FPCTRL:mxcsr,VEC:op0	none	none
+opcodes_0F38_00toEF#86:VFNMSUB132Px	FPCTRL:mxcsr,VEC:op0	none	none
+opcodes_0F38_00toEF#87:VFNMSUB132Sx	FPCTRL:mxcsr,VEC:op0	none	none
+opcodes_0F38_00toEF#88:VFMADD213Px	FPCTRL:mxcsr,VEC:op0	none	none
+opcodes_0F38_00toEF#89:VFMADD213Sx	FPCTRL:mxcsr,VEC:op0	none	none
+opcodes_0F38_00toEF#90:VFMSUB213Px	FPCTRL:mxcsr,VEC:op0	none	none
+opcodes_0F38_00toEF#91:VFMSUB213Sx	FPCTRL:mxcsr,VEC:op0	none	none
+opcodes_0F38_00toEF#92:VFNMADD213Px	FPCTRL:mxcsr,VEC:op0	none	none
+opcodes_0F38_00toEF#93:VFNMADD213Sx	FPCTRL:mxcsr,VEC:op0	none	none
+opcodes_0F38_00toEF#94:VFNMSUB213Px	FPCTRL:mxcsr,VEC:op0	none	none
+opcodes_0F38_00toEF#95:VFNMSUB213Sx	FPCTRL:mxcsr,VEC:op0	none	none
+opcodes_0F38_00toEF#96:VFMADD231Px	FPCTRL:mxcsr,VEC:op0	none	none
+opcodes_0F38_00toEF#97:VFMADD231Sx	FPCTRL:mxcsr,VEC:op0	none	none
+opcodes_0F38_00toEF#98:VFMSUB231Px	FPCTRL:mxcsr,VEC:op0	none	none
+opcodes_0F38_00toEF#99:VFMSUB231Sx	FPCTRL:mxcsr,VEC:op0	none	none
+opcodes_0F38_00toEF#100:VFNMADD231Px	FPCTRL:mxcsr,VEC:op0	none	none
+opcodes_0F38_00toEF#101:VFNMADD231Sx	FPCTRL:mxcsr,VEC:op0	none	none
+opcodes_0F38_00toEF#102:VFNMSUB231Px	FPCTRL:mxcsr,VEC:op0	none	none
+opcodes_0F38_00toEF#103:VFNMSUB231Sx	FPCTRL:mxcsr,VEC:op0	none	none
+opcodes_0F38_00toEF#104:SHA1NEXTE	none	none	none
+opcodes_0F38_00toEF#105:SHA1MSG1	none	none	none
+opcodes_0F38_00toEF#106:SHA1MSG2	none	none	none
+opcodes_0F38_00toEF#107:SHA256RNDS2	VEC:xmm0/o	none	none
+opcodes_0F38_00toEF#108:SHA256MSG1	none	none	none
+opcodes_0F38_00toEF#109:SHA256MSG2	none	none	none
+opcodes_0F38_00toEF#110:VAESIMC	none	none	none
+opcodes_0F38_00toEF#111:VAESENC	none	none	none
+opcodes_0F38_00toEF#112:VAESENCLAST	none	none	none
+opcodes_0F38_00toEF#113:VAESDEC	none	none	none
+opcodes_0F38_00toEF#114:VAESDECLAST	none	none	none
+opcodes_0F38_00toEF#115:CMPccXADD	none	GPR:op1,FLAGS:eflags/8	none
+opcodes_0F38_00toEF#116:CMPccXADD	none	GPR:op1,FLAGS:eflags/8	none
+opcodes_0F38_00toEF#117:CMPccXADD	none	GPR:op1,FLAGS:eflags/8	none
+opcodes_0F38_00toEF#118:CMPccXADD	none	GPR:op1,FLAGS:eflags/8	none
+opcodes_0F38_00toEF#119:CMPccXADD	none	GPR:op1,FLAGS:eflags/8	none
+opcodes_0F38_00toEF#120:CMPccXADD	none	GPR:op1,FLAGS:eflags/8	none
+opcodes_0F38_00toEF#121:CMPccXADD	none	GPR:op1,FLAGS:eflags/8	none
+opcodes_0F38_00toEF#122:CMPccXADD	none	GPR:op1,FLAGS:eflags/8	none
+opcodes_0F38_00toEF#123:CMPccXADD	none	GPR:op1,FLAGS:eflags/8	none
+opcodes_0F38_00toEF#124:CMPccXADD	none	GPR:op1,FLAGS:eflags/8	none
+opcodes_0F38_00toEF#125:CMPccXADD	none	GPR:op1,FLAGS:eflags/8	none
+opcodes_0F38_00toEF#126:CMPccXADD	none	GPR:op1,FLAGS:eflags/8	none
+opcodes_0F38_00toEF#127:CMPccXADD	none	GPR:op1,FLAGS:eflags/8	none
+opcodes_0F38_00toEF#128:CMPccXADD	none	GPR:op1,FLAGS:eflags/8	none
+opcodes_0F38_00toEF#129:CMPccXADD	none	GPR:op1,FLAGS:eflags/8	none
+opcodes_0F38_00toEF#130:CMPccXADD	none	GPR:op1,FLAGS:eflags/8	none
+opcodes_0F38_F0toFF#0:MOVBE	none	none	none
+opcodes_0F38_F0toFF#1:MOVBE	none	none	none
+opcodes_0F38_F0toFF#2:CRC32	none	none	none
+opcodes_0F38_F0toFF#3:CRC32	none	none	none
+opcodes_0F38_F0toFF#4:MOVBE	none	none	none
+opcodes_0F38_F0toFF#5:MOVBE	none	none	none
+opcodes_0F38_F0toFF#6:CRC32	none	none	none
+opcodes_0F38_F0toFF#7:CRC32	none	none	none
+opcodes_0F38_F0toFF#8:ANDN	none	FLAGS:eflags/8	none
+opcodes_0F38_F0toFF#9:group17	none	FLAGS:eflags/8?gen==BLSI,FLAGS:eflags/8?gen==BLSMSK,FLAGS:eflags/8?gen==BLSR	none
+opcodes_0F38_F0toFF#10:BZHI	none	FLAGS:eflags/8	none
+opcodes_0F38_F0toFF#11:PEXT	none	none	none
+opcodes_0F38_F0toFF#12:PDEP	none	none	none
+opcodes_0F38_F0toFF#13:ADCX	FLAGS:eflags/8	FLAGS:eflags/8	none
+opcodes_0F38_F0toFF#14:ADOX	FLAGS:eflags/8	FLAGS:eflags/8	none
+opcodes_0F38_F0toFF#15:MULX	none	GPR:vvvv/o	none
+opcodes_0F38_F0toFF#16:BEXTR	none	FLAGS:eflags/8	none
+opcodes_0F38_F0toFF#17:SHLX	none	none	none
+opcodes_0F38_F0toFF#18:SARX	none	none	none
+opcodes_0F38_F0toFF#19:SHRX	none	none	none
+decode_VINSERTPS.vinsertps_reg#0:VINSERTPS_r	none	none	none
+decode_VINSERTPS.vinsertps_reg#1:VINSERTPS_m	none	none	none
+opcodes_0F3A#0:VPERMQ	none	none	none
+opcodes_0F3A#1:VPERMQ	none	none	none
+opcodes_0F3A#2:VBLENDPS	none	none	none
+opcodes_0F3A#3:VPERMILPS_i	none	none	none
+opcodes_0F3A#4:VPERMILPD_i	none	none	none
+opcodes_0F3A#5:VPERM2x128	none	none	none
+opcodes_0F3A#6:PEXTRB	none	none	none
+opcodes_0F3A#7:PEXTRW	none	none	none
+opcodes_0F3A#8:PEXTR	none	none	none
+opcodes_0F3A#9:VEXTRACTPS	none	none	none
+opcodes_0F3A#10:VCVTPS2PH	FPCTRL:mxcsr	none	none
+opcodes_0F3A#11:PINSRB	none	none	none
+opcodes_0F3A#12:VINSERTPS	none	none	none
+opcodes_0F3A#13:PINSR	none	none	none
+opcodes_0F3A#14:VDDPS	FPCTRL:mxcsr	none	none
+opcodes_0F3A#15:VDDPD	FPCTRL:mxcsr	none	none
+opcodes_0F3A#16:VMPSADBW	none	none	none
+opcodes_0F3A#17:PCLMULQDQ	none	none	none
+opcodes_0F3A#18:VPERM2x128	none	none	none
+opcodes_0F3A#19:PCMPESTRM	GPR:rax,GPR:rdx	VEC:xmm0/o,FLAGS:eflags/8	none
+opcodes_0F3A#20:PCMPESTRI	GPR:rax,GPR:rdx	GPR:rcx,FLAGS:eflags/8	none
+opcodes_0F3A#21:PCMPISTRM	none	VEC:xmm0/o,FLAGS:eflags/8	none
+opcodes_0F3A#22:PCMPISTRI	none	GPR:rcx,FLAGS:eflags/8	none
+opcodes_0F3A#23:VROUNDPS	FPCTRL:mxcsr	none	none
+opcodes_0F3A#24:VROUNDPD	FPCTRL:mxcsr	none	none
+opcodes_0F3A#25:VROUNDSS	FPCTRL:mxcsr	none	none
+opcodes_0F3A#26:VROUNDSD	FPCTRL:mxcsr	none	none
+opcodes_0F3A#27:VBLENDPS	none	none	none
+opcodes_0F3A#28:VBLENDPD	none	none	none
+opcodes_0F3A#29:VPBLENDW	none	none	none
+opcodes_0F3A#30:PALIGNR	none	none	none
+opcodes_0F3A#31:VINSERTx128	none	none	none
+opcodes_0F3A#32:VEXTRACTx128	none	none	none
+opcodes_0F3A#33:VINSERTx128	none	none	none
+opcodes_0F3A#34:VEXTRACTx128	none	none	none
+opcodes_0F3A#35:VBLENDVPS	VEC:is4	none	none
+opcodes_0F3A#36:VBLENDVPD	VEC:is4	none	none
+opcodes_0F3A#37:VPBLENDVB	VEC:is4	none	none
+opcodes_0F3A#38:SHA1RNDS4	VEC:op0	none	none
+opcodes_0F3A#39:VAESKEYGEN	none	none	none
+opcodes_0F3A#40:RORX	none	none	none
+decode_0F10.opcodes_0F10_reg#0:MOVDQ	none	none	none
+decode_0F10.opcodes_0F10_reg#1:MOVDQ	none	none	none
+decode_0F10.opcodes_0F10_reg#2:VMOVSS	none	none	none
+decode_0F10.opcodes_0F10_reg#3:VMOVLPx	none	none	none
+decode_0F10.opcodes_0F10_mem#0:MOVDQ	none	none	none
+decode_0F10.opcodes_0F10_mem#1:MOVDQ	none	none	none
+decode_0F10.opcodes_0F10_mem#2:VMOVSS_ld	none	none	none
+decode_0F10.opcodes_0F10_mem#3:VMOVSD_ld	none	none	none
+decode_0F11.opcodes_0F11_reg#0:MOVDQ	none	none	none
+decode_0F11.opcodes_0F11_reg#1:MOVDQ	none	none	none
+decode_0F11.opcodes_0F11_reg#2:VMOVSS	none	none	none
+decode_0F11.opcodes_0F11_reg#3:VMOVLPx	none	none	none
+decode_0F11.opcodes_0F11_mem#0:MOVDQ	none	none	none
+decode_0F11.opcodes_0F11_mem#1:MOVDQ	none	none	none
+decode_0F11.opcodes_0F11_mem#2:VMOVSS_st	none	none	none
+decode_0F11.opcodes_0F11_mem#3:VMOVLPx_st	none	none	none
+decode_0F12.opcodes_0F12_mem#0:VMOVLPx_ld	none	none	none
+decode_0F12.opcodes_0F12_mem#1:VMOVLPx_ld	none	none	none
+decode_0F12.opcodes_0F12_mem#2:VMOVSLDUP	none	none	none
+decode_0F12.opcodes_0F12_mem#3:VMOVDDUP	none	none	none
+decode_0F12.opcodes_0F12_reg#0:VMOVHLPS	none	none	none
+decode_0F12.opcodes_0F12_reg#1:VMOVSLDUP	none	none	none
+decode_0F12.opcodes_0F12_reg#2:VMOVDDUP	none	none	none
+decode_0F16.opcodes_0F16_mem#0:VMOVHPx_ld	none	none	none
+decode_0F16.opcodes_0F16_mem#1:VMOVHPx_ld	none	none	none
+decode_0F16.opcodes_0F16_mem#2:VMOVSHDUP	none	none	none
+decode_0F16.opcodes_0F16_reg#0:VMOVLHPS	none	none	none
+decode_0F16.opcodes_0F16_reg#1:VMOVSHDUP	none	none	none
+decode_0F2A.opcodes_0F2A#0:CVTPI2Px	FPCTRL:mxcsr?e32,VEC:op0?e32	none	none
+decode_0F2A.opcodes_0F2A#1:CVTPI2Px	FPCTRL:mxcsr?e32,VEC:op0?e32	none	none
+decode_0F2A.opcodes_0F2A#2:VCVTSI2Sx	FPCTRL:mxcsr?rounds	none	none
+decode_0F2A.opcodes_0F2A#3:VCVTSI2Sx	FPCTRL:mxcsr?rounds	none	none
+decode_0F2B.opcodes_0F2B#0:MOVDQ	none	none	none
+decode_0F2B.opcodes_0F2B#1:MOVDQ	none	none	none
+decode_0F2B.opcodes_0F2B#2:VMOVSS_st	none	none	none
+decode_0F2B.opcodes_0F2B#3:VMOVLPx_st	none	none	none
+decode_0F2C.opcodes_0F2C#0:CVTTPx2PI	FPCTRL:mxcsr	none	none
+decode_0F2C.opcodes_0F2C#1:CVTTPx2PI	FPCTRL:mxcsr	none	none
+decode_0F2C.opcodes_0F2C#2:VCVTTSx2SI	FPCTRL:mxcsr	none	none
+decode_0F2C.opcodes_0F2C#3:VCVTTSx2SI	FPCTRL:mxcsr	none	none
+decode_0F2D.opcodes_0F2D#0:CVTPx2PI	FPCTRL:mxcsr	none	none
+decode_0F2D.opcodes_0F2D#1:CVTPx2PI	FPCTRL:mxcsr	none	none
+decode_0F2D.opcodes_0F2D#2:VCVTSx2SI	FPCTRL:mxcsr	none	none
+decode_0F2D.opcodes_0F2D#3:VCVTSx2SI	FPCTRL:mxcsr	none	none
+decode_0F5A.opcodes_0F5A#0:VCVTPS2PD	FPCTRL:mxcsr	none	none
+decode_0F5A.opcodes_0F5A#1:VCVTPD2PS	FPCTRL:mxcsr	none	none
+decode_0F5A.opcodes_0F5A#2:VCVTSS2SD	FPCTRL:mxcsr	none	none
+decode_0F5A.opcodes_0F5A#3:VCVTSD2SS	FPCTRL:mxcsr	none	none
+decode_0F5B.opcodes_0F5B#0:VCVTDQ2PS	FPCTRL:mxcsr	none	none
+decode_0F5B.opcodes_0F5B#1:VCVTPS2DQ	FPCTRL:mxcsr	none	none
+decode_0F5B.opcodes_0F5B#2:VCVTTPS2DQ	FPCTRL:mxcsr	none	none
+decode_0FE6.opcodes_0FE6#0:VCVTTPD2DQ	FPCTRL:mxcsr	none	none
+decode_0FE6.opcodes_0FE6#1:VCVTDQ2PD	none	none	none
+decode_0FE6.opcodes_0FE6#2:VCVTPD2DQ	FPCTRL:mxcsr	none	none
+opcodes_0F#0:multi0F	none	none	none
+opcodes_0F#1:multi0F	none	none	none
+opcodes_0F#2:LAR	GPR:op0,FLAGS:eflags/8	FLAGS:eflags/8	none
+opcodes_0F#3:LSL	GPR:op0,FLAGS:eflags/8	FLAGS:eflags/8	none
+opcodes_0F#4:SYSCALL	FLAGS:eflags/8,SYS:df,PC:pc	GPR:rcx,GPR:r11,FLAGS:eflags/8,SYS:df,SYS:cs,SYS:ss,GPR:rax?user	as decode_group15.group15_reg#0:RDxxBASE
+opcodes_0F#5:CLTS	SYS:cr0	SYS:cr0	as decode_group15.group15_reg#0:RDxxBASE
+opcodes_0F#6:SYSRET	GPR:rcx,GPR:r11,SYS:msr/8	FLAGS:eflags/8,SYS:df,SYS:cs,SYS:ss	as decode_group15.group15_reg#0:RDxxBASE
+opcodes_0F#7:0F10	none	none	none
+opcodes_0F#8:0F11	none	none	none
+opcodes_0F#9:0F12	none	none	none
+opcodes_0F#10:VMOVLPx_st	none	none	none
+opcodes_0F#11:VUNPCKLPx	none	none	none
+opcodes_0F#12:VUNPCKHPx	none	none	none
+opcodes_0F#13:0F16	none	none	none
+opcodes_0F#14:VMOVHPx_st	none	none	none
+opcodes_0F#15:MOV_CR_DR	none	none	none
+opcodes_0F#16:MOV_CR_DR	none	none	none
+opcodes_0F#17:MOV_CR_DR	none	none	none
+opcodes_0F#18:MOV_CR_DR	none	none	none
+opcodes_0F#19:WRMSR	GPR:rcx,GPR:rax,GPR:rdx,SYS:msr/8,SYS:fs,SYS:gs,SYS:kernelgsbase/8	SYS:msr/8,SYS:fs/8,SYS:gs/8,SYS:kernelgsbase/8	as decode_group15.group15_reg#0:RDxxBASE
+opcodes_0F#20:RDTSC	none	GPR:rax,GPR:rdx	X86_SYS_TSC=fixed: the time-stamp counter advances by itself, so no read of it waits on a writer
+opcodes_0F#21:RDMSR	GPR:rcx,SYS:msr/8,SYS:fs,SYS:gs,SYS:kernelgsbase/8	GPR:rax,GPR:rdx	as decode_group15.group15_reg#0:RDxxBASE
+opcodes_0F#22:RDPMC	GPR:rcx,SYS:msr/8	GPR:rax,GPR:rdx	as decode_group15.group15_reg#0:RDxxBASE
+opcodes_0F#23:SYSENTER	FLAGS:eflags/8,SYS:msr/8	GPR:rsp,FLAGS:eflags/8,SYS:cs,SYS:ss	as decode_group15.group15_reg#0:RDxxBASE
+opcodes_0F#24:SYSEXIT	GPR:rcx,GPR:rdx,SYS:msr/8	GPR:rsp,SYS:cs,SYS:ss	as decode_group15.group15_reg#0:RDxxBASE
+opcodes_0F#25:CMOVcc	FLAGS:eflags/8	none	none
+opcodes_0F#26:CMOVcc	FLAGS:eflags/8	none	none
+opcodes_0F#27:CMOVcc	FLAGS:eflags/8	none	none
+opcodes_0F#28:CMOVcc	FLAGS:eflags/8	none	none
+opcodes_0F#29:CMOVcc	FLAGS:eflags/8	none	none
+opcodes_0F#30:CMOVcc	FLAGS:eflags/8	none	none
+opcodes_0F#31:CMOVcc	FLAGS:eflags/8	none	none
+opcodes_0F#32:CMOVcc	FLAGS:eflags/8	none	none
+opcodes_0F#33:MOVMSK	none	none	none
+opcodes_0F#34:sse_unary	FPCTRL:mxcsr?gen==VSQRT	none	none
+opcodes_0F#35:sse_unary	FPCTRL:mxcsr?gen==VSQRT	none	none
+opcodes_0F#36:sse_unary	FPCTRL:mxcsr?gen==VSQRT	none	none
+opcodes_0F#37:PAND	none	none	none
+opcodes_0F#38:PANDN	none	none	none
+opcodes_0F#39:POR	none	none	none
+opcodes_0F#40:PXOR	none	none	none
+opcodes_0F#41:PUNPCKLBW	none	none	none
+opcodes_0F#42:PUNPCKLWD	none	none	none
+opcodes_0F#43:PUNPCKLDQ	none	none	none
+opcodes_0F#44:PACKSSWB	none	none	none
+opcodes_0F#45:PCMPGTB	none	none	none
+opcodes_0F#46:PCMPGTW	none	none	none
+opcodes_0F#47:PCMPGTD	none	none	none
+opcodes_0F#48:PACKUSWB	none	none	none
+opcodes_0F#49:0F70	none	none	none
+opcodes_0F#50:group12	none	none	none
+opcodes_0F#51:group13	none	none	none
+opcodes_0F#52:group14	none	none	none
+opcodes_0F#53:PCMPEQB	none	none	none
+opcodes_0F#54:PCMPEQW	none	none	none
+opcodes_0F#55:PCMPEQD	none	none	none
+opcodes_0F#56:0F77	SYS:fpus/4?gen==EMMS,VEC:xmmall?gen==VZEROUPPER	SYS:fpus/4?gen==EMMS,VEC:xmmall=const?gen==VZEROALL,VEC:xmmall?gen==VZEROUPPER	as decode_group15.group15_reg#0:RDxxBASE
+opcodes_0F#57:Jcc	FLAGS:eflags/8,PC:pc	none	none
+opcodes_0F#58:Jcc	FLAGS:eflags/8,PC:pc	none	none
+opcodes_0F#59:Jcc	FLAGS:eflags/8,PC:pc	none	none
+opcodes_0F#60:Jcc	FLAGS:eflags/8,PC:pc	none	none
+opcodes_0F#61:Jcc	FLAGS:eflags/8,PC:pc	none	none
+opcodes_0F#62:Jcc	FLAGS:eflags/8,PC:pc	none	none
+opcodes_0F#63:Jcc	FLAGS:eflags/8,PC:pc	none	none
+opcodes_0F#64:Jcc	FLAGS:eflags/8,PC:pc	none	none
+opcodes_0F#65:SETcc	FLAGS:eflags/8	none	none
+opcodes_0F#66:SETcc	FLAGS:eflags/8	none	none
+opcodes_0F#67:SETcc	FLAGS:eflags/8	none	none
+opcodes_0F#68:SETcc	FLAGS:eflags/8	none	none
+opcodes_0F#69:SETcc	FLAGS:eflags/8	none	none
+opcodes_0F#70:SETcc	FLAGS:eflags/8	none	none
+opcodes_0F#71:SETcc	FLAGS:eflags/8	none	none
+opcodes_0F#72:SETcc	FLAGS:eflags/8	none	none
+opcodes_0F#73:PUSH	GPR:rsp	GPR:rsp	none
+opcodes_0F#74:POP	GPR:rsp	GPR:rsp	none
+opcodes_0F#75:CPUID	GPR:rax,GPR:rcx	GPR:rax,GPR:rbx,GPR:rcx,GPR:rdx	none
+opcodes_0F#76:BT	FLAGS:eflags/8	FLAGS:eflags/8	none
+opcodes_0F#77:SHLD	FLAGS:eflags/8?clcount	FLAGS:eflags/8?count	none
+opcodes_0F#78:SHLD	GPR:rcx/1,FLAGS:eflags/8?clcount	FLAGS:eflags/8?count	none
+opcodes_0F#79:CMPXCHG	GPR:rax/o	GPR:rax/o,FLAGS:eflags/8	none
+opcodes_0F#80:CMPXCHG	GPR:rax/o	GPR:rax/o,FLAGS:eflags/8	none
+opcodes_0F#81:LSS	none	SYS:ss	as decode_group15.group15_reg#0:RDxxBASE
+opcodes_0F#82:BTR	FLAGS:eflags/8	FLAGS:eflags/8	none
+opcodes_0F#83:LFS	none	SYS:fs	as decode_group15.group15_reg#0:RDxxBASE
+opcodes_0F#84:LGS	none	SYS:gs	as decode_group15.group15_reg#0:RDxxBASE
+opcodes_0F#85:MOV	none	none	none
+opcodes_0F#86:MOV	none	none	none
+opcodes_0F#87:XADD	none	GPR:op2,FLAGS:eflags/8	none
+opcodes_0F#88:XADD	none	GPR:op2,FLAGS:eflags/8	none
+opcodes_0F#89:VCMP	FPCTRL:mxcsr	none	none
+opcodes_0F#90:MOV	none	none	none
+opcodes_0F#91:PINSRW	none	none	none
+opcodes_0F#92:PEXTRW	none	none	none
+opcodes_0F#93:VSHUF	none	none	none
+opcodes_0F#94:group9	none	none	none
+opcodes_0F#95:VADDSUB	FPCTRL:mxcsr	none	none
+opcodes_0F#96:PSRLW_r	none	none	none
+opcodes_0F#97:PSRLD_r	none	none	none
+opcodes_0F#98:PSRLQ_r	none	none	none
+opcodes_0F#99:PADDQ	none	none	none
+opcodes_0F#100:PMULLW	none	none	none
+opcodes_0F#101:0FD6	none	none	none
+opcodes_0F#102:PMOVMSKB	none	none	none
+opcodes_0F#103:PAVGB	none	none	none
+opcodes_0F#104:PSRAW_r	none	none	none
+opcodes_0F#105:PSRAD_r	none	none	none
+opcodes_0F#106:PAVGW	none	none	none
+opcodes_0F#107:PMULHUW	none	none	none
+opcodes_0F#108:PMULHW	none	none	none
+opcodes_0F#109:0FE6	none	none	none
+opcodes_0F#110:MOVDQ	none	none	none
+opcodes_0F#111:MOVDQ	none	none	none
+opcodes_0F#112:PSLLW_r	none	none	none
+opcodes_0F#113:PSLLD_r	none	none	none
+opcodes_0F#114:PSLLQ_r	none	none	none
+opcodes_0F#115:PMULUDQ	none	none	none
+opcodes_0F#116:PMADDWD	none	none	none
+opcodes_0F#117:PSADBW	none	none	none
+opcodes_0F#118:MASKMOV	GPR:rdi	none	none
+opcodes_0F#119:NOP	none	none	none
+opcodes_0F#120:NOP	none	none	none
+opcodes_0F#121:UD	none	none	none
+opcodes_0F#122:NOP	none	none	none
+opcodes_0F#123:EMMS	SYS:fpus/4	SYS:fpus/4	as decode_group15.group15_reg#0:RDxxBASE
+opcodes_0F#124:3dnow	FPR:op0?d3binary	none	none
+opcodes_0F#125:0F18	none	none	none
+decode_0F18.opcodes_0F18#0:NOP	none	none	none
+decode_0F18.opcodes_0F18#1:NOP	none	none	none
+opcodes_0F#126:NOP	none	none	none
+opcodes_0F#127:multi0F	none	none	none
+opcodes_0F#128:multi0F	none	none	none
+opcodes_0F#129:NOP	none	none	none
+opcodes_0F#130:NOP	none	none	none
+opcodes_0F#131:NOP	none	none	none
+opcodes_0F#132:NOP	none	none	none
+opcodes_0F#133:MOVDQ	none	none	none
+opcodes_0F#134:MOVDQ	none	none	none
+opcodes_0F#135:0F2A	none	none	none
+opcodes_0F#136:0F2B	none	none	none
+opcodes_0F#137:0F2C	none	none	none
+opcodes_0F#138:0F2D	none	none	none
+opcodes_0F#139:VxCOMISx	FPCTRL:mxcsr?gen==VCOMI,FPCTRL:mxcsr?gen==VUCOMI	FLAGS:eflags/8?gen==VCOMI,FLAGS:eflags/8?gen==VUCOMI	none
+opcodes_0F#140:VxCOMISx	FPCTRL:mxcsr?gen==VCOMI,FPCTRL:mxcsr?gen==VUCOMI	FLAGS:eflags/8?gen==VCOMI,FLAGS:eflags/8?gen==VUCOMI	none
+opcodes_0F#141:0F38	none	none	none
+opcodes_0F#142:0F3A	none	none	none
+opcodes_0F#143:CMOVcc	FLAGS:eflags/8	none	none
+opcodes_0F#144:CMOVcc	FLAGS:eflags/8	none	none
+opcodes_0F#145:CMOVcc	FLAGS:eflags/8	none	none
+opcodes_0F#146:CMOVcc	FLAGS:eflags/8	none	none
+opcodes_0F#147:CMOVcc	FLAGS:eflags/8	none	none
+opcodes_0F#148:CMOVcc	FLAGS:eflags/8	none	none
+opcodes_0F#149:CMOVcc	FLAGS:eflags/8	none	none
+opcodes_0F#150:CMOVcc	FLAGS:eflags/8	none	none
+opcodes_0F#151:VADD	FPCTRL:mxcsr	none	none
+opcodes_0F#152:VMUL	FPCTRL:mxcsr	none	none
+opcodes_0F#153:0F5A	none	none	none
+opcodes_0F#154:0F5B	none	none	none
+opcodes_0F#155:VSUB	FPCTRL:mxcsr	none	none
+opcodes_0F#156:VMIN	FPCTRL:mxcsr	none	none
+opcodes_0F#157:VDIV	FPCTRL:mxcsr	none	none
+opcodes_0F#158:VMAX	FPCTRL:mxcsr	none	none
+opcodes_0F#159:PUNPCKHBW	none	none	none
+opcodes_0F#160:PUNPCKHWD	none	none	none
+opcodes_0F#161:PUNPCKHDQ	none	none	none
+opcodes_0F#162:PACKSSDW	none	none	none
+opcodes_0F#163:PUNPCKLQDQ	none	none	none
+opcodes_0F#164:PUNPCKHQDQ	none	none	none
+opcodes_0F#165:MOVD_to	none	none	none
+opcodes_0F#166:0F6F	none	none	none
+opcodes_0F#167:0F78	none	none	none
+opcodes_0F#168:0F79	none	none	none
+opcodes_0F#169:VHADD	FPCTRL:mxcsr	none	none
+opcodes_0F#170:VHSUB	FPCTRL:mxcsr	none	none
+opcodes_0F#171:0F7E	none	none	none
+opcodes_0F#172:0F7F	none	none	none
+opcodes_0F#173:Jcc	FLAGS:eflags/8,PC:pc	none	none
+opcodes_0F#174:Jcc	FLAGS:eflags/8,PC:pc	none	none
+opcodes_0F#175:Jcc	FLAGS:eflags/8,PC:pc	none	none
+opcodes_0F#176:Jcc	FLAGS:eflags/8,PC:pc	none	none
+opcodes_0F#177:Jcc	FLAGS:eflags/8,PC:pc	none	none
+opcodes_0F#178:Jcc	FLAGS:eflags/8,PC:pc	none	none
+opcodes_0F#179:Jcc	FLAGS:eflags/8,PC:pc	none	none
+opcodes_0F#180:Jcc	FLAGS:eflags/8,PC:pc	none	none
+opcodes_0F#181:SETcc	FLAGS:eflags/8	none	none
+opcodes_0F#182:SETcc	FLAGS:eflags/8	none	none
+opcodes_0F#183:SETcc	FLAGS:eflags/8	none	none
+opcodes_0F#184:SETcc	FLAGS:eflags/8	none	none
+opcodes_0F#185:SETcc	FLAGS:eflags/8	none	none
+opcodes_0F#186:SETcc	FLAGS:eflags/8	none	none
+opcodes_0F#187:SETcc	FLAGS:eflags/8	none	none
+opcodes_0F#188:SETcc	FLAGS:eflags/8	none	none
+opcodes_0F#189:PUSH	GPR:rsp	GPR:rsp	none
+opcodes_0F#190:POP	GPR:rsp	GPR:rsp	none
+opcodes_0F#191:RSM	none	GPR:gprall,FLAGS:eflags/8,SYS:df,SYS:segall,SYS:cr0,SYS:cr3,SYS:cr4,SYS:dr6/8,SYS:dr7/8,SYS:gdtr/10,SYS:idtr/10,SYS:ldtr/16,SYS:tr/16,SYS:msrs/8	as decode_group15.group15_reg#0:RDxxBASE
+opcodes_0F#192:BTS	FLAGS:eflags/8	FLAGS:eflags/8	none
+opcodes_0F#193:SHRD	FLAGS:eflags/8?clcount	FLAGS:eflags/8?count	none
+opcodes_0F#194:SHRD	GPR:rcx/1,FLAGS:eflags/8?clcount	FLAGS:eflags/8?count	none
+opcodes_0F#195:group15	none	none	none
+opcodes_0F#196:IMUL3	none	FLAGS:eflags/8	none
+opcodes_0F#197:0FB8	none	none	none
+opcodes_0F#198:UD	none	none	none
+opcodes_0F#199:group8	FLAGS:eflags/8?gen==BT,FLAGS:eflags/8?gen==BTC,FLAGS:eflags/8?gen==BTR,FLAGS:eflags/8?gen==BTS	FLAGS:eflags/8?gen==BT,FLAGS:eflags/8?gen==BTC,FLAGS:eflags/8?gen==BTR,FLAGS:eflags/8?gen==BTS	none
+opcodes_0F#200:BTC	FLAGS:eflags/8	FLAGS:eflags/8	none
+opcodes_0F#201:0FBC	none	none	none
+opcodes_0F#202:0FBD	none	none	none
+opcodes_0F#203:MOV	none	none	none
+opcodes_0F#204:MOV	none	none	none
+opcodes_0F#205:BSWAP	none	none	none
+opcodes_0F#206:BSWAP	none	none	none
+opcodes_0F#207:BSWAP	none	none	none
+opcodes_0F#208:BSWAP	none	none	none
+opcodes_0F#209:BSWAP	none	none	none
+opcodes_0F#210:BSWAP	none	none	none
+opcodes_0F#211:BSWAP	none	none	none
+opcodes_0F#212:BSWAP	none	none	none
+opcodes_0F#213:PSUBUSB	none	none	none
+opcodes_0F#214:PSUBUSW	none	none	none
+opcodes_0F#215:PMINUB	none	none	none
+opcodes_0F#216:PAND	none	none	none
+opcodes_0F#217:PADDUSB	none	none	none
+opcodes_0F#218:PADDUSW	none	none	none
+opcodes_0F#219:PMAXUB	none	none	none
+opcodes_0F#220:PANDN	none	none	none
+opcodes_0F#221:PSUBSB	none	none	none
+opcodes_0F#222:PSUBSW	none	none	none
+opcodes_0F#223:PMINSW	none	none	none
+opcodes_0F#224:POR	none	none	none
+opcodes_0F#225:PADDSB	none	none	none
+opcodes_0F#226:PADDSW	none	none	none
+opcodes_0F#227:PMAXSW	none	none	none
+opcodes_0F#228:PXOR	none	none	none
+opcodes_0F#229:PSUBB	none	none	none
+opcodes_0F#230:PSUBW	none	none	none
+opcodes_0F#231:PSUBD	none	none	none
+opcodes_0F#232:PSUBQ	none	none	none
+opcodes_0F#233:PADDB	none	none	none
+opcodes_0F#234:PADDW	none	none	none
+opcodes_0F#235:PADDD	none	none	none
+opcodes_0F#236:UD	none	none	none
+decode_63.arpl#0:ARPL	FLAGS:eflags/8	FLAGS:eflags/8	none
+decode_63.mov#0:MOV	none	none	none
+decode_63.movsxd#0:MOV	none	none	none
+decode_group3.opcodes_grp3#0:AND	none	FLAGS:eflags/8	none
+decode_group3.opcodes_grp3#1:NOT	none	none	none
+decode_group3.opcodes_grp3#2:NEG	none	FLAGS:eflags/8	none
+decode_group3.opcodes_grp3#3:MUL	none	GPR:rax/2?byte,GPR:rax/o?wide,GPR:rdx/o?wide,FLAGS:eflags/8	none
+decode_group3.opcodes_grp3#4:IMUL	none	GPR:rax/2?byte,GPR:rax/o?wide,GPR:rdx/o?wide,FLAGS:eflags/8	none
+decode_group3.opcodes_grp3#5:DIV	GPR:rax/2?byte,GPR:rax/o?wide,GPR:rdx/o?wide	GPR:rax/2?byte,GPR:rax/o?wide,GPR:rdx/o?wide	none
+decode_group3.opcodes_grp3#6:IDIV	GPR:rax/2?byte,GPR:rax/o?wide,GPR:rdx/o?wide	GPR:rax/2?byte,GPR:rax/o?wide,GPR:rdx/o?wide	none
+decode_group3.opcodes_grp3#7:AND	none	FLAGS:eflags/8	none
+decode_group3.opcodes_grp3#8:NOT	none	none	none
+decode_group3.opcodes_grp3#9:NEG	none	FLAGS:eflags/8	none
+decode_group3.opcodes_grp3#10:MUL	none	GPR:rax/2?byte,GPR:rax/o?wide,GPR:rdx/o?wide,FLAGS:eflags/8	none
+decode_group3.opcodes_grp3#11:IMUL	none	GPR:rax/2?byte,GPR:rax/o?wide,GPR:rdx/o?wide,FLAGS:eflags/8	none
+decode_group3.opcodes_grp3#12:DIV	GPR:rax/2?byte,GPR:rax/o?wide,GPR:rdx/o?wide	GPR:rax/2?byte,GPR:rax/o?wide,GPR:rdx/o?wide	none
+decode_group3.opcodes_grp3#13:IDIV	GPR:rax/2?byte,GPR:rax/o?wide,GPR:rdx/o?wide	GPR:rax/2?byte,GPR:rax/o?wide,GPR:rdx/o?wide	none
+decode_group4_5.opcodes_grp4_5#0:INC	FLAGS:eflags/8	FLAGS:eflags/8	none
+decode_group4_5.opcodes_grp4_5#1:DEC	FLAGS:eflags/8	FLAGS:eflags/8	none
+decode_group4_5.opcodes_grp4_5#2:INC	FLAGS:eflags/8	FLAGS:eflags/8	none
+decode_group4_5.opcodes_grp4_5#3:DEC	FLAGS:eflags/8	FLAGS:eflags/8	none
+decode_group4_5.opcodes_grp4_5#4:CALL_m	GPR:rsp,PC:pc	GPR:rsp	none
+decode_group4_5.opcodes_grp4_5#5:CALLF_m	GPR:rsp,PC:pc,SYS:cs,SYS:ss?protected	GPR:rsp,SYS:cs,SYS:ss?protected	as decode_group15.group15_reg#0:RDxxBASE
+decode_group4_5.opcodes_grp4_5#6:JMP_m	none	none	none
+decode_group4_5.opcodes_grp4_5#7:JMPF_m	none	SYS:cs	as decode_group15.group15_reg#0:RDxxBASE
+decode_group4_5.opcodes_grp4_5#8:PUSH	GPR:rsp	GPR:rsp	none
+decode_90.pause#0:PAUSE	none	none	none
+decode_90.nop#0:NOP	none	none	none
+decode_90.xchg_ax#0:XCHG	none	GPR:op2	none
+opcodes_root#0:ADD	none	FLAGS:eflags/8	none
+opcodes_root#1:ADD	none	FLAGS:eflags/8	none
+opcodes_root#2:ADD	none	FLAGS:eflags/8	none
+opcodes_root#3:ADD	none	FLAGS:eflags/8	none
+opcodes_root#4:ADD	none	FLAGS:eflags/8	none
+opcodes_root#5:ADD	none	FLAGS:eflags/8	none
+opcodes_root#6:PUSH	GPR:rsp	GPR:rsp	none
+opcodes_root#7:POP	GPR:rsp	GPR:rsp	none
+opcodes_root#8:ADC	FLAGS:eflags/8	FLAGS:eflags/8	none
+opcodes_root#9:ADC	FLAGS:eflags/8	FLAGS:eflags/8	none
+opcodes_root#10:ADC	FLAGS:eflags/8	FLAGS:eflags/8	none
+opcodes_root#11:ADC	FLAGS:eflags/8	FLAGS:eflags/8	none
+opcodes_root#12:ADC	FLAGS:eflags/8	FLAGS:eflags/8	none
+opcodes_root#13:ADC	FLAGS:eflags/8	FLAGS:eflags/8	none
+opcodes_root#14:PUSH	GPR:rsp	GPR:rsp	none
+opcodes_root#15:POP	GPR:rsp	GPR:rsp	none
+opcodes_root#16:AND	none	FLAGS:eflags/8	none
+opcodes_root#17:AND	none	FLAGS:eflags/8	none
+opcodes_root#18:AND	none	FLAGS:eflags/8	none
+opcodes_root#19:AND	none	FLAGS:eflags/8	none
+opcodes_root#20:AND	none	FLAGS:eflags/8	none
+opcodes_root#21:AND	none	FLAGS:eflags/8	none
+opcodes_root#22:DAA	GPR:rax/1,FLAGS:eflags/8	GPR:rax/1,FLAGS:eflags/8	none
+opcodes_root#23:XOR	none	FLAGS:eflags/8	none
+opcodes_root#24:XOR	none	FLAGS:eflags/8	none
+opcodes_root#25:XOR	none	FLAGS:eflags/8	none
+opcodes_root#26:XOR	none	FLAGS:eflags/8	none
+opcodes_root#27:XOR	none	FLAGS:eflags/8	none
+opcodes_root#28:XOR	none	FLAGS:eflags/8	none
+opcodes_root#29:AAA	GPR:rax/2,FLAGS:eflags/8	GPR:rax/2,FLAGS:eflags/8	none
+opcodes_root#30:INC	FLAGS:eflags/8	FLAGS:eflags/8	none
+opcodes_root#31:INC	FLAGS:eflags/8	FLAGS:eflags/8	none
+opcodes_root#32:INC	FLAGS:eflags/8	FLAGS:eflags/8	none
+opcodes_root#33:INC	FLAGS:eflags/8	FLAGS:eflags/8	none
+opcodes_root#34:INC	FLAGS:eflags/8	FLAGS:eflags/8	none
+opcodes_root#35:INC	FLAGS:eflags/8	FLAGS:eflags/8	none
+opcodes_root#36:INC	FLAGS:eflags/8	FLAGS:eflags/8	none
+opcodes_root#37:INC	FLAGS:eflags/8	FLAGS:eflags/8	none
+opcodes_root#38:PUSH	GPR:rsp	GPR:rsp	none
+opcodes_root#39:PUSH	GPR:rsp	GPR:rsp	none
+opcodes_root#40:PUSH	GPR:rsp	GPR:rsp	none
+opcodes_root#41:PUSH	GPR:rsp	GPR:rsp	none
+opcodes_root#42:PUSH	GPR:rsp	GPR:rsp	none
+opcodes_root#43:PUSH	GPR:rsp	GPR:rsp	none
+opcodes_root#44:PUSH	GPR:rsp	GPR:rsp	none
+opcodes_root#45:PUSH	GPR:rsp	GPR:rsp	none
+opcodes_root#46:PUSHA	GPR:rsp,GPR:rax,GPR:rcx,GPR:rdx,GPR:rbx,GPR:rbp,GPR:rsi,GPR:rdi	GPR:rsp	none
+opcodes_root#47:POPA	GPR:rsp	GPR:rsp,GPR:rax/o,GPR:rcx/o,GPR:rdx/o,GPR:rbx/o,GPR:rbp/o,GPR:rsi/o,GPR:rdi/o	none
+opcodes_root#48:BOUND	none	none	none
+opcodes_root#49:63	none	none	none
+opcodes_root#50:Jcc	FLAGS:eflags/8,PC:pc	none	none
+opcodes_root#51:Jcc	FLAGS:eflags/8,PC:pc	none	none
+opcodes_root#52:Jcc	FLAGS:eflags/8,PC:pc	none	none
+opcodes_root#53:Jcc	FLAGS:eflags/8,PC:pc	none	none
+opcodes_root#54:Jcc	FLAGS:eflags/8,PC:pc	none	none
+opcodes_root#55:Jcc	FLAGS:eflags/8,PC:pc	none	none
+opcodes_root#56:Jcc	FLAGS:eflags/8,PC:pc	none	none
+opcodes_root#57:Jcc	FLAGS:eflags/8,PC:pc	none	none
+opcodes_root#58:group1	FLAGS:eflags/8?gen==ADC,FLAGS:eflags/8?gen==SBB	FLAGS:eflags/8?gen==ADC,FLAGS:eflags/8?gen==ADD,FLAGS:eflags/8?gen==AND,FLAGS:eflags/8?gen==OR,FLAGS:eflags/8?gen==SBB,FLAGS:eflags/8?gen==SUB,FLAGS:eflags/8?gen==XOR	none
+opcodes_root#59:group1	FLAGS:eflags/8?gen==ADC,FLAGS:eflags/8?gen==SBB	FLAGS:eflags/8?gen==ADC,FLAGS:eflags/8?gen==ADD,FLAGS:eflags/8?gen==AND,FLAGS:eflags/8?gen==OR,FLAGS:eflags/8?gen==SBB,FLAGS:eflags/8?gen==SUB,FLAGS:eflags/8?gen==XOR	none
+opcodes_root#60:group1	FLAGS:eflags/8?gen==ADC,FLAGS:eflags/8?gen==SBB	FLAGS:eflags/8?gen==ADC,FLAGS:eflags/8?gen==ADD,FLAGS:eflags/8?gen==AND,FLAGS:eflags/8?gen==OR,FLAGS:eflags/8?gen==SBB,FLAGS:eflags/8?gen==SUB,FLAGS:eflags/8?gen==XOR	none
+opcodes_root#61:group1	FLAGS:eflags/8?gen==ADC,FLAGS:eflags/8?gen==SBB	FLAGS:eflags/8?gen==ADC,FLAGS:eflags/8?gen==ADD,FLAGS:eflags/8?gen==AND,FLAGS:eflags/8?gen==OR,FLAGS:eflags/8?gen==SBB,FLAGS:eflags/8?gen==SUB,FLAGS:eflags/8?gen==XOR	none
+opcodes_root#62:AND	none	FLAGS:eflags/8	none
+opcodes_root#63:AND	none	FLAGS:eflags/8	none
+opcodes_root#64:XCHG	none	GPR:op2	none
+opcodes_root#65:XCHG	none	GPR:op2	none
+opcodes_root#66:90	none	none	none
+opcodes_root#67:XCHG	none	GPR:op2	none
+opcodes_root#68:XCHG	none	GPR:op2	none
+opcodes_root#69:XCHG	none	GPR:op2	none
+opcodes_root#70:XCHG	none	GPR:op2	none
+opcodes_root#71:XCHG	none	GPR:op2	none
+opcodes_root#72:XCHG	none	GPR:op2	none
+opcodes_root#73:XCHG	none	GPR:op2	none
+opcodes_root#74:MOV	none	none	none
+opcodes_root#75:MOV	none	none	none
+opcodes_root#76:MOV	none	none	none
+opcodes_root#77:MOV	none	none	none
+opcodes_root#78:MOVS	GPR:rsi,GPR:rdi,SYS:df,GPR:rcx?rep	GPR:rsi,GPR:rdi,GPR:rcx?rep	as decode_group15.group15_reg#0:RDxxBASE
+opcodes_root#79:MOVS	GPR:rsi,GPR:rdi,SYS:df,GPR:rcx?rep	GPR:rsi,GPR:rdi,GPR:rcx?rep	as decode_group15.group15_reg#0:RDxxBASE
+opcodes_root#80:CMPS	GPR:rsi,GPR:rdi,SYS:df,GPR:rcx?rep	GPR:rsi,GPR:rdi,FLAGS:eflags/8,GPR:rcx?rep	as decode_group15.group15_reg#0:RDxxBASE
+opcodes_root#81:CMPS	GPR:rsi,GPR:rdi,SYS:df,GPR:rcx?rep	GPR:rsi,GPR:rdi,FLAGS:eflags/8,GPR:rcx?rep	as decode_group15.group15_reg#0:RDxxBASE
+opcodes_root#82:MOV	none	none	none
+opcodes_root#83:MOV	none	none	none
+opcodes_root#84:MOV	none	none	none
+opcodes_root#85:MOV	none	none	none
+opcodes_root#86:MOV	none	none	none
+opcodes_root#87:MOV	none	none	none
+opcodes_root#88:MOV	none	none	none
+opcodes_root#89:MOV	none	none	none
+opcodes_root#90:group2	FLAGS:eflags/8?count&gen==RCL,FLAGS:eflags/8?count&gen==RCR,FLAGS:eflags/8?count&gen==ROL,FLAGS:eflags/8?count&gen==ROR,FLAGS:eflags/8?clcount&gen==SAR,FLAGS:eflags/8?clcount&gen==SHL,FLAGS:eflags/8?clcount&gen==SHR	FLAGS:eflags/8?count&gen==RCL,FLAGS:eflags/8?count&gen==RCR,FLAGS:eflags/8?count&gen==ROL,FLAGS:eflags/8?count&gen==ROR,FLAGS:eflags/8?count&gen==SAR,FLAGS:eflags/8?count&gen==SHL,FLAGS:eflags/8?count&gen==SHR	none
+opcodes_root#91:group2	FLAGS:eflags/8?count&gen==RCL,FLAGS:eflags/8?count&gen==RCR,FLAGS:eflags/8?count&gen==ROL,FLAGS:eflags/8?count&gen==ROR,FLAGS:eflags/8?clcount&gen==SAR,FLAGS:eflags/8?clcount&gen==SHL,FLAGS:eflags/8?clcount&gen==SHR	FLAGS:eflags/8?count&gen==RCL,FLAGS:eflags/8?count&gen==RCR,FLAGS:eflags/8?count&gen==ROL,FLAGS:eflags/8?count&gen==ROR,FLAGS:eflags/8?count&gen==SAR,FLAGS:eflags/8?count&gen==SHL,FLAGS:eflags/8?count&gen==SHR	none
+opcodes_root#92:RET	GPR:rsp	GPR:rsp	none
+opcodes_root#93:RET	GPR:rsp	GPR:rsp	none
+opcodes_root#94:LES	none	SYS:es	as decode_group15.group15_reg#0:RDxxBASE
+opcodes_root#95:LDS	none	SYS:ds	as decode_group15.group15_reg#0:RDxxBASE
+opcodes_root#96:group11	none	none	none
+opcodes_root#97:group11	none	none	none
+opcodes_root#98:group2	FLAGS:eflags/8?count&gen==RCL,FLAGS:eflags/8?count&gen==RCR,FLAGS:eflags/8?count&gen==ROL,FLAGS:eflags/8?count&gen==ROR,FLAGS:eflags/8?clcount&gen==SAR,FLAGS:eflags/8?clcount&gen==SHL,FLAGS:eflags/8?clcount&gen==SHR	FLAGS:eflags/8?count&gen==RCL,FLAGS:eflags/8?count&gen==RCR,FLAGS:eflags/8?count&gen==ROL,FLAGS:eflags/8?count&gen==ROR,FLAGS:eflags/8?count&gen==SAR,FLAGS:eflags/8?count&gen==SHL,FLAGS:eflags/8?count&gen==SHR	none
+opcodes_root#99:group2	FLAGS:eflags/8?count&gen==RCL,FLAGS:eflags/8?count&gen==RCR,FLAGS:eflags/8?count&gen==ROL,FLAGS:eflags/8?count&gen==ROR,FLAGS:eflags/8?clcount&gen==SAR,FLAGS:eflags/8?clcount&gen==SHL,FLAGS:eflags/8?clcount&gen==SHR	FLAGS:eflags/8?count&gen==RCL,FLAGS:eflags/8?count&gen==RCR,FLAGS:eflags/8?count&gen==ROL,FLAGS:eflags/8?count&gen==ROR,FLAGS:eflags/8?count&gen==SAR,FLAGS:eflags/8?count&gen==SHL,FLAGS:eflags/8?count&gen==SHR	none
+opcodes_root#100:group2	FLAGS:eflags/8?count&gen==RCL,FLAGS:eflags/8?count&gen==RCR,FLAGS:eflags/8?count&gen==ROL,FLAGS:eflags/8?count&gen==ROR,FLAGS:eflags/8?clcount&gen==SAR,FLAGS:eflags/8?clcount&gen==SHL,FLAGS:eflags/8?clcount&gen==SHR	FLAGS:eflags/8?count&gen==RCL,FLAGS:eflags/8?count&gen==RCR,FLAGS:eflags/8?count&gen==ROL,FLAGS:eflags/8?count&gen==ROR,FLAGS:eflags/8?count&gen==SAR,FLAGS:eflags/8?count&gen==SHL,FLAGS:eflags/8?count&gen==SHR	none
+opcodes_root#101:group2	FLAGS:eflags/8?count&gen==RCL,FLAGS:eflags/8?count&gen==RCR,FLAGS:eflags/8?count&gen==ROL,FLAGS:eflags/8?count&gen==ROR,FLAGS:eflags/8?clcount&gen==SAR,FLAGS:eflags/8?clcount&gen==SHL,FLAGS:eflags/8?clcount&gen==SHR	FLAGS:eflags/8?count&gen==RCL,FLAGS:eflags/8?count&gen==RCR,FLAGS:eflags/8?count&gen==ROL,FLAGS:eflags/8?count&gen==ROR,FLAGS:eflags/8?count&gen==SAR,FLAGS:eflags/8?count&gen==SHL,FLAGS:eflags/8?count&gen==SHR	none
+opcodes_root#102:AAM	none	FLAGS:eflags/8	none
+opcodes_root#103:AAD	none	FLAGS:eflags/8	none
+opcodes_root#104:SALC	FLAGS:eflags/8	none	none
+opcodes_root#105:XLAT	GPR:rbx	none	none
+opcodes_root#106:LOOPNE	GPR:rcx,FLAGS:eflags/8,PC:pc	GPR:rcx	none
+opcodes_root#107:LOOPE	GPR:rcx,FLAGS:eflags/8,PC:pc	GPR:rcx	none
+opcodes_root#108:LOOP	GPR:rcx,PC:pc	GPR:rcx	none
+opcodes_root#109:JCXZ	GPR:rcx,PC:pc	none	none
+opcodes_root#110:IN	none	none	none
+opcodes_root#111:IN	none	none	none
+opcodes_root#112:OUT	none	none	none
+opcodes_root#113:OUT	none	none	none
+opcodes_root#114:INT1	none	none	none
+opcodes_root#115:HLT	none	none	none
+opcodes_root#116:CMC	FLAGS:eflags/8	FLAGS:eflags/8	none
+opcodes_root#117:group3	none	none	none
+opcodes_root#118:group3	none	none	none
+opcodes_root#119:OR	none	FLAGS:eflags/8	none
+opcodes_root#120:OR	none	FLAGS:eflags/8	none
+opcodes_root#121:OR	none	FLAGS:eflags/8	none
+opcodes_root#122:OR	none	FLAGS:eflags/8	none
+opcodes_root#123:OR	none	FLAGS:eflags/8	none
+opcodes_root#124:OR	none	FLAGS:eflags/8	none
+opcodes_root#125:PUSH	GPR:rsp	GPR:rsp	none
+opcodes_root#126:0F	none	none	none
+opcodes_root#127:SBB	FLAGS:eflags/8	FLAGS:eflags/8	none
+opcodes_root#128:SBB	FLAGS:eflags/8	FLAGS:eflags/8	none
+opcodes_root#129:SBB	FLAGS:eflags/8	FLAGS:eflags/8	none
+opcodes_root#130:SBB	FLAGS:eflags/8	FLAGS:eflags/8	none
+opcodes_root#131:SBB	FLAGS:eflags/8	FLAGS:eflags/8	none
+opcodes_root#132:SBB	FLAGS:eflags/8	FLAGS:eflags/8	none
+opcodes_root#133:PUSH	GPR:rsp	GPR:rsp	none
+opcodes_root#134:POP	GPR:rsp	GPR:rsp	none
+opcodes_root#135:SUB	none	FLAGS:eflags/8	none
+opcodes_root#136:SUB	none	FLAGS:eflags/8	none
+opcodes_root#137:SUB	none	FLAGS:eflags/8	none
+opcodes_root#138:SUB	none	FLAGS:eflags/8	none
+opcodes_root#139:SUB	none	FLAGS:eflags/8	none
+opcodes_root#140:SUB	none	FLAGS:eflags/8	none
+opcodes_root#141:DAS	GPR:rax/1,FLAGS:eflags/8	GPR:rax/1,FLAGS:eflags/8	none
+opcodes_root#142:SUB	none	FLAGS:eflags/8	none
+opcodes_root#143:SUB	none	FLAGS:eflags/8	none
+opcodes_root#144:SUB	none	FLAGS:eflags/8	none
+opcodes_root#145:SUB	none	FLAGS:eflags/8	none
+opcodes_root#146:SUB	none	FLAGS:eflags/8	none
+opcodes_root#147:SUB	none	FLAGS:eflags/8	none
+opcodes_root#148:AAS	GPR:rax/2,FLAGS:eflags/8	GPR:rax/2,FLAGS:eflags/8	none
+opcodes_root#149:DEC	FLAGS:eflags/8	FLAGS:eflags/8	none
+opcodes_root#150:DEC	FLAGS:eflags/8	FLAGS:eflags/8	none
+opcodes_root#151:DEC	FLAGS:eflags/8	FLAGS:eflags/8	none
+opcodes_root#152:DEC	FLAGS:eflags/8	FLAGS:eflags/8	none
+opcodes_root#153:DEC	FLAGS:eflags/8	FLAGS:eflags/8	none
+opcodes_root#154:DEC	FLAGS:eflags/8	FLAGS:eflags/8	none
+opcodes_root#155:DEC	FLAGS:eflags/8	FLAGS:eflags/8	none
+opcodes_root#156:DEC	FLAGS:eflags/8	FLAGS:eflags/8	none
+opcodes_root#157:POP	GPR:rsp	GPR:rsp	none
+opcodes_root#158:POP	GPR:rsp	GPR:rsp	none
+opcodes_root#159:POP	GPR:rsp	GPR:rsp	none
+opcodes_root#160:POP	GPR:rsp	GPR:rsp	none
+opcodes_root#161:POP	GPR:rsp	GPR:rsp	none
+opcodes_root#162:POP	GPR:rsp	GPR:rsp	none
+opcodes_root#163:POP	GPR:rsp	GPR:rsp	none
+opcodes_root#164:POP	GPR:rsp	GPR:rsp	none
+opcodes_root#165:PUSH	GPR:rsp	GPR:rsp	none
+opcodes_root#166:IMUL3	none	FLAGS:eflags/8	none
+opcodes_root#167:PUSH	GPR:rsp	GPR:rsp	none
+opcodes_root#168:IMUL3	none	FLAGS:eflags/8	none
+opcodes_root#169:INS	GPR:rdi,SYS:df,GPR:rcx?rep	GPR:rdi,GPR:rcx?rep	as decode_group15.group15_reg#0:RDxxBASE
+opcodes_root#170:INS	GPR:rdi,SYS:df,GPR:rcx?rep	GPR:rdi,GPR:rcx?rep	as decode_group15.group15_reg#0:RDxxBASE
+opcodes_root#171:OUTS	GPR:rsi,SYS:df,GPR:rcx?rep	GPR:rsi,GPR:rcx?rep	as decode_group15.group15_reg#0:RDxxBASE
+opcodes_root#172:OUTS	GPR:rsi,SYS:df,GPR:rcx?rep	GPR:rsi,GPR:rcx?rep	as decode_group15.group15_reg#0:RDxxBASE
+opcodes_root#173:Jcc	FLAGS:eflags/8,PC:pc	none	none
+opcodes_root#174:Jcc	FLAGS:eflags/8,PC:pc	none	none
+opcodes_root#175:Jcc	FLAGS:eflags/8,PC:pc	none	none
+opcodes_root#176:Jcc	FLAGS:eflags/8,PC:pc	none	none
+opcodes_root#177:Jcc	FLAGS:eflags/8,PC:pc	none	none
+opcodes_root#178:Jcc	FLAGS:eflags/8,PC:pc	none	none
+opcodes_root#179:Jcc	FLAGS:eflags/8,PC:pc	none	none
+opcodes_root#180:Jcc	FLAGS:eflags/8,PC:pc	none	none
+opcodes_root#181:MOV	none	none	none
+opcodes_root#182:MOV	none	none	none
+opcodes_root#183:MOV	none	none	none
+opcodes_root#184:MOV	none	none	none
+opcodes_root#185:MOV	none	none	none
+opcodes_root#186:LEA	none	none	none
+opcodes_root#187:MOV	none	none	none
+opcodes_root#188:group1A	GPR:rsp	GPR:rsp	none
+opcodes_root#189:CBW	none	none	none
+opcodes_root#190:CWD	none	none	none
+opcodes_root#191:CALLF	GPR:rsp,PC:pc,SYS:cs,SYS:ss?protected	GPR:rsp,SYS:cs,SYS:ss?protected	as decode_group15.group15_reg#0:RDxxBASE
+opcodes_root#192:WAIT	SYS:fpus/4	none	as decode_group15.group15_reg#0:RDxxBASE
+opcodes_root#193:PUSHF	GPR:rsp,FLAGS:eflags/8,SYS:df	GPR:rsp	as decode_group15.group15_reg#0:RDxxBASE
+opcodes_root#194:POPF	GPR:rsp,FLAGS:eflags/8	GPR:rsp,FLAGS:eflags/8,SYS:df	as decode_group15.group15_reg#0:RDxxBASE
+opcodes_root#195:SAHF	GPR:rax/2,FLAGS:eflags/8	FLAGS:eflags/8	none
+opcodes_root#196:LAHF	GPR:rax/1,FLAGS:eflags/8	GPR:rax/2	none
+opcodes_root#197:AND	none	FLAGS:eflags/8	none
+opcodes_root#198:AND	none	FLAGS:eflags/8	none
+opcodes_root#199:STOS	GPR:rdi,SYS:df,GPR:rcx?rep	GPR:rdi,GPR:rcx?rep	as decode_group15.group15_reg#0:RDxxBASE
+opcodes_root#200:STOS	GPR:rdi,SYS:df,GPR:rcx?rep	GPR:rdi,GPR:rcx?rep	as decode_group15.group15_reg#0:RDxxBASE
+opcodes_root#201:LODS	GPR:rsi,SYS:df,GPR:rcx?rep	GPR:rax/o,GPR:rsi,GPR:rcx?rep	as decode_group15.group15_reg#0:RDxxBASE
+opcodes_root#202:LODS	GPR:rsi,SYS:df,GPR:rcx?rep	GPR:rax/o,GPR:rsi,GPR:rcx?rep	as decode_group15.group15_reg#0:RDxxBASE
+opcodes_root#203:SCAS	GPR:rdi,SYS:df,GPR:rcx?rep	GPR:rdi,FLAGS:eflags/8,GPR:rcx?rep	as decode_group15.group15_reg#0:RDxxBASE
+opcodes_root#204:SCAS	GPR:rdi,SYS:df,GPR:rcx?rep	GPR:rdi,FLAGS:eflags/8,GPR:rcx?rep	as decode_group15.group15_reg#0:RDxxBASE
+opcodes_root#205:MOV	none	none	none
+opcodes_root#206:MOV	none	none	none
+opcodes_root#207:MOV	none	none	none
+opcodes_root#208:MOV	none	none	none
+opcodes_root#209:MOV	none	none	none
+opcodes_root#210:MOV	none	none	none
+opcodes_root#211:MOV	none	none	none
+opcodes_root#212:MOV	none	none	none
+opcodes_root#213:ENTER	GPR:rsp,GPR:rbp	GPR:rsp,GPR:rbp	none
+opcodes_root#214:LEAVE	GPR:rbp	GPR:rsp,GPR:rbp	none
+opcodes_root#215:RETF	GPR:rsp,SYS:cs?protected	GPR:rsp,SYS:cs	as decode_group15.group15_reg#0:RDxxBASE
+opcodes_root#216:RETF	GPR:rsp,SYS:cs?protected	GPR:rsp,SYS:cs	as decode_group15.group15_reg#0:RDxxBASE
+opcodes_root#217:INT3	none	none	none
+opcodes_root#218:INT	none	GPR:rax?user	none
+opcodes_root#219:INTO	FLAGS:eflags/8	none	none
+opcodes_root#220:IRET	GPR:rsp,FLAGS:eflags/8,SYS:cs?protected	GPR:rsp,FLAGS:eflags/8,SYS:df,SYS:cs	as decode_group15.group15_reg#0:RDxxBASE
+opcodes_root#221:x87	none	none	none
+opcodes_root#222:x87	none	none	none
+opcodes_root#223:x87	none	none	none
+opcodes_root#224:x87	none	none	none
+opcodes_root#225:x87	none	none	none
+opcodes_root#226:x87	none	none	none
+opcodes_root#227:x87	none	none	none
+opcodes_root#228:x87	none	none	none
+opcodes_root#229:CALL	GPR:rsp,PC:pc	GPR:rsp	none
+opcodes_root#230:JMP	PC:pc	none	none
+opcodes_root#231:JMPF	none	SYS:cs	as decode_group15.group15_reg#0:RDxxBASE
+opcodes_root#232:JMP	PC:pc	none	none
+opcodes_root#233:IN	none	none	none
+opcodes_root#234:IN	none	none	none
+opcodes_root#235:OUT	none	none	none
+opcodes_root#236:OUT	none	none	none
+opcodes_root#237:CLC	FLAGS:eflags/8	FLAGS:eflags/8	none
+opcodes_root#238:STC	FLAGS:eflags/8	FLAGS:eflags/8	none
+opcodes_root#239:CLI	FLAGS:eflags/8	FLAGS:eflags/8	none
+opcodes_root#240:STI	FLAGS:eflags/8	FLAGS:eflags/8	none
+opcodes_root#241:CLD	none	SYS:df=const	as decode_group15.group15_reg#0:RDxxBASE
+opcodes_root#242:STD	none	SYS:df=const	as decode_group15.group15_reg#0:RDxxBASE
+opcodes_root#243:group4_5	none	none	none
+opcodes_root#244:group4_5	none	none	none
+translate.c:gen_x87:0x00...0x07,0x10...0x17,0x20...0x27,0x30...0x37	none	none	none
+translate.c:gen_x87:0x00...0x07/0	FPR:st0/10,SYS:top/4,FPCTRL:fpuc/2	FPR:st0/10?fadd,FPR:st0/10?fmul,FPR:st0/10?fsub,FPR:st0/10?fdiv,SYS:fpus/4	as decode_group15.group15_reg#0:RDxxBASE
+translate.c:gen_x87:0x00...0x07/1	FPR:st0/10,SYS:top/4,FPCTRL:fpuc/2	FPR:st0/10?fadd,FPR:st0/10?fmul,FPR:st0/10?fsub,FPR:st0/10?fdiv,SYS:fpus/4	as decode_group15.group15_reg#0:RDxxBASE
+translate.c:gen_x87:0x00...0x07/2	FPR:st0/10,SYS:top/4,FPCTRL:fpuc/2	FPR:st0/10?fadd,FPR:st0/10?fmul,FPR:st0/10?fsub,FPR:st0/10?fdiv,SYS:fpus/4	as decode_group15.group15_reg#0:RDxxBASE
+translate.c:gen_x87:0x00...0x07/3,default	FPR:st0/10,SYS:top/4,FPCTRL:fpuc/2	FPR:st0/10?fadd,FPR:st0/10?fmul,FPR:st0/10?fsub,FPR:st0/10?fdiv,SYS:fpus/4	as decode_group15.group15_reg#0:RDxxBASE
+translate.c:gen_x87:0x08,0x0a,0x0b,0x18...0x1b,0x28...0x2b,0x38...0x3b	none	none	none
+translate.c:gen_x87:0x08/0	none	none	none
+translate.c:gen_x87:0x08/0/0	SYS:top/4,FPCTRL:fpuc/2	FPR:pushed/10,SYS:top/4	as decode_group15.group15_reg#0:RDxxBASE
+translate.c:gen_x87:0x08/0/1	SYS:top/4,FPCTRL:fpuc/2	FPR:pushed/10,SYS:top/4	as decode_group15.group15_reg#0:RDxxBASE
+translate.c:gen_x87:0x08/0/2	SYS:top/4,FPCTRL:fpuc/2	FPR:pushed/10,SYS:top/4	as decode_group15.group15_reg#0:RDxxBASE
+translate.c:gen_x87:0x08/0/3,default	SYS:top/4,FPCTRL:fpuc/2	FPR:pushed/10,SYS:top/4	as decode_group15.group15_reg#0:RDxxBASE
+translate.c:gen_x87:0x08/1	none	none	none
+translate.c:gen_x87:0x08/1/1	FPR:st0/10,SYS:top/4,FPCTRL:fpuc/2	SYS:fpus/4	as decode_group15.group15_reg#0:RDxxBASE
+translate.c:gen_x87:0x08/1/2	FPR:st0/10,SYS:top/4,FPCTRL:fpuc/2	SYS:fpus/4	as decode_group15.group15_reg#0:RDxxBASE
+translate.c:gen_x87:0x08/1/3,default	FPR:st0/10,SYS:top/4,FPCTRL:fpuc/2	SYS:fpus/4	as decode_group15.group15_reg#0:RDxxBASE
+translate.c:gen_x87:0x08/default/0	FPR:st0/10,SYS:top/4,FPCTRL:fpuc/2	SYS:fpus/4	as decode_group15.group15_reg#0:RDxxBASE
+translate.c:gen_x87:0x08/default/1	FPR:st0/10,SYS:top/4,FPCTRL:fpuc/2	SYS:fpus/4	as decode_group15.group15_reg#0:RDxxBASE
+translate.c:gen_x87:0x08/default/2	FPR:st0/10,SYS:top/4,FPCTRL:fpuc/2	SYS:fpus/4	as decode_group15.group15_reg#0:RDxxBASE
+translate.c:gen_x87:0x08/default/3,default	FPR:st0/10,SYS:top/4,FPCTRL:fpuc/2	SYS:fpus/4	as decode_group15.group15_reg#0:RDxxBASE
+translate.c:gen_x87:0x0c	none	SYS:fpus/4,FPCTRL:fpuc/2	as decode_group15.group15_reg#0:RDxxBASE
+translate.c:gen_x87:0x0d	none	FPCTRL:fpuc/2	none
+translate.c:gen_x87:0x0e	FPR:stack/10,SYS:fpus/4,FPCTRL:fpuc/2	FPCTRL:fpuc/2	as decode_group15.group15_reg#0:RDxxBASE
+translate.c:gen_x87:0x0f	FPCTRL:fpuc/2	none	none
+translate.c:gen_x87:0x1d	SYS:top/4,FPCTRL:fpuc/2	FPR:pushed/10,SYS:top/4	as decode_group15.group15_reg#0:RDxxBASE
+translate.c:gen_x87:0x1f	FPR:st0/10,SYS:top/4,FPCTRL:fpuc/2	SYS:top/4	as decode_group15.group15_reg#0:RDxxBASE
+translate.c:gen_x87:0x2c	none	FPR:stack/10,SYS:fpus/4,FPCTRL:fpuc/2	as decode_group15.group15_reg#0:RDxxBASE
+translate.c:gen_x87:0x2e	FPR:stack/10,SYS:fpus/4,FPCTRL:fpuc/2	SYS:fpus/4=const,FPCTRL:fpuc/2=const	as decode_group15.group15_reg#0:RDxxBASE
+translate.c:gen_x87:0x2f	SYS:fpus/4	none	as decode_group15.group15_reg#0:RDxxBASE
+translate.c:gen_x87:0x3c	SYS:top/4,FPCTRL:fpuc/2	FPR:pushed/10,SYS:top/4	as decode_group15.group15_reg#0:RDxxBASE
+translate.c:gen_x87:0x3e	FPR:st0/10,SYS:top/4,FPCTRL:fpuc/2	SYS:fpus/4	as decode_group15.group15_reg#0:RDxxBASE
+translate.c:gen_x87:0x3d	SYS:top/4,FPCTRL:fpuc/2	FPR:pushed/10,SYS:top/4	as decode_group15.group15_reg#0:RDxxBASE
+translate.c:gen_x87:0x3f	FPR:st0/10,SYS:top/4,FPCTRL:fpuc/2	SYS:fpus/4	as decode_group15.group15_reg#0:RDxxBASE
+translate.c:gen_x87:0x08	FPR:sti/10,SYS:top/4,FPCTRL:fpuc/2	FPR:pushed/10,SYS:top/4	as decode_group15.group15_reg#0:RDxxBASE
+translate.c:gen_x87:0x09,0x29,0x39	FPR:st0/10,FPR:sti/10,SYS:top/4,FPCTRL:fpuc/2	FPR:st0/10,FPR:sti/10,SYS:top/4	as decode_group15.group15_reg#0:RDxxBASE
+translate.c:gen_x87:0x0a	none	none	none
+translate.c:gen_x87:0x0a/0	SYS:fpus/4	none	as decode_group15.group15_reg#0:RDxxBASE
+translate.c:gen_x87:0x0c#2	none	none	none
+translate.c:gen_x87:0x0c/0	FPR:st0/10,SYS:top/4,FPCTRL:fpuc/2	FPR:st0/10,SYS:top/4	as decode_group15.group15_reg#0:RDxxBASE
+translate.c:gen_x87:0x0c/1	FPR:st0/10,SYS:top/4,FPCTRL:fpuc/2	FPR:st0/10,SYS:top/4	as decode_group15.group15_reg#0:RDxxBASE
+translate.c:gen_x87:0x0c/4	FPR:st0/10,SYS:top/4,FPCTRL:fpuc/2	SYS:fpus/4	as decode_group15.group15_reg#0:RDxxBASE
+translate.c:gen_x87:0x0c/5	FPR:st0/10,SYS:fpus/4	SYS:fpus/4	as decode_group15.group15_reg#0:RDxxBASE
+translate.c:gen_x87:0x0d#2	none	none	none
+translate.c:gen_x87:0x0d/0	SYS:top/4,FPCTRL:fpuc/2	FPR:pushed/10,SYS:top/4	as decode_group15.group15_reg#0:RDxxBASE
+translate.c:gen_x87:0x0d/1	SYS:top/4,FPCTRL:fpuc/2	FPR:pushed/10,SYS:top/4	as decode_group15.group15_reg#0:RDxxBASE
+translate.c:gen_x87:0x0d/2	SYS:top/4,FPCTRL:fpuc/2	FPR:pushed/10,SYS:top/4	as decode_group15.group15_reg#0:RDxxBASE
+translate.c:gen_x87:0x0d/3	SYS:top/4,FPCTRL:fpuc/2	FPR:pushed/10,SYS:top/4	as decode_group15.group15_reg#0:RDxxBASE
+translate.c:gen_x87:0x0d/4	SYS:top/4,FPCTRL:fpuc/2	FPR:pushed/10,SYS:top/4	as decode_group15.group15_reg#0:RDxxBASE
+translate.c:gen_x87:0x0d/5	SYS:top/4,FPCTRL:fpuc/2	FPR:pushed/10,SYS:top/4	as decode_group15.group15_reg#0:RDxxBASE
+translate.c:gen_x87:0x0d/6	SYS:top/4,FPCTRL:fpuc/2	FPR:pushed/10,SYS:top/4	as decode_group15.group15_reg#0:RDxxBASE
+translate.c:gen_x87:0x0e#2	none	none	none
+translate.c:gen_x87:0x0e/0	FPR:st0/10,SYS:top/4,FPCTRL:fpuc/2	FPR:st0/10,SYS:fpus/4	as decode_group15.group15_reg#0:RDxxBASE
+translate.c:gen_x87:0x0e/1	FPR:st0/10,FPR:st1/10,SYS:top/4,FPCTRL:fpuc/2	FPR:st1/10,SYS:fpus/4	as decode_group15.group15_reg#0:RDxxBASE
+translate.c:gen_x87:0x0e/2	FPR:st0/10,SYS:top/4,FPCTRL:fpuc/2	FPR:st0/10,FPR:pushed/10,SYS:fpus/4	as decode_group15.group15_reg#0:RDxxBASE
+translate.c:gen_x87:0x0e/3	FPR:st0/10,FPR:st1/10,SYS:top/4,FPCTRL:fpuc/2	FPR:st1/10,SYS:fpus/4	as decode_group15.group15_reg#0:RDxxBASE
+translate.c:gen_x87:0x0e/4	FPR:st0/10,SYS:top/4,FPCTRL:fpuc/2	FPR:st0/10,FPR:pushed/10,SYS:fpus/4	as decode_group15.group15_reg#0:RDxxBASE
+translate.c:gen_x87:0x0e/5	FPR:st0/10,FPR:st1/10,SYS:top/4,FPCTRL:fpuc/2	FPR:st0/10,SYS:fpus/4	as decode_group15.group15_reg#0:RDxxBASE
+translate.c:gen_x87:0x0e/6	SYS:fpus/4	SYS:fpus/4	as decode_group15.group15_reg#0:RDxxBASE
+translate.c:gen_x87:0x0e/default,7	SYS:fpus/4	SYS:fpus/4	as decode_group15.group15_reg#0:RDxxBASE
+translate.c:gen_x87:0x0f#2	none	none	none
+translate.c:gen_x87:0x0f/0	FPR:st0/10,FPR:st1/10,SYS:top/4,FPCTRL:fpuc/2	FPR:st0/10,SYS:fpus/4	as decode_group15.group15_reg#0:RDxxBASE
+translate.c:gen_x87:0x0f/1	FPR:st0/10,FPR:st1/10,SYS:top/4,FPCTRL:fpuc/2	FPR:st1/10,SYS:fpus/4	as decode_group15.group15_reg#0:RDxxBASE
+translate.c:gen_x87:0x0f/2	FPR:st0/10,SYS:top/4,FPCTRL:fpuc/2	FPR:st0/10,SYS:fpus/4	as decode_group15.group15_reg#0:RDxxBASE
+translate.c:gen_x87:0x0f/3	FPR:st0/10,SYS:top/4,FPCTRL:fpuc/2	FPR:st0/10,FPR:pushed/10,SYS:fpus/4	as decode_group15.group15_reg#0:RDxxBASE
+translate.c:gen_x87:0x0f/5	FPR:st0/10,FPR:st1/10,SYS:top/4,FPCTRL:fpuc/2	FPR:st0/10,SYS:fpus/4	as decode_group15.group15_reg#0:RDxxBASE
+translate.c:gen_x87:0x0f/4	FPR:st0/10,SYS:top/4,FPCTRL:fpuc/2	FPR:st0/10,SYS:fpus/4	as decode_group15.group15_reg#0:RDxxBASE
+translate.c:gen_x87:0x0f/6	FPR:st0/10,SYS:top/4,FPCTRL:fpuc/2	FPR:st0/10,SYS:fpus/4	as decode_group15.group15_reg#0:RDxxBASE
+translate.c:gen_x87:0x0f/default,7	FPR:st0/10,SYS:top/4,FPCTRL:fpuc/2	FPR:st0/10,SYS:fpus/4	as decode_group15.group15_reg#0:RDxxBASE
+translate.c:gen_x87:0x00,0x01,0x04...0x07,0x20,0x21,0x24...0x27,0x30,0x31,0x34...0x37	FPR:st0/10,FPR:sti/10,SYS:top/4,FPCTRL:fpuc/2	FPR:result/10,SYS:fpus/4	as decode_group15.group15_reg#0:RDxxBASE
+translate.c:gen_x87:0x02,0x22	FPR:st0/10,FPR:sti/10,SYS:top/4,FPCTRL:fpuc/2	SYS:fpus/4	as decode_group15.group15_reg#0:RDxxBASE
+translate.c:gen_x87:0x03,0x23,0x32	FPR:st0/10,FPR:sti/10,SYS:top/4,FPCTRL:fpuc/2	SYS:fpus/4	as decode_group15.group15_reg#0:RDxxBASE
+translate.c:gen_x87:0x15	none	none	none
+translate.c:gen_x87:0x15/1	FPR:st0/10,FPR:st1/10,SYS:top/4,FPCTRL:fpuc/2	SYS:fpus/4	as decode_group15.group15_reg#0:RDxxBASE
+translate.c:gen_x87:0x1c	none	none	none
+translate.c:gen_x87:0x1c/0	none	none	none
+translate.c:gen_x87:0x1c/1	none	none	none
+translate.c:gen_x87:0x1c/2	SYS:fpus/4	SYS:fpus/4	as decode_group15.group15_reg#0:RDxxBASE
+translate.c:gen_x87:0x1c/3	none	SYS:fpus/4=const,FPCTRL:fpuc/2=const	as decode_group15.group15_reg#0:RDxxBASE
+translate.c:gen_x87:0x1c/4	none	none	none
+translate.c:gen_x87:0x1d#2	FPR:st0/10,FPR:sti/10,SYS:top/4,FPCTRL:fpuc/2	FLAGS:eflags/8,SYS:top/4	as decode_group15.group15_reg#0:RDxxBASE
+translate.c:gen_x87:0x1e	FPR:st0/10,FPR:sti/10,SYS:top/4,FPCTRL:fpuc/2	FLAGS:eflags/8,SYS:top/4	as decode_group15.group15_reg#0:RDxxBASE
+translate.c:gen_x87:0x28	SYS:fpus/4	SYS:fpus/4	as decode_group15.group15_reg#0:RDxxBASE
+translate.c:gen_x87:0x2a	FPR:st0/10,SYS:top/4,FPCTRL:fpuc/2	FPR:sti/10,SYS:top/4	as decode_group15.group15_reg#0:RDxxBASE
+translate.c:gen_x87:0x2b,0x0b,0x3a,0x3b	FPR:st0/10,SYS:top/4,FPCTRL:fpuc/2	FPR:sti/10,SYS:top/4	as decode_group15.group15_reg#0:RDxxBASE
+translate.c:gen_x87:0x2c#2	FPR:st0/10,FPR:sti/10,SYS:top/4,FPCTRL:fpuc/2	SYS:fpus/4	as decode_group15.group15_reg#0:RDxxBASE
+translate.c:gen_x87:0x2d	FPR:st0/10,FPR:sti/10,SYS:top/4,FPCTRL:fpuc/2	SYS:fpus/4	as decode_group15.group15_reg#0:RDxxBASE
+translate.c:gen_x87:0x33	none	none	none
+translate.c:gen_x87:0x33/1	FPR:st0/10,FPR:st1/10,SYS:top/4,FPCTRL:fpuc/2	SYS:fpus/4	as decode_group15.group15_reg#0:RDxxBASE
+translate.c:gen_x87:0x38	SYS:fpus/4	SYS:fpus/4	as decode_group15.group15_reg#0:RDxxBASE
+translate.c:gen_x87:0x3c#2	none	none	none
+translate.c:gen_x87:0x3c/0	SYS:fpus/4	GPR:rax/2	as decode_group15.group15_reg#0:RDxxBASE
+translate.c:gen_x87:0x3d#2	FPR:st0/10,FPR:sti/10,SYS:top/4,FPCTRL:fpuc/2	FLAGS:eflags/8,SYS:top/4	as decode_group15.group15_reg#0:RDxxBASE
+translate.c:gen_x87:0x3e#2	FPR:st0/10,FPR:sti/10,SYS:top/4,FPCTRL:fpuc/2	FLAGS:eflags/8,SYS:top/4	as decode_group15.group15_reg#0:RDxxBASE
+translate.c:gen_x87:0x10...0x13,0x18...0x1b	FPR:st0/10,FPR:sti/10,SYS:top/4,FPCTRL:fpuc/2,FLAGS:eflags/8	FPR:st0/10	as decode_group15.group15_reg#0:RDxxBASE
+translate.c:gen_multi0F:0x1c7	none	none	none
+translate.c:gen_multi0F:0x1c7/7	SYS:msr/8?rdpid	GPR:rm/o,FLAGS:eflags/8?rdseed	as decode_group15.group15_reg#0:RDxxBASE
+translate.c:gen_multi0F:0x1c7/6	none	GPR:rm/o,FLAGS:eflags/8	none
+translate.c:gen_multi0F:0x100	none	none	none
+translate.c:gen_multi0F:0x100/0	SYS:ldtr/16	none	as decode_group15.group15_reg#0:RDxxBASE
+translate.c:gen_multi0F:0x100/2	none	SYS:ldtr/16	as decode_group15.group15_reg#0:RDxxBASE
+translate.c:gen_multi0F:0x100/1	SYS:tr/16	none	as decode_group15.group15_reg#0:RDxxBASE
+translate.c:gen_multi0F:0x100/3	none	SYS:tr/16	as decode_group15.group15_reg#0:RDxxBASE
+translate.c:gen_multi0F:0x100/4,5	FLAGS:eflags/8	FLAGS:eflags/8	none
+translate.c:gen_multi0F:0x101	none	none	none
+translate.c:gen_multi0F:0x101/MODRM_MEM_OP(0)	SYS:gdtr/10	none	as decode_group15.group15_reg#0:RDxxBASE
+translate.c:gen_multi0F:0x101/0xc8	GPR:rax,GPR:rcx,GPR:rdx	none	none
+translate.c:gen_multi0F:0x101/0xc9	GPR:rax,GPR:rcx	none	none
+translate.c:gen_multi0F:0x101/0xca	FLAGS:eflags/8	FLAGS:eflags/8	none
+translate.c:gen_multi0F:0x101/0xcb	FLAGS:eflags/8	FLAGS:eflags/8	none
+translate.c:gen_multi0F:0x101/MODRM_MEM_OP(1)	SYS:idtr/10	none	as decode_group15.group15_reg#0:RDxxBASE
+translate.c:gen_multi0F:0x101/0xd0	GPR:rcx,SYS:xcr0/8	GPR:rax,GPR:rdx	as decode_group15.group15_reg#0:RDxxBASE
+translate.c:gen_multi0F:0x101/0xd1	GPR:rax,GPR:rcx,GPR:rdx	SYS:xcr0/8	as decode_group15.group15_reg#0:RDxxBASE
+translate.c:gen_multi0F:0x101/0xd8	GPR:rax,PC:pc,GPR:rsp,FLAGS:eflags/8,SYS:df,SYS:es,SYS:cs,SYS:ss,SYS:ds,SYS:cr0,SYS:cr2,SYS:cr3,SYS:cr4,SYS:dr6/8,SYS:dr7/8,SYS:gdtr/10,SYS:idtr/10,SYS:msr/8	GPR:rax,GPR:rsp,FLAGS:eflags/8,SYS:df,SYS:es,SYS:cs,SYS:ss,SYS:ds,SYS:cr0,SYS:cr2,SYS:cr3,SYS:cr4,SYS:dr6/8,SYS:dr7/8,SYS:gdtr/10,SYS:idtr/10,SYS:msrs/8	none
+translate.c:gen_multi0F:0x101/0xd9	none	none	none
+translate.c:gen_multi0F:0x101/0xda	GPR:rax	SYS:fs,SYS:gs,SYS:ldtr/16,SYS:tr/16,SYS:kernelgsbase/8,SYS:msrs/8	none
+translate.c:gen_multi0F:0x101/0xdb	GPR:rax,SYS:fs,SYS:gs,SYS:ldtr/16,SYS:tr/16,SYS:kernelgsbase/8,SYS:msr/8	none	none
+translate.c:gen_multi0F:0x101/0xdc	none	none	none
+translate.c:gen_multi0F:0x101/0xdd	none	none	none
+translate.c:gen_multi0F:0x101/0xde	none	none	none
+translate.c:gen_multi0F:0x101/0xdf	GPR:rax,GPR:rcx	none	none
+translate.c:gen_multi0F:0x101/MODRM_MEM_OP(2)	none	SYS:gdtr/10	as decode_group15.group15_reg#0:RDxxBASE
+translate.c:gen_multi0F:0x101/MODRM_MEM_OP(3)	none	SYS:idtr/10	as decode_group15.group15_reg#0:RDxxBASE
+translate.c:gen_multi0F:0x101/MODRM_OP(4)	SYS:cr0	none	as decode_group15.group15_reg#0:RDxxBASE
+translate.c:gen_multi0F:0x101/0xee	GPR:rcx,SYS:pkru/4	GPR:rax,GPR:rdx	as decode_group15.group15_reg#0:RDxxBASE
+translate.c:gen_multi0F:0x101/0xef	GPR:rax,GPR:rcx,GPR:rdx	SYS:pkru/4	as decode_group15.group15_reg#0:RDxxBASE
+translate.c:gen_multi0F:0x101/MODRM_OP(6)	SYS:cr0	SYS:cr0	as decode_group15.group15_reg#0:RDxxBASE
+translate.c:gen_multi0F:0x101/MODRM_MEM_OP(7)	none	none	none
+translate.c:gen_multi0F:0x101/0xf8	SYS:gs,SYS:kernelgsbase/8	SYS:gs,SYS:kernelgsbase/8	as decode_group15.group15_reg#0:RDxxBASE
+translate.c:gen_multi0F:0x101/0xf9	SYS:msr/8	GPR:rax,GPR:rdx,GPR:rcx/o	X86_SYS_TSC=fixed: the time-stamp counter advances by itself, so no read of it waits on a writer;X86_SYS_MSR=source: WRMSR writes a model-specific register at any time
+translate.c:gen_multi0F:0x11a	SYS:bndreg?bndcl,SYS:bndreg?bndcu,SYS:bndrm?bndmovr	SYS:bndreg?bndmov,SYS:bndreg?bndldx	as decode_group15.group15_reg#0:RDxxBASE
+translate.c:gen_multi0F:0x11b	SYS:bndreg?bndcn,SYS:bndreg?bndmov,SYS:bndreg?bndstx	SYS:bndreg?bndmk,SYS:bndrm?bndmovr	as decode_group15.group15_reg#0:RDxxBASE

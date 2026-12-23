@@ -43,7 +43,12 @@ static uint64_t lookup_bte64(CPUX86State *env, uint64_t base, uintptr_t ra)
         bndcsr = env->msr_bndcfgs;
     }
 
-    bde = (extract64(base, 20, 28) << 3) + (extract64(bndcsr, 20, 44) << 12);
+    /*
+     * PLAN 02a §2: "**Each memory access as it happens**: address, size,
+     * direction, and the value moved"
+     * The directory's address is bits 63:12 of BNDCFG.
+     */
+    bde = (extract64(base, 20, 28) << 3) + (bndcsr & TARGET_PAGE_MASK);
     bt = cpu_ldq_data_ra(env, bde, ra);
     if ((bt & 1) == 0) {
         env->bndcs_regs.sts = bde | 2;

@@ -302,6 +302,12 @@ struct X86OpEntry {
     unsigned     intercept:8;
     bool         has_intercept:1;
     bool         is_decode:1;
+    /*
+     * The row's decode site, by its number (ChampSim Tracer, P1).
+     * PLAN 04 §2.1: "the rows of `decode-new.c.inc` (`X86_OP_ENTRY*`,
+     * `X86_OP_GROUP*`)"
+     */
+    unsigned     site:16;
 };
 
 typedef struct X86DecodedOp {

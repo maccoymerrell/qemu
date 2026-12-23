@@ -140,10 +140,15 @@ typedef struct IFPos {
     IFTerms data;               /* stores only */
 } IFPos;
 
-/* A register the op-walk read that the statement does not name. */
+/*
+ * A register the op-walk read that the statement does not name.
+ * PLAN 04 §2.1: "A register the op-walk read that is not in the stated
+ * `src`, or wrote that is not in the stated `dst`, is a **statement gap**"
+ */
 typedef struct IFUnstated {
     uint16_t arch_id;
     uint8_t role;
+    bool used;                  /* fed anything at all */
     bool escaped;               /* fed anything but its own merge write */
 } IFUnstated;
 
@@ -189,14 +194,67 @@ typedef struct IFStatement {
     unsigned int n_pos_operand;
     uint64_t scratch[IF_SCRATCH / 8];   /* insn_facts_scratch() */
     bool scratch_used;
+    /*
+     * insn_facts_rest().
+     * PLAN 04 §2.1: "an architectural dependency the implementation does
+     * not exhibit"
+     */
+    bool has_rest, rest_loads;
+    InsnFactsMask rest_every, rest_unshown, rest_address;
 } IFStatement;
+
+/*
+ * A temporary the emulator keeps in env: the terms of what the instruction
+ * stored at an offset no register is declared at.
+ * PLAN 04 §2.1: "A write to an `env` offset with no declaration is an
+ * emulator-internal temporary and is not an operand (02 §1.1)."
+ */
+#define IF_ENV_TEMPS    16
+typedef struct IFEnvTemp {
+    intptr_t offset;
+    int size;
+    uint32_t run;
+    IFTerms terms;
+} IFEnvTemp;
 
 /* The op-walk tables of the instruction being translated. */
 typedef struct IFWalk {
     uint32_t stamp;                         /* this instruction's stamp */
     uint32_t temp_stamp[TCG_MAX_TEMPS];     /* terms valid when == stamp */
     IFTerms temp_terms[TCG_MAX_TEMPS];
-    bool branched;                          /* a label or branch was seen */
+    /*
+     * The straight run of ops the walk is in, counted from the labels and
+     * branches seen, and the run each temporary was last defined in.
+     * PLAN 04 §2.1: "arithmetic propagates the union of its inputs' terms"
+     */
+    uint32_t run;
+    uint32_t temp_run[TCG_MAX_TEMPS];
+    /*
+     * A temporary that is env plus a constant, a pointer into env, while
+     * its stamp is the instruction's.
+     * PLAN 04 §2.1: "A `ld_i32/i64` from `env` at a declared offset makes
+     * the result temporary carry that register as a term"
+     */
+    uint32_t ptr_stamp[TCG_MAX_TEMPS];
+    intptr_t ptr_offset[TCG_MAX_TEMPS];
+    /*
+     * What the instruction stored at env offsets no register is declared
+     * at, for its later loads there; past the table, what any such load
+     * may carry.
+     * PLAN 04 §2.1: "A write to an `env` offset with no declaration is an
+     * emulator-internal temporary and is not an operand (02 §1.1)."
+     */
+    IFEnvTemp env_temp[IF_ENV_TEMPS];
+    unsigned int n_env_temp;
+    IFTerms env_temp_rest;
+    /*
+     * The bytes of each stated destination its stores covered, and whether
+     * the instruction called a helper, whose stores are not seen.
+     * PLAN 02a §1: "A read-modify-write that keeps part of a register (a
+     * merge) names the old value as a read"
+     */
+    uint64_t dst_cover[IF_MAX_REGS];
+    bool called;
     IFPos pos[2 * IF_MAX_POS];
     unsigned int n_loads, n_stores, n_pos;
     IFTerms dst_terms[IF_MAX_REGS];
@@ -236,6 +294,12 @@ struct InsnFactsCtx {
      */
     size_t decode_whole;
     bool in_callback;           /* the plugin's translation callback runs */
+    /*
+     * The instructions of this translation whose facts are finished.
+     * PLAN 04 §2.1: "runs at each `insn_start` boundary over the ops of the
+     * instruction just translated"
+     */
+    size_t finished;
     IFStatement st;
     IFWalk walk;
     GPtrArray *slots;           /* IFSlot by instruction index */
@@ -283,6 +347,7 @@ static void reset_statements(InsnFactsCtx *ctx)
     st->n_own = 0;
     st->own_open = false;
     st->has_vec = false;
+    st->has_rest = false;
     st->n_lanes = st->n_pos_operand = 0;
     if (st->scratch_used) {
         memset(st->scratch, 0, sizeof(st->scratch));
@@ -567,6 +632,33 @@ void insn_facts_only(InsnFactsCtx *ctx, unsigned int dst_index,
                      const InsnFactsMask *load_mask)
 {
     state_dep(ctx, dst_index, src_mask, load_mask, true);
+}
+
+/*
+ * PLAN 04 §2.1: "an architectural dependency the implementation does not
+ * exhibit"
+ * Kept with the statement; the op-walk applies it once it knows which
+ * dependencies the ops show (fill_rest).
+ */
+void insn_facts_rest(InsnFactsCtx *ctx, const InsnFactsMask *every,
+                     const InsnFactsMask *unshown, bool unshown_loads,
+                     const InsnFactsMask *address)
+{
+    static const InsnFactsMask none;
+    IFStatement *st;
+
+    if (!live(ctx)) {
+        return;
+    }
+    st = &ctx->st;
+    if (st->has_rest) {
+        translator_bug("the rest of the dependencies stated twice");
+    }
+    st->has_rest = true;
+    st->rest_loads = unshown_loads;
+    st->rest_every = every ? *every : none;
+    st->rest_unshown = unshown ? *unshown : none;
+    st->rest_address = address ? *address : none;
 }
 
 /*
@@ -885,6 +977,20 @@ void insn_facts_site(InsnFactsCtx *ctx, const char *site)
 }
 
 /*
+ * PLAN 04 §2.1: "is a **statement gap**: the translation aborts naming the
+ * decode site, the register and the PC"
+ * The site of the instruction turns out to be a finer one, which the one
+ * named handed the encoding on to (an arm of an opcode switch): what is
+ * stated stands, and the refusals name the finer site.
+ */
+void insn_facts_site_is(InsnFactsCtx *ctx, const char *site)
+{
+    if (live(ctx)) {
+        ctx->st.site = site;
+    }
+}
+
+/*
  * PLAN 02a §1: "whether the bytes decode at all (an undefined
  * encoding is stated as such, with its length, never dropped: 02 §1.6)"
  * The site accepted the encoding's pattern and finds that the machine has no
@@ -1058,9 +1164,13 @@ static IFTerms arg_terms(InsnFactsCtx *ctx, TCGArg arg)
 }
 
 /*
- * @terms reached something other than the write of the register an
- * unstated read named (@own, or NULL for no register write): that read is
- * not the merge read of a partial write.
+ * @terms reached the write of a register (@own) or something else (@own
+ * NULL): an unstated read among them is used, and where what it reached is
+ * not the write of the register it named, it is not the merge read of a
+ * partial write.
+ * PLAN 04 §2.1: "Exempt: the merge read of a partial write (a `ld` from an
+ * offset the same instruction `st`s with a narrower extent, feeding only
+ * that `st`)"
  */
 static void escape(InsnFactsCtx *ctx, const IFTerms *terms, const IFReg *own)
 {
@@ -1072,6 +1182,7 @@ static void escape(InsnFactsCtx *ctx, const IFTerms *terms, const IFReg *own)
         if (!insn_facts_mask_test(&terms->src, ctx->st.n_src + k)) {
             continue;
         }
+        u->used = true;
         if (!own || own->role != u->role || own->arch_id != u->arch_id) {
             u->escaped = true;
         }
@@ -1083,7 +1194,18 @@ static void escape(InsnFactsCtx *ctx, const IFTerms *terms, const IFReg *own)
  * the stated destination at that offset, `dst_dep[d]` = the stored
  * temporary's terms."
  */
-static void write_reg(InsnFactsCtx *ctx, const IFReg *r, const IFTerms *t)
+/* The bytes [@at, @at + @size) of a register, as bits; 64 bytes are kept. */
+static uint64_t cover_bits(unsigned int at, unsigned int size)
+{
+    if (at >= 64 || !size) {
+        return 0;
+    }
+    return MAKE_64BIT_MASK(at, MIN(size, 64 - at));
+}
+
+/* @at and @size: the bytes of the register the store covers. */
+static void write_reg(InsnFactsCtx *ctx, const IFReg *r, const IFTerms *t,
+                      unsigned int at, unsigned int size)
 {
     IFWalk *w = &ctx->walk;
     int d = find_reg(ctx->st.dst, ctx->st.n_dst, r->role, r->arch_id);
@@ -1092,6 +1214,11 @@ static void write_reg(InsnFactsCtx *ctx, const IFReg *r, const IFTerms *t)
     w->wrote_declared |= r->role != REG_ROLE_PC;
     if (d >= 0) {
         terms_or(&w->dst_terms[d], t);
+        /*
+         * PLAN 02a §1: "A read-modify-write that keeps part of a register
+         * (a merge) names the old value as a read"
+         */
+        w->dst_cover[d] |= cover_bits(at, size);
         return;
     }
     if (r->role == REG_ROLE_PC) {
@@ -1116,17 +1243,24 @@ static void set_out(InsnFactsCtx *ctx, TCGArg arg, const IFTerms *t)
     bool had = temp_defined(w, ts);
     IFTerms *dst = temp_terms(w, ts);
 
-    if (had && w->branched) {
-        /* both definitions may reach a later use */
+    if (had && w->temp_run[temp_idx(ts)] != w->run) {
+        /* a label or branch between them: both definitions may reach a use */
         terms_or(dst, t);
     } else {
         *dst = *t;
     }
+    w->temp_run[temp_idx(ts)] = w->run;
+    w->ptr_stamp[temp_idx(ts)] = 0;
     if (is_env_global(ts)) {
         const IFReg *r = declared_by_offset(ts->mem_offset);
 
         if (r) {
-            write_reg(ctx, r, t);
+            /*
+             * PLAN 02a §1: "a narrow write names the whole register with
+             * its extent"
+             */
+            write_reg(ctx, r, t, ts->mem_offset - r->offset,
+                      tcg_type_size(ts->type));
         } else {
             escape(ctx, t, NULL);
         }
@@ -1209,29 +1343,126 @@ static bool env_store(TCGOpcode opc)
  * result temporary carry that register as a term"
  * and the matching store; a base other than env is ordinary arithmetic.
  */
+/*
+ * Whether @ts is env, or env plus a constant: a pointer to a register or to
+ * a scratch area of env, as a translator makes for a helper and for the
+ * loads and stores of a register's parts.
+ * PLAN 04 §2.1: "A `ld_i32/i64` from `env` at a declared offset makes the
+ * result temporary carry that register as a term"
+ */
+static bool env_pointer(IFWalk *w, TCGTemp *ts, intptr_t *offset)
+{
+    if (ts == tcgv_ptr_temp(tcg_env)) {
+        *offset = 0;
+        return true;
+    }
+    if (w->ptr_stamp[temp_idx(ts)] == w->stamp) {
+        *offset = w->ptr_offset[temp_idx(ts)];
+        return true;
+    }
+    return false;
+}
+
+/* Whether @op adds a constant to a pointer into env; the sum's offset. */
+static bool adds_to_env(IFWalk *w, TCGOp *op, intptr_t *offset)
+{
+    TCGTemp *k;
+
+    if (op->opc != INDEX_op_add_i32 && op->opc != INDEX_op_add_i64) {
+        return false;
+    }
+    k = arg_temp(op->args[2]);
+    if (k->kind != TEMP_CONST ||
+        !env_pointer(w, arg_temp(op->args[1]), offset)) {
+        return false;
+    }
+    *offset += k->val;
+    return true;
+}
+
+/*
+ * The temporaries the emulator keeps in env.  A store there replaces what
+ * the same bytes held when no label or branch lies between the two, and is
+ * joined to it otherwise; a load carries what every overlapping store left.
+ * PLAN 04 §2.1: "A write to an `env` offset with no declaration is an
+ * emulator-internal temporary and is not an operand (02 §1.1)."
+ */
+static void env_temp_put(IFWalk *w, intptr_t offset, int size,
+                         const IFTerms *t)
+{
+    for (unsigned int i = 0; i < w->n_env_temp; i++) {
+        IFEnvTemp *e = &w->env_temp[i];
+
+        if (e->offset == offset && e->size == size) {
+            if (e->run == w->run) {
+                e->terms = *t;
+            } else {
+                terms_or(&e->terms, t);
+            }
+            e->run = w->run;
+            return;
+        }
+    }
+    if (w->n_env_temp == IF_ENV_TEMPS) {
+        terms_or(&w->env_temp_rest, t);
+        return;
+    }
+    w->env_temp[w->n_env_temp++] = (IFEnvTemp) {
+        .offset = offset, .size = size, .run = w->run, .terms = *t,
+    };
+}
+
+static IFTerms env_temp_get(IFWalk *w, intptr_t offset, int size)
+{
+    IFTerms t = w->env_temp_rest;
+
+    for (unsigned int i = 0; i < w->n_env_temp; i++) {
+        const IFEnvTemp *e = &w->env_temp[i];
+
+        if (e->offset < offset + size && offset < e->offset + e->size) {
+            terms_or(&t, &e->terms);
+        }
+    }
+    return t;
+}
+
 static void walk_env_access(InsnFactsCtx *ctx, TCGOp *op)
 {
+    IFWalk *w = &ctx->walk;
     bool store = env_store(op->opc);
-    TCGTemp *base = arg_temp(op->args[1]);
-    intptr_t offset = op->args[2];
+    int size = env_access_size(op);
+    intptr_t offset = op->args[2], base;
+    bool in_env = env_pointer(w, arg_temp(op->args[1]), &base);
     const IFReg *r = NULL;
     IFTerms t = {};
 
-    if (base == tcgv_ptr_temp(tcg_env)) {
+    /*
+     * A base that points into env is env at that offset; what is stored
+     * where no register is declared is kept for the loads that follow.
+     * PLAN 04 §2.1: "A write to an `env` offset with no declaration is an
+     * emulator-internal temporary and is not an operand (02 §1.1)."
+     */
+    if (in_env) {
+        offset += base;
         r = declared_by_offset(offset);
     }
     if (store) {
         IFTerms data = arg_terms(ctx, op->args[0]);
 
         if (r) {
-            write_reg(ctx, r, &data);
+            write_reg(ctx, r, &data, offset - r->offset, size);
         } else {
             escape(ctx, &data, NULL);
+            if (in_env) {
+                env_temp_put(w, offset, size, &data);
+            }
         }
         return;
     }
     if (r) {
         read_reg(ctx, r, &t);
+    } else if (in_env) {
+        t = env_temp_get(w, offset, size);
     } else {
         t = arg_terms(ctx, op->args[1]);
     }
@@ -1340,9 +1571,18 @@ static void walk_call(InsnFactsCtx *ctx, TCGOp *op)
     for (unsigned int i = 0; i < no; i++) {
         set_out(ctx, op->args[i], &none);
     }
+    /*
+     * PLAN 02a §1: "A read-modify-write that keeps part of a register (a
+     * merge) names the old value as a read"
+     * What a helper stores into a register is not in the op stream.  One
+     * that does not return stores nothing the instruction goes on with: the
+     * ops behind it are those of the instruction where it is not called.
+     */
     w->pc_pending = false;
     if (info->flags & TCG_CALL_NO_RETURN) {
         w->noreturn_call = true;
+    } else {
+        w->called = true;
     }
 }
 
@@ -1356,7 +1596,7 @@ static void walk_op(InsnFactsCtx *ctx, TCGOp *op, bool own)
     case INDEX_op_plugin_mem_cb: case INDEX_op_discard: case INDEX_op_mb:
         return;
     case INDEX_op_set_label: case INDEX_op_br:
-        w->branched = true;
+        w->run++;
         return;
     case INDEX_op_call:
         walk_call(ctx, op);
@@ -1373,10 +1613,23 @@ static void walk_op(InsnFactsCtx *ctx, TCGOp *op, bool own)
         walk_mem(ctx, op, own);
     } else {
         bool control = def->flags & (TCG_OPF_BB_END | TCG_OPF_BB_EXIT);
+        intptr_t offset = 0;
+        /* before the op's output is redefined: it may be its own input */
+        bool pointer = adds_to_env(w, op, &offset);
 
         walk_arith(ctx, op, def->nb_oargs, def->nb_iargs, control);
+        if (pointer) {
+            /*
+             * PLAN 04 §2.1: "A `ld_i32/i64` from `env` at a declared offset
+             * makes the result temporary carry that register as a term"
+             */
+            size_t out = temp_idx(arg_temp(op->args[0]));
+
+            w->ptr_stamp[out] = w->stamp;
+            w->ptr_offset[out] = offset;
+        }
         if (control) {
-            w->branched = true;
+            w->run++;
         }
         if (def->flags & TCG_OPF_BB_EXIT) {
             w->pc_pending = false;
@@ -1388,9 +1641,19 @@ static void walk_reset(IFWalk *w)
 {
     if (++w->stamp == 0) {
         memset(w->temp_stamp, 0, sizeof(w->temp_stamp));
+        /*
+         * PLAN 04 §2.1: "arithmetic propagates the union of its inputs'
+         * terms"
+         */
+        memset(w->ptr_stamp, 0, sizeof(w->ptr_stamp));
         w->stamp = 1;
     }
-    w->branched = false;
+    /* PLAN 04 §2.1: "arithmetic propagates the union of its inputs' terms" */
+    w->run = 0;
+    w->n_env_temp = 0;
+    memset(&w->env_temp_rest, 0, sizeof(w->env_temp_rest));
+    memset(w->dst_cover, 0, sizeof(w->dst_cover));
+    w->called = false;
     w->n_loads = w->n_stores = w->n_pos = 0;
     w->n_unstated = 0;
     w->read_declared = w->wrote_declared = false;
@@ -1430,7 +1693,15 @@ static void cross_check(InsnFactsCtx *ctx)
         bool merge = !u->escaped && d >= 0 &&
                      ctx->st.dst[d].extent < ctx->st.dst[d].width;
 
-        if (!merge) {
+        /*
+         * PLAN 02 §1.1: "Nothing the emulator does to implement an
+         * instruction (a merge read to build a partial write, an internal
+         * temporary, a PC write at the end of a translated block) is an
+         * architectural operand and none appears."
+         * A value read that reaches no register, no memory position, no
+         * helper and no branch is such a temporary.
+         */
+        if (!merge && u->used) {
             w->gap = IF_GAP_READ;
             w->gap_reg = (RegRef) { .role = u->role, .arch_id = u->arch_id };
         }
@@ -1813,6 +2084,124 @@ static void fill_dropped(InsnFactsCtx *ctx, InsnFactsMask *constant,
     }
 }
 
+/*
+ * A destination the instruction wrote in part keeps the rest of its old
+ * value, so it depends on it where the statement names that value a read.
+ * Its stores are all in the op stream when the instruction called no
+ * helper: they wrote in part when they covered less than the extent stated.
+ * PLAN 02a §1: "A read-modify-write that keeps part of a register (a
+ * merge) names the old value as a read"
+ */
+static void fill_kept(InsnFactsCtx *ctx)
+{
+    IFStatement *st = &ctx->st;
+    IFWalk *w = &ctx->walk;
+
+    for (unsigned int d = 0; !w->called && d < st->n_dst; d++) {
+        const RegRef *r = &st->dst[d];
+        uint64_t all = cover_bits(0, r->extent);
+        int old = find_reg(st->src, st->n_src, r->role, r->arch_id);
+
+        if (old >= 0 && w->dst_cover[d] && (w->dst_cover[d] & all) != all) {
+            insn_facts_mask_set(&w->dst_terms[d].src, old);
+        }
+    }
+}
+
+/* Whether @t names a stated source or a load position. */
+static bool shows_source(const IFTerms *t, unsigned int n_src)
+{
+    static const InsnFactsMask none;
+
+    for (unsigned int i = 0; i < n_src; i++) {
+        if (insn_facts_mask_test(&t->src, i)) {
+            return true;
+        }
+    }
+    return memcmp(&t->load, &none, sizeof(none)) != 0;
+}
+
+/*
+ * Whether the address @t is formed from no load and from no source besides
+ * the ones @stated names: it is the address the statement is of, of which
+ * the ops show the registers the emulator adds (a segment's base) and none
+ * it folded into a constant.
+ * PLAN 02a §1: "for each load, which registers its address depends on"
+ */
+static bool formed_within(const IFTerms *t, const InsnFactsMask *stated,
+                          unsigned int n_src)
+{
+    static const InsnFactsMask none;
+
+    for (unsigned int i = 0; i < n_src; i++) {
+        if (insn_facts_mask_test(&t->src, i) &&
+            !insn_facts_mask_test(stated, i)) {
+            return false;
+        }
+    }
+    return memcmp(&t->load, &none, sizeof(none)) == 0;
+}
+
+/*
+ * One destination's or one store's data: what insn_facts_rest() gives it.
+ * Where a statement says what is @stored, one of no source is a constant.
+ * PLAN 01 §3.4: "a false dependency edge costs a consumer as much as a
+ * missing one"
+ */
+static void rest_row(const IFStatement *st, IFTerms *t, unsigned int n_loads,
+                     bool stored)
+{
+    if (!stored && !shows_source(t, st->n_src)) {
+        mask_or(&t->src, &st->rest_unshown);
+        for (unsigned int l = 0; st->rest_loads && l < n_loads; l++) {
+            insn_facts_mask_set(&t->load, l);
+        }
+    }
+    mask_or(&t->src, &st->rest_every);
+}
+
+/*
+ * Apply the insn_facts_rest() statement: to each destination no statement
+ * @settled, to each store's data, and to each address the ops gave no source
+ * besides the ones the statement names for it.
+ * PLAN 04 §2.1: "an architectural dependency the implementation does not
+ * exhibit"
+ * PLAN 02a §1: "for each destination, which sources and which loads it
+ * depends on"
+ */
+static void fill_rest(InsnFactsCtx *ctx, const InsnFactsMask *settled,
+                      unsigned int n_loads)
+{
+    IFStatement *st = &ctx->st;
+    IFWalk *w = &ctx->walk;
+
+    if (!st->has_rest) {
+        return;
+    }
+    for (unsigned int d = 0; d < st->n_dst; d++) {
+        if (!insn_facts_mask_test(settled, d)) {
+            rest_row(st, &w->dst_terms[d], n_loads, false);
+        }
+    }
+    for (unsigned int i = 0; i < w->n_pos; i++) {
+        IFPos *p = &w->pos[i];
+
+        if (p->dir == ACCESS_STORE) {
+            rest_row(st, &p->data, n_loads, false);
+        }
+        if (formed_within(&p->addr, &st->rest_address, st->n_src)) {
+            mask_or(&p->addr.src, &st->rest_address);
+        }
+    }
+    for (unsigned int i = 0; i < st->n_helper; i++) {
+        IFHelperPos *p = &st->helper[i];
+
+        if (p->dir == ACCESS_STORE) {
+            rest_row(st, &p->data, n_loads, p->data_stated);
+        }
+    }
+}
+
 static void fill_facts(InsnFactsCtx *ctx, IFSlot *s)
 {
     IFStatement *st = &ctx->st;
@@ -1837,8 +2226,10 @@ static void fill_facts(InsnFactsCtx *ctx, IFSlot *s)
          */
         insn_facts_mask_set(&st->imm_dsts, named);
     }
+    fill_kept(ctx);
     fill_stated_deps(ctx, &constant, &settled);
     fill_dropped(ctx, &constant, &settled);
+    fill_rest(ctx, &settled, n_loads);
     s->facts.word = st->word;
     s->facts.kind = st->kind;
     s->facts.flags = st->flags;
@@ -1880,6 +2271,17 @@ void insn_facts_finish(InsnFactsCtx *ctx)
     if (!live(ctx) || !db || !insn) {
         return;
     }
+    if (db->num_insns <= ctx->finished) {
+        /*
+         * The translator took the instruction back (it left it to the next
+         * block): there is none to finish, and what it stated is not kept.
+         * PLAN 04 §2.1: "runs at each `insn_start` boundary over the ops of
+         * the instruction just translated"
+         */
+        reset_statements(ctx);
+        return;
+    }
+    ctx->finished = db->num_insns;
     if (!ctx->st.word) {
         /*
          * No site accepted the encoding: what the last attempt stated before
@@ -1902,6 +2304,15 @@ void insn_facts_finish(InsnFactsCtx *ctx)
         if (!run || !walk_deposit(ctx, run, op)) {
             walk_op(ctx, op, run && !run->into);
         }
+    }
+    /*
+     * PLAN 04 §2.1: "the PC-update `st` that ends a translated block (02
+     * §1.1)"
+     * A translator may emit the exit only after its last instruction is
+     * finished; that it ends the block here is decided by now.
+     */
+    if (db->is_jmp != DISAS_NEXT) {
+        ctx->walk.pc_pending = false;
     }
     cross_check(ctx);
     s = slot_at(ctx->slots, db->num_insns - 1);
@@ -1947,6 +2358,7 @@ bool insn_facts_tb_start(const DisasContextBase *db, bool translating)
     ctx->decode_only = decode_only;
     ctx->active = translating || decode_only;
     ctx->in_callback = false;
+    ctx->finished = 0;
     reset_statements(ctx);
     return decode_only;
 }

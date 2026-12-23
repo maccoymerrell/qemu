@@ -162,10 +162,17 @@
  * 0x0F 0x1B               BNDSTX, BNDMOV, BNDMK, BNDCN
  */
 
+/*
+ * Every row carries its decode site, found from its line by the generated
+ * X86_SITE_AT_<line> (ChampSim Tracer, P1): no line holds two rows.
+ * PLAN 04 §2.1: "the rows of `decode-new.c.inc` (`X86_OP_ENTRY*`,
+ * `X86_OP_GROUP*`)"
+ */
 #define X86_OP_NONE { 0 },
 
 #define X86_OP_GROUP3(op, op0_, s0_, op1_, s1_, op2_, s2_, ...) { \
     .decode = glue(decode_, op),                                  \
+    .site = glue(X86_SITE_AT_, __LINE__),                         \
     .op0 = glue(X86_TYPE_, op0_),                                 \
     .s0 = glue(X86_SIZE_, s0_),                                   \
     .op1 = glue(X86_TYPE_, op1_),                                 \
@@ -189,6 +196,7 @@
 
 #define X86_OP_ENTRY3(op, op0_, s0_, op1_, s1_, op2_, s2_, ...) { \
     .gen = glue(gen_, op),                                        \
+    .site = glue(X86_SITE_AT_, __LINE__),                         \
     .op0 = glue(X86_TYPE_, op0_),                                 \
     .s0 = glue(X86_SIZE_, s0_),                                   \
     .op1 = glue(X86_TYPE_, op1_),                                 \
@@ -323,10 +331,16 @@ static void decode_group9(DisasContext *s, CPUX86State *env, X86OpEntry *entry, 
 {
     static const X86OpEntry group9_reg =
         X86_OP_ENTRY0(multi0F);  /* unconverted */
+    /*
+     * Their prefixes 66, F2 and F3 (XACQUIRE, XRELEASE) are ignored, not
+     * refused (ChampSim Tracer, P1).
+     * PLAN 02 §1.6: "The instruction is classified as illegal, with its
+     * length, in its block's template"
+     */
     static const X86OpEntry cmpxchg8b =
-        X86_OP_ENTRY1(CMPXCHG8B,  M,q,  lock p_00 cpuid(CX8));
+        X86_OP_ENTRY1(CMPXCHG8B, M, q, lock cpuid(CX8));
     static const X86OpEntry cmpxchg16b =
-        X86_OP_ENTRY1(CMPXCHG16B, M,dq, lock p_00 cpuid(CX16));
+        X86_OP_ENTRY1(CMPXCHG16B, M, dq, lock cpuid(CX16));
 
     int modrm = get_modrm(s, env);
     int op = (modrm >> 3) & 7;
@@ -481,7 +495,12 @@ static void decode_0F78(DisasContext *s, CPUX86State *env, X86OpEntry *entry, ui
 {
     static const X86OpEntry opcodes_0F78[4] = {
         {},
-        X86_OP_ENTRY3(EXTRQ_i,       V,x, None,None, I,w,  cpuid(SSE4A)), /* AMD extension */
+        /*
+         * EXTRQ's one register is in the r/m field: /0 is opcode.
+         * PLAN 04 §2.1: "every register the instruction may read and may
+         * write, from the decode rule"
+         */
+        X86_OP_ENTRY3(EXTRQ_i, U, x, None, None, I, w, cpuid(SSE4A)),
         {},
         X86_OP_ENTRY3(INSERTQ_i,     V,x, U,x, I,w,        cpuid(SSE4A)), /* AMD extension */
     };
@@ -503,7 +522,11 @@ static void decode_0F7E(DisasContext *s, CPUX86State *env, X86OpEntry *entry, ui
 {
     static const X86OpEntry opcodes_0F7E[4] = {
         X86_OP_ENTRY3(MOVD_from,  E,y, None,None, P,y, vex5 mmx),
-        X86_OP_ENTRY3(MOVD_from,  E,y, None,None, V,y, vex5),
+        /*
+         * PLAN 02 §1.6: "The instruction is classified as illegal, with its
+         * length, in its block's template"
+         */
+        X86_OP_ENTRY3(MOVD_from, E, y, None, None, V, y, vex5 chk(VEX128)),
         X86_OP_ENTRY3(MOVQ,       V,dq,None,None, W,q, vex5),  /* wrong dest Vq on SDM! */
         {},
     };
@@ -713,12 +736,17 @@ static const X86OpEntry opcodes_0F38_00toEF[240] = {
     [0xbe] = X86_OP_ENTRY3(VFNMSUB231Px, V,x,  H,x, W,x,  vex6 cpuid(FMA) p_66),
     [0xbf] = X86_OP_ENTRY3(VFNMSUB231Sx, V,x,  H,x, W,x,  vex6 cpuid(FMA) p_66),
 
-    [0xc8] = X86_OP_ENTRY2(SHA1NEXTE,   V,dq, W,dq, cpuid(SHA_NI)),
-    [0xc9] = X86_OP_ENTRY2(SHA1MSG1,    V,dq, W,dq, cpuid(SHA_NI)),
-    [0xca] = X86_OP_ENTRY2(SHA1MSG2,    V,dq, W,dq, cpuid(SHA_NI)),
-    [0xcb] = X86_OP_ENTRY2(SHA256RNDS2, V,dq, W,dq, cpuid(SHA_NI)),
-    [0xcc] = X86_OP_ENTRY2(SHA256MSG1,  V,dq, W,dq, cpuid(SHA_NI)),
-    [0xcd] = X86_OP_ENTRY2(SHA256MSG2,  V,dq, W,dq, cpuid(SHA_NI)),
+    /*
+     * No processor has these under a 66, F3 or F2 prefix.
+     * PLAN 02 §1.6: "Bytes the CPU cannot execute raise an
+     * illegal-instruction exception at execute."
+     */
+    [0xc8] = X86_OP_ENTRY2(SHA1NEXTE,   V, dq, W, dq, cpuid(SHA_NI) p_00),
+    [0xc9] = X86_OP_ENTRY2(SHA1MSG1,    V, dq, W, dq, cpuid(SHA_NI) p_00),
+    [0xca] = X86_OP_ENTRY2(SHA1MSG2,    V, dq, W, dq, cpuid(SHA_NI) p_00),
+    [0xcb] = X86_OP_ENTRY2(SHA256RNDS2, V, dq, W, dq, cpuid(SHA_NI) p_00),
+    [0xcc] = X86_OP_ENTRY2(SHA256MSG1,  V, dq, W, dq, cpuid(SHA_NI) p_00),
+    [0xcd] = X86_OP_ENTRY2(SHA256MSG2,  V, dq, W, dq, cpuid(SHA_NI) p_00),
 
     [0xdb] = X86_OP_ENTRY3(VAESIMC,     V,dq, None,None, W,dq, vex4 cpuid(AES) p_66),
     [0xdc] = X86_OP_ENTRY3(VAESENC,     V,x,  H,x,       W,x,  vex4 cpuid(AES) p_66),
@@ -891,7 +919,11 @@ static const X86OpEntry opcodes_0F3A[256] = {
     [0x4b] = X86_OP_ENTRY4(VBLENDVPD, V,x,  H,x,  W,x,   vex6 chk(W0) cpuid(AVX) p_66),
     [0x4c] = X86_OP_ENTRY4(VPBLENDVB, V,x,  H,x,  W,x,   vex6 chk(W0) cpuid(AVX) p_66 avx2_256),
 
-    [0xcc] = X86_OP_ENTRY3(SHA1RNDS4,  V,dq, W,dq, I,b,  cpuid(SHA_NI)),
+    /*
+     * PLAN 02 §1.6: "Bytes the CPU cannot execute raise an
+     * illegal-instruction exception at execute."
+     */
+    [0xcc] = X86_OP_ENTRY3(SHA1RNDS4, V, dq, W, dq, I, b, cpuid(SHA_NI) p_00),
 
     [0xdf] = X86_OP_ENTRY3(VAESKEYGEN, V,dq, W,dq, I,b,  vex4 cpuid(AES) p_66),
 
@@ -930,8 +962,13 @@ static void decode_0F10(DisasContext *s, CPUX86State *env, X86OpEntry *entry, ui
     static const X86OpEntry opcodes_0F10_mem[4] = {
         X86_OP_ENTRY3(MOVDQ,      V,x,  None,None, W,x,  vex4_unal), /* MOVUPS */
         X86_OP_ENTRY3(MOVDQ,      V,x,  None,None, W,x,  vex4_unal), /* MOVUPD */
-        X86_OP_ENTRY3(VMOVSS_ld,  V,x,  H,x,       M,ss, vex5),
-        X86_OP_ENTRY3(VMOVSD_ld,  V,x,  H,x,       M,sd, vex5),
+        /*
+         * A scalar load has no VEX.vvvv operand (ChampSim Tracer, P1).
+         * PLAN 02 §1.6: "The instruction is classified as illegal, with its
+         * length, in its block's template"
+         */
+        X86_OP_ENTRY3(VMOVSS_ld, V, x, None, None, M, ss, vex5),
+        X86_OP_ENTRY3(VMOVSD_ld, V, x, None, None, M, sd, vex5),
     };
 
     if ((get_modrm(s, env) >> 6) == 3) {
@@ -977,8 +1014,13 @@ static void decode_0F12(DisasContext *s, CPUX86State *env, X86OpEntry *entry, ui
         X86_OP_ENTRY3(VMOVDDUP,   V,x,  None,None, WM,q, vex5 cpuid(SSE3)), /* qq if VEX.256 */
     };
     static const X86OpEntry opcodes_0F12_reg[4] = {
+        /*
+         * MOVLPD, and MOVHPD below, have no register form.
+         * PLAN 02 §1.6: "The instruction is classified as illegal, with its
+         * length, in its block's template"
+         */
         X86_OP_ENTRY3(VMOVHLPS,  V,dq, H,dq,       U,dq, vex7),
-        X86_OP_ENTRY3(VMOVLPx,   W,dq, H,dq,       U,q,  vex5), /* MOVLPD */
+        {},
         X86_OP_ENTRY3(VMOVSLDUP, V,x,  None,None,  U,x,  vex4 cpuid(SSE3)),
         X86_OP_ENTRY3(VMOVDDUP,  V,x,  None,None,  U,x,  vex5 cpuid(SSE3)),
     };
@@ -1008,7 +1050,7 @@ static void decode_0F16(DisasContext *s, CPUX86State *env, X86OpEntry *entry, ui
     static const X86OpEntry opcodes_0F16_reg[4] = {
         /* Same as above, operand 1 could be Hq if it wasn't for big-endian.  */
         X86_OP_ENTRY3(VMOVLHPS,  V,dq, H,dq,      U,q, vex7),
-        X86_OP_ENTRY3(VMOVHPx,   V,x,  H,x,       U,x, vex5), /* MOVHPD */
+        {},
         X86_OP_ENTRY3(VMOVSHDUP, V,x,  None,None, U,x, vex4 cpuid(SSE3)),
         {},
     };
@@ -1143,6 +1185,25 @@ static void decode_MOV_CR_DR(DisasContext *s, CPUX86State *env, X86OpEntry *entr
     entry->gen = gen_MOV;
 }
 
+/*
+ * 0F 18: the four PREFETCHh are the memory forms with reg 0 to 3, and the
+ * rest of the opcode is a reserved NOP.  The table told the two apart
+ * nowhere; the decode does (ChampSim Tracer, P1), so that a prefetch is an
+ * instruction of its own, with the address of its operand formed.
+ * PLAN 02 §1.2: "A software prefetch, a cache operation by address and a TLB
+ * maintenance operation by address carry a synthesized effective address"
+ */
+static void decode_0F18(DisasContext *s, CPUX86State *env, X86OpEntry *entry, uint8_t *b)
+{
+    static const X86OpEntry opcodes_0F18[2] = {
+        X86_OP_ENTRY1(NOP,  M, v),            /* PREFETCHNTA, PREFETCHT0..T2 */
+        X86_OP_ENTRY1(NOP,  nop, v, nolea),   /* reserved NOP */
+    };
+    int modrm = get_modrm(s, env);
+
+    *entry = opcodes_0F18[(modrm >> 6) == 3 || ((modrm >> 3) & 7) > 3];
+}
+
 static const X86OpEntry opcodes_0F[256] = {
     [0x00] = X86_OP_ENTRY1(multi0F,     nop,v,                nolea), /* unconverted */
     [0x01] = X86_OP_ENTRY1(multi0F,     nop,v,                nolea), /* unconverted */
@@ -1155,7 +1216,12 @@ static const X86OpEntry opcodes_0F[256] = {
     [0x10] = X86_OP_GROUP0(0F10),
     [0x11] = X86_OP_GROUP0(0F11),
     [0x12] = X86_OP_GROUP0(0F12),
-    [0x13] = X86_OP_ENTRY3(VMOVLPx_st,  M,q, None,None, V,q,  vex5 p_00_66),
+    /*
+     * PLAN 02 §1.6: "The instruction is classified as illegal, with its
+     * length, in its block's template"
+     */
+    [0x13] = X86_OP_ENTRY3(VMOVLPx_st, M, q, None, None, V, q,
+                           vex5 chk(VEX128) p_00_66),
     [0x14] = X86_OP_ENTRY3(VUNPCKLPx,   V,x, H,x, W,x,        vex4 p_00_66),
     [0x15] = X86_OP_ENTRY3(VUNPCKHPx,   V,x, H,x, W,x,        vex4 p_00_66),
     [0x16] = X86_OP_GROUP0(0F16),
@@ -1212,7 +1278,11 @@ static const X86OpEntry opcodes_0F[256] = {
     [0x74] = X86_OP_ENTRY3(PCMPEQB,    V,x, H,x, W,x,  vex4 mmx avx2_256 p_00_66),
     [0x75] = X86_OP_ENTRY3(PCMPEQW,    V,x, H,x, W,x,  vex4 mmx avx2_256 p_00_66),
     [0x76] = X86_OP_ENTRY3(PCMPEQD,    V,x, H,x, W,x,  vex4 mmx avx2_256 p_00_66),
-    [0x77] = X86_OP_GROUP0(0F77),
+    /*
+     * PLAN 02 §1.6: "Bytes the CPU cannot execute raise an
+     * illegal-instruction exception at execute."
+     */
+    [0x77] = X86_OP_GROUP0(0F77, p_00),
 
     [0x80] = X86_OP_ENTRYr(Jcc, J,z_f64),
     [0x81] = X86_OP_ENTRYr(Jcc, J,z_f64),
@@ -1251,7 +1321,12 @@ static const X86OpEntry opcodes_0F[256] = {
     [0xc0] = X86_OP_ENTRY2(XADD,       E,b, G,b,            lock),
     [0xc1] = X86_OP_ENTRY2(XADD,       E,v, G,v,            lock),
     [0xc2] = X86_OP_ENTRY4(VCMP,       V,x, H,x, W,x,       vex2_rep3 p_00_66_f3_f2),
-    [0xc3] = X86_OP_ENTRY3(MOV,        EM,y,G,y, None,None, cpuid(SSE2)), /* MOVNTI */
+    /*
+     * MOVNTI.
+     * PLAN 02 §1.6: "Bytes the CPU cannot execute raise an
+     * illegal-instruction exception at execute."
+     */
+    [0xc3] = X86_OP_ENTRY3(MOV, EM, y, G, y, None, None, cpuid(SSE2) p_00),
     [0xc4] = X86_OP_ENTRY4(PINSRW,     V,dq,H,dq,E,w,       vex5 mmx p_00_66),
     [0xc5] = X86_OP_ENTRY3(PEXTRW,     G,d, U,dq,I,b,       vex5 mmx p_00_66),
     [0xc6] = X86_OP_ENTRY4(VSHUF,      V,x, H,x, W,x,       vex4 p_00_66),
@@ -1273,7 +1348,12 @@ static const X86OpEntry opcodes_0F[256] = {
     [0xe4] = X86_OP_ENTRY3(PMULHUW,   V,x, H,x, W,x,        vex4 mmx avx2_256 p_00_66),
     [0xe5] = X86_OP_ENTRY3(PMULHW,    V,x, H,x, W,x,        vex4 mmx avx2_256 p_00_66),
     [0xe6] = X86_OP_GROUP0(0FE6),
-    [0xe7] = X86_OP_ENTRY3(MOVDQ,     W,x, None,None, V,x,  vex1 mmx p_00_66), /* MOVNTQ/MOVNTDQ */
+    /*
+     * MOVNTQ/MOVNTDQ, to memory alone.
+     * PLAN 02 §1.6: "The instruction is classified as illegal, with its
+     * length, in its block's template"
+     */
+    [0xe7] = X86_OP_ENTRY3(MOVDQ, M, x, None, None, V, x, vex1 mmx p_00_66),
 
     [0xf0] = X86_OP_ENTRY3(MOVDQ,    V,x, None,None, WM,x,  vex4_unal cpuid(SSE3) p_f2), /* LDDQU */
     [0xf1] = X86_OP_ENTRY3(PSLLW_r,  V,x, H,x, W,x,         vex7 mmx avx2_256 p_00_66),
@@ -1296,14 +1376,22 @@ static const X86OpEntry opcodes_0F[256] = {
      */
     [0x0f] = X86_OP_ENTRY3(3dnow,       P,q, Q,q, I,b,        cpuid(3DNOW)),
 
-    [0x18] = X86_OP_ENTRY1(NOP,  nop,v),  /* prefetch/reserved NOP */
-    [0x19] = X86_OP_ENTRY1(NOP,  nop,v),  /* reserved NOP */
+    /*
+     * The prefetches are told from the reserved NOPs by the decode
+     * (decode_0F18), and nothing of a reserved NOP's ModRM operand is used:
+     * no address is formed for it (ChampSim Tracer, P1).
+     * PLAN 02 §1.2: "A software prefetch, a cache operation by address and a
+     * TLB maintenance operation by address carry a synthesized effective
+     * address"
+     */
+    [0x18] = X86_OP_GROUP0(0F18),         /* prefetch/reserved NOP */
+    [0x19] = X86_OP_ENTRY1(NOP,  nop, v, nolea), /* reserved NOP */
     [0x1a] = X86_OP_ENTRY1(multi0F, nop,v, nolea),  /* unconverted MPX */
     [0x1b] = X86_OP_ENTRY1(multi0F, nop,v, nolea),  /* unconverted MPX */
-    [0x1c] = X86_OP_ENTRY1(NOP,  nop,v),  /* reserved NOP */
-    [0x1d] = X86_OP_ENTRY1(NOP,  nop,v),  /* reserved NOP */
-    [0x1e] = X86_OP_ENTRY1(NOP,  nop,v),  /* reserved NOP */
-    [0x1f] = X86_OP_ENTRY1(NOP,  nop,v),  /* NOP/reserved NOP */
+    [0x1c] = X86_OP_ENTRY1(NOP,  nop, v, nolea), /* reserved NOP */
+    [0x1d] = X86_OP_ENTRY1(NOP,  nop, v, nolea), /* reserved NOP */
+    [0x1e] = X86_OP_ENTRY1(NOP,  nop, v, nolea), /* reserved NOP */
+    [0x1f] = X86_OP_ENTRY1(NOP,  nop, v, nolea), /* NOP/reserved NOP */
 
     [0x28] = X86_OP_ENTRY3(MOVDQ,      V,x,  None,None, W,x, vex1 p_00_66), /* MOVAPS */
     [0x29] = X86_OP_ENTRY3(MOVDQ,      W,x,  None,None, V,x, vex1 p_00_66), /* MOVAPS */
@@ -1345,7 +1433,11 @@ static const X86OpEntry opcodes_0F[256] = {
     [0x6f] = X86_OP_GROUP0(0F6F),
 
     [0x78] = X86_OP_GROUP0(0F78),
-    [0x79] = X86_OP_GROUP2(0F79,       V,x, U,x,       cpuid(SSE4A)),
+    /*
+     * PLAN 02 §1.6: "Bytes the CPU cannot execute raise an
+     * illegal-instruction exception at execute."
+     */
+    [0x79] = X86_OP_GROUP2(0F79, V, x, U, x, cpuid(SSE4A) p_66_f2),
     [0x7c] = X86_OP_ENTRY3(VHADD,      V,x, H,x, W,x,  vex2 cpuid(SSE3) p_66_f2),
     [0x7d] = X86_OP_ENTRY3(VHSUB,      V,x, H,x, W,x,  vex2 cpuid(SSE3) p_66_f2),
     [0x7e] = X86_OP_GROUP0(0F7E),
@@ -1438,6 +1530,15 @@ static void do_decode_0F(DisasContext *s, CPUX86State *env, X86OpEntry *entry, u
 static void decode_0F(DisasContext *s, CPUX86State *env, X86OpEntry *entry, uint8_t *b)
 {
     *b = x86_ldub_code(env, s);
+    if ((s->prefix & PREFIX_VEX) && (*b == 0x38 || *b == 0x3a)) {
+        /*
+         * VEX names the map itself: the escape bytes are no opcodes under it.
+         * PLAN 02 §1.6: "The instruction is classified as illegal, with its
+         * length, in its block's template"
+         */
+        *entry = UNKNOWN_OPCODE;
+        return;
+    }
     do_decode_0F(s, env, entry, b);
 }
 
@@ -1464,6 +1565,13 @@ static void decode_group1(DisasContext *s, CPUX86State *env, X86OpEntry *entry, 
     entry->gen = group1_gen[op];
 
     if (op == 7) {
+        /*
+         * CMP: what the row's site is under this outcome (ChampSim Tracer,
+         * P1), raised before the site is known.
+         * PLAN 02a §1: "the emulator states, from its own decode rule, the
+         * facts that do not change between executions"
+         */
+        x86_facts_outcome(s, X86_OUT_cmp);
         /* prevent writeback for CMP */
         entry->op1 = entry->op0;
         entry->op0 = X86_TYPE_None;
@@ -1526,7 +1634,11 @@ static void decode_group3(DisasContext *s, CPUX86State *env, X86OpEntry *entry, 
     int w = (*b & 1);
     int reg = (get_modrm(s, env) >> 3) & 7;
 
-    *entry = opcodes_grp3[(w << 3) | reg];
+    /*
+     * /1 is a second TEST, which every processor executes.
+     * PLAN 04 §2.1: "returns the facts up to and including the first"
+     */
+    *entry = opcodes_grp3[(w << 3) | (reg == 1 ? 0 : reg)];
 }
 
 static void decode_group4_5(DisasContext *s, CPUX86State *env, X86OpEntry *entry, uint8_t *b)
@@ -1698,9 +1810,14 @@ static const X86OpEntry opcodes_root[256] = {
     [0xD1] = X86_OP_GROUP1(group2, E,v),
     [0xD2] = X86_OP_GROUP2(group2, E,b, 1,b), /* CL */
     [0xD3] = X86_OP_GROUP2(group2, E,v, 1,b), /* CL */
-    [0xD4] = X86_OP_ENTRY2(AAM, 0,w, I,b),
-    [0xD5] = X86_OP_ENTRY2(AAD, 0,w, I,b),
-    [0xD6] = X86_OP_ENTRYw(SALC, 0,b),
+    /*
+     * Not instructions in 64-bit mode, as INTO is not (ChampSim Tracer, P1).
+     * PLAN 02 §1.6: "The instruction is classified as illegal, with its
+     * length, in its block's template"
+     */
+    [0xD4] = X86_OP_ENTRY2(AAM, 0, w, I, b, chk(i64)),
+    [0xD5] = X86_OP_ENTRY2(AAD, 0, w, I, b, chk(i64)),
+    [0xD6] = X86_OP_ENTRYw(SALC, 0, b, chk(i64)),
     [0xD7] = X86_OP_ENTRY1(XLAT, 0,b, zextT0), /* AL read/written */
 
     [0xE0] = X86_OP_ENTRYr(LOOPNE, J,b), /* implicit: CX with aflag size */
@@ -1834,7 +1951,11 @@ static const X86OpEntry opcodes_root[256] = {
     [0xCB] = X86_OP_ENTRY0(RETF),
     [0xCC] = X86_OP_ENTRY0(INT3),
     [0xCD] = X86_OP_ENTRYr(INT, I,b,  chk(vm86_iopl)),
-    [0xCE] = X86_OP_ENTRY0(INTO),
+    /*
+     * PLAN 02 §1.6: "The instruction is classified as illegal, with its
+     * length, in its block's template"
+     */
+    [0xCE] = X86_OP_ENTRY0(INTO, chk(i64)),
     [0xCF] = X86_OP_ENTRY0(IRET,      chk(vm86_iopl) svm(IRET)),
 
     /*
@@ -2237,6 +2358,17 @@ static bool decode_insn(DisasContext *s, CPUX86State *env, X86DecodeFunc decode_
         return false;
     }
 
+    /*
+     * A processor ignores VEX.L in a scalar form, which has one length.
+     * PLAN 02 §1.6: "Bytes the CPU cannot execute raise an
+     * illegal-instruction exception at execute."
+     */
+    if (e->gen == gen_VROUNDSS || e->gen == gen_VROUNDSD ||
+        (e->vex_special == X86_VEX_REPScalar &&
+         (s->prefix & (PREFIX_REPZ | PREFIX_REPNZ)))) {
+        s->vex_l = 0;
+    }
+
     /* First compute size of operands in order to initialize s->rip_offset.  */
     if (e->op0 != X86_TYPE_None) {
         if (!decode_op_size(s, e, e->s0, &decode->op[0].ot)) {
@@ -2393,9 +2525,6 @@ static bool validate_vex(DisasContext *s, X86DecodedInsn *decode)
         assert(e->vex_class == 1 || e->vex_class == 2 || e->vex_class == 4);
         if (s->prefix & (PREFIX_REPZ | PREFIX_REPNZ)) {
             e->vex_class = e->vex_class < 4 ? 3 : 5;
-            if (s->vex_l) {
-                goto illegal;
-            }
             assert(decode->e.s2 == X86_SIZE_x);
             if (decode->op[2].has_ea) {
                 decode->op[2].ot = s->prefix & PREFIX_REPZ ? MO_32 : MO_64;
@@ -2413,6 +2542,17 @@ static bool validate_vex(DisasContext *s, X86DecodedInsn *decode)
         }
     }
 
+    /*
+     * PLAN 02 §1.6: "Bytes the CPU cannot execute raise an
+     * illegal-instruction exception at execute."
+     * The SSE4a stores and the blends by XMM0 have no VEX form.
+     */
+    if ((s->prefix & PREFIX_VEX) &&
+        (e->cpuid == X86_FEAT_SSE4A || e->gen == gen_PBLENDVB ||
+         e->gen == gen_BLENDVPS || e->gen == gen_BLENDVPD)) {
+        goto illegal;
+    }
+
     switch (e->vex_class) {
     case 0:
         if (s->prefix & PREFIX_VEX) {
@@ -2427,6 +2567,16 @@ static bool validate_vex(DisasContext *s, X86DecodedInsn *decode)
     case 7:
         if (s->prefix & PREFIX_VEX) {
             if (!(s->flags & HF_AVX_EN_MASK)) {
+                goto illegal;
+            }
+            /*
+             * With no 66, F3 or F2 the row is its MMX form, which has no VEX
+             * encoding (VEX PINSRW so encoded ran into gen_pinsr's assertion).
+             * PLAN 02 §1.6: "Bytes the CPU cannot execute raise an
+             * illegal-instruction exception at execute."
+             */
+            if (e->special == X86_SPECIAL_MMX &&
+                !(s->prefix & (PREFIX_REPZ | PREFIX_REPNZ | PREFIX_DATA))) {
                 goto illegal;
             }
         } else if (e->special != X86_SPECIAL_MMX ||
@@ -2480,7 +2630,15 @@ static bool validate_vex(DisasContext *s, X86DecodedInsn *decode)
         if (s->vex_l) {
             goto illegal;
         }
-        /* All integer instructions use VEX.vvvv, so exit.  */
+        /*
+         * All integer instructions use VEX.vvvv, so exit.  RORX alone does
+         * not, and its encoding is undefined where vvvv is not 1111b.
+         * PLAN 02 §1.6: "The instruction is classified as illegal, with its
+         * length, in its block's template"
+         */
+        if (e->gen == gen_RORX && s->vex_v != 0) {
+            goto illegal;
+        }
         return true;
     }
 
@@ -2491,8 +2649,9 @@ static bool validate_vex(DisasContext *s, X86DecodedInsn *decode)
         goto illegal;
     }
 
-    if (s->flags & HF_TS_MASK) {
-        goto nm_exception;
+    /* PLAN 02a §1: "the facts that do not change between executions" */
+    if ((s->flags & HF_TS_MASK) && !gen_NM_exception(s)) {
+        return false;
     }
     if (s->flags & HF_EM_MASK) {
         goto illegal;
@@ -2517,12 +2676,55 @@ static bool validate_vex(DisasContext *s, X86DecodedInsn *decode)
     }
     return true;
 
-nm_exception:
-    gen_NM_exception(s);
-    return false;
 illegal:
     gen_illegal_opcode(s);
     return false;
+}
+
+/*
+ * The memory form of a vector operand where it is narrower than the
+ * register form the row gives, and the one its generator reads itself:
+ * CVTDQ2PD converts the low half of its source, a scalar FMA takes one
+ * element, a shift's count is 128 bits at any vector length, and a masked
+ * load reads the elements its mask selects and no other.  The base loaded
+ * the register form's width in each, past the end of the operand.
+ * PLAN 02 §1.2: "One access per architectural access, with its true
+ * address and size"
+ */
+static void decode_vector_mem(DisasContext *s, X86DecodedInsn *decode)
+{
+    static const X86GenFunc count[] = {
+        gen_PSLLW_r, gen_PSLLD_r, gen_PSLLQ_r, gen_PSRLW_r, gen_PSRLD_r,
+        gen_PSRLQ_r, gen_PSRAW_r, gen_PSRAD_r,
+    };
+    static const X86GenFunc scalar_fma[] = {
+        gen_VFMADD132Sx, gen_VFMADD213Sx, gen_VFMADD231Sx, gen_VFMSUB132Sx,
+        gen_VFMSUB213Sx, gen_VFMSUB231Sx, gen_VFNMADD132Sx, gen_VFNMADD213Sx,
+        gen_VFNMADD231Sx, gen_VFNMSUB132Sx, gen_VFNMSUB213Sx,
+        gen_VFNMSUB231Sx,
+    };
+    X86DecodedOp *op = &decode->op[2];
+    X86GenFunc gen = decode->e.gen;
+
+    if (!op->has_ea || op->unit != X86_OP_SSE) {
+        return;
+    }
+    if (gen == gen_VCVTDQ2PD) {
+        op->ot = s->vex_l ? MO_128 : MO_64;
+    } else if (gen == gen_VMASKMOVPS || gen == gen_VMASKMOVPD ||
+               gen == gen_VPMASKMOV) {
+        op->unit = X86_OP_SKIP;
+    }
+    for (int i = 0; i < ARRAY_SIZE(scalar_fma); i++) {
+        if (gen == scalar_fma[i]) {
+            op->ot = s->vex_w ? MO_64 : MO_32;
+        }
+    }
+    for (int i = 0; i < ARRAY_SIZE(count); i++) {
+        if (gen == count[i]) {
+            op->ot = MO_128;
+        }
+    }
 }
 
 /*
@@ -2552,7 +2754,28 @@ static void disas_insn(DisasContext *s, CPUState *cpu)
     s->has_modrm = false;
     s->prefix = 0;
 
+    /* PLAN 04 §2.1: "A decode site is the unit that states facts" */
+    s->facts_name = NULL;
+    s->facts_decode = NULL;
+    s->facts_out = 0;
+    s->facts_stated = false;
+
  next_byte:
+#ifdef TARGET_X86_64
+    /*
+     * A legacy prefix, or the instruction's start: a REX prefix before here
+     * does not immediately precede the opcode, and the architecture ignores
+     * it, so the registers it would have named are none of the operands.
+     * PLAN 02a §1: "every architectural register the instruction may read and
+     * every one it may write"
+     */
+    s->prefix &= ~PREFIX_REX;
+    s->vex_w = false;
+    s->rex_r = 0;
+    s->rex_x = 0;
+    s->rex_b = 0;
+ rex_prefix:
+#endif
     b = x86_ldub_code(env, s);
 
     /* Collect prefixes.  */
@@ -2601,7 +2824,13 @@ static void disas_insn(DisasContext *s, CPUState *cpu)
             s->rex_r = (b & 0x4) << 1;
             s->rex_x = (b & 0x2) << 2;
             s->rex_b = (b & 0x1) << 3;
-            goto next_byte;
+            /*
+             * Past the reset at next_byte: this prefix holds unless a legacy
+             * prefix follows it.
+             * PLAN 02a §1: "every architectural register the instruction may
+             * read and every one it may write"
+             */
+            goto rex_prefix;
         }
         break;
 #endif
@@ -2675,6 +2904,15 @@ static void disas_insn(DisasContext *s, CPUState *cpu)
         s->dflag = (REX_W(s) ? MO_64 : s->prefix & PREFIX_DATA ? MO_16 : MO_32);
         /* In 64-bit mode, 0x67 selects 32-bit addressing.  */
         s->aflag = (s->prefix & PREFIX_ADR ? MO_32 : MO_64);
+        /*
+         * In 64-bit mode an ES, CS, SS or DS override names no segment: the
+         * architecture ignores the prefix, so no base enters the address and
+         * no segment register is a source of it.
+         * PLAN 02a §1: "for each load, which registers its address depends on"
+         */
+        if (s->override >= 0 && s->override < R_FS) {
+            s->override = -1;
+        }
     } else {
         /* In 16/32-bit mode, 0x66 selects the opposite data size.  */
         if (CODE32(s) ^ ((s->prefix & PREFIX_DATA) != 0)) {
@@ -2790,9 +3028,19 @@ static void disas_insn(DisasContext *s, CPUState *cpu)
         goto illegal_op;
     }
 
+    /*
+     * The row the decode ended on is the instruction's site, named once its
+     * operands are settled and before the checks that fault an instruction
+     * the CPU does have.  Such an instruction is stated without the code it
+     * did not reach.
+     * PLAN 04 §2.1: "A decode site is the unit that states facts"
+     */
+    x86_facts_begin(s, &decode);
     if (!validate_vex(s, &decode)) {
+        x86_facts_end(s, &decode, false);
         return;
     }
+    decode_vector_mem(s, &decode);
 
     /*
      * Checks that result in #GP or VMEXIT come second.  Intercepts are
@@ -2837,6 +3085,17 @@ static void disas_insn(DisasContext *s, CPUState *cpu)
     }
     if (s->prefix & PREFIX_LOCK) {
         assert(decode.op[0].has_ea && !decode.op[2].has_ea);
+        /*
+         * PLAN 02 §1.5: "an atomic read-modify-write is its arithmetic
+         * operation, an exchange or compare-and-swap is an exchange"
+         * The memory operations of the code generator are how the emulator
+         * performs it (x86_facts_locked).
+         */
+        x86_facts_outcome(s, X86_OUT_lock);
+        if (s->facts_stated) {
+            insn_facts_own_mem(tcg_ctx->insn_facts, true);
+            s->facts_locked = true;
+        }
         gen_load(s, &decode, 2, s->T1);
         decode.e.gen(s, &decode);
     } else {
@@ -2850,6 +3109,7 @@ static void disas_insn(DisasContext *s, CPUState *cpu)
         decode.e.gen(s, &decode);
         gen_writeback(s, &decode, 0, s->T0);
     }
+    x86_facts_end(s, &decode, true);
 
     /*
      * Write back flags after last memory access.  Some older ALU instructions, as
@@ -2885,6 +3145,8 @@ static void disas_insn(DisasContext *s, CPUState *cpu)
     return;
  gp_fault:
     gen_exception_gpf(s);
+    /* PLAN 04 §2.1: "A decode site is the unit that states facts" */
+    x86_facts_end(s, &decode, false);
     return;
  illegal_op:
     gen_illegal_opcode(s);

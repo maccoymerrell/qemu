@@ -128,6 +128,21 @@ int get_pg_mode(CPUX86State *env)
     return pg_mode;
 }
 
+/*
+ * A descriptor is the instruction's own datum, read from its table in one
+ * access of eight bytes.
+ * PLAN 02a §2: "an access the emulator performs in pieces is reported as the
+ * one access the architecture performs"
+ */
+static void load_descriptor(CPUX86State *env, target_ulong ptr, uint32_t *e1,
+                            uint32_t *e2, uintptr_t retaddr)
+{
+    uint64_t descriptor = cpu_ldq_kernel_ra(env, ptr, retaddr);
+
+    *e1 = descriptor;
+    *e2 = descriptor >> 32;
+}
+
 /* return non zero if error */
 static inline int load_segment_ra(CPUX86State *env, uint32_t *e1_ptr,
                                uint32_t *e2_ptr, int selector,
@@ -147,8 +162,7 @@ static inline int load_segment_ra(CPUX86State *env, uint32_t *e1_ptr,
         return -1;
     }
     ptr = dt->base + index;
-    *e1_ptr = cpu_ldl_kernel_ra(env, ptr, retaddr);
-    *e2_ptr = cpu_ldl_kernel_ra(env, ptr + 4, retaddr);
+    load_descriptor(env, ptr, e1_ptr, e2_ptr, retaddr);
     return 0;
 }
 
@@ -548,8 +562,10 @@ static int switch_tss_ra(CPUX86State *env, int tss_selector,
             raise_exception_err_ra(env, EXCP0A_TSS, new_ldt & 0xfffc, retaddr);
         }
         ptr = dt->base + index;
-        e1 = cpu_ldl_kernel_ra(env, ptr, retaddr);
-        e2 = cpu_ldl_kernel_ra(env, ptr + 4, retaddr);
+        /*
+         * PLAN 02a §2: "reported as the one access the architecture performs"
+         */
+        load_descriptor(env, ptr, &e1, &e2, retaddr);
         if ((e2 & DESC_S_MASK) || ((e2 >> DESC_TYPE_SHIFT) & 0xf) != 2) {
             raise_exception_err_ra(env, EXCP0A_TSS, new_ldt & 0xfffc, retaddr);
         }
@@ -671,8 +687,8 @@ static void do_interrupt_protected(CPUX86State *env, int intno, int is_int,
         raise_exception_err(env, EXCP0D_GPF, intno * 8 + 2);
     }
     ptr = dt->base + intno * 8;
-    e1 = cpu_ldl_kernel(env, ptr);
-    e2 = cpu_ldl_kernel(env, ptr + 4);
+    /* PLAN 02a §2: "reported as the one access the architecture performs" */
+    load_descriptor(env, ptr, &e1, &e2, 0);
     /* check gate type */
     type = (e2 >> DESC_TYPE_SHIFT) & 0x1f;
     switch (type) {
@@ -929,7 +945,12 @@ static void do_interrupt64(CPUX86State *env, int intno, int is_int,
     target_ulong ptr;
     int type, dpl, selector, cpl, ist;
     int has_error_code, new_stack;
-    uint32_t e1, e2, e3, eflags;
+    /*
+     * e1 and e2 are the gate's first half and e3 and e4 its second, each in
+     * one access.
+     * PLAN 02a §2: "reported as the one access the architecture performs"
+     */
+    uint32_t e1, e2, e3, e4, eflags;
     target_ulong old_eip, offset;
     bool set_rf;
     StackAccess sa;
@@ -951,9 +972,8 @@ static void do_interrupt64(CPUX86State *env, int intno, int is_int,
         raise_exception_err(env, EXCP0D_GPF, intno * 8 + 2);
     }
     ptr = dt->base + intno * 16;
-    e1 = cpu_ldl_kernel(env, ptr);
-    e2 = cpu_ldl_kernel(env, ptr + 4);
-    e3 = cpu_ldl_kernel(env, ptr + 8);
+    load_descriptor(env, ptr, &e1, &e2, 0);
+    load_descriptor(env, ptr + 8, &e3, &e4, 0);
     /* check gate type */
     type = (e2 >> DESC_TYPE_SHIFT) & 0x1f;
     switch (type) {
@@ -1275,8 +1295,11 @@ void helper_lldt(CPUX86State *env, int selector)
             raise_exception_err_ra(env, EXCP0D_GPF, selector & 0xfffc, GETPC());
         }
         ptr = dt->base + index;
-        e1 = cpu_ldl_kernel_ra(env, ptr, GETPC());
-        e2 = cpu_ldl_kernel_ra(env, ptr + 4, GETPC());
+        /*
+         * PLAN 02a §2: "an access the emulator performs in pieces is reported
+         * as the one access the architecture performs"
+         */
+        load_descriptor(env, ptr, &e1, &e2, GETPC());
         if ((e2 & DESC_S_MASK) || ((e2 >> DESC_TYPE_SHIFT) & 0xf) != 2) {
             raise_exception_err_ra(env, EXCP0D_GPF, selector & 0xfffc, GETPC());
         }
@@ -1285,9 +1308,14 @@ void helper_lldt(CPUX86State *env, int selector)
         }
 #ifdef TARGET_X86_64
         if (env->hflags & HF_LMA_MASK) {
-            uint32_t e3;
+            /*
+             * The descriptor's second half.
+             * PLAN 02a §2: "reported as the one access the architecture
+             * performs"
+             */
+            uint32_t e3, e4;
 
-            e3 = cpu_ldl_kernel_ra(env, ptr + 8, GETPC());
+            load_descriptor(env, ptr + 8, &e3, &e4, GETPC());
             load_seg_cache_raw_dt(&env->ldt, e1, e2);
             env->ldt.base |= (target_ulong)e3 << 32;
         } else
@@ -1330,8 +1358,7 @@ void helper_ltr(CPUX86State *env, int selector)
             raise_exception_err_ra(env, EXCP0D_GPF, selector & 0xfffc, GETPC());
         }
         ptr = dt->base + index;
-        e1 = cpu_ldl_kernel_ra(env, ptr, GETPC());
-        e2 = cpu_ldl_kernel_ra(env, ptr + 4, GETPC());
+        load_descriptor(env, ptr, &e1, &e2, GETPC());
         type = (e2 >> DESC_TYPE_SHIFT) & 0xf;
         if ((e2 & DESC_S_MASK) ||
             (type != 1 && type != 9)) {
@@ -1342,10 +1369,14 @@ void helper_ltr(CPUX86State *env, int selector)
         }
 #ifdef TARGET_X86_64
         if (env->hflags & HF_LMA_MASK) {
+            /*
+             * The descriptor's second half.
+             * PLAN 02a §2: "reported as the one access the architecture
+             * performs"
+             */
             uint32_t e3, e4;
 
-            e3 = cpu_ldl_kernel_ra(env, ptr + 8, GETPC());
-            e4 = cpu_ldl_kernel_ra(env, ptr + 12, GETPC());
+            load_descriptor(env, ptr + 8, &e3, &e4, GETPC());
             if ((e4 >> DESC_TYPE_SHIFT) & 0xf) {
                 raise_exception_err_ra(env, EXCP0D_GPF, selector & 0xfffc, GETPC());
             }
@@ -1395,8 +1426,7 @@ void helper_load_seg(CPUX86State *env, int seg_reg, int selector)
             raise_exception_err_ra(env, EXCP0D_GPF, selector & 0xfffc, GETPC());
         }
         ptr = dt->base + index;
-        e1 = cpu_ldl_kernel_ra(env, ptr, GETPC());
-        e2 = cpu_ldl_kernel_ra(env, ptr + 4, GETPC());
+        load_descriptor(env, ptr, &e1, &e2, GETPC());
 
         if (!(e2 & DESC_S_MASK)) {
             raise_exception_err_ra(env, EXCP0D_GPF, selector & 0xfffc, GETPC());

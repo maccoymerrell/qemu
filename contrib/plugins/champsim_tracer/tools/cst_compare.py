@@ -21,7 +21,7 @@
 # PLAN validation §3: "a run passes when every difference is a recorded choice and fails on any
 # other"
 #
-# Two sources are read here.  The golden tracer is a flawed reference: nothing below resolves a
+# Three sources are read here.  The golden tracer is a flawed reference: nothing below resolves a
 # difference toward it.  Its trace is read through its own decoder's raw view, which names
 # every field of the wire by the trace's own maps, for its dictionary.
 # PLAN validation §1: "a difference from the golden is adjudicated on correctness, never
@@ -30,6 +30,10 @@
 # user-mode lines of its one hart are one stream, and it holds no dictionary.
 # PLAN validation §1: "correct path: the committed instruction stream with register writes,
 # memory accesses and CSR reads"
+# gem5's execution trace of a program it ran in syscall-emulation mode is the correct path as a
+# third machine ran it: one stream, each instruction with the one result and the one memory
+# address its line gives.
+# PLAN validation §1: "correct path on all four; **the only arbiter of wrong-path content**"
 #
 # Exit status: 0 every difference is recorded; 1 a disagreement; 2 the harness could not
 # compare (a decoder that fails, a view it cannot read, no content in common).
@@ -67,7 +71,9 @@ Dictionary = collections.namedtuple('Dictionary', 'isa insns blocks')
 # number, its opcode and branch type by name where the source names them, the registers it
 # wrote as (name, value), value None where the source carries none, the addresses it read, its
 # stores as (address, size, value), the PC control went to after it and whether it was taken
-# (each None where the source does not say).
+# (each None where the source does not say).  The registers written, the loads or the stores
+# are None as a whole where the source does not state them for the instruction, which is not
+# the empty list of an instruction it states to have none.
 # PLAN validation §3: "aligns the two streams instruction by instruction (by PC and order
 # within a thread)"
 Step = collections.namedtuple('Step', 'pc word size opcode kind writes loads stores went taken')
@@ -522,11 +528,11 @@ SPIKE_LINE = re.compile(r'core\s+(\d+): (\d) 0x([0-9a-f]+) \(0x([0-9a-f]+)\)(.*)
 SPIKE_SHAPE = re.compile(r'e\d+|mf?\d+|l\d+')
 SPIKE_REGISTER = re.compile(r'[xfv]\d+|c\d+_\w+')
 
-# Spike's names in the trace's: the integer registers, and the CSRs the tracer's register map
-# gives an id of their own, by CSR number.
 # PLAN 04 §3.2: "`GPR n → REG_GPR{n}` (RISC-V `x0`, MIPS `$zero`, AArch64 `xzr` → `REG_ZERO`;
 # the architected `SP`, `LR`, frame pointer → their singletons)"
-SPIKE_GPR = {0: 'REG_ZERO', 1: 'REG_LR', 2: 'REG_SP', 8: 'REG_FP_REG'}
+# RISC-V's registers in the trace's names, whichever source prints them: the integer registers
+# by number, and the CSRs the tracer's register map gives an id of their own, by CSR number.
+RISCV_GPR = {0: 'REG_ZERO', 1: 'REG_LR', 2: 'REG_SP', 8: 'REG_FP_REG'}
 # PLAN 04 §3.2: "RISC-V `vstart → REG_VSTART`, `vcsr`/MSACSR → `REG_VCSR`, every other `SYS →
 # REG_SYS`."
 SPIKE_CSR = {0x001: 'REG_FCSR', 0x002: 'REG_FCSR', 0x003: 'REG_FCSR', 0x008: 'REG_VSTART',
@@ -539,7 +545,7 @@ def spike_register(token):
         return SPIKE_CSR.get(int(token[1:].split('_')[0]), 'REG_SYS')
     number = int(token[1:])
     if token[0] == 'x':
-        return SPIKE_GPR.get(number, 'REG_GPR%d' % number)
+        return RISCV_GPR.get(number, 'REG_GPR%d' % number)
     return ('REG_FPR%d' if token[0] == 'f' else 'REG_VEC%d') % number
 
 
@@ -588,10 +594,6 @@ def read_spike(lines):
     return Content(None, {0: after + steps[-1:]})
 
 
-def spike_text(args):
-    return lines_in(args.reference)
-
-
 # The recorded differences from Spike's commit log, each adjudicated from the plan and the
 # architecture.
 SPIKE_RISCV = [
@@ -627,11 +629,132 @@ SPIKE_RISCV = [
         'its own memory and logs no write for it'),
 ]
 
+# --- gem5's execution trace ----------------------------------------------------------------------
+
+# A line of the trace (--debug-flags=ExecAll): the CPU and the thread, the PC, and after it
+# `[@symbol] : disassembly : class : D=<result> A=<address> flags=(...)`.  The line that only
+# heads the micro-ops of an instruction ends at its disassembly.
+GEM5_LINE = re.compile(r'\s*\d+: (\S+: A\d+ T\d+) : 0x([0-9a-f]+)(\s.*\s:\s.*)')
+GEM5_X = ('zero ra sp gp tp t0 t1 t2 s0 s1 a0 a1 a2 a3 a4 a5 a6 a7 s2 s3 s4 s5 s6 s7 s8 s9 s10 '
+          's11 t3 t4 t5 t6').split()
+GEM5_F = ('ft0 ft1 ft2 ft3 ft4 ft5 ft6 ft7 fs0 fs1 fa0 fa1 fa2 fa3 fa4 fa5 fa6 fa7 fs2 fs3 fs4 '
+          'fs5 fs6 fs7 fs8 fs9 fs10 fs11 ft8 ft9 ft10 ft11').split()
+# The register a line's result is of, where the disassembly does not print it first: a
+# compressed indirect call prints the register it jumps through, and links ra.
+GEM5_UNPRINTED = {'c_jalr': 'ra'}
+
+
+# PLAN 04 §3.2: "`GPR n → REG_GPR{n}` (RISC-V `x0`, MIPS `$zero`, AArch64 `xzr` → `REG_ZERO`;
+# the architected `SP`, `LR`, frame pointer → their singletons)"
+def gem5_register(name):
+    """The trace's name of a scalar register as gem5 prints it; None for anything else."""
+    if name in GEM5_X:
+        return RISCV_GPR.get(GEM5_X.index(name), 'REG_GPR%d' % GEM5_X.index(name))
+    return 'REG_FPR%d' % GEM5_F.index(name) if name in GEM5_F else None
+
+
+# What a line states is read by its flags.  Its result is the value of the register printed
+# first, the destination; a write of the zero register is not taken from it, whose result
+# there is the value computed and not the register's.  A store-conditional has its line
+# whether it stored or not, and its result says which.  An atomic read-modify-write's line
+# gives its load and not its store, and the line of a vector instruction or of one of its
+# micro-ops gives whole registers and temporaries: what a line does not give is left unstated.
+# gem5 adds a prefetch's offset unsigned, as it prints it, where the architecture's is the
+# sign-extended imm[11:5] << 5: the address is normalised to the offset gem5 printed, read
+# signed.
+# PLAN validation §1: "the referee's workaround table for a Capstone or LLVM defect, in the
+# validator's cell for a PIN, Spike or gem5 normalisation"
+def gem5_fold(step, disassembly, results):
+    """One line's facts into the step of its instruction; the fields it leaves unstated."""
+    flags = re.search(r'flags=\((.*?)\)', results)
+    if not flags:
+        raise Failure('gem5\'s trace has a line without its flags at 0x%x: is this '
+                      '--debug-flags=ExecAll output?' % step.pc)
+    flags = set(flags.group(1).split('|'))
+    result, address = (int(found.group(1), 16) if found else None for found in
+                       (re.search(r'D=(0x[0-9a-f]+)', results),
+                        re.search(r'A=(0x[0-9a-f]+)', results)))
+    mnemonic, _, operands = disassembly.partition(' ')
+    register = gem5_register(GEM5_UNPRINTED.get(mnemonic, operands.split(',')[0].strip()))
+    if 'IsVector' in flags and register is None:
+        return {'writes', 'loads', 'stores'}
+    if flags & {'IsDataPrefetch', 'IsInstPrefetch'}:
+        offset = int(operands.split('(')[0])
+        step.loads.append(address - (4096 if offset >= 2048 else 0))
+        return set()
+    if 'IsStoreConditional' in flags:
+        step.stores.extend([(address, None, None)] if result == 0 else [])
+    elif 'IsStore' in flags:
+        step.stores.append((address, None, result))
+        return set()
+    elif address is not None:
+        step.loads.append(address)
+    if result is not None and register not in (None, 'REG_ZERO'):
+        step.writes.append((register, result))
+    return {'stores'} if 'IsAtomic' in flags else set()
+
+
+def read_gem5(lines):
+    """The one stream of gem5's execution trace: an instruction for every line that is not of
+    a micro-op, with what its line and the lines of its micro-ops state."""
+    steps, unstated, threads = [], [], set()
+    for line in lines:
+        found = GEM5_LINE.match(line)
+        if not found:
+            continue
+        threads.add(found.group(1))
+        pc = int(found.group(2), 16)
+        _, disassembly, *results = re.split(r'\s+:\s+', found.group(3))
+        if len(results) < 2 or 'IsMicroop' not in results[1]:
+            steps.append(Step(pc=pc, word=None, size=None, opcode=None, kind=None, writes=[],
+                              loads=[], stores=[], went=None, taken=None))
+            unstated.append(set())
+        elif not steps or steps[-1].pc != pc:
+            raise Failure('gem5\'s trace has a micro-op at 0x%x and no instruction before it'
+                          % pc)
+        if len(results) > 1:
+            unstated[-1] |= gem5_fold(steps[-1], disassembly, results[1])
+    if len(threads) != 1:
+        raise Failure('the text holds the execution trace of %d threads: is this gem5 '
+                      '--debug-flags=ExecAll output of one thread?' % len(threads))
+    # where control went after an instruction is the PC of the next one
+    after = [following.pc for following in steps[1:]] + [None]
+    return Content(None, {0: [step._replace(went=went, **dict.fromkeys(silent))
+                              for step, went, silent in zip(steps, after, unstated)]})
+
+
+# The recorded differences from gem5's execution trace of a RISC-V program.
+GEM5_RISCV = [
+    Row('silent', 'stream', 'GEN_OP_SYSCALL', 'present', NOTHING,
+        'gem5\'s execution trace has no line for an environment call of a program whose '
+        'system calls it emulates; the trace records it as the instruction that retired '
+        '(02 §3.2)'),
+    Row('choice', 'writes', ANY, 'REG_ZERO=0x0', NOTHING,
+        'the zero register is a real register: a write of it is recorded (02 §1.1)'),
+    Row('silent', 'writes', ANY, 'REG_FLAGS', NOTHING,
+        'an instruction that changes FP or vector state sets mstatus.FS or VS to Dirty, and '
+        'every architectural write is a destination (02 §1.1); gem5\'s line gives one result'),
+    Row('silent', 'writes', 'GEN_OP_MOV', r'REG_VCTRL=0x[0-9a-f]+', NOTHING,
+        'vsetvli and its kin write vl and vtype (02 §1.1); gem5\'s line gives the result in '
+        'rd'),
+    Row('silent', 'writes', 'GEN_OP_MOV', 'REG_FCSR', NOTHING,
+        'a CSR instruction writes its CSR (02 §1.1); gem5\'s line gives the result in rd'),
+]
+
+
+# Spike's log and gem5's execution trace are text as they stand.
+# PLAN validation §4: "one comparison harness with a reader per source: correct path and
+# wrong-path content from each tool's own trace format"
+def plain_text(args):
+    return lines_in(args.reference)
+
+
 # A source: how its trace is brought to text, how the text is read, its recorded rows by ISA,
 # and whether what it holds is of the body (the trace is then decoded whole).
 Source = collections.namedtuple('Source', 'text read rows body')
 SOURCES = {'golden': Source(golden_text, read_golden, GOLDEN_ROWS, False),
-           'spike': Source(spike_text, read_spike, {'riscv64': SPIKE_RISCV}, True)}
+           'spike': Source(plain_text, read_spike, {'riscv64': SPIKE_RISCV}, True),
+           'gem5': Source(plain_text, read_gem5, {'riscv64': GEM5_RISCV}, True)}
 
 
 # --- the comparison ------------------------------------------------------------------------------
@@ -698,37 +821,45 @@ def compare(ours, theirs):
 BY_NAME = ('REG_FCSR', 'REG_VCSR', 'REG_FLAGS', 'REG_SYS')
 
 
+# What two steps state of one field, each side as the values the comparison holds against the
+# other's: the registers written (`NAME=0x<value>`), the loads (`<k>:0x<address>`), the stores
+# (`<k>:0x<address>/<size>=0x<value>`).  A value, and a store's size, is there where both
+# sides carry it.
 # PLAN validation §3: "opcode class, operand sets, access addresses and sizes, values where
 # both carry them, branch direction and target"
+def written(mine, other):
+    bare = set(BY_NAME) | {name for name, value in mine + other if value is None}
+    return [[name if name in bare else '%s=0x%x' % (name, value) for name, value in side]
+            for side in (mine, other)]
+
+
+def loaded(mine, other):
+    return [['%d:0x%x' % access for access in enumerate(side)] for side in (mine, other)]
+
+
+def stored(mine, other):
+    sized = all(size is not None for _, size, _ in mine + other)
+    valued = all(datum is not None for _, _, datum in mine + other)
+    return [['%d:0x%x' % (k, address) + ('/%d' % size if sized else '') +
+             ('=0x%x' % datum if valued else '')
+             for k, (address, size, datum) in enumerate(side)] for side in (mine, other)]
+
+
 def compare_steps(ours, theirs):
     """Every field on which one executed instruction differs between the trace and the
-    reference: the registers written (`NAME=0x<value>`), the loads (`<k>:0x<address>`), the
-    stores (`<k>:0x<address>/<size>=0x<value>`), where control went, and the direction where
-    the next PC shows one (a branch to its own fall-through has a direction it does not
-    show).  A value is compared where both carry it."""
-    bare = set(BY_NAME) | {name for step in (ours, theirs) for name, value in step.writes
-                           if value is None}
-    valued = all(datum is not None for step in (ours, theirs) for _, _, datum in step.stores)
-
-    def writes(step):
-        return [name if name in bare else '%s=0x%x' % (name, value)
-                for name, value in step.writes]
-
-    def stores(step):
-        return ['%d:0x%x/%d' % (k, address, size) + ('=0x%x' % datum if valued else '')
-                for k, (address, size, datum) in enumerate(step.stores)]
-
-    def loads(step):
-        return ['%d:0x%x' % (k, address) for k, address in enumerate(step.loads)]
-
-    out = differ('writes', ours.opcode, writes(ours), writes(theirs))
-    out += differ('loads', ours.opcode, loads(ours), loads(theirs))
-    out += differ('stores', ours.opcode, stores(ours), stores(theirs))
+    reference: the registers written, the loads and the stores, each where both state it,
+    where control went, and the direction where the next PC shows one (a branch to its own
+    fall-through has a direction it does not show)."""
+    out = []
+    for field, held in (('writes', written), ('loads', loaded), ('stores', stored)):
+        mine, other = getattr(ours, field), getattr(theirs, field)
+        if mine is not None and other is not None:
+            out += differ(field, ours.opcode, *held(mine, other))
     if ours.went is not None and theirs.went is not None:
         out += differ('went', ours.opcode, [hex(ours.went)], [hex(theirs.went)])
         if ours.taken is not None and ours.went != ours.pc + ours.size:
             out += differ('taken', ours.opcode, [ours.taken],
-                          [theirs.went != theirs.pc + theirs.size])
+                          [theirs.went != ours.pc + ours.size])
     return out
 
 
@@ -738,10 +869,11 @@ def walk(ours, theirs):
     """(the steps both streams hold, paired in order; the steps one of them holds alone, each
     a difference of the field `stream`).  A step only the trace holds is passed over, so the
     walk goes on wherever a row records why the reference has none; past a step only the
-    reference holds there is no going on, and what is left of it is one difference."""
+    reference holds there is no going on, and what is left of it is one difference.  Two
+    steps pair on their PC, and on the instruction word where the reference gives one."""
     pairs, lone, at = [], [], 0
     for step in ours:
-        if at < len(theirs) and (step.pc, step.word) == (theirs[at].pc, theirs[at].word):
+        if at < len(theirs) and step.pc == theirs[at].pc and theirs[at].word in (None, step.word):
             pairs.append((step, theirs[at]))
             at += 1
         else:
@@ -839,7 +971,8 @@ def report(rows, by_row, open_diffs, limit):
             continue
         shown.add(d)
         where = 'the block at 0x%x' % subject.start if isinstance(subject, Block) else \
-            '0x%x %s' % (subject.pc, getattr(subject, 'raw', None) or '%x' % subject.word)
+            '0x%x %s' % (subject.pc, getattr(subject, 'raw', None) or
+                         ('' if subject.word is None else '%x' % subject.word))
         print('DISAGREE %-16s %-18s x%-5d trace-only {%s} reference-only {%s}  first at %s'
               % (d.field, d.name, classes[d], ','.join(sorted(d.trace)),
                  ','.join(sorted(d.ref)), where))
@@ -870,7 +1003,8 @@ def main():
     parser = argparse.ArgumentParser(description='Compare a trace with a reference source.')
     parser.add_argument('trace', nargs='?', help='TRACE.cst (needs --cst-decode)')
     parser.add_argument('reference', nargs='?', help='the source\'s trace of the same program: '
-                        'the golden tracer\'s .cst, or Spike\'s log (spike -l --log-commits)')
+                        'the golden tracer\'s .cst, Spike\'s log (spike -l --log-commits), or '
+                        'gem5\'s execution trace (--debug-flags=ExecAll)')
     parser.add_argument('--against', required=True, choices=sorted(SOURCES))
     parser.add_argument('--cst-decode', help='the cst_decode of the build under test')
     parser.add_argument('--reference-decode', help='the source\'s own decoder (golden)')

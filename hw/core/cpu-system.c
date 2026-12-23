@@ -92,6 +92,33 @@ int cpu_asidx_from_attrs(CPUState *cpu, MemTxAttrs attrs)
     return ret;
 }
 
+/*
+ * PLAN 04 §2.4: "`prot & PAGE_EXEC`, and `address_space_translate` of
+ * `paddr` lands in a RAM or ROM `MemoryRegion`"
+ * A RAM device is host memory that is a device's, and is not read either.
+ * The address space is the one an access with @attrs reaches: a CPU with
+ * more than one has other memory at the same address in each.
+ */
+void *cpu_ram_ptr(CPUState *cpu, hwaddr paddr, MemTxAttrs attrs, hwaddr len,
+                  uint64_t *ram_addr)
+{
+    int asidx = cpu_asidx_from_attrs(cpu, attrs);
+    hwaddr xlat, span = len;
+    MemoryRegion *mr;
+
+    RCU_READ_LOCK_GUARD();
+    mr = address_space_translate(cpu_get_address_space(cpu, asidx), paddr,
+                                 &xlat, &span, false, attrs);
+    if (span < len || memory_region_is_ram_device(mr) ||
+        !(memory_region_is_ram(mr) || memory_region_is_romd(mr))) {
+        return NULL;
+    }
+    if (ram_addr) {
+        *ram_addr = memory_region_get_ram_addr(mr) + xlat;
+    }
+    return (uint8_t *)memory_region_get_ram_ptr(mr) + xlat;
+}
+
 int cpu_write_elf32_qemunote(WriteCoreDumpFunction f, CPUState *cpu,
                              void *opaque)
 {

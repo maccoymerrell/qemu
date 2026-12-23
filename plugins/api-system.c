@@ -17,6 +17,14 @@
 #include "hw/boards.h"
 #include "qemu/plugin-memory.h"
 #include "qemu/plugin.h"
+/*
+ * PLAN 04 §2.4: "One `TCGCPUOps` hook per fact; `plugins/api.c` wraps each
+ * into the `qemu_plugin_*` function of 03"
+ */
+#include "accel/tcg/cpu-ops.h"
+#include "exec/page-protection.h"
+#include "exec/target_page.h"
+#include "plugin.h"
 
 /*
  * In system mode we cannot trace the binary being executed so the
@@ -127,5 +135,246 @@ void qemu_plugin_update_ns(const void *handle, int64_t new_time)
         async_run_on_cpu(current_cpu,
                          advance_virtual_time__async,
                          RUN_ON_CPU_HOST_ULONG(new_time));
+    }
+}
+
+/*
+ * The state view (03 P4) in system mode, from the hooks a target fills.
+ * The wrappers are here and not in api.c because a target's hook table is
+ * laid out by mode, and api.c is built once for both.
+ * PLAN 04 §2.4: "One `TCGCPUOps` hook per fact; `plugins/api.c` wraps each
+ * into the `qemu_plugin_*` function of 03"
+ * PLAN 04 §2.4: "P4, returning user-mode constants where the hook is absent
+ * (`priv = PRIV_USER`, `paging = true`,"
+ */
+typedef struct StateView {
+    unsigned int priv;
+    uint64_t root;
+    bool programmed;
+    bool paging;
+    const char *no_root;        /* why the core has no root register */
+} StateView;
+
+static StateView state_view(CPUState *cpu)
+{
+    const TCGCPUOps *ops = cpu->cc->tcg_ops;
+    StateView s = { .priv = PRIV_USER, .programmed = true, .paging = true };
+
+    if (ops->plugin_state) {
+        s.no_root = ops->plugin_state(cpu, &s.priv, &s.root, &s.programmed,
+                                      &s.paging);
+    }
+    return s;
+}
+
+unsigned int plugin_priv_level(CPUState *cpu)
+{
+    return state_view(cpu).priv;
+}
+
+PRIV qemu_plugin_priv_level(unsigned int vcpu_index)
+{
+    return plugin_priv_level(plugin_asking_cpu(vcpu_index));
+}
+
+/*
+ * PLAN 04 §2.4: "with `programmed = false` and a static reason), which T7
+ * refuses (02 §5.4)."
+ */
+bool qemu_plugin_addr_space_root(unsigned int vcpu_index, uint64_t *root,
+                                 const char **reason)
+{
+    StateView s = state_view(plugin_asking_cpu(vcpu_index));
+
+    *root = s.root;
+    *reason = s.no_root;
+    return s.programmed && !s.no_root;
+}
+
+bool qemu_plugin_paging_enabled(unsigned int vcpu_index)
+{
+    return state_view(plugin_asking_cpu(vcpu_index)).paging;
+}
+
+bool qemu_plugin_vaddr_is_kernel(unsigned int vcpu_index, uint64_t vaddr)
+{
+    CPUState *cpu = plugin_asking_cpu(vcpu_index);
+    const TCGCPUOps *ops = cpu->cc->tcg_ops;
+
+    return ops->vaddr_is_kernel && ops->vaddr_is_kernel(cpu, vaddr);
+}
+
+/*
+ * PLAN 04 §2.4: "gains). Two plugin functions wrap it:
+ * `qemu_plugin_fetchable` = the FETCH walk succeeds,"
+ * PLAN 04 §2.4: "`prot & PAGE_EXEC`, and `address_space_translate` of
+ * `paddr` lands in a RAM or ROM `MemoryRegion`"
+ */
+bool plugin_fetch_page(CPUState *cpu, vaddr addr, unsigned int priv,
+                       void **hostp, uint64_t *page)
+{
+    const TCGCPUOps *ops = cpu->cc->tcg_ops;
+    MemTxAttrs attrs;
+    hwaddr paddr;
+    void *host;
+    int prot;
+
+    if (!ops->probe_translate ||
+        !ops->probe_translate(cpu, addr, MMU_INST_FETCH, priv, &paddr,
+                              &prot, &attrs) ||
+        !(prot & PAGE_EXEC)) {
+        return false;
+    }
+    host = cpu_ram_ptr(cpu, paddr, attrs, 1, page);
+    if (host && hostp) {
+        *hostp = host;
+    }
+    return host != NULL;
+}
+
+bool qemu_plugin_fetchable(unsigned int vcpu_index, uint64_t vaddr, PRIV priv)
+{
+    return plugin_fetch_page(plugin_asking_cpu(vcpu_index), vaddr, priv,
+                             NULL, NULL);
+}
+
+/*
+ * PLAN 04 §2.4: "current privilege succeeds and lands in RAM (false for a
+ * device or no translation). User mode:"
+ */
+bool qemu_plugin_phys_page(unsigned int vcpu_index, uint64_t vaddr,
+                           uint64_t *ppage)
+{
+    CPUState *cpu = plugin_asking_cpu(vcpu_index);
+    const TCGCPUOps *ops = cpu->cc->tcg_ops;
+    MemTxAttrs attrs;
+    hwaddr paddr;
+    int prot;
+
+    if (!ops->probe_translate ||
+        !ops->probe_translate(cpu, vaddr, MMU_DATA_LOAD,
+                              plugin_priv_level(cpu), &paddr, &prot,
+                              &attrs) ||
+        !cpu_ram_ptr(cpu, paddr, attrs, 1, NULL)) {
+        return false;
+    }
+    *ppage = paddr & qemu_target_page_mask();
+    return true;
+}
+
+/*
+ * PLAN 04 §2.2: "read-back of the bytes just transferred), phys_page? }`"
+ * PLAN 02 §1: "in system mode with
+ * `physaddr=1` the physical page it touched"
+ *
+ * The page of an access is its own translation's: the walk above made at
+ * the MMU index the access @info was made at, and in its direction.  The
+ * translation of the privilege that executes is not that of an access made
+ * as another level's or under another regime (an unprivileged load from a
+ * privileged level, a hypervisor's load as its guest, a descriptor read
+ * from user code).
+ */
+bool qemu_plugin_mem_phys_page(unsigned int vcpu_index,
+                               qemu_plugin_meminfo_t info, uint64_t vaddr,
+                               uint64_t *ppage)
+{
+    CPUState *cpu = plugin_asking_cpu(vcpu_index);
+    const TCGCPUOps *ops = cpu->cc->tcg_ops;
+    bool store = get_plugin_meminfo_rw(info) & QEMU_PLUGIN_MEM_W;
+    MemTxAttrs attrs;
+    hwaddr paddr;
+    int prot;
+
+    if (!ops->probe_translate_idx ||
+        !ops->probe_translate_idx(cpu, vaddr,
+                                  store ? MMU_DATA_STORE : MMU_DATA_LOAD,
+                                  get_mmuidx(info), &paddr, &prot, &attrs) ||
+        !cpu_ram_ptr(cpu, paddr, attrs, 1, NULL)) {
+        return false;
+    }
+    *ppage = paddr & qemu_target_page_mask();
+    return true;
+}
+
+/*
+ * The page the tracer's own read of @addr goes to: the one a fetch there at
+ * a privilege under the current one translates to, the lowest first, and
+ * where there is none the one a debugger's look from the current level
+ * finds.  A level with a regime of its own (RISC-V's M, which translates
+ * nothing; a monitor's EL3; a hypervisor's EL2) works for the address space
+ * under it, which it was called from and returns to: the traced program's
+ * bytes are in that space and not in the level's own.  At a level of the
+ * program's own regime a lower privilege's translation of an address is the
+ * same page or none.
+ * PLAN 02 §5.6: "Firmware or hypervisor work entered synchronously from a
+ * traced thread (SBI calls, `hvc`/`smc`) is that thread's work one level
+ * deeper."
+ */
+static hwaddr plugin_read_page(CPUState *cpu, vaddr addr, MemTxAttrs *attrs)
+{
+    const TCGCPUOps *ops = cpu->cc->tcg_ops;
+    StateView s = state_view(cpu);
+    hwaddr paddr;
+    int prot;
+
+    if (ops->probe_translate && s.programmed && !s.no_root) {
+        for (unsigned int priv = PRIV_USER; priv < s.priv; priv++) {
+            if (ops->probe_translate(cpu, addr, MMU_INST_FETCH, priv, &paddr,
+                                     &prot, attrs)) {
+                return paddr & qemu_target_page_mask();
+            }
+        }
+    }
+    return cpu_get_phys_page_attrs_debug(cpu, addr, attrs);
+}
+
+/*
+ * PLAN 02 §5.1: "bytes at that address are read through the live context, as
+ * the tracer's own read and not the"
+ * Each page is found as a debugger's look at the mappings in force finds it
+ * and copied where it is RAM or ROM.  A device is not read: the read would
+ * be an access the machine did not make.
+ * PLAN 01 §3.8: "The tracer is an instrument on the vCPU thread, **not part
+ * of the machine**."
+ */
+bool plugin_read_guest(CPUState *cpu, vaddr addr, void *buf, size_t len)
+{
+    const vaddr in_page = ~(vaddr)qemu_target_page_mask();
+
+    while (len) {
+        size_t n = MIN(len, in_page - (addr & in_page) + 1);
+        MemTxAttrs attrs;
+        hwaddr page = plugin_read_page(cpu, addr & ~in_page, &attrs);
+        const void *host;
+
+        if (page == -1) {
+            return false;
+        }
+        host = cpu_ram_ptr(cpu, page + (addr & in_page), attrs, n, NULL);
+        if (!host) {
+            return false;
+        }
+        memcpy(buf, host, n);
+        buf = (uint8_t *)buf + n;
+        addr += n;
+        len -= n;
+    }
+    return true;
+}
+
+/*
+ * PLAN 04 §2.4: "`walk_page_tables(cpu, root, cb)`: per target, a leaf walk
+ * of the tables at `root` (x86 4/5"
+ * Without translation there are no tables in force and nothing is mapped.
+ */
+void qemu_plugin_walk_mappings(unsigned int vcpu_index,
+                               qemu_plugin_mapping_cb_t cb, void *userdata)
+{
+    CPUState *cpu = plugin_asking_cpu(vcpu_index);
+    const TCGCPUOps *ops = cpu->cc->tcg_ops;
+    StateView s = state_view(cpu);
+
+    if (ops->walk_page_tables && s.programmed && s.paging && !s.no_root) {
+        ops->walk_page_tables(cpu, s.root, cb, userdata);
     }
 }

@@ -930,17 +930,29 @@ uint64_t qemu_plugin_entry_code(void);
 /** struct qemu_plugin_register - Opaque handle for register access */
 struct qemu_plugin_register;
 
+/*
+ * PLAN 04 §2.4: "enumerate and read the declared regfile (P1's
+ * `insn_facts_regfile_role` table) — one register"
+ * A descriptor names its register as a decode statement does, by role and
+ * by the target's number within the role (a RegRef's), and gives its width.
+ */
 /**
  * typedef qemu_plugin_reg_descriptor - register descriptions
  *
  * @handle: opaque handle for retrieving value with qemu_plugin_read_register
  * @name: register name
  * @feature: optional feature descriptor, can be NULL
+ * @role: the register's architectural role, a RegRole
+ * @arch_id: the target's own number for it within the role
+ * @width: bytes of the whole register, as the vCPU's CPU has it at the call
  */
 typedef struct {
     struct qemu_plugin_register *handle;
     const char *name;
     const char *feature;
+    uint8_t role;
+    uint16_t arch_id;
+    uint16_t width;
 } qemu_plugin_reg_descriptor;
 
 /**
@@ -1358,6 +1370,13 @@ const Event *qemu_plugin_drain_cpu_events(unsigned int vcpu_index,
  * ROM); never from a TLB or from QEMU's translation cache."
  */
 
+/*
+ * Every function of the state view answers for the vCPU it names and is
+ * called on that vCPU's own thread.
+ * PLAN 02a §4: "On request, for the executing vCPU: the privilege level;
+ * the address-space root (and that it is"
+ */
+
 /* Page permissions reported by qemu_plugin_walk_mappings(). */
 #define QEMU_PLUGIN_PERM_R (1 << 0)
 #define QEMU_PLUGIN_PERM_W (1 << 1)
@@ -1372,9 +1391,16 @@ typedef void (*qemu_plugin_mapping_cb_t)(uint64_t vaddr, uint64_t size,
 QEMU_PLUGIN_API
 PRIV qemu_plugin_priv_level(unsigned int vcpu_index);
 
-/* False: the core has no programmed root. */
+/*
+ * False: the core has no programmed root.  @reason is then NULL where the
+ * guest has not programmed it yet, and names why where the core has no root
+ * register at all.
+ * PLAN 04 §2.4: "with `programmed = false` and a static reason), which T7
+ * refuses (02 §5.4)."
+ */
 QEMU_PLUGIN_API
-bool qemu_plugin_addr_space_root(unsigned int vcpu_index, uint64_t *root);
+bool qemu_plugin_addr_space_root(unsigned int vcpu_index, uint64_t *root,
+                                 const char **reason);
 
 QEMU_PLUGIN_API
 bool qemu_plugin_paging_enabled(unsigned int vcpu_index);
@@ -1390,6 +1416,17 @@ bool qemu_plugin_vaddr_is_kernel(unsigned int vcpu_index, uint64_t vaddr);
 QEMU_PLUGIN_API
 bool qemu_plugin_phys_page(unsigned int vcpu_index, uint64_t vaddr,
                            uint64_t *ppage);
+
+/*
+ * The physical page the access @info, as a memory callback is given it,
+ * touched at @vaddr: its own translation's, which is not the executing
+ * privilege's where the access is made as another level's.  False for a
+ * device or no translation.
+ */
+QEMU_PLUGIN_API
+bool qemu_plugin_mem_phys_page(unsigned int vcpu_index,
+                               qemu_plugin_meminfo_t info, uint64_t vaddr,
+                               uint64_t *ppage);
 
 /*
  * PLAN 03 §P4: "decode only, no execution, stops at kind != NONE"

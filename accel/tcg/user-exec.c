@@ -28,6 +28,11 @@
 #include "user/cpu_loop.h"
 #include "qemu/main-loop.h"
 #include "user/page-protection.h"
+/*
+ * PLAN 04 §2.4: "`page_get_flags(vaddr) & PAGE_EXEC` for `fetchable`; no
+ * `phys_page`."
+ */
+#include "qemu/plugin.h"
 #include "exec/page-protection.h"
 #include "exec/helper-proto.h"
 #include "qemu/atomic128.h"
@@ -860,6 +865,62 @@ tb_page_addr_t get_page_addr_code_hostp(CPUArchState *env, vaddr addr,
     }
     return addr;
 }
+
+#ifdef CONFIG_PLUGIN
+/*
+ * PLAN 04 §2.4: "`page_get_flags(vaddr) & PAGE_EXEC` for `fetchable`; no
+ * `phys_page`."
+ * A user-mode fetch reaches a page the guest's own map lets it execute,
+ * whatever privilege is named, and a block locks a page by its address.
+ */
+bool plugin_fetch_page(CPUState *cpu, vaddr addr, unsigned int priv,
+                       void **hostp, uint64_t *page)
+{
+    if (addr > GUEST_ADDR_MAX || !(page_get_flags(addr) & PAGE_EXEC)) {
+        return false;
+    }
+    if (hostp) {
+        *hostp = g2h_untagged(addr);
+    }
+    if (page) {
+        *page = addr;
+    }
+    return true;
+}
+
+/*
+ * PLAN 04 §2.4: "calling `cb(vaddr, size, perms, ppage)` per leaf; user
+ * mode: `walk_memory_regions` with page"
+ * Every region the guest's map holds is a user region, with the
+ * permissions the guest gave it, none included.
+ */
+typedef struct PluginMappings {
+    qemu_plugin_mapping_cb_t leaf;
+    void *opaque;
+} PluginMappings;
+
+static int plugin_mapping(void *opaque, target_ulong start, target_ulong end,
+                          unsigned long flags)
+{
+    const PluginMappings *m = opaque;
+    unsigned int perms = QEMU_PLUGIN_PERM_U;
+
+    if (flags & PAGE_VALID) {
+        perms |= flags & PAGE_READ ? QEMU_PLUGIN_PERM_R : 0;
+        perms |= flags & PAGE_WRITE ? QEMU_PLUGIN_PERM_W : 0;
+        perms |= flags & PAGE_EXEC ? QEMU_PLUGIN_PERM_X : 0;
+        m->leaf(start, end - start, perms, false, 0, m->opaque);
+    }
+    return 0;
+}
+
+void plugin_walk_user_mappings(qemu_plugin_mapping_cb_t leaf, void *opaque)
+{
+    PluginMappings m = { .leaf = leaf, .opaque = opaque };
+
+    walk_memory_regions(&m, plugin_mapping);
+}
+#endif /* CONFIG_PLUGIN */
 
 #ifdef TARGET_PAGE_DATA_SIZE
 /*

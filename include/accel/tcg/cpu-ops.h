@@ -229,6 +229,65 @@ struct TCGCPUOps {
      * needs to be recorded for replay purposes.
      */
     bool (*need_replay_interrupt)(int interrupt_request);
+    /**
+     * @plugin_state: What a plugin's state view reads of @cpu: its privilege
+     * as a PRIV (0 the least privileged), the root of the address space in
+     * force, whether that root is programmed, and whether address
+     * translation is on.  Returns NULL, or the static reason the core has no
+     * root register at all.
+     * PLAN 04 §2.4: "`plugin_state(cpu, &priv, &root, &programmed, &paging)`:
+     * x86 `CPL`, `CR3` (PCID bits kept, bit 63"
+     * PLAN 04 §2.4: "with `programmed = false` and a static reason), which T7
+     * refuses (02 §5.4)."
+     */
+    const char *(*plugin_state)(CPUState *cpu, unsigned int *priv,
+                                uint64_t *root, bool *programmed,
+                                bool *paging);
+    /**
+     * @vaddr_is_kernel: Whether @addr is the kernel's part of the virtual
+     * address space in force.
+     * PLAN 04 §2.4: "`vaddr_is_kernel(cpu, vaddr)`: the target's own
+     * kernel/user split of the virtual address space"
+     */
+    bool (*vaddr_is_kernel)(CPUState *cpu, vaddr addr);
+    /**
+     * @probe_translate: Translate @addr as an @access (a fetch, or a data
+     * load) at privilege @priv would, from the page tables in force and
+     * leaving nothing behind: no accessed or dirty bit, no TLB entry, no
+     * exception, and no read of a device for a table.  False where that
+     * access would fault.  @attrs are the attributes the access reaches
+     * memory with: they say which of the CPU's address spaces @paddr is an
+     * address of.
+     * PLAN 04 §2.4: "`probe_translate(cpu, vaddr, access ∈ {FETCH, DATA},
+     * priv, &paddr, &prot)`: one side-effect-free"
+     */
+    bool (*probe_translate)(CPUState *cpu, vaddr addr, MMUAccessType access,
+                            unsigned int priv, hwaddr *paddr, int *prot,
+                            MemTxAttrs *attrs);
+    /**
+     * @probe_translate_idx: The same walk for an access the CPU has made,
+     * at the MMU index @mmu_idx it was made at: an access can be made under
+     * another translation than the privilege executing it has (an
+     * unprivileged load from a privileged level, a guest's from its
+     * hypervisor), and its page is the one that translation gives.
+     * PLAN 02 §1: "in system mode with
+     * `physaddr=1` the physical page it touched"
+     */
+    bool (*probe_translate_idx)(CPUState *cpu, vaddr addr,
+                                MMUAccessType access, int mmu_idx,
+                                hwaddr *paddr, int *prot, MemTxAttrs *attrs);
+    /**
+     * @walk_page_tables: Call @leaf for every leaf of the tables at @root,
+     * in address order, with its QEMU_PLUGIN_PERM_* permissions and, where
+     * it is known, the physical address it maps to.
+     * PLAN 04 §2.4: "`walk_page_tables(cpu, root, cb)`: per target, a leaf
+     * walk of the tables at `root` (x86 4/5"
+     */
+    void (*walk_page_tables)(CPUState *cpu, uint64_t root,
+                             void (*leaf)(uint64_t vaddr, uint64_t size,
+                                          unsigned int perms, bool has_ppage,
+                                          uint64_t ppage, void *opaque),
+                             void *opaque);
 #endif /* !CONFIG_USER_ONLY */
     /**
      * @exception_class: How the instruction in flight left by the exit

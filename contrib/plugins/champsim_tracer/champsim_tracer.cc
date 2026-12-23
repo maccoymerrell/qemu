@@ -400,8 +400,7 @@ Options parse_options(int argc, char **argv)
 // PLAN 04 §3.1: "a system capture with `stall_ceiling_any=0` and neither dead latch"
 // PLAN 04 §3.1: "root register (MIPS without a walker); `wpdepth <= 0` with `wp=1`"
 //
-// One install refusal asks a part that has not landed and is added here by its commit: a core
-// with no root register, by P4, whose `qemu_plugin_addr_space_root` answers it.
+// One install refusal asks a vCPU, and is made as the first one is: `check_root`.
 // PLAN 04 §3.11: "`outfile` must therefore be a seekable file; a pipe is refused at install."
 void check_install(const Tracer &state)
 {
@@ -454,12 +453,29 @@ std::string command_line()
     return line;
 }
 
+// A record's address space is its page-table root, and a core with no root register has
+// none to carry.  A vCPU is made before any runs, so this is still an install refusal.
+// PLAN 04 §3.1: "`qemu_plugin_addr_space_root` reporting no"
+// PLAN 02a §8: "the plugin's refusals happen before the first vCPU runs"
+void check_root(unsigned int vcpu)
+{
+    const char *reason = nullptr;
+    uint64_t root = 0;
+
+    if (tracer().system && !qemu_plugin_addr_space_root(vcpu, &root, &reason) &&
+        reason != nullptr) {
+        refuse("this core has no address-space root register (%s), and a record's address "
+               "space is its page-table root: choose a core that has one", reason);
+    }
+}
+
 // PLAN 04 §3.1: "allocate the per-vCPU record: `VcpuDecode`, `VcpuBuild`, `Context`,
 // `Exclusion`, the access buffer"
 void vcpu_init(qemu_plugin_id_t, unsigned int vcpu)
 {
     Vcpu **slot = static_cast<Vcpu **>(qemu_plugin_scoreboard_find(vcpu_board, vcpu));
 
+    check_root(vcpu);
     if (*slot == nullptr) {
         *slot = new Vcpu();
     }

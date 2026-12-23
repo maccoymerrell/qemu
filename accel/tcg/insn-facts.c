@@ -228,6 +228,13 @@ struct InsnFactsCtx {
     bool active;                /* this translation collects statements */
     bool decode_only;           /* a qemu_plugin_decode_at() translation */
     bool decode_pending;        /* the next translation is decode-only */
+    /*
+     * PLAN 02 §9.2: "Only bytes a fetch could reach are decoded (§6.4); an
+     * address that would fault is skipped and counted."
+     * The instructions a decode-only translation had whole when it met a
+     * page no fetch would reach.
+     */
+    size_t decode_whole;
     bool in_callback;           /* the plugin's translation callback runs */
     IFStatement st;
     IFWalk walk;
@@ -951,6 +958,17 @@ void insn_facts_finish(InsnFactsCtx *ctx)
 /* No translation collects statements, so none has a gap to report. */
 static void report_earlier_gaps(void)
 {
+}
+
+/*
+ * No translation is decode-only, so the lookup is the translator's own.
+ * PLAN 02 §9.2: "Only bytes a fetch could reach are decoded (§6.4); an
+ * address that would fault is skipped and counted."
+ */
+uint64_t insn_facts_code_page(CPUArchState *env, uint64_t addr, void **hostp,
+                              size_t insns_before)
+{
+    return get_page_addr_code_hostp(env, addr, hostp);
 }
 #else
 
@@ -2253,27 +2271,53 @@ static void decode_tb_init(CPUState *cpu, TranslationBlock *tb, vaddr pc,
 }
 
 /*
+ * PLAN 02 §9.2: "Only bytes a fetch could reach are decoded (§6.4); an
+ * address that would fault is skipped and counted."
+ * How a decode-only translation leaves when its next byte is in a page no
+ * fetch would reach: beside tb_gen_code's own restarts, -1 to -3.
+ */
+#define DECODE_UNFETCHABLE (-4)
+
+uint64_t insn_facts_code_page(CPUArchState *env, uint64_t addr, void **hostp,
+                              size_t insns_before)
+{
+    InsnFactsCtx *ctx = tcg_ctx->insn_facts;
+    CPUState *cpu = env_cpu(env);
+    uint64_t page;
+
+    if (!ctx || !ctx->decode_only) {
+        return get_page_addr_code_hostp(env, addr, hostp);
+    }
+    if (!plugin_fetch_page(cpu, addr, plugin_priv_level(cpu), hostp, &page)) {
+        ctx->decode_whole = insns_before;
+        siglongjmp(tcg_ctx->jmp_trans, DECODE_UNFETCHABLE);
+    }
+    return page;
+}
+
+/*
  * Decode one translation block at @pc in decode-only mode, of at most
  * @limit instructions (the caller asked for no more); its facts are in
  * ctx->slots[0 .. *n_insns).  Returns the PC after its last instruction.
+ * A block no fetch would reach the first byte of has no instruction.
  */
 static vaddr decode_block(CPUState *cpu, vaddr pc, int limit, size_t *n_insns)
 {
+    InsnFactsCtx *ctx = tcg_ctx->insn_facts;
     TranslationBlock tb;
     void *host_pc;
+    uint64_t page;
     tb_page_addr_t phys_pc;
     uint32_t cflags = (curr_cflags(cpu) & ~CF_COUNT_MASK) | CF_NO_GOTO_TB;
     int max_insns = MIN(TCG_MAX_INSNS, limit), ret;
 
-    phys_pc = get_page_addr_code_hostp(cpu_env(cpu), pc, &host_pc);
-    if (phys_pc == -1) {
-        max_insns = 1;
-        cflags |= 1;
+    *n_insns = 0;
+    if (!plugin_fetch_page(cpu, pc, plugin_priv_level(cpu), &host_pc, &page)) {
+        return pc;
     }
+    phys_pc = page;
     decode_tb_init(cpu, &tb, pc, phys_pc, cflags);
-    if (phys_pc != -1) {
-        tb_lock_page0(phys_pc);
-    }
+    tb_lock_page0(phys_pc);
     while ((ret = decode_setjmp(cpu, &tb, pc, host_pc, &max_insns)) != 0) {
         /* tb_gen_code's restarts: -2 halves the block, -3 re-locks */
         if (ret == -2) {
@@ -2282,6 +2326,18 @@ static vaddr decode_block(CPUState *cpu, vaddr pc, int limit, size_t *n_insns)
             if (tb_page_addr1(&tb) != -1) {
                 tb_unlock_page1(phys_pc, tb_page_addr1(&tb));
                 tb_set_page_addr1(&tb, -1);
+            }
+        }
+        /* the decode's own: the block is the instructions it had whole */
+        if (ret == DECODE_UNFETCHABLE) {
+            max_insns = ctx->decode_whole;
+            if (max_insns == 0) {
+                /* none: the abandoned translation is the last, and is over */
+                insn_facts_tb_done();
+                tcg_ctx->cpu = NULL;
+                tb.icount = 0;
+                tb.size = 0;
+                break;
             }
         }
     }
@@ -2342,13 +2398,12 @@ static bool decode_collect(InsnFactsCtx *ctx, size_t n_insns, int max,
  * process shares under the mapping lock: it is looked at with the lock held,
  * where only this thread's own translation can have a callback running.
  *
- * The code fetch is the translator's own: a fetch that faults leaves by the
- * translator's fault path (in user mode the guest takes a real SIGSEGV),
- * and in system mode the fetch fills the TLB and may set accessed bits.
- * The caller's fetchable() test covers only the first page.  Both are P4's
- * to close:
- * PLAN 04 §2.4: "called with a flag that forbids accessed/dirty writeback
- * and TLB install"
+ * Every code page the decode reads is judged as a fetch at the vCPU's
+ * privilege is, and reached without one being made: the decode ends before
+ * the first instruction a byte of which no fetch would reach, the guest
+ * takes no fault, and no TLB entry or accessed bit is left behind.
+ * PLAN 02 §9.2: "Only bytes a fetch could reach are decoded (§6.4); an
+ * address that would fault is skipped and counted."
  */
 int qemu_plugin_decode_at(unsigned int vcpu_index, uint64_t vaddr,
                           int max, InsnFacts *out)

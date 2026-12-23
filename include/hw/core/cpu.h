@@ -769,6 +769,25 @@ hwaddr cpu_get_phys_page_debug(CPUState *cpu, vaddr addr);
 int cpu_asidx_from_attrs(CPUState *cpu, MemTxAttrs attrs);
 
 /**
+ * cpu_ram_ptr:
+ * @cpu: CPU
+ * @paddr: a physical address, of the address space @attrs select
+ * @attrs: memory transaction attributes
+ * @len: the number of bytes wanted
+ * @ram_addr: where not NULL, set to the RAM address of the bytes
+ *
+ * How guest memory is looked at by what is not the machine: no access is
+ * made, so a device sees none.
+ * PLAN 04 §2.4: "(`memory_region_is_ram || memory_region_is_romd`);
+ * `qemu_plugin_phys_page` = the DATA walk at the"
+ *
+ * Returns the host memory behind the bytes where they are RAM or ROM, and
+ * NULL for a device or a hole.
+ */
+void *cpu_ram_ptr(CPUState *cpu, hwaddr paddr, MemTxAttrs attrs, hwaddr len,
+                  uint64_t *ram_addr);
+
+/**
  * cpu_virtio_is_big_endian:
  * @cpu: CPU
 

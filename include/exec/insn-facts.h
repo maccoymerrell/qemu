@@ -476,6 +476,20 @@ const char *insn_facts_regfile_at(unsigned int i, RegRef *reg,
 uint16_t insn_facts_regfile_in_force(unsigned int i, CPUArchState *env);
 
 /*
+ * The code page at @addr for the translation in progress, as
+ * get_page_addr_code_hostp() gives it: its host memory in @hostp and the
+ * number the block locks the page by.  It is the translator's lookup of a
+ * block's second page.  A decode-only translation reads a page only where
+ * a fetch at the vCPU's privilege would reach it, and leaves no mark of
+ * having read it; where no fetch would, the translation is abandoned and
+ * its block is the @insns_before instructions it had whole.
+ * PLAN 02 §9.2: "Only bytes a fetch could reach are decoded (§6.4); an
+ * address that would fault is skipped and counted."
+ */
+uint64_t insn_facts_code_page(CPUArchState *env, uint64_t addr, void **hostp,
+                              size_t insns_before);
+
+/*
  * Whether @role's register @arch_id is among the sources (@write false) or
  * the destinations stated so far: what a site reads of the statement the
  * decode rule's implicit row made before it, such as the mask register of

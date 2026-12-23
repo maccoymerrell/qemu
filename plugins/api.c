@@ -40,7 +40,11 @@
 #include "qemu/plugin.h"
 #include "qemu/log.h"
 #include "tcg/tcg.h"
-#include "exec/gdbstub.h"
+/*
+ * PLAN 04 §2.4: "`qemu_plugin_get_registers` / `qemu_plugin_read_register`
+ * (upstream): in this build they"
+ */
+#include "exec/insn-facts.h"
 #include "exec/target_page.h"
 #include "exec/translation-block.h"
 #include "exec/translator.h"
@@ -433,48 +437,48 @@ bool qemu_plugin_bool_parse(const char *name, const char *value, bool *ret)
 }
 
 /*
- * Create register handles.
- *
- * We need to create a handle for each register so the plugin
- * infrastructure can call gdbstub to read a register. They are
- * currently just a pointer encapsulation of the gdb_reg but in
- * future may hold internal plugin state so its important plugin
- * authors are not tempted to treat them as numbers.
- *
- * We also construct a result array with those handles and some
- * ancillary data the plugin might find useful.
+ * The vCPU a state-view query names, which is the one asking.
+ * PLAN 02a §4: "On request, for the executing vCPU: the privilege level;
+ * the address-space root (and that it is"
  */
-
-static GArray *create_register_handles(GArray *gdbstub_regs)
+CPUState *plugin_asking_cpu(unsigned int vcpu_index)
 {
-    GArray *find_data = g_array_new(true, true,
-                                    sizeof(qemu_plugin_reg_descriptor));
-
-    for (int i = 0; i < gdbstub_regs->len; i++) {
-        GDBRegDesc *grd = &g_array_index(gdbstub_regs, GDBRegDesc, i);
-        qemu_plugin_reg_descriptor desc;
-
-        /* skip "un-named" regs */
-        if (!grd->name) {
-            continue;
-        }
-
-        /* Create a record for the plugin */
-        desc.handle = GINT_TO_POINTER(grd->gdb_reg + 1);
-        desc.name = g_intern_string(grd->name);
-        desc.feature = g_intern_string(grd->feature_name);
-        g_array_append_val(find_data, desc);
-    }
-
-    return find_data;
+    g_assert(current_cpu && current_cpu->cpu_index == vcpu_index);
+    return current_cpu;
 }
 
+/*
+ * PLAN 04 §2.4: "enumerate and read the declared regfile (P1's
+ * `insn_facts_regfile_role` table) — one register"
+ * A handle is a register's place in that file, counted from one; its name
+ * is its role and its number within the role.  The registers are the
+ * calling vCPU's, each as wide as its CPU has it at the call: one the CPU
+ * does not have is not among them.
+ */
 GArray *qemu_plugin_get_registers(void)
 {
-    g_assert(current_cpu);
+    GArray *regs = g_array_new(true, true,
+                               sizeof(qemu_plugin_reg_descriptor));
+    const char *role;
+    RegRef reg;
 
-    g_autoptr(GArray) regs = gdb_get_register_list(current_cpu);
-    return create_register_handles(regs);
+    g_assert(current_cpu);
+    for (unsigned int i = 0;
+         (role = insn_facts_regfile_at(i, &reg, NULL)) != NULL; i++) {
+        g_autofree char *name = g_strdup_printf("%s:%u", role, reg.arch_id);
+        qemu_plugin_reg_descriptor desc = {
+            .handle = GUINT_TO_POINTER(i + 1),
+            .name = g_intern_string(name),
+            .role = reg.role,
+            .arch_id = reg.arch_id,
+            .width = insn_facts_regfile_in_force(i, cpu_env(current_cpu)),
+        };
+
+        if (desc.width) {
+            g_array_append_val(regs, desc);
+        }
+    }
+    return regs;
 }
 
 bool qemu_plugin_read_memory_vaddr(uint64_t addr, GByteArray *data, size_t len)
@@ -487,21 +491,35 @@ bool qemu_plugin_read_memory_vaddr(uint64_t addr, GByteArray *data, size_t len)
 
     g_byte_array_set_size(data, len);
 
-    int result = cpu_memory_rw_debug(current_cpu, addr, data->data,
-                                     data->len, false);
-
-    if (result < 0) {
-        return false;
-    }
-
-    return true;
+    /*
+     * PLAN 02 §5.1: "bytes at that address are read through the live context,
+     * as the tracer's own read and not the"
+     */
+    return plugin_read_guest(current_cpu, addr, data->data, len);
 }
 
+/*
+ * PLAN 04 §2.4: "declaration serves the op-walk, the `after` values and the
+ * register-file records."
+ * The register's bytes as the emulator's state holds them, appended: as
+ * many as the calling vCPU's CPU has of it at the call.
+ */
 int qemu_plugin_read_register(struct qemu_plugin_register *reg, GByteArray *buf)
 {
-    g_assert(current_cpu);
+    intptr_t offset;
+    RegRef ref;
+    int has;
 
-    return gdb_read_register(current_cpu, buf, GPOINTER_TO_INT(reg) - 1);
+    g_assert(current_cpu);
+    if (!reg ||
+        !insn_facts_regfile_at(GPOINTER_TO_UINT(reg) - 1, &ref, &offset)) {
+        return -1;
+    }
+    has = insn_facts_regfile_in_force(GPOINTER_TO_UINT(reg) - 1,
+                                      cpu_env(current_cpu));
+    g_byte_array_append(buf, (const uint8_t *)cpu_env(current_cpu) + offset,
+                        has);
+    return has;
 }
 
 struct qemu_plugin_scoreboard *qemu_plugin_scoreboard_new(size_t element_size)

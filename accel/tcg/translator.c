@@ -16,6 +16,11 @@
 #include "exec/plugin-gen.h"
 #include "exec/cpu_ldst.h"
 #include "exec/tswap.h"
+/*
+ * PLAN 02 §9.2: "Only bytes a fetch could reach are decoded (§6.4); an
+ * address that would fault is skipped and counted."
+ */
+#include "exec/insn-facts.h"
 #include "tcg/tcg-op-common.h"
 #include "internal-target.h"
 #include "disas/disas.h"
@@ -296,7 +301,14 @@ static bool translator_ld(CPUArchState *env, DisasContextBase *db,
     if (host == NULL) {
         tb_page_addr_t page0, old_page1, new_page1;
 
-        new_page1 = get_page_addr_code_hostp(env, base, &db->host_addr[1]);
+        /*
+         * PLAN 02 §9.2: "Only bytes a fetch could reach are decoded (§6.4);
+         * an address that would fault is skipped and counted."
+         * The lookup is get_page_addr_code_hostp() except for a translation
+         * that only decodes.
+         */
+        new_page1 = insn_facts_code_page(env, base, &db->host_addr[1],
+                                         db->num_insns - 1);
 
         /*
          * If the second page is MMIO, treat as if the first page

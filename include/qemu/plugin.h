@@ -272,6 +272,25 @@ void qemu_plugin_flush_cb(void);
 bool qemu_plugin_loaded(void);
 
 /*
+ * The state view's own parts, for the code that is not a plugin.
+ *
+ * plugin_fetch_page(): the code page at @addr as a fetch at privilege
+ * @priv reaches it under the mappings in force: its host memory and the
+ * number a translation locks the page by.  False where that fetch would
+ * fault or would read a device.  Asking changes nothing.
+ * PLAN 03 §P4: "`fetchable` is decided from the real mappings at `PRIV`
+ * (U/S permission, execute permission, the"
+ *
+ * plugin_walk_user_mappings(): the guest's own map, in user mode.
+ * PLAN 04 §2.4: "calling `cb(vaddr, size, perms, ppage)` per leaf; user
+ * mode: `walk_memory_regions` with page"
+ */
+unsigned int plugin_priv_level(CPUState *cpu);
+bool plugin_fetch_page(CPUState *cpu, vaddr addr, unsigned int priv,
+                       void **hostp, uint64_t *page);
+void plugin_walk_user_mappings(qemu_plugin_mapping_cb_t leaf, void *opaque);
+
+/*
  * PLAN 04 §2.2: "lands in `cpu_exec`'s `sigsetjmp` frame. There,
  * `plugin_deliver_raise(cpu)`: if"
  * plugin_attempt() records the access a faulting instruction was making,

@@ -300,6 +300,9 @@ void seal(unsigned int vcpu, SealHow how)
 
     // The outcome is taken at the terminator, ahead of its seal (T3.5): a cut entry has none.
     assert(how == SealHow::TERMINATOR || !entry.outcome);
+    // PLAN 03 §T3: "`thread_end` is set when the thread's exit was reported in this `after`
+    // (02 §3.5)"
+    entry.thread_end = build.thread_ends;
     if (entry.last != entry.first) {
         for (const std::unique_ptr<Segment> &segment : state.segments) {
             entry.tmpl = block_in(segment->store, state.decoded, build);
@@ -326,7 +329,23 @@ void after(unsigned int vcpu, const InsnExec *exec, void *udata)
     VcpuBuild &build = self.build;
     const Insn *insn = static_cast<const Insn *>(udata);
     std::unique_lock<std::mutex> hold(state.lock, std::defer_lock);
+    size_t queued = 0;
+    const Event *events = qemu_plugin_drain_cpu_events(vcpu, &queued);
 
+    // A system call the host has completed is the one delivery that can arrive while the
+    // process's exit, on another thread, seals this vCPU's entry: every other instruction is
+    // delivered before its vCPU can stop.  It is made under the lock from its start, and so
+    // is one that has events to apply.
+    // PLAN 03 §P2: "In user mode a `SYSCALL`'s `after` fires once the host has completed the
+    // call"
+    if (queued != 0 || (exec->has_outcome && !exec->has_target)) {
+        hold.lock();
+    }
+    // PLAN 03 §T3: "`events = drain(vcpu)`; apply each in order (T4.apply). An applied event
+    // may seal `open` (entry rule) and change `ctx`."
+    for (size_t i = 0; i < queued; i++) {
+        apply(vcpu, &events[i]);
+    }
     // An instruction that raised did not retire: it is in no range, and what its attempt
     // reported does not stand.  The emulator may simply make the attempt again; whether
     // execution left the block is what the next instruction to arrive shows.
@@ -334,14 +353,6 @@ void after(unsigned int vcpu, const InsnExec *exec, void *udata)
     if (exec->raised) {
         self.accesses.clear();
         return;
-    }
-    // A system call the host has completed is the one delivery that can arrive while the
-    // process's exit, on another thread, seals this vCPU's entry: every other instruction is
-    // delivered before its vCPU can stop.  It is made under the lock from its start.
-    // PLAN 03 §P2: "In user mode a `SYSCALL`'s `after` fires once the host has completed the
-    // call"
-    if (exec->has_outcome && !exec->has_target) {
-        hold.lock();
     }
     locate(hold, vcpu, insn);
     // PLAN 04 §3.4: "Step 2: the ungated case (`!ctx.gated`) returns after step 1."

@@ -138,6 +138,11 @@ struct VcpuBuild {
     std::unordered_map<const Thread *, std::unordered_map<uint64_t, Cut>> cuts;
     // PLAN 03 §T3: "present while an excursion runs on this vCPU (wrong-path mode)"
     Session session = nullptr;
+    // PLAN 03 §T3: "`thread_end` is set when the thread's exit was reported in this `after`
+    // (02 §3.5)"
+    // Set where the thread's end is reported, and at a close for every thread still live:
+    // the entry sealed next is the thread's last.
+    bool thread_ends = false;
 };
 
 // The memory callback of an instrumented instruction: one access, as the emulator made it.
@@ -150,12 +155,13 @@ void mem(unsigned int vcpu, qemu_plugin_meminfo_t info, uint64_t vaddr, void *ud
 // translation block and the direction and target of a branch, is delivered in that
 // instruction's `after` callback"
 //
-// 03 T3.2 to T3.5, in order: open or continue an entry; append the instruction's accesses,
-// values and lanes; at the terminator take the outcome and seal.  An instruction that raised
-// is no part of the entry, and what it attempted is dropped.  The vCPU's position in its block
-// is kept for every instruction that retires, and an ungated context returns once it is: where
-// execution leaves a block the next instruction to arrive is not the one the position expects,
-// and the entry is sealed there as cut, with the block kept as cut there for its thread.
+// 03 T3.1 to T3.5, in order: apply the events queued since the last delivery; open or
+// continue an entry; append the instruction's accesses, values and lanes; at the terminator
+// take the outcome and seal.  An instruction that raised is no part of the entry, and what it
+// attempted is dropped.  The vCPU's position in its block is kept for every instruction that
+// retires, and an ungated context returns once it is: where execution leaves a block the next
+// instruction to arrive is not the one the position expects, and the entry is sealed there as
+// cut, with the block kept as cut there for its thread.
 void after(unsigned int vcpu, const InsnExec *exec, void *udata);
 
 // How an entry is sealed.

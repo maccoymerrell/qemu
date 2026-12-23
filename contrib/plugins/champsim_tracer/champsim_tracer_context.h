@@ -20,9 +20,9 @@
 // PLAN 01 §3.6: "No page-table root, ASID, or process id is ever stored or compared as the
 // identity of what is traced"
 //
-// SKELETON: space_index, mint_thread and the gate of a run with no marker window are
-// written; the content gate, apply and return_to_user land with the markers and the
-// instrument's event queue.
+// SKELETON: space_index, mint_thread, the gate of a run with no marker window and apply's
+// user-mode arms are written; the content gate, the system-mode events and return_to_user
+// land with the markers.
 
 #ifndef CHAMPSIM_TRACER_CONTEXT_H
 #define CHAMPSIM_TRACER_CONTEXT_H
@@ -145,7 +145,8 @@ uint32_t space_index(uint64_t root);
 // no cross-vCPU call"
 void refresh(unsigned int vcpu);
 
-// Apply one event of the instrument's queue to the vCPU's context.
+// Apply one event of the instrument's queue to the vCPU's context.  The caller holds the
+// Tracer's lock.
 // PLAN 04 §3.5: "the per-type arms of 03 T4.apply, in that order, each one block of code"
 void apply(unsigned int vcpu, const Event *e);
 

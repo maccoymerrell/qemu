@@ -290,18 +290,21 @@ void qemu_plugin_register_after_insn_cb(struct qemu_plugin_insn *insn,
     rec->n_dst = f->n_dst;
     for (unsigned int i = 0; i < f->n_dst; i++) {
         InsnFactsRegBytes *bytes;
+        InsnFactsRegRead *read;
         intptr_t offset;
         uint16_t width;
 
         /*
-         * A register not every CPU has as declared is kept with the
-         * function that says how much of it this one has.
-         * PLAN 04 §2.4: "declaration serves the op-walk, the `after` values
-         * and the register-file records."
+         * PLAN 04 §2.2: "the read goes through `cpu_compute_eflags`"
+         * A register the target reads is kept by its reader, and one not
+         * every CPU has as declared by the function that says how much of
+         * it this one has.
          */
-        if (insn_facts_reg_place(&f->dst[i], &offset, &width, &bytes)) {
+        if (insn_facts_reg_place(&f->dst[i], cpu_env(current_cpu), &offset,
+                                 &width, &read, &bytes)) {
             rec->dst[i].offset = offset;
             rec->dst[i].len = MIN(width, QEMU_PLUGIN_VALUE_MAX);
+            rec->dst[i].read = read;
             rec->dst[i].bytes = bytes;
             rec->dst[i].arch_id = f->dst[i].arch_id;
         }

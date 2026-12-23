@@ -1296,6 +1296,23 @@ void helper_f2xm1(CPUX86State *env)
     merge_exception_flags(env, old_flags);
 }
 
+/*
+ * Whether ST0 is an angle FPTAN, FSIN, FCOS and FSINCOS have results of.  Of
+ * one out of range they have none: they set C2 and leave the registers.
+ * PLAN 02 §1.3: "computed from the active-lane state at this execution
+ * (predicate, mask, `vl`); the opcode kind only says where to read them"
+ */
+bool x87_angle_in_range(CPUX86State *env)
+{
+    float_status status = env->fp_status;
+    union {
+        float64 f64;
+        double d;
+    } angle = { .f64 = floatx80_to_float64(ST0, &status) };
+
+    return !(angle.d > MAXTAN || angle.d < -MAXTAN);
+}
+
 void helper_fptan(CPUX86State *env)
 {
     double fptemp = floatx80_to_double(env, ST0);
@@ -2810,6 +2827,26 @@ void helper_xsaveopt(CPUX86State *env, target_ulong ptr, uint64_t rfbm)
 {
     uint64_t inuse = get_xinuse(env);
     do_xsave(env, ptr, rfbm, inuse, inuse, GETPC());
+}
+
+/*
+ * How long the area is that XSAVE at @ptr has stored under @rfbm, or that
+ * XRSTOR has loaded: the legacy region and the header, and the components
+ * beyond them that are saved, or that the header says are there to
+ * restore.  For the statement of that one access (P2).
+ * PLAN 02a §2: "an access the emulator performs in pieces is reported as the
+ * one access the architecture performs"
+ */
+uint32_t helper_xsave_area(CPUX86State *env, target_ulong ptr, uint64_t rfbm,
+                           uint32_t restore)
+{
+    uint32_t least = sizeof(X86LegacyXSaveArea) + sizeof(X86XSaveHeader);
+
+    rfbm &= env->xcr0;
+    if (restore) {
+        rfbm &= cpu_ldq_data_ra(env, ptr + XO(header.xstate_bv), GETPC());
+    }
+    return MAX(least, xsave_area_size(rfbm, false));
 }
 
 static void do_xrstor_fpu(X86Access *ac, target_ulong ptr)

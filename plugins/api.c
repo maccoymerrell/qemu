@@ -454,6 +454,8 @@ CPUState *plugin_asking_cpu(unsigned int vcpu_index)
  * is its role and its number within the role.  The registers are the
  * calling vCPU's, each as wide as its CPU has it at the call: one the CPU
  * does not have is not among them.
+ * PLAN 02 §5.2: "shared by a `clone` without a new TLS, absent on MIPS
+ * without `UserLocal`"
  */
 GArray *qemu_plugin_get_registers(void)
 {
@@ -464,7 +466,7 @@ GArray *qemu_plugin_get_registers(void)
 
     g_assert(current_cpu);
     for (unsigned int i = 0;
-         (role = insn_facts_regfile_at(i, &reg, NULL)) != NULL; i++) {
+         (role = insn_facts_regfile_at(i, &reg)) != NULL; i++) {
         g_autofree char *name = g_strdup_printf("%s:%u", role, reg.arch_id);
         qemu_plugin_reg_descriptor desc = {
             .handle = GUINT_TO_POINTER(i + 1),
@@ -506,19 +508,19 @@ bool qemu_plugin_read_memory_vaddr(uint64_t addr, GByteArray *data, size_t len)
  */
 int qemu_plugin_read_register(struct qemu_plugin_register *reg, GByteArray *buf)
 {
-    intptr_t offset;
+    unsigned int i = GPOINTER_TO_UINT(reg) - 1;
+    guint before = buf->len;
     RegRef ref;
     int has;
 
     g_assert(current_cpu);
-    if (!reg ||
-        !insn_facts_regfile_at(GPOINTER_TO_UINT(reg) - 1, &ref, &offset)) {
+    if (!reg || !insn_facts_regfile_at(i, &ref)) {
         return -1;
     }
-    has = insn_facts_regfile_in_force(GPOINTER_TO_UINT(reg) - 1,
-                                      cpu_env(current_cpu));
-    g_byte_array_append(buf, (const uint8_t *)cpu_env(current_cpu) + offset,
-                        has);
+    has = insn_facts_regfile_in_force(i, cpu_env(current_cpu));
+    g_byte_array_set_size(buf, before + ref.width);
+    insn_facts_regfile_bytes(i, cpu_env(current_cpu), buf->data + before);
+    g_byte_array_set_size(buf, before + has);
     return has;
 }
 

@@ -765,14 +765,15 @@ void cpu_loop_exit_sigsegv(CPUState *cpu, target_ulong addr,
 {
     const TCGCPUOps *tcg_ops = cpu->cc->tcg_ops;
 
-    if (tcg_ops->record_sigsegv) {
-        tcg_ops->record_sigsegv(cpu, addr, access_type, maperr, ra);
-    }
     /*
      * PLAN 02a §2: "An instruction that raises reports the attempt it made
      * (the faulting access) and that it did not retire"
+     * Recorded first: a target's hook may leave by itself.
      */
     plugin_attempt(cpu, addr, access_type == MMU_DATA_STORE);
+    if (tcg_ops->record_sigsegv) {
+        tcg_ops->record_sigsegv(cpu, addr, access_type, maperr, ra);
+    }
 
     force_sig_fault(TARGET_SIGSEGV,
                     maperr ? TARGET_SEGV_MAPERR : TARGET_SEGV_ACCERR,
@@ -786,14 +787,15 @@ void cpu_loop_exit_sigbus(CPUState *cpu, target_ulong addr,
 {
     const TCGCPUOps *tcg_ops = cpu->cc->tcg_ops;
 
-    if (tcg_ops->record_sigbus) {
-        tcg_ops->record_sigbus(cpu, addr, access_type, ra);
-    }
     /*
      * PLAN 02a §2: "An instruction that raises reports the attempt it made
      * (the faulting access) and that it did not retire"
+     * Recorded first: a target's hook may leave by itself.
      */
     plugin_attempt(cpu, addr, access_type == MMU_DATA_STORE);
+    if (tcg_ops->record_sigbus) {
+        tcg_ops->record_sigbus(cpu, addr, access_type, ra);
+    }
 
     force_sig_fault(TARGET_SIGBUS, TARGET_BUS_ADRALN, addr);
     cpu->exception_index = EXCP_INTERRUPT;

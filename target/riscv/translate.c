@@ -3342,13 +3342,49 @@ void riscv_translate_code(CPUState *cs, TranslationBlock *tb,
 }
 
 /*
+ * A CSR's value, of its address, which is the number of a system register
+ * and of the sticky FP flags: read as a debugger reads it, at any privilege.
+ * PLAN 04 §2.2: "`dst_values[i]` = the current value of `facts->dst[i]`"
+ */
+static void facts_read_csr(CPURISCVState *env, uint16_t arch_id, uint8_t *buf)
+{
+    target_ulong value = 0;
+
+    riscv_csrrw_debug(env, arch_id, &value, 0, 0);
+    stq_le_p(buf, value);
+}
+
+/*
+ * The entropy source gives a value to the read that takes it and to none
+ * beside it.  A user-mode build emulates no privilege above the user's: a
+ * supervisor's or a machine's register, which bits 9:8 of its address say it
+ * is, has no value there, and what the emulator keeps in its place nothing
+ * maintains (mstatus, whose FS and VS a hart marks dirty at every write of
+ * the state).
+ * PLAN 02a §10: "Report a value it did not observe as if it had (01
+ * §4.7): an absent value is reported absent."
+ */
+static bool facts_has_csr(CPURISCVState *env, uint16_t arch_id)
+{
+#ifdef CONFIG_USER_ONLY
+    if (get_field(arch_id, 0x300) != PRV_U) {
+        return false;
+    }
+#endif
+    return arch_id != CSR_SEED;
+}
+
+/*
  * The register file the decode statements name.  load_res and load_val are the
- * emulator's reservation, not registers, and are not declared; nor is vstart,
- * whose clear by every vector instruction is not modelled (a csrr/csrw of it
- * states it as any CSR a helper serves).
+ * emulator's reservation, not registers, and are not declared.  The clear of
+ * vstart by every vector instruction is not modelled: a csrr/csrw of it states
+ * it as any CSR a helper serves, and no other statement names it.
  * PLAN 04 §2.1: "called once at target init for every architectural register
  * the target keeps in `env`, so the op-walk can name a register from an `env`
  * offset and give it its role"
+ * PLAN 01 §3.10: "RVV `vstart`/tail-undisturbed). Each is documented with
+ * the consequence of hitting it; none is to be silently widened or
+ * removed."
  */
 #define FACTS_DECLARE(field, role, id) \
     insn_facts_regfile_role(offsetof(CPURISCVState, field), role, id, \
@@ -3431,6 +3467,20 @@ static void riscv_insn_facts_regfile(void)
     FACTS_BROUGHT(vxsat, REG_ROLE_SYS, INSN_FACTS_REG_vxsat);
     FACTS_BROUGHT(jvt, REG_ROLE_SYS, INSN_FACTS_REG_jvt);
     FACTS_BROUGHT(ssp, REG_ROLE_SYS, INSN_FACTS_REG_ssp);
+    /*
+     * The sticky FP flags and vstart are a thread's own as the registers
+     * above are, and are read: the flags live in the softfloat status, and
+     * vstart's place is not named to the op-walk, which would meet there the
+     * clear that is not modelled.
+     * PLAN 02 §9.4: "each thread's full register file at its first appearance
+     * in a segment"
+     */
+    insn_facts_regfile_reader(REG_ROLE_FPCTRL, CSR_FFLAGS,
+                              sizeof(target_ulong), facts_read_csr);
+    insn_facts_regfile_model(REG_ROLE_FPCTRL, CSR_FFLAGS, facts_bytes_csr);
+    insn_facts_regfile_reader(REG_ROLE_SYS, CSR_VSTART, sizeof(target_ulong),
+                              facts_read_csr);
+    insn_facts_regfile_model(REG_ROLE_SYS, CSR_VSTART, facts_bytes_csr);
 #ifndef CONFIG_USER_ONLY
     /* Registers of the privileges a user-mode build does not emulate. */
     FACTS_BROUGHT(mnepc, REG_ROLE_SYS, INSN_FACTS_REG_mnepc);
@@ -3439,6 +3489,7 @@ static void riscv_insn_facts_regfile(void)
     FACTS_BROUGHT(sepc, REG_ROLE_SYS, INSN_FACTS_REG_sepc);
     FACTS_DECLARE(mepc, REG_ROLE_SYS, INSN_FACTS_REG_mepc);
 #endif
+    insn_facts_regfile_numbered(REG_ROLE_SYS, facts_read_csr, facts_has_csr);
 }
 
 void riscv_translate_init(void)

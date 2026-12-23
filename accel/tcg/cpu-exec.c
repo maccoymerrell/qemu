@@ -577,10 +577,15 @@ static void cpu_exec_longjmp_cleanup(CPUState *cpu)
 #ifdef CONFIG_PLUGIN
 /*
  * Of @n changed registers, those @rec does not state as destinations, moved
- * to the front of the two arrays: how many.  A register is its place in env.
+ * to the front of the two arrays: how many.  A register is its place in env
+ * and, where it has a reader, the reader and the number the reader knows it
+ * by (one env keeps at no one place has no place of its own).  A destination
+ * whose value cannot be read (no bytes delivered) is no register of the file.
+ * PLAN 04 §2.2: "every declared register whose value differs from a snapshot
+ * taken before `do_syscall`"
  */
 static unsigned int plugin_unstated(const struct qemu_plugin_after *rec,
-                                    RegRef *regs,
+                                    CPUArchState *env, RegRef *regs,
                                     uint8_t (*values)[QEMU_PLUGIN_VALUE_MAX],
                                     unsigned int n)
 {
@@ -588,13 +593,17 @@ static unsigned int plugin_unstated(const struct qemu_plugin_after *rec,
 
     for (unsigned int i = 0; i < n; i++) {
         InsnFactsRegBytes *bytes;
+        InsnFactsRegRead *read;
         bool stated = false;
         intptr_t offset;
         uint16_t width;
 
-        insn_facts_reg_place(&regs[i], &offset, &width, &bytes);
+        insn_facts_reg_place(&regs[i], env, &offset, &width, &read, &bytes);
         for (unsigned int d = 0; d < rec->n_dst; d++) {
-            stated |= rec->dst[d].offset == offset;
+            const struct qemu_plugin_after_dst *dst = &rec->dst[d];
+
+            stated |= dst->len && dst->offset == offset && dst->read == read &&
+                      (!read || dst->arch_id == regs[i].arch_id);
         }
         if (!stated) {
             regs[kept] = regs[i];
@@ -631,7 +640,8 @@ static void plugin_call_changed(CPUState *cpu,
     n = plugin_regfile_diff(cpu, cpu->plugin_syscall_before, changed, values);
     cpu->plugin_syscall_before = NULL;
     if (!exec->raised) {
-        exec->n_changed = plugin_unstated(rec, *changed, *values, n);
+        exec->n_changed = plugin_unstated(rec, cpu_env(cpu), *changed,
+                                          *values, n);
         exec->changed = *changed;
         exec->changed_values = *values;
     }
@@ -674,8 +684,24 @@ static void plugin_after_deliver(CPUState *cpu, InsnExec *exec)
             lens[i] = MIN(lens[i], rec->dst[i].bytes(cpu_env(cpu),
                                                      rec->dst[i].arch_id));
         }
-        memcpy(values[i], env + rec->dst[i].offset, lens[i]);
+        /*
+         * PLAN 04 §2.2: "the read goes through `cpu_compute_eflags`"
+         * A register env keeps at no one place is read by its target.
+         */
+        if (!rec->dst[i].read) {
+            memcpy(values[i], env + rec->dst[i].offset, lens[i]);
+        } else if (lens[i]) {
+            rec->dst[i].read(cpu_env(cpu), rec->dst[i].arch_id, values[i]);
+        }
     }
+    /*
+     * PLAN 03 §P2: "SELFLOOP: which iteration this is (outcome.taken says
+     * whether another follows)"
+     * A self-loop counts on from its own taken delivery and no other.
+     */
+    cpu->plugin_loop_next = rec->next_pc;
+    cpu->plugin_iteration = exec->has_iteration && exec->taken ?
+                            exec->iteration : 0;
     exec->dst_values = values;
     exec->dst_value_len = lens;
     if (rec->n_lane && !exec->raised) {
@@ -700,15 +726,26 @@ static void plugin_after_deliver(CPUState *cpu, InsnExec *exec)
     g_free(call_values);
 }
 
-/* PLAN 04 §2.2: "`plugin_gen_insn_end`, after the instruction's own ops" */
+/*
+ * PLAN 04 §2.2: "`plugin_gen_insn_end`, after the instruction's own ops"
+ * A conditional trap that ends here did not fire: it goes on to the next
+ * instruction, not taken.
+ * PLAN 02 §2: "taken when it fires, not taken when it falls through"
+ */
 void HELPER(plugin_after)(CPUArchState *env)
 {
     CPUState *cpu = env_cpu(env);
+    const struct qemu_plugin_after *rec = cpu->plugin_after;
     InsnExec exec = {};
 
-    if (cpu->plugin_after) {
-        plugin_after_deliver(cpu, &exec);
+    if (!rec) {
+        return;
     }
+    if (rec->kind == KIND_SYSCALL && rec->chooses) {
+        exec.has_outcome = exec.has_target = true;
+        exec.target = rec->next_pc;
+    }
+    plugin_after_deliver(cpu, &exec);
 }
 
 /*
@@ -760,6 +797,22 @@ static void plugin_after_at_exit(CPUState *cpu, uint64_t target,
         exec.has_outcome = exec.has_target = true;
         exec.target = target;
         exec.taken = !rec->chooses || taken_side || target != rec->next_pc;
+    }
+    /*
+     * PLAN 04 §2.2: "`iteration` for `SELFLOOP` = the count register's own
+     * decrement"
+     * One iteration is one execution, so the count is of deliveries: it
+     * goes on from this instruction's taken delivery when that was the
+     * vCPU's last, and begins at 1.  The instruction is told by where it
+     * ends, not by its record: a target may run a later iteration from
+     * another translation of it (x86 does, under the resume flag).
+     */
+    if (rec->kind == KIND_SELFLOOP) {
+        exec.has_iteration = true;
+        exec.iteration = 1;
+        if (cpu->plugin_loop_next == rec->next_pc) {
+            exec.iteration += cpu->plugin_iteration;
+        }
     }
     plugin_after_deliver(cpu, &exec);
 }
@@ -961,12 +1014,12 @@ static void plugin_raise_swap(CPUState *cpu)
  * The snapshot is every declared register, in the order declared: how many
  * of its bytes the CPU has at this instant (two bytes; 0: it has no such
  * register), then its bytes as it is declared.
+ * PLAN 04 §2.2: "the read goes through `cpu_compute_eflags`"
+ * A register env keeps at no one place is read by its target.
  */
 GByteArray *plugin_regfile_snapshot(CPUState *cpu)
 {
-    const uint8_t *env = (const uint8_t *)cpu_env(cpu);
     GByteArray *held = g_byte_array_new();
-    intptr_t offset;
     RegRef reg;
 
     /*
@@ -975,11 +1028,13 @@ GByteArray *plugin_regfile_snapshot(CPUState *cpu)
      * The walk reads the bytes a raise holds as they were before it.
      */
     plugin_raise_swap(cpu);
-    for (unsigned int i = 0; insn_facts_regfile_at(i, &reg, &offset); i++) {
+    for (unsigned int i = 0; insn_facts_regfile_at(i, &reg); i++) {
         uint16_t has = insn_facts_regfile_in_force(i, cpu_env(cpu));
 
         g_byte_array_append(held, (const uint8_t *)&has, sizeof(has));
-        g_byte_array_append(held, env + offset, reg.width);
+        g_byte_array_set_size(held, held->len + reg.width);
+        insn_facts_regfile_bytes(i, cpu_env(cpu),
+                                 held->data + held->len - reg.width);
     }
     plugin_raise_swap(cpu);
     return held;
@@ -993,36 +1048,38 @@ unsigned int plugin_regfile_diff(CPUState *cpu, GByteArray *before,
                                  RegRef **changed,
                                  uint8_t (**values)[QEMU_PLUGIN_VALUE_MAX])
 {
-    const uint8_t *env = (const uint8_t *)cpu_env(cpu);
     const uint8_t *was = before->data;
     GArray *regs = g_array_new(false, false, sizeof(RegRef));
     GByteArray *bytes = g_byte_array_new();
+    GByteArray *now = g_byte_array_new();
     uint8_t value[QEMU_PLUGIN_VALUE_MAX];
-    intptr_t offset;
     unsigned int n;
     RegRef reg;
 
     /*
-     * Each register as wide as the CPU has it now: it changed where those
-     * bytes did or their number did, and one the CPU has not is no register
-     * that changed.
+     * Each register as its reader gives it, where it has one, and as wide
+     * as the CPU has it now: it changed where those bytes did or their
+     * number did, and one the CPU has not is no register that changed.
      * PLAN 01 §3.10: "64-byte (512-bit) value/register-snapshot width"
      */
-    for (unsigned int i = 0; insn_facts_regfile_at(i, &reg, &offset); i++) {
+    for (unsigned int i = 0; insn_facts_regfile_at(i, &reg); i++) {
         uint16_t declared = reg.width, had;
 
         memcpy(&had, was, sizeof(had));
         was += sizeof(had);
+        g_byte_array_set_size(now, declared);
+        insn_facts_regfile_bytes(i, cpu_env(cpu), now->data);
         reg.width = reg.extent = insn_facts_regfile_in_force(i, cpu_env(cpu));
         if (reg.width &&
-            (reg.width != had || memcmp(was, env + offset, reg.width))) {
+            (reg.width != had || memcmp(was, now->data, reg.width))) {
             memset(value, 0, sizeof(value));
-            memcpy(value, env + offset, MIN(reg.width, sizeof(value)));
+            memcpy(value, now->data, MIN(reg.width, sizeof(value)));
             g_array_append_val(regs, reg);
             g_byte_array_append(bytes, value, sizeof(value));
         }
         was += declared;
     }
+    g_byte_array_free(now, true);
     g_byte_array_free(before, true);
     if (cpu->plugin_raise_held) {
         g_array_set_size(cpu->plugin_raise_held, 0);
@@ -1037,11 +1094,12 @@ unsigned int plugin_regfile_diff(CPUState *cpu, GByteArray *before,
  * PLAN 02 §5.3: "A thread first seen at a return to user with no matching
  * entry (exec, clone, a reused stack) is recorded with its full register
  * file."
- * Each register as plugin_regfile_diff() gives the registers that changed;
- * the PC, which the target keeps in 4 or 8 bytes, is @pc.  A register the
- * CPU did not have at the snapshot's instant is no row, and one it had
- * narrower than it is declared is as wide as the CPU had it: the file is
- * the one the plugin enumerates (qemu_plugin_get_registers()).
+ * Each register as its reader gives it, where it has one, as
+ * plugin_regfile_diff() gives the registers that changed; the PC, which
+ * the target keeps in 4 or 8 bytes, is @pc.  A register the CPU did not
+ * have at the snapshot's instant is no row, and one it had narrower than it
+ * is declared is as wide as the CPU had it: the file is the one the plugin
+ * enumerates (qemu_plugin_get_registers()).
  */
 unsigned int plugin_regfile_rows(CPUState *cpu, GByteArray *snapshot,
                                  uint64_t pc, RegRef **regs,
@@ -1055,7 +1113,7 @@ unsigned int plugin_regfile_rows(CPUState *cpu, GByteArray *snapshot,
     unsigned int n;
     RegRef reg;
 
-    for (unsigned int i = 0; insn_facts_regfile_at(i, &reg, NULL);
+    for (unsigned int i = 0; insn_facts_regfile_at(i, &reg);
          i++, at += declared) {
         declared = reg.width;
         memcpy(&had, at, sizeof(had));

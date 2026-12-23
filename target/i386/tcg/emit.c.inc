@@ -4969,6 +4969,21 @@ static void gen_RSM(DisasContext *s, X86DecodedInsn *decode)
     insn_facts_helper_access(tcg_ctx->insn_facts, ACCESS_LOAD, 512, &nowhere,
                              NULL, 0);
     x86_facts_branch(s, KIND_ERET, 0);
+    if (s->base.plugin_enabled) {
+        TCGv_i64 area = tcg_temp_new_i64();
+
+        /*
+         * The helper reads the area with no callback, and may move the
+         * base: the access is delivered from here, ahead of it, with no
+         * bytes (the area is no memory of the state returned to).
+         * PLAN 02a §2: "**Each memory access as it happens**: address, size,
+         * direction, and the value moved"
+         */
+        tcg_gen_ld32u_i64(area, tcg_env, offsetof(CPUX86State, smbase));
+        tcg_gen_addi_i64(area, area, 0x10000 - 512);
+        plugin_gen_access(area, tcg_constant_i32(512), s->mem_index, false,
+                          false);
+    }
     gen_helper_rsm(tcg_env);
     assume_cc_op(s, CC_OP_EFLAGS);
     s->base.is_jmp = DISAS_EOB_ONLY;

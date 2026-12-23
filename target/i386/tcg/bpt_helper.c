@@ -28,7 +28,12 @@ G_NORETURN void helper_single_step(CPUX86State *env)
     check_hw_breakpoints(env, true);
     env->dr[6] |= DR6_BS;
 #endif
-    raise_exception(env, EXCP01_DB);
+    /*
+     * PLAN 02a §3: "**Synchronous exception entry**, with its kind
+     * (re-executing fault or advance-past trap) and the PC it will resume at"
+     * The instruction stepped has completed.
+     */
+    raise_debug_exception_ra(env, true, 0);
 }
 
 void helper_rechecking_single_step(CPUX86State *env)

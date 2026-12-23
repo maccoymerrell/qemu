@@ -28,6 +28,11 @@
 #include "helper-tcg.h"
 #include "seg_helper.h"
 #include "access.h"
+/*
+ * PLAN 02a §2: "Nothing an instruction's implementation does beyond the
+ * architecture is reported: no merge reads, no temporaries"
+ */
+#include "qemu/plugin.h"
 
 #ifdef TARGET_X86_64
 #define SET_ESP(val, sp_mask)                                   \
@@ -337,6 +342,11 @@ static int switch_tss_ra(CPUX86State *env, int tss_selector,
     int mmu_index, index;
     target_ulong ptr;
     X86Access old, new;
+    /*
+     * PLAN 02a §2: "Nothing an instruction's implementation does beyond the
+     * architecture is reported: no merge reads, no temporaries"
+     */
+    void *held;
 
     type = (e2 >> DESC_TYPE_SHIFT) & 0xf;
     LOG_PCALL("switch_tss: sel=0x%04x type=%d src=%d\n", tss_selector, type,
@@ -392,6 +402,15 @@ static int switch_tss_ra(CPUX86State *env, int tss_selector,
 
     /* X86Access avoids memory exceptions during the task switch */
     mmu_index = cpu_mmu_index_kernel(env);
+    /*
+     * A task switch by the processor is none of x86-64's: in long mode the
+     * instructions that ask for one raise #GP.  What it moves of the two
+     * task state segments, from the first access of them to the setting of
+     * the busy bit, is not reported.
+     * PLAN 02a §2: "Nothing an instruction's implementation does beyond the
+     * architecture is reported: no merge reads, no temporaries"
+     */
+    held = qemu_plugin_mem_hold(env_cpu(env));
     access_prepare_mmu(&old, env, env->tr.base, old_tss_limit_max + 1,
                        MMU_DATA_STORE, mmu_index, retaddr);
 
@@ -502,6 +521,11 @@ static int switch_tss_ra(CPUX86State *env, int tss_selector,
     if (source == SWITCH_TSS_JMP || source == SWITCH_TSS_CALL) {
         tss_set_busy(env, tss_selector, 1, retaddr);
     }
+    /*
+     * PLAN 02a §2: "Nothing an instruction's implementation does beyond the
+     * architecture is reported: no merge reads, no temporaries"
+     */
+    qemu_plugin_mem_release(env_cpu(env), held);
 
     /* set the new CPU state */
 

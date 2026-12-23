@@ -149,14 +149,19 @@ struct qemu_plugin_after_dst {
     intptr_t offset;        /* where the target's CPUArchState keeps it */
     uint8_t len;            /* bytes delivered; 0: not observable */
     /*
+     * PLAN 04 §2.2: "the read goes through `cpu_compute_eflags`"
+     * A register env keeps at no one place: its reader, and the number
+     * the reader knows it by.
+     */
+    uint16_t arch_id;
+    void (*read)(CPUArchState *env, uint16_t arch_id, uint8_t *buf);
+    /*
      * A register not every CPU has as it is declared: how many of its
      * bytes the CPU has when the instruction ends, which is how many of
-     * them are delivered, and the number the function knows the register
-     * by.  NULL: len of them, on every CPU.
+     * them are delivered.  NULL: len of them, on every CPU.
      * PLAN 02a §10: "Report a value it did not observe as if it had (01
      * §4.7): an absent value is reported absent."
      */
-    uint16_t arch_id;
     uint16_t (*bytes)(CPUArchState *env, uint16_t arch_id);
 };
 
@@ -360,6 +365,27 @@ static inline void qemu_plugin_disable_mem_helpers(CPUState *cpu)
     cpu->neg.plugin_mem_cbs = NULL;
 }
 
+/*
+ * PLAN 02a §2: "Nothing an instruction's implementation does beyond the
+ * architecture is reported: no merge reads, no temporaries"
+ * What a helper accesses between qemu_plugin_mem_hold() and the
+ * qemu_plugin_mem_release() that takes its result is the processor's own
+ * (a table it walks) and is not reported.  An access that raises between
+ * the two leaves nothing held: the landing disables the helpers.
+ */
+static inline void *qemu_plugin_mem_hold(CPUState *cpu)
+{
+    GArray *held = cpu->neg.plugin_mem_cbs;
+
+    cpu->neg.plugin_mem_cbs = NULL;
+    return held;
+}
+
+static inline void qemu_plugin_mem_release(CPUState *cpu, void *held)
+{
+    cpu->neg.plugin_mem_cbs = held;
+}
+
 /**
  * qemu_plugin_user_exit(): clean-up callbacks before calling exit callbacks
  *
@@ -561,6 +587,19 @@ void qemu_plugin_add_dyn_cb_arr(GArray *arr)
 { }
 
 static inline void qemu_plugin_disable_mem_helpers(CPUState *cpu)
+{ }
+
+/*
+ * PLAN 04 §2.1: "called by the translators; each a no-op when
+ * `plugin_enabled` is off"
+ * Without plugins nothing is reported, and nothing is held.
+ */
+static inline void *qemu_plugin_mem_hold(CPUState *cpu)
+{
+    return NULL;
+}
+
+static inline void qemu_plugin_mem_release(CPUState *cpu, void *held)
 { }
 
 static inline void qemu_plugin_user_exit(void)

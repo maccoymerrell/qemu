@@ -106,12 +106,98 @@ static bool x86_debug_check_breakpoint(CPUState *cs)
 #endif
 
 #include "accel/tcg/cpu-ops.h"
+/*
+ * PLAN 04 §2.2: "a syscall-type or firing trap is `TRAP`; a fault whose
+ * address is the instruction fetch is `IFETCH`."
+ */
+#include "qemu/plugin.h"
+
+/*
+ * PLAN 04 §2.2: "a page fault / TLB refill / alignment / illegal instruction
+ * on the current PC is `REEXEC`; a syscall-type or firing trap is `TRAP`"
+ * The system call, a software interrupt (INT n, INT3, INTO), the breakpoint
+ * INT1 raises, the undefined opcode UD2 raises and the #VMEXIT VMMCALL makes
+ * are their instruction's own trap; an undefined opcode of any other
+ * instruction is a fault, and so is any other #VMEXIT.  A debug exception is
+ * of the class its condition has, and one that is a trap finds its
+ * instruction completed: an IN or OUT an I/O breakpoint matches is still in
+ * flight there.  PAUSE and HLT have completed when they leave the loop.
+ * Every other exit, the emulator's own that repeat the attempt among them,
+ * leaves the instruction to execute again.
+ */
+static int x86_exception_class(CPUState *cs)
+{
+    CPUX86State *env = cpu_env(cs);
+
+    switch (cs->exception_index) {
+    case EXCP_SYSCALL:
+        return RAISE_TRAP;
+    case EXCP01_DB:
+        if (!env->exception_is_trap) {
+            return RAISE_REEXEC;
+        }
+        return plugin_trap_owed(cs) ? RAISE_TRAP : -1;
+    case EXCP06_ILLOP:
+        return plugin_trap_owed(cs) ? RAISE_TRAP : RAISE_REEXEC;
+    case EXCP_VMEXIT:
+        return env->exception_is_trap ? RAISE_TRAP : RAISE_REEXEC;
+    case EXCP_HLT:
+    case EXCP_INTERRUPT:
+        return -1;
+    default:
+        return cs->exception_index < 0x100 && env->exception_is_int ?
+               RAISE_TRAP : RAISE_REEXEC;
+    }
+}
+
+/*
+ * PLAN 04 §2.2: "`TCGCPUOps::active_lanes`: SVE predicate bits, AVX-512
+ * mask, RVV `vl`"
+ * Of the lanes the encoding gives an operand, those the mask register its
+ * rule names selects as the instruction begins; and of an x87 register its
+ * one, where the stack top then makes it one the instruction names
+ * (helper-tcg.h).
+ */
+static void x86_active_lanes(CPUState *cs, const uint16_t *rule,
+                             unsigned int n, uint64_t *lanes)
+{
+    CPUX86State *env = cpu_env(cs);
+
+    for (unsigned int i = 0; i < n; i++) {
+        unsigned int reg = (rule[i] >> 2) & 0xf, log = rule[i] & 3;
+        bool mmx = rule[i] & X86_LANES_BY_MMX;
+        bool spared = rule[i] & X86_LANES_SPARED;
+        uint64_t selected = 0;
+
+        if (rule[i] & X86_LANES_STACK(0, 0)) {
+            unsigned int below = ((rule[i] >> 8) - env->fpstt) & 7;
+
+            lanes[i] = (rule[i] & 0xff) >> below & 1;
+            if ((rule[i] & X86_LANES_RANGED) && !x87_angle_in_range(env)) {
+                lanes[i] = 0;
+            }
+            continue;
+        }
+        for (uint64_t left = rule[i] ? lanes[i] : 0; left; left &= left - 1) {
+            unsigned int lane = ctz64(left), top = ((lane + 1) << log) - 1;
+            bool set = (mmx ? env->fpregs[reg & 7].mmx.MMX_B(top) :
+                        env->xmm_regs[reg].ZMM_B(top)) & 0x80;
+
+            if (set != spared) {
+                selected |= 1ull << lane;
+            }
+        }
+        lanes[i] = rule[i] ? selected : lanes[i];
+    }
+}
 
 static const TCGCPUOps x86_tcg_ops = {
     .initialize = tcg_x86_init,
     .translate_code = x86_translate_code,
     .synchronize_from_tb = x86_cpu_synchronize_from_tb,
     .restore_state_to_opc = x86_restore_state_to_opc,
+    .exception_class = x86_exception_class,
+    .active_lanes = x86_active_lanes,
     .cpu_exec_enter = x86_cpu_exec_enter,
     .cpu_exec_exit = x86_cpu_exec_exit,
 #ifdef CONFIG_USER_ONLY

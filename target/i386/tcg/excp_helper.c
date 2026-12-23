@@ -140,6 +140,17 @@ G_NORETURN void raise_exception_ra(CPUX86State *env, int exception_index,
     raise_interrupt2(env, exception_index, 0, 0, 0, retaddr);
 }
 
+/*
+ * PLAN 02a §3: "**Synchronous exception entry**, with its kind (re-executing
+ * fault or advance-past trap) and the PC it will resume at"
+ */
+G_NORETURN void raise_debug_exception_ra(CPUX86State *env, bool is_trap,
+                                         uintptr_t retaddr)
+{
+    env->exception_is_trap = is_trap;
+    raise_exception_ra(env, EXCP01_DB, retaddr);
+}
+
 G_NORETURN void helper_icebp(CPUX86State *env)
 {
     CPUState *cs = env_cpu(env);
@@ -154,6 +165,7 @@ G_NORETURN void helper_icebp(CPUX86State *env)
      * intercept".  Instead there is a separate fault-like ICEBP intercept.
      */
     cs->exception_index = EXCP01_DB;
+    env->exception_is_trap = true;
     env->error_code = 0;
     env->exception_is_int = 0;
     env->exception_next_eip = env->eip;

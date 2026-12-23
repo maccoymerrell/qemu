@@ -561,6 +561,15 @@ struct CPUState {
      */
     GByteArray *plugin_syscall_before;
     /*
+     * PLAN 03 §P2: "SELFLOOP: which iteration this is (outcome.taken says
+     * whether another follows)"
+     * @plugin_loop_next is where the instruction delivered last ends,
+     * @plugin_iteration the iteration that delivery was where it was a
+     * self-loop's and taken, and 0 otherwise.
+     */
+    uint64_t plugin_loop_next;
+    uint64_t plugin_iteration;
+    /*
      * PLAN 04 §2.3: "single producer and single consumer, both the owning
      * vCPU thread; never drops"
      * @plugin_events holds the events since the last drain and

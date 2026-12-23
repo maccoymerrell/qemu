@@ -473,6 +473,23 @@ void insn_facts_regfile_role(intptr_t env_offset, RegRole role,
 void insn_facts_regfile_zero(RegRole role, uint16_t arch_id);
 
 /*
+ * A register of the declared file whose value the target reads: @read
+ * writes its @width bytes, at most QEMU_PLUGIN_VALUE_MAX, to @buf.  One
+ * that env keeps at no one place the op-walk never meets: what an
+ * instruction does to it is its decode site's statement alone.  One
+ * declared at its place before this, which env keeps there in a form of
+ * its own, the op-walk names by the place, and its value is @read's.
+ * PLAN 04 §2.2: "is materialised first: the translator emits
+ * `gen_update_cc_op` at every instruction boundary while a plugin is loaded"
+ * PLAN 03 §0: "No interface mentions a translation block, a TLB, a cflag or
+ * a host address; it answers in the architecture's terms."
+ */
+typedef void InsnFactsRegRead(CPUArchState *env, uint16_t arch_id,
+                              uint8_t *buf);
+void insn_facts_regfile_reader(RegRole role, uint16_t arch_id, uint16_t width,
+                               InsnFactsRegRead *read);
+
+/*
  * A register of the declared file, declared before this, that not every CPU
  * has as it is declared: @bytes says how many of its bytes, from the low
  * one, the CPU whose state @env is has now, INSN_FACTS_REG_WHOLE for all it
@@ -492,28 +509,44 @@ void insn_facts_regfile_model(RegRole role, uint16_t arch_id,
                               InsnFactsRegBytes *bytes);
 
 /*
- * Where the declared register file keeps @reg: its env offset and its
- * width; in @bytes, the function that says how many of its bytes a CPU
- * has, or NULL for a register every CPU has as it is declared.  False for
- * a register with no declaration.
+ * The registers of @role that the target has by number, hundreds of them in
+ * a table of its own, and declares none of one by one: @read writes the
+ * value of number @arch_id, as many bytes as the statement that names it
+ * gives it, and @has says whether the CPU of @env has a value there that
+ * can be read and nothing else come of it (the end-of-interrupt register of
+ * a controller has none).  They are the processor's and not a thread's, and
+ * the enumerated file is without them.
+ * PLAN 04 §2.2: "`dst_values[i]` = the current value of `facts->dst[i]`"
+ */
+typedef bool InsnFactsRegHas(CPUArchState *env, uint16_t arch_id);
+void insn_facts_regfile_numbered(RegRole role, InsnFactsRegRead *read,
+                                 InsnFactsRegHas *has);
+
+/*
+ * Where the CPU of @env keeps @reg: its width and its env offset or, in
+ * @read, the function that reads it; in @bytes, the function that says how
+ * many of its bytes a CPU has, or NULL for a register every CPU has as it
+ * is declared.  False for a register whose value cannot be read.
  * PLAN 04 §2.4: "declaration serves the op-walk, the `after` values and the
  * register-file records."
  */
-bool insn_facts_reg_place(const RegRef *reg, intptr_t *env_offset,
-                          uint16_t *width, InsnFactsRegBytes **bytes);
+bool insn_facts_reg_place(const RegRef *reg, CPUArchState *env,
+                          intptr_t *env_offset, uint16_t *width,
+                          InsnFactsRegRead **read, InsnFactsRegBytes **bytes);
 
 /*
  * The declared register file, in declaration order: register @i as a
- * RegRef (its extent its width) and, where @env_offset is given, its place
- * in env.  Returns the name of its role, or NULL past the last register.
- * insn_facts_regfile_in_force() says how many of the register's bytes,
- * from the low one, the CPU of @env has now: 0 where it has no such
- * register.
+ * RegRef (its extent its width).  Returns the name of its role, or NULL
+ * past the last register.  insn_facts_regfile_bytes() copies the
+ * register's bytes, as many as its width, as @env holds them, and
+ * insn_facts_regfile_in_force() says how many of them, from the low one,
+ * the CPU of @env has now: 0 where it has no such register.
  * PLAN 04 §2.4: "enumerate and read the declared regfile (P1's
  * `insn_facts_regfile_role` table) — one register"
  */
-const char *insn_facts_regfile_at(unsigned int i, RegRef *reg,
-                                  intptr_t *env_offset);
+const char *insn_facts_regfile_at(unsigned int i, RegRef *reg);
+void insn_facts_regfile_bytes(unsigned int i, CPUArchState *env,
+                              uint8_t *buf);
 uint16_t insn_facts_regfile_in_force(unsigned int i, CPUArchState *env);
 
 /*

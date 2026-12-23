@@ -53,12 +53,23 @@
 #define IF_MAX_BYTES    16
 #define IF_SCRATCH      256
 
-/* One declared architectural register (insn_facts_regfile_role). */
+/*
+ * One declared architectural register: at its place in env
+ * (insn_facts_regfile_role), behind the function that reads it
+ * (insn_facts_regfile_reader), or both.  One env keeps at no one place has
+ * an offset no op has; one env keeps at a place in a form of its own has
+ * the place, by which an op names it, and the function, which gives its
+ * value.
+ * PLAN 04 §2.2: "the read goes through `cpu_compute_eflags`"
+ * PLAN 03 §0: "No interface mentions a translation block, a TLB, a cflag or
+ * a host address; it answers in the architecture's terms."
+ */
 typedef struct IFReg {
     intptr_t offset;
     uint16_t width;
     uint16_t arch_id;
     uint8_t role;
+    InsnFactsRegRead *read;
     InsnFactsRegBytes *bytes;   /* NULL: every CPU has it as declared */
 } IFReg;
 
@@ -67,6 +78,16 @@ typedef struct IFReg {
  * register the target keeps in `env`"
  */
 static GArray *if_regfile;
+
+/*
+ * The registers of a role the target has by number and declares none of one
+ * by one: how each is read.
+ * PLAN 04 §2.2: "`dst_values[i]` = the current value of `facts->dst[i]`"
+ */
+static struct {
+    InsnFactsRegRead *read;
+    InsnFactsRegHas *has;
+} if_numbered[REG_ROLE_SYS + 1];
 
 /*
  * The registers the architecture hardwires to zero, as the target declared
@@ -158,6 +179,7 @@ typedef enum IFGapKind {
     IF_GAP_NO_WORD,
     IF_GAP_READ,
     IF_GAP_WRITE,
+    IF_GAP_NO_VALUE,            /* a destination nothing can give a value of */
 } IFGapKind;
 
 /* The statements a decode site made for the instruction being translated. */
@@ -1010,26 +1032,55 @@ void insn_facts_undefined(InsnFactsCtx *ctx)
  * A register declared again (one call per vCPU at its init) is one
  * declaration.
  */
-void insn_facts_regfile_role(intptr_t env_offset, RegRole role,
-                             uint16_t arch_id, uint16_t width)
+static void regfile_declare(IFReg r)
 {
-    IFReg r = {
-        .offset = env_offset, .role = role, .arch_id = arch_id,
-        .width = width,
-    };
-
     if (!if_regfile) {
         if_regfile = g_array_new(false, false, sizeof(IFReg));
     }
     for (guint i = 0; i < if_regfile->len; i++) {
         const IFReg *d = &g_array_index(if_regfile, IFReg, i);
 
-        if (d->offset == env_offset && d->role == role &&
-            d->arch_id == arch_id) {
+        if (d->offset == r.offset && d->role == r.role &&
+            d->arch_id == r.arch_id) {
             return;
         }
     }
     g_array_append_val(if_regfile, r);
+}
+
+void insn_facts_regfile_role(intptr_t env_offset, RegRole role,
+                             uint16_t arch_id, uint16_t width)
+{
+    regfile_declare((IFReg) {
+        .offset = env_offset, .role = role, .arch_id = arch_id,
+        .width = width,
+    });
+}
+
+/*
+ * PLAN 04 §2.2: "the read goes through `cpu_compute_eflags`"
+ * A value holds what @read writes.  A register declared at its place keeps
+ * the place, and its value is @read's from here on.
+ * PLAN 03 §0: "No interface mentions a translation block, a TLB, a cflag or
+ * a host address; it answers in the architecture's terms."
+ */
+void insn_facts_regfile_reader(RegRole role, uint16_t arch_id, uint16_t width,
+                               InsnFactsRegRead *read)
+{
+    g_assert(width <= QEMU_PLUGIN_VALUE_MAX);
+    for (guint i = 0; if_regfile && i < if_regfile->len; i++) {
+        IFReg *placed = &g_array_index(if_regfile, IFReg, i);
+
+        if (placed->role == role && placed->arch_id == arch_id) {
+            g_assert(placed->width == width);
+            placed->read = read;
+            return;
+        }
+    }
+    regfile_declare((IFReg) {
+        .offset = INTPTR_MIN, .role = role, .arch_id = arch_id,
+        .width = width, .read = read,
+    });
 }
 
 /*
@@ -1048,6 +1099,16 @@ void insn_facts_regfile_model(RegRole role, uint16_t arch_id,
         }
     }
     g_assert_not_reached();
+}
+
+/*
+ * PLAN 04 §2.2: "`dst_values[i]` = the current value of `facts->dst[i]`"
+ */
+void insn_facts_regfile_numbered(RegRole role, InsnFactsRegRead *read,
+                                 InsnFactsRegHas *has)
+{
+    if_numbered[role].read = read;
+    if_numbered[role].has = has;
 }
 
 #ifndef CONFIG_PLUGIN
@@ -1704,6 +1765,21 @@ static void cross_check(InsnFactsCtx *ctx)
         if (!merge && u->used) {
             w->gap = IF_GAP_READ;
             w->gap_reg = (RegRef) { .role = u->role, .arch_id = u->arch_id };
+        }
+    }
+    /*
+     * PLAN 04 §2.1: "called once at target init for every architectural
+     * register the target keeps in `env`"
+     * A destination the target declares neither by itself nor with its role's
+     * numbers is one whose value no execution could be asked for.
+     */
+    for (unsigned int d = 0; d < ctx->st.n_dst && w->gap == IF_GAP_NONE; d++) {
+        const RegRef *r = &ctx->st.dst[d];
+
+        if (!declared_by_id(r->role, r->arch_id) &&
+            !if_numbered[r->role].read) {
+            w->gap = IF_GAP_NO_VALUE;
+            w->gap_reg = *r;
         }
     }
 }
@@ -2426,8 +2502,7 @@ static const char *role_name(uint8_t role)
  * PLAN 04 §2.4: "enumerate and read the declared regfile (P1's
  * `insn_facts_regfile_role` table) — one register"
  */
-const char *insn_facts_regfile_at(unsigned int i, RegRef *reg,
-                                  intptr_t *env_offset)
+const char *insn_facts_regfile_at(unsigned int i, RegRef *reg)
 {
     const IFReg *r;
 
@@ -2439,10 +2514,23 @@ const char *insn_facts_regfile_at(unsigned int i, RegRef *reg,
         .arch_id = r->arch_id, .role = r->role, .width = r->width,
         .extent = r->width,
     };
-    if (env_offset) {
-        *env_offset = r->offset;
-    }
     return role_name(r->role);
+}
+
+/*
+ * PLAN 04 §2.4: "declaration serves the op-walk, the `after` values and the
+ * register-file records."
+ */
+void insn_facts_regfile_bytes(unsigned int i, CPUArchState *env,
+                              uint8_t *buf)
+{
+    const IFReg *r = &g_array_index(if_regfile, IFReg, i);
+
+    if (r->read) {
+        r->read(env, r->arch_id, buf);
+    } else {
+        memcpy(buf, (const uint8_t *)env + r->offset, r->width);
+    }
 }
 
 uint16_t insn_facts_regfile_in_force(unsigned int i, CPUArchState *env)
@@ -2477,9 +2565,12 @@ static void report_gap(const IFSlot *s)
     if (s->gap == IF_GAP_NO_WORD) {
         g_string_append(msg, "no decode site stated a word");
     } else {
-        g_string_append_printf(msg, "register %s %u %s but not stated",
+        g_string_append_printf(msg, "register %s %u %s",
                                role_name(s->gap_reg.role), s->gap_reg.arch_id,
-                               s->gap == IF_GAP_READ ? "read" : "written");
+                               s->gap == IF_GAP_READ ? "read but not stated" :
+                               s->gap == IF_GAP_WRITE ?
+                               "written but not stated" :
+                               "stated as written but not declared");
     }
     error_report("%s", msg->str);
 }
@@ -2535,17 +2626,22 @@ const InsnFacts *qemu_plugin_insn_facts(const struct qemu_plugin_insn *insn)
  * PLAN 04 §2.4: "declaration serves the op-walk, the `after` values and the
  * register-file records."
  */
-bool insn_facts_reg_place(const RegRef *reg, intptr_t *env_offset,
-                          uint16_t *width, InsnFactsRegBytes **bytes)
+bool insn_facts_reg_place(const RegRef *reg, CPUArchState *env,
+                          intptr_t *env_offset, uint16_t *width,
+                          InsnFactsRegRead **read, InsnFactsRegBytes **bytes)
 {
     const IFReg *r = declared_by_id(reg->role, reg->arch_id);
 
     *bytes = NULL;
     if (!r) {
-        return false;
+        *env_offset = INTPTR_MIN;
+        *width = reg->width;
+        *read = if_numbered[reg->role].read;
+        return if_numbered[reg->role].has(env, reg->arch_id);
     }
     *env_offset = r->offset;
     *width = r->width;
+    *read = r->read;
     *bytes = r->bytes;
     return true;
 }

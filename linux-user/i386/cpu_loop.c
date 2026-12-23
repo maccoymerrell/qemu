@@ -24,6 +24,8 @@
 #include "user/cpu_loop.h"
 #include "signal-common.h"
 #include "user-mmap.h"
+/* PLAN 03 §P2: "In user mode a `SYSCALL`'s `after` fires once the" */
+#include "qemu/plugin.h"
 
 /***********************************************************/
 /* CPUX86 core interface */
@@ -242,6 +244,16 @@ void cpu_loop(CPUX86State *env)
         case EXCP_SYSCALL:
             /* linux syscall from syscall instruction.  */
             get_task_state(cs)->orig_ax = env->regs[R_EAX];
+            /*
+             * PLAN 02 §3.2: "`SYSCALL` writes RCX and R11) are its
+             * destinations in either mode"
+             * The instruction leaves the address of the next one in RCX and
+             * the flags in R11 before the system sees the call, and the
+             * system returns with both as it left them.  Upstream writes
+             * neither.  A thread the call starts has them as its parent.
+             */
+            env->regs[R_ECX] = env->eip;
+            env->regs[11] = env->eflags;
             ret = do_syscall(env,
                              env->regs[R_EAX],
                              env->regs[R_EDI],
@@ -320,6 +332,14 @@ void cpu_loop(CPUX86State *env)
                       trapnr);
             abort();
         }
+        /*
+         * PLAN 04 §2.2: "calls `plugin_syscall_completed(cpu)` after
+         * `do_syscall` returns and the result registers are written"
+         * The system call, its result in rax, and the trap the host answers
+         * with a signal have been serviced; the signal is delivered after
+         * the instruction is.
+         */
+        plugin_syscall_completed(cs);
         process_pending_signals(env);
     }
 }
@@ -414,9 +434,13 @@ void target_cpu_copy_regs(CPUArchState *env, target_pt_regs *regs)
                  DESC_G_MASK | DESC_B_MASK | DESC_P_MASK | DESC_S_MASK |
                  (3 << DESC_DPL_SHIFT) | (0xa << DESC_TYPE_SHIFT));
 #else
-        /* 64 bit code segment */
+        /*
+         * 64 bit code segment: its D bit is clear, as Linux has it and as the
+         * architecture requires of one whose L bit is set.
+         * PLAN 02a §1: "Each destination's value after the instruction"
+         */
         write_dt(&gdt_table[__USER_CS >> 3], 0, 0xfffff,
-                 DESC_G_MASK | DESC_B_MASK | DESC_P_MASK | DESC_S_MASK |
+                 DESC_G_MASK | DESC_P_MASK | DESC_S_MASK |
                  DESC_L_MASK |
                  (3 << DESC_DPL_SHIFT) | (0xa << DESC_TYPE_SHIFT));
 #endif

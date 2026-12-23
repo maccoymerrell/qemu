@@ -24,12 +24,23 @@
 #include "exec/cputlb.h"
 #include "exec/cpu_ldst.h"
 #include "tcg/helper-tcg.h"
+/*
+ * A virtual machine's control block and the host save area are the
+ * processor's own, found by physical address as the page tables it walks
+ * are: what it reads and writes there is no access of the instruction, and a
+ * plugin is not told of it.
+ * PLAN 02a §2: "Nothing an instruction's implementation does beyond the
+ * architecture is reported: no merge reads, no temporaries"
+ */
+#include "qemu/plugin.h"
 
 /* Secure Virtual Machine helpers */
 
 static void svm_save_seg(CPUX86State *env, int mmu_idx, hwaddr addr,
                          const SegmentCache *sc)
 {
+    void *held = qemu_plugin_mem_hold(env_cpu(env));
+
     cpu_stw_mmuidx_ra(env, addr + offsetof(struct vmcb_seg, selector),
                       sc->selector, mmu_idx, 0);
     cpu_stq_mmuidx_ra(env, addr + offsetof(struct vmcb_seg, base),
@@ -40,6 +51,7 @@ static void svm_save_seg(CPUX86State *env, int mmu_idx, hwaddr addr,
                       ((sc->flags >> 8) & 0xff)
                       | ((sc->flags >> 12) & 0x0f00),
                       mmu_idx, 0);
+    qemu_plugin_mem_release(env_cpu(env), held);
 }
 
 /*
@@ -56,6 +68,11 @@ static void svm_load_seg(CPUX86State *env, int mmu_idx, hwaddr addr,
                          SegmentCache *sc)
 {
     unsigned int flags;
+    /*
+     * PLAN 02a §2: "Nothing an instruction's implementation does beyond the
+     * architecture is reported: no merge reads, no temporaries"
+     */
+    void *held = qemu_plugin_mem_hold(env_cpu(env));
 
     sc->selector =
         cpu_lduw_mmuidx_ra(env, addr + offsetof(struct vmcb_seg, selector),
@@ -69,6 +86,7 @@ static void svm_load_seg(CPUX86State *env, int mmu_idx, hwaddr addr,
     flags =
         cpu_lduw_mmuidx_ra(env, addr + offsetof(struct vmcb_seg, attrib),
                            mmu_idx, 0);
+    qemu_plugin_mem_release(env_cpu(env), held);
     sc->flags = ((flags & 0xff) << 8) | ((flags & 0x0f00) << 12);
 
     svm_canonicalization(env, &sc->base);
@@ -478,6 +496,11 @@ void helper_vmload(CPUX86State *env, int aflag)
 {
     int mmu_idx = MMU_PHYS_IDX;
     target_ulong addr;
+    /*
+     * PLAN 02a §2: "Nothing an instruction's implementation does beyond the
+     * architecture is reported: no merge reads, no temporaries"
+     */
+    void *held;
 
     if (aflag == 2) {
         addr = env->regs[R_EAX];
@@ -505,6 +528,11 @@ void helper_vmload(CPUX86State *env, int aflag)
     svm_load_seg(env, mmu_idx,
                  addr + offsetof(struct vmcb, save.ldtr), &env->ldt);
 
+    /*
+     * PLAN 02a §2: "Nothing an instruction's implementation does beyond the
+     * architecture is reported: no merge reads, no temporaries"
+     */
+    held = qemu_plugin_mem_hold(env_cpu(env));
 #ifdef TARGET_X86_64
     env->kernelgsbase =
         cpu_ldq_mmuidx_ra(env,
@@ -533,12 +561,18 @@ void helper_vmload(CPUX86State *env, int aflag)
     env->sysenter_eip =
         cpu_ldq_mmuidx_ra(env, addr + offsetof(struct vmcb, save.sysenter_eip),
                           mmu_idx, 0);
+    qemu_plugin_mem_release(env_cpu(env), held);
 }
 
 void helper_vmsave(CPUX86State *env, int aflag)
 {
     int mmu_idx = MMU_PHYS_IDX;
     target_ulong addr;
+    /*
+     * PLAN 02a §2: "Nothing an instruction's implementation does beyond the
+     * architecture is reported: no merge reads, no temporaries"
+     */
+    void *held;
 
     if (aflag == 2) {
         addr = env->regs[R_EAX];
@@ -566,6 +600,11 @@ void helper_vmsave(CPUX86State *env, int aflag)
     svm_save_seg(env, mmu_idx, addr + offsetof(struct vmcb, save.ldtr),
                  &env->ldt);
 
+    /*
+     * PLAN 02a §2: "Nothing an instruction's implementation does beyond the
+     * architecture is reported: no merge reads, no temporaries"
+     */
+    held = qemu_plugin_mem_hold(env_cpu(env));
 #ifdef TARGET_X86_64
     cpu_stq_mmuidx_ra(env, addr + offsetof(struct vmcb, save.kernel_gs_base),
                       env->kernelgsbase, mmu_idx, 0);
@@ -584,6 +623,7 @@ void helper_vmsave(CPUX86State *env, int aflag)
                       env->sysenter_esp, mmu_idx, 0);
     cpu_stq_mmuidx_ra(env, addr + offsetof(struct vmcb, save.sysenter_eip),
                       env->sysenter_eip, mmu_idx, 0);
+    qemu_plugin_mem_release(env_cpu(env), held);
 }
 
 void helper_stgi(CPUX86State *env)
@@ -738,6 +778,13 @@ void cpu_vmexit(CPUX86State *env, uint64_t exit_code, uint64_t exit_info_1,
                   env->eip);
 
     cs->exception_index = EXCP_VMEXIT;
+    /*
+     * PLAN 02 §5.6: "Firmware or hypervisor work entered synchronously from a
+     * traced thread (SBI calls, `hvc`/`smc`) is that thread's work"
+     * VMMCALL calls the host and has retired; whatever else a control block
+     * intercepts has not.
+     */
+    env->exception_is_trap = exit_code == SVM_EXIT_VMMCALL;
     x86_stq_phys(cs, env->vm_vmcb + offsetof(struct vmcb, control.exit_code),
              exit_code);
 

@@ -58,13 +58,25 @@ Template *block_in(TemplateStore &store, const Decoded &log, const VcpuBuild &bu
     return nullptr;
 }
 
-// The datum of an access the emulator reports, least significant byte first.
+// The datum of an access, as memory holds it: its first byte first.  An access the emulator
+// states whole has its bytes read back, where it has any.  Any other has the value the
+// emulator reports, which is the register's: a big-endian access holds those bytes the other
+// way round.
 // PLAN 04 §2.2: "the `qemu_plugin_mem_value` for ≤ 16 bytes, else a read-back of the bytes just
 // transferred"
-void take_value(Access &a, const qemu_plugin_mem_value &value)
+void take_value(Access &a, qemu_plugin_meminfo_t info)
 {
+    const int whole = qemu_plugin_mem_get_bytes(info, a.value);
     uint64_t halves[2] = { 0, 0 };
 
+    if (whole >= 0) {
+        a.value_len = static_cast<uint8_t>(whole);
+        return;
+    }
+    if (a.size == 0 || a.size > sizeof(halves)) {
+        return;
+    }
+    const qemu_plugin_mem_value value = qemu_plugin_mem_get_value(info);
     switch (value.type) {
     case QEMU_PLUGIN_MEM_VALUE_U8:
         halves[0] = value.data.u8;
@@ -83,9 +95,10 @@ void take_value(Access &a, const qemu_plugin_mem_value &value)
         halves[1] = value.data.u128.high;
         break;
     }
-    if (a.size <= sizeof(halves)) {
-        a.value_len = static_cast<uint8_t>(a.size);
-        std::memcpy(a.value, halves, a.size);
+    a.value_len = static_cast<uint8_t>(a.size);
+    std::memcpy(a.value, halves, a.size);
+    if (qemu_plugin_mem_is_big_endian(info)) {
+        std::reverse(a.value, a.value + a.size);
     }
 }
 
@@ -271,10 +284,9 @@ void mem(unsigned int vcpu, qemu_plugin_meminfo_t info, uint64_t vaddr, void *)
     }
     a.dir = qemu_plugin_mem_is_store(info) ? ACCESS_STORE : ACCESS_LOAD;
     a.addr = vaddr;
-    if (!qemu_plugin_mem_is_address_only(info)) {
-        a.size = 1u << qemu_plugin_mem_size_shift(info);
-        take_value(a, qemu_plugin_mem_get_value(info));
-    }
+    // PLAN 02 §1.2: "One access per architectural access, with its true address and size"
+    a.size = qemu_plugin_mem_size(info);
+    take_value(a, info);
     // PLAN 04 §3.4: "under `physaddr=1` and system mode, `a.phys_page =
     // qemu_plugin_phys_page(a.addr)`"
     // The page asked for is this access's own: one made as another privilege's has that

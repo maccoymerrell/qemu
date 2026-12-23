@@ -496,21 +496,12 @@ void vcpu_init(qemu_plugin_id_t, unsigned int vcpu)
     // separate member of the trace container"
     record_mappings(vcpu);
     // A user-mode vCPU is one guest thread for as long as it runs, in the process's one
-    // address space: its thread is minted as it starts, with the registers the loader or the
-    // clone call left it.  A system-mode thread is minted where it first returns to user.
+    // address space; a system-mode vCPU starts in a span whose thread its first return to user
+    // names.  Its gate is read as it starts.
     // PLAN 02 §5.3: "In user mode each `clone` is its own thread and its exit is recorded"
-    if (!tracer().system) {
-        Context &ctx = (*slot)->ctx;
-        const char *reason = nullptr;
-        uint64_t root = 0;
-
-        qemu_plugin_addr_space_root(vcpu, &root, &reason);
-        ctx.space = space_index(root);
-        ctx.thread = mint_thread(vcpu, ctx.space);
-    }
     // PLAN 03 §T4: "It is called at every `AS_CHANGE`, at vCPU start, and at the vCPU's next tick
     // after a latch change"
-    refresh(vcpu);
+    start_context(vcpu);
     // PLAN 04 §3.1: "system mode or `marker` window), `cpu_events_set(on)` per vCPU at init"
     qemu_plugin_cpu_events_set(vcpu, true);
 }

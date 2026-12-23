@@ -72,6 +72,17 @@ Segment *open_segment(const Window &window)
     segment->writer = std::make_unique<Writer>(state.options.outfile, state.options.compress);
     segment->encoder = std::make_unique<CstEncoder>(*segment->writer, state.options,
                                                     state.target_name);
+    // A vCPU's CPU model is its own for the run, so the alert of one is every segment's that
+    // opens while the vCPU runs.
+    // PLAN 03 §T4: "a CPU model with no per-thread pointer register. Each: one line per
+    // segment, a counter, a flag in the segment-close record."
+    for (int vcpu = 0; vcpu < qemu_plugin_num_vcpus(); vcpu++) {
+        const Vcpu *record = vcpu_record(vcpu);
+
+        if (state.system && record != nullptr && record->ctx.thread_pointer == nullptr) {
+            alert(segment->counters, Alert::NO_THREAD_POINTER);
+        }
+    }
     state.segments.push_back(std::move(segment));
     return state.segments.back().get();
 }
@@ -348,7 +359,22 @@ void tick(unsigned int vcpu, void *udata)
 {
     Vcpu &self = vcpu_of(vcpu);
     const BlockHead &head = *static_cast<const BlockHead *>(udata);
+    size_t queued = 0;
+    const Event *events = qemu_plugin_drain_cpu_events(vcpu, &queued);
 
+    // What happened since the last instruction ran (a delivery, a return, a change of the
+    // root) precedes this block, and the vCPU's registers already are as it left them: it is
+    // applied before the gate and the thread are read here, so the file read below is of the
+    // context as it stands.
+    // PLAN 03 §P3: "drains at the start of every `after` callback, so each event is applied
+    // before the facts of the"
+    if (queued != 0) {
+        std::unique_lock<std::mutex> hold(tracer().lock);
+
+        for (size_t i = 0; i < queued; i++) {
+            apply(hold, vcpu, &events[i]);
+        }
+    }
     // A translation block runs in one state from before its first instruction, and the halves
     // of a split lie apart, so the side of its first PC is the side of all of it.
     // PLAN 04 §2.4: "`vaddr_is_kernel(cpu, vaddr)`: the target's own kernel/user split of the
@@ -362,8 +388,12 @@ void tick(unsigned int vcpu, void *udata)
         self.refresh_owed = false;
         refresh(vcpu);
     }
+    // A thread inside a handler excluded from it runs with the handler's registers, which are
+    // none of its own: the file it is owed is the one it leaves the handler with.
     // PLAN 02 §9.4: "each thread's full register file at its first appearance in a segment"
-    if (self.ctx.gated && self.ctx.thread != nullptr &&
+    // PLAN 02 §4: "The handler and everything it runs are excluded, from delivery to the return
+    // to the interrupted PC"
+    if (self.ctx.gated && self.ctx.thread != nullptr && !self.ctx.thread->exclusion &&
         self.ctx.thread->stated != tracer().opened) {
         state_regfile(vcpu, head.pc);
     }

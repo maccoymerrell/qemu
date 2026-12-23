@@ -33,7 +33,6 @@
 
 #include <memory_resource>
 #include <optional>
-#include <unordered_map>
 #include <vector>
 
 #include "champsim_tracer_common.h"
@@ -42,6 +41,7 @@
 namespace champsim_tracer {
 
 struct Thread;      // T4, champsim_tracer_context.h
+struct Segment;     // T7, champsim_tracer_window.h
 struct Vcpu;        // T7, champsim_tracer_window.h
 
 using Arena = std::pmr::memory_resource;
@@ -135,9 +135,8 @@ struct VcpuBuild {
     uint64_t expect = 0;                    // the PC of the next of them
     const Insn *branch = nullptr;           // the last of them, if a delay slot follows it
     std::vector<const Insn *> ran;          // the instructions `open` holds, in order
-    // PLAN 03 §T3: "cuts: thread → (resume_pc → (template, index)) -- cut entries awaiting their
-    // continuation"
-    std::unordered_map<const Thread *, std::unordered_map<uint64_t, Cut>> cuts;
+    // No cuts: a thread's cut blocks are the thread's (Thread.cuts), as it may resume on
+    // another vCPU.
     // PLAN 03 §T3: "present while an excursion runs on this vCPU (wrong-path mode)"
     Session session = nullptr;
     // PLAN 03 §T3: "`thread_end` is set when the thread's exit was reported in this `after`
@@ -191,11 +190,31 @@ void seal(unsigned int vcpu, SealHow how);
 // PLAN 02 §2: "fault in a slot re-executes the branch: neither retires, and the entry's range"
 void branch_restarts(VcpuBuild &build);
 
+// Execution leaves the block the vCPU is in: the entry open there is sealed as cut, and where
+// the block would have gone on is kept as a cut of it, for the vCPU's thread or, inside a
+// handler excluded from the thread, for the handler.  The vCPU is between blocks afterwards.
+// The caller holds the Tracer's lock where an entry is open.
+// PLAN 03 §T4: "`INT_ENTER`: seal `open` as CUT; `cuts[thread][departure_pc] = (template,
+// last)`."
+void leave_block(unsigned int vcpu);
+
 // Whether the vCPU's thread begins a block at `pc`, where its next translation block starts: it
-// goes on neither the block it is in nor one it was cut in.
+// goes on neither the block it is in nor one it was cut in.  A thread inside a handler excluded
+// from it begins no block of its own.  The events queued before the translation block are
+// applied.
 // PLAN 03 §T7: "open the segment now; this block is traced whole (entries begin at its first
 // instruction)"
 bool begins_block(Vcpu &self, uint64_t pc);
+
+// Name the entry's block in one segment's store and hand the entry to T9 there: the block from
+// `start_pc`, on `system`'s side of the kernel/user split, that holds from the entry's first
+// index the instructions `ran`.  An entry whose block the store does not hold is not recorded,
+// and the run says so.  A sealed entry is named at its seal, an entry a span held once its
+// thread is known.  The caller holds the Tracer's lock.
+// PLAN 02 §1.7: "bytes that return to an earlier form are that earlier revision again; a record
+// names the bytes that executed"
+void push_in(Segment &segment, Entry &entry, uint64_t start_pc, bool system,
+             const std::vector<const Insn *> &ran);
 
 } // namespace champsim_tracer
 

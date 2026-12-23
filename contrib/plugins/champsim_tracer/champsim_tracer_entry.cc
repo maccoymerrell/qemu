@@ -41,17 +41,17 @@ bool holds(const Template &tmpl, uint32_t first, const std::vector<const Insn *>
 // none.
 // PLAN 03 §T2: "bytes equal to an older revision's select that revision"
 // The block's first instruction is a delay slot only where it ran as one (find_or_create).
-Template *block_in(TemplateStore &store, const Decoded &log, const VcpuBuild &build)
+Template *block_in(TemplateStore &store, const Decoded &log, uint64_t start_pc, bool system,
+                   uint32_t first, const std::vector<const Insn *> &ran)
 {
-    uint32_t first = build.open->first;
-    const bool slot = first == 0 && build.ran.front()->delay_slot;
-    Template *newest = store.find_or_create(build.start_pc, slot, log, Origin::CP, build.system);
+    const bool slot = first == 0 && ran.front()->delay_slot;
+    Template *newest = store.find_or_create(start_pc, slot, log, Origin::CP, system);
 
-    if (holds(*newest, first, build.ran)) {
+    if (holds(*newest, first, ran)) {
         return newest;
     }
-    for (Template *revision : store.by_start[build.start_pc]) {
-        if (holds(*revision, first, build.ran)) {
+    for (Template *revision : store.by_start[start_pc]) {
+        if (holds(*revision, first, ran)) {
             return revision;
         }
     }
@@ -170,6 +170,15 @@ void seal_locked(std::unique_lock<std::mutex> &hold, unsigned int vcpu, SealHow 
     seal(vcpu, how);
 }
 
+// The cut blocks of the execution `t`'s vCPU is in.  A handler excluded from the thread is not
+// the thread's execution: the blocks it is cut in are kept with the exclusion.
+// PLAN 02 §4: "The handler and everything it runs are excluded, from delivery to the return to
+// the interrupted PC"
+std::unordered_map<uint64_t, Cut> &cuts_of(Thread &t)
+{
+    return t.exclusion ? t.exclusion->cuts : t.cuts;
+}
+
 // T3.2: where the arriving instruction stands in its block, whether its context is gated or
 // not.  Execution goes on in the block while the instruction is the one after the last that
 // retired there.  Anything else shows that execution left the block: the entry open there is
@@ -186,18 +195,15 @@ void locate(std::unique_lock<std::mutex> &hold, unsigned int vcpu, const Insn *i
     VcpuBuild &build = self.build;
 
     if (build.index != 0 && insn->pc != build.expect) {
-        // A block left between a branch and its delay slot is left at the branch.
-        branch_restarts(build);
-        build.cuts[self.ctx.thread][build.expect] = Cut{ build.start_pc, build.index };
-        if (build.open) {
-            seal_locked(hold, vcpu, SealHow::CUT);
+        if (build.open && !hold.owns_lock()) {
+            hold.lock();
         }
-        build.index = 0;
+        leave_block(vcpu);
     }
     if (build.index != 0) {
         return;
     }
-    auto &cuts = build.cuts[self.ctx.thread];
+    auto &cuts = cuts_of(*self.ctx.thread);
     auto resumed = cuts.find(insn->pc);
 
     build.start_pc = insn->pc;
@@ -244,9 +250,6 @@ void decode_rest(std::unique_lock<std::mutex> &hold, unsigned int vcpu, const In
     Decoded &log = tracer().decoded;
     InsnFacts facts[32];
 
-    if (insn->whole_at == log.changes) {
-        return;
-    }
     if (!hold.owns_lock()) {
         hold.lock();
     }
@@ -299,7 +302,9 @@ void traced(std::unique_lock<std::mutex> &hold, unsigned int vcpu, const Insn *i
     Vcpu &self = vcpu_of(vcpu);
 
     if (!self.build.open) {
-        decode_rest(hold, vcpu, insn);
+        if (insn->whole_at != tracer().decoded.changes) {
+            decode_rest(hold, vcpu, insn);
+        }
         open_entry(self);
     }
     record(self, insn, exec, regdata);
@@ -328,22 +333,6 @@ void traced(std::unique_lock<std::mutex> &hold, unsigned int vcpu, const Insn *i
 }
 
 } // namespace
-
-// It is what `locate` will find of the instruction at `pc`, before it runs: an instruction that
-// raised is made again where the position expects it, and a branch left ahead of its slot at the
-// branch.
-// PLAN 02 §2: "fault in a slot re-executes the branch: neither retires, and the entry's range"
-// PLAN 03 §T7: "open the segment now; this block is traced whole (entries begin at its first
-// instruction)"
-bool begins_block(Vcpu &self, uint64_t pc)
-{
-    const VcpuBuild &build = self.build;
-    const bool goes_on = build.index != 0 && pc == build.expect;
-    const bool again = build.index > 1 && build.branch != nullptr && pc == build.branch->pc;
-    const auto cuts = build.cuts.find(self.ctx.thread);
-
-    return !goes_on && !again && (cuts == build.cuts.end() || cuts->second.count(pc) == 0);
-}
 
 // PLAN 02 §2: "fault in a slot re-executes the branch: neither retires, and the entry's range"
 void branch_restarts(VcpuBuild &build)
@@ -393,38 +382,95 @@ void mem(unsigned int vcpu, qemu_plugin_meminfo_t info, uint64_t vaddr, void *)
 
 // PLAN 03 §T3: "`how ∈ {TERMINATOR, CUT}`; a CUT entry has no `outcome` and no wrong path."
 // The entry's template is looked up here, in each open segment's store: the block from its
-// start PC as the log holds it now, which is the block that ran.
+// start PC as the log holds it now, which is the block that ran.  An entry of a pending span's
+// thread is held in the span with what names its block and the segments open at its seal:
+// where its thread was cut, the block it begins may be the rest of one, so it is named once
+// its thread is known.
+// PLAN 03 §T3: "The sealed entry goes to T9, or, inside a pending kernel span (T4), to the span."
 void seal(unsigned int vcpu, SealHow how)
 {
     Tracer &state = tracer();
-    VcpuBuild &build = vcpu_of(vcpu).build;
+    Vcpu &self = vcpu_of(vcpu);
+    VcpuBuild &build = self.build;
 
     if (!build.open) {
         return;
     }
     Entry &entry = *build.open;
+    const bool held = self.span && entry.ctx.thread == &self.span->provisional;
+    SpanRecord record;
 
     // The outcome is taken at the terminator, ahead of its seal (T3.5): a cut entry has none.
     assert(how == SealHow::TERMINATOR || !entry.outcome);
     // PLAN 03 §T3: "`thread_end` is set when the thread's exit was reported in this `after`
     // (02 §3.5)"
     entry.thread_end = build.thread_ends;
-    if (entry.last != entry.first) {
-        for (const std::unique_ptr<Segment> &segment : state.segments) {
-            entry.tmpl = block_in(segment->store, state.decoded, build);
-            if (entry.tmpl == nullptr) {
-                // Another vCPU decoded changed bytes inside the block while it ran, and the
-                // store holds no revision of what did run: the entry cannot be named.
-                std::fprintf(stderr, "champsim_tracer: the block at 0x%llx changed under its "
-                             "execution; its entry is not recorded\n",
-                             static_cast<unsigned long long>(build.start_pc));
-                continue;
-            }
-            emit::push(*segment, entry);
+    for (size_t s = 0; entry.last != entry.first && s < state.segments.size(); s++) {
+        Segment &segment = *state.segments[s];
+
+        if (held) {
+            record.segments.push_back(segment.ordinal);
+        } else {
+            push_in(segment, entry, build.start_pc, build.system, build.ran);
         }
+    }
+    if (!record.segments.empty()) {
+        record.start_pc = build.start_pc;
+        record.system = build.system;
+        record.ran = build.ran;
+        record.entry = std::move(entry);
+        self.span->records.push_back(std::move(record));
     }
     build.open.reset();
     build.ran.clear();
+}
+
+// PLAN 03 §T3: "record `cuts[thread][pc_i] = (template, i)`; the event stream carries the
+// exception (T4)."
+void leave_block(unsigned int vcpu)
+{
+    Vcpu &self = vcpu_of(vcpu);
+    VcpuBuild &build = self.build;
+
+    // A block left between a branch and its delay slot is left at the branch.
+    branch_restarts(build);
+    if (build.index != 0) {
+        cuts_of(*self.ctx.thread)[build.expect] = Cut{ build.start_pc, build.index };
+        build.index = 0;
+    }
+    seal(vcpu, SealHow::CUT);
+}
+
+// It is what `locate` will find of the instruction at `pc`, before it runs: an instruction that
+// raised is made again where the position expects it, and a branch left ahead of its slot at the
+// branch.
+// PLAN 02 §2: "fault in a slot re-executes the branch: neither retires, and the entry's range"
+// PLAN 03 §T7: "open the segment now; this block is traced whole (entries begin at its first
+// instruction)"
+bool begins_block(Vcpu &self, uint64_t pc)
+{
+    const VcpuBuild &build = self.build;
+    const Thread &thread = *self.ctx.thread;
+    const bool goes_on = build.index != 0 && pc == build.expect;
+    const bool again = build.index > 1 && build.branch != nullptr && pc == build.branch->pc;
+
+    return !thread.exclusion && !goes_on && !again && thread.cuts.count(pc) == 0;
+}
+
+// PLAN 03 §T3: "The sealed entry goes to T9, or, inside a pending kernel span (T4), to the span."
+void push_in(Segment &segment, Entry &entry, uint64_t start_pc, bool system,
+             const std::vector<const Insn *> &ran)
+{
+    entry.tmpl = block_in(segment.store, tracer().decoded, start_pc, system, entry.first, ran);
+    if (entry.tmpl == nullptr) {
+        // Another vCPU decoded changed bytes inside the block while it ran, and the store holds
+        // no revision of what did run: the entry cannot be named.
+        std::fprintf(stderr, "champsim_tracer: the block at 0x%llx changed under its "
+                     "execution; its entry is not recorded\n",
+                     static_cast<unsigned long long>(start_pc));
+        return;
+    }
+    emit::push(segment, entry);
 }
 
 // PLAN 04 §3.4: "`after(vcpu, const InsnExec *exec, udata)` — 03 T3.1–T3.5 step for step."
@@ -457,7 +503,7 @@ void after(unsigned int vcpu, const InsnExec *exec, void *udata)
     // PLAN 03 §T3: "`events = drain(vcpu)`; apply each in order (T4.apply). An applied event
     // may seal `open` (entry rule) and change `ctx`."
     for (size_t i = 0; i < queued; i++) {
-        apply(vcpu, &events[i]);
+        apply(hold, vcpu, &events[i]);
     }
     // An instruction that raised did not retire: it is in no range, and what its attempt
     // reported does not stand.  The emulator may simply make the attempt again; whether
@@ -471,11 +517,18 @@ void after(unsigned int vcpu, const InsnExec *exec, void *udata)
     }
     locate(hold, vcpu, insn);
     // PLAN 04 §3.4: "Step 2: the ungated case (`!ctx.gated`) returns after step 1."
-    if (!self.ctx.gated) {
+    // So does a thread whose handler is excluded.
+    // PLAN 03 §T4: "while present, `after` callbacks for this vCPU only apply events"
+    const Insn *branch = build.branch != nullptr ? build.branch : insn;
+
+    if (self.ctx.gated && !self.ctx.thread->exclusion) {
+        traced(hold, vcpu, insn, exec);
+    } else {
         untraced(hold, vcpu, insn, exec);
-        return;
     }
-    traced(hold, vcpu, insn, exec);
+    if (exec->has_outcome && exec->has_target && exec->taken) {
+        went(hold, vcpu, *branch, insn->next_pc(), exec->target);
+    }
 }
 
 // The marker is T7's only where the instruction retired: one that raised ran no sequence.

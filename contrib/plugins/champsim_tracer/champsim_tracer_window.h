@@ -171,7 +171,9 @@ struct Vcpu {
     // segment's store, by the PC it expects next (TemplateStore::expecting).
     VcpuBuild build;
     Context ctx;
-    std::optional<Exclusion> exclusion;     // present while a handler is being excluded
+    // No Exclusion: an excluded handler is its thread's (Thread.exclusion), as the thread may
+    // resume on another vCPU while other threads run on this one.
+    // PLAN 02 §4: "What runs in between belongs to whichever threads run (§5)."
     std::optional<PendingSpan> span;        // present after a TP_WRITE until resolved
     std::vector<Access> accesses;           // the access buffer: mem fills it, after empties it
     // PLAN 04 §3.5: "T7 sets the flag on every vCPU at each latch change"

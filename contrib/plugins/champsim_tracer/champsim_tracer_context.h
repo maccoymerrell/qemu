@@ -20,19 +20,18 @@
 // PLAN 01 §3.6: "No page-table root, ASID, or process id is ever stored or compared as the
 // identity of what is traced"
 //
-// SKELETON: space_index, mint_thread, the gate of a run with no marker window and apply's
-// user-mode arms are written; the content gate, the system-mode events and return_to_user
-// land with the markers.
-
 #ifndef CHAMPSIM_TRACER_CONTEXT_H
 #define CHAMPSIM_TRACER_CONTEXT_H
 
 #include <deque>
 #include <functional>
 #include <memory_resource>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <unordered_map>
+#include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "champsim_tracer_common.h"
@@ -40,6 +39,54 @@
 #include "champsim_tracer_entry.h"
 
 namespace champsim_tracer {
+
+// A handler the thread is in that the trace leaves out: from its delivery to the return that
+// leaves the level it entered.  It is the thread's, not the vCPU's: what the handler runs in
+// between belongs to whichever threads run, and the thread may resume on another vCPU.
+// PLAN 02 §4: "The handler and everything it runs are excluded, from delivery to the return to
+// the interrupted PC"
+// PLAN 02 §4: "What runs in between belongs to whichever threads run (§5)."
+// PLAN 02 §3.3: "a level is entered where one is saved and left at the return that consumes it"
+struct Exclusion {
+    uint64_t departure_pc = 0;
+    uint32_t levels = 1;                    // levels entered since the departure, not yet left
+    // Every register as the departure left it: at the end, the rows that differ are the update.
+    // PLAN 02 §4: "every register that differs from the departure state is recorded as a
+    // register-file update"
+    RegFile departure;
+    // The blocks the handler itself is cut in, by the PC each resumes at.  They are the
+    // handler's and end with it: the handler neither takes up a block its thread was cut in nor
+    // leaves the thread one of its own.
+    // PLAN 03 §T4: "while present, `after` callbacks for this vCPU only apply events"
+    std::unordered_map<uint64_t, Cut> cuts;
+};
+
+// A place kernel work goes back to: the address a call returns to, or the one an exception
+// taken inside the kernel departed from, with the stack pointer there.  The stack is that of
+// the thread whose work it is, so no two threads have one place open.
+// PLAN 02 §5.2: "each live thread's stack is its own memory, so no two live threads of one
+// address space enter or leave the kernel at the same stack pointer"
+struct Place {
+    uint64_t pc = 0;
+    uint64_t sp = 0;
+
+    bool operator==(const Place &other) const
+    {
+        return pc == other.pc && sp == other.sp;
+    }
+
+    bool operator<(const Place &other) const
+    {
+        return sp != other.sp ? sp < other.sp : pc < other.pc;
+    }
+};
+
+struct PlaceHash {
+    size_t operator()(const Place &place) const
+    {
+        return std::hash<uint64_t>()(place.sp) ^ (std::hash<uint64_t>()(place.pc) << 1);
+    }
+};
 
 // One guest thread (03 T4 `Thread`).  `id` is the trace's thread_id: a guest-thread identity,
 // never a vCPU index.
@@ -55,6 +102,19 @@ struct Thread {
     // PLAN 02 §9.4: "each thread's full register file at its first appearance in a segment and
     // wherever its registers change with no instruction to show it"
     uint64_t stated = 0;
+    // The thread's cut blocks, by the PC each resumes at.  They are the thread's, so a block cut
+    // on one vCPU continues on the vCPU the thread resumes on.
+    // PLAN 03 §T3: "cuts: thread → (resume_pc → (template, index)) -- cut entries awaiting their
+    // continuation"
+    // PLAN 02 §5.2: "A thread keeps its id across CPU migration `[01 §3.6]`."
+    std::unordered_map<uint64_t, Cut> cuts;
+    std::optional<Exclusion> exclusion;     // present while a handler of the thread is excluded
+    // Whether a system-mode vCPU's context holds the thread: it runs there, or the kernel does
+    // on its behalf with no switch seen.  A thread is one vCPU's at a time, and that vCPU alone
+    // writes it, so a return to user never resumes on one vCPU a thread another still holds.
+    // PLAN 03 §T4: "appearing live on two vCPUs at once; a CPU model with no per-thread pointer
+    // register"
+    bool live = false;
 };
 
 // The key of ThreadTable.by_entry: an address space and a user stack pointer.
@@ -87,12 +147,55 @@ struct Left {
     uint64_t under = 0;
 };
 
+// The calls a vCPU's kernel work has left since it came to be where it is: since its thread
+// entered the kernel, an exception took its kernel work, or a switch brought the work here.
+// Work an exception interrupted has its own again when the exception returns to it.
+struct Calls {
+    // The place the work left last, while it has gone back to none since.  A call the callee
+    // changes under its own return goes back here: one whose return address is written over, to
+    // the stack pointer it left at another address; one whose frame is moved, to the address it
+    // left at another stack pointer.
+    // PLAN 02 §5.2: "Kernel work entered from user belongs to the entering thread; the kernel
+    // taking over a thread never changes its id"
+    std::optional<Place> last;
+    // The outermost call the work has left and not gone back to.  While there is one the kernel
+    // can switch the work's thread out, inside that call; and work that then goes on from a
+    // place no call left is another thread's, which the kernel begins: the switch is there,
+    // though no write of the per-thread pointer register shows it.  A handler the kernel jumps
+    // to returns to no call with none left: it is the handler's own return.
+    // PLAN 02 §5.2: "Splitting one thread in two is the lesser error; two live threads under one
+    // id is never acceptable."
+    std::optional<Place> outer;
+};
+
 // Every thread of the run (03 T4 `ThreadTable`).
 struct ThreadTable {
     std::deque<Thread> threads;             // a deque: a Thread never moves
     // The threads inside the kernel, by where they entered it.
     // PLAN 04 §3.5: "`by_entry` is a hash map keyed by `(space, sp)`"
     std::unordered_map<EntryKey, Thread *, EntryKeyHash> by_entry;
+    // The places the threads' kernel work has open, each the thread's that goes on there: the
+    // calls made and the exceptions taken inside the kernel that were not returned from.  A
+    // thread the kernel switches out goes back to one of its own when it is switched in again,
+    // so they are kept whether the work is traced or not.  One that is never returned to (the
+    // last calls of a thread that ended) stays until the thread that has the stack next opens it.
+    // PLAN 02 §5.2: "Kernel work entered from user belongs to the entering thread; the kernel
+    // taking over a thread never changes its id"
+    std::unordered_map<Place, Left, PlaceHash> open;
+    // The addresses the kernel's calls have left to go back to.  A return to one of them that
+    // finds no place open is a call's own, its frame moved under it; a return to any other
+    // address goes back to no call, and where the kernel begins a thread it is such a return.
+    // PLAN 02 §5.2: "The per-thread pointer register only locates a switch; it never names a
+    // thread."
+    std::unordered_set<uint64_t> called;
+    // The calls kernel work had left where an exception interrupted it, by the place the
+    // exception left open.  The handler starts with none of its own; the work it interrupted has
+    // its own again when an exception returns to the place, on whichever vCPU that is: the call
+    // it made last is still the one its next return goes back to, and its outermost the one it
+    // waits inside where the kernel switches it out.
+    // PLAN 02 §4: "Its handler can preempt the task; other threads run; the task is resumed
+    // later, possibly on another CPU."
+    std::unordered_map<Place, Calls, PlaceHash> interrupted;
     uint32_t next_id = 0;
 };
 
@@ -117,17 +220,58 @@ struct Context {
     qemu_plugin_register *thread_pointer = nullptr;
     qemu_plugin_register *stack_pointer = nullptr;
     GByteArray *read = nullptr;
+    Calls calls;                            // what its kernel work has left by calls
 };
 
-// PLAN 03 §T4: "per vCPU, interrupts=0; present while excluding"
-struct Exclusion {
-    uint64_t departure_pc = 0;
+// One record of a pending span, in the order made: a register file, for the segments opened
+// after the `after`-th; the registers a return left where it went below every level the span
+// had been at; or an entry, with what names its block (where it starts, its side, the
+// instructions that ran) and the ordinals of the segments open at its seal.  An entry's block
+// is named once its thread is known: an entry that begins a block where its thread was cut is
+// the rest of the block the cut left.
+// PLAN 02 §0: "If the block resumes at that PC, the rest is a **continuation entry** of the
+// same template at the next index"
+struct SpanRecord {
+    std::optional<Entry> entry;
+    RegFile regs;
+    uint64_t after = 0;
+    bool crossing = false;
+    uint64_t start_pc = 0;
+    bool system = false;
+    std::vector<const Insn *> ran{};
+    std::vector<uint64_t> segments{};
 };
 
-// The entries sealed since a kernel write of the per-thread pointer register, held until the
-// thread they belong to is known.
+// The kernel work since the kernel switched threads, held until the next return to user or the
+// next switch.  Its thread stands in until then; its depth counts from the switch, and the
+// returns below that are the crossings.  The thread it belongs to is the one that had left open
+// the place the work went back to, once it has (`link`); one that went back to none is met here
+// for the first time, or is a thread a return to user names.
 // PLAN 03 §T4: "per vCPU; present after a TP_WRITE until resolved"
-using PendingSpan = std::pmr::vector<Entry>;
+// PLAN 02 §5.2: "the work after it belongs to the thread the next return to user resumes.
+// Kernel work that reaches no return to user is a thread of its own."
+struct PendingSpan {
+    Thread provisional;
+    Thread *link = nullptr;
+    // The thread switched out, and what the per-thread pointer register held for it, until the
+    // work goes back to a place a thread is known to have left: till then what the span opens
+    // may be that thread's.
+    Thread *out = nullptr;
+    uint64_t under = 0;
+    // The thread that entered the kernel on the vCPU, while no write of the per-thread pointer
+    // register has shown a switch since; none once a write has.  It is the alert's, where the
+    // thread that resumes in user is not that one.
+    // PLAN 03 §T4: "If `t != ctx.thread` and no `TP_WRITE` was seen since the entry: alert"
+    const Thread *unseen = nullptr;
+    bool moved = false;                     // it has gone back to a place it did not open
+    // Its work went back to an address no call left, at a place no thread left: the first work
+    // of a thread the kernel begins, where the work has left a call when it is switched out.
+    // PLAN 02 §5.2: "Kernel work that reaches no return to user is a thread of its own."
+    bool born = false;
+    std::set<Place> open;                   // what the span's own work has open
+    int32_t lowest = 0;                     // the lowest depth the span has been at
+    std::vector<SpanRecord> records;
+};
 
 enum class Policy : uint8_t { LATCH, TRACE_ALL };
 
@@ -140,9 +284,18 @@ struct LatchSet {
 };
 
 // The index of the address space whose page-table root is `root`: a new one where the root
-// has not been seen before.  It takes the Tracer's lock.
+// has not been seen before.  The caller holds the Tracer's lock.
 // PLAN 03 §T4: "an address space is its page-table root; `space` indexes this list"
 uint32_t space_index(uint64_t root);
+
+// The vCPU's first context, as it starts: its address space, and its thread.  A user-mode vCPU
+// is one guest thread, minted here with the registers the loader or the clone call left it.  A
+// system-mode vCPU starts in a span whose thread is known at its first return to user.  It
+// takes the Tracer's lock.
+// PLAN 02 §5.3: "In user mode each `clone` is its own thread and its exit is recorded"
+// PLAN 03 §T4: "**Mint thread for a span** (a kernel thread that reached another `TP_WRITE`
+// before any return to user)"
+void start_context(unsigned int vcpu);
 
 // Recompute the vCPU's content gate: under TRACE_ALL any latch gates every context; otherwise
 // the context is gated when the START sequence's bytes are readable at a latched address.
@@ -175,14 +328,19 @@ void end_work(unsigned int vcpu);
 bool maps_start(uint64_t vaddr);
 
 // Apply one event of the instrument's queue to the vCPU's context.  The caller holds the
-// Tracer's lock.
+// Tracer's lock through `hold`; an address-space change lets it go for the gate's reads and
+// holds it again.
 // PLAN 04 §3.5: "the per-type arms of 03 T4.apply, in that order, each one block of code"
-void apply(unsigned int vcpu, const Event *e);
+void apply(std::unique_lock<std::mutex> &hold, unsigned int vcpu, const Event *e);
 
-// A return to user at stack pointer `sp`: the thread that entered the kernel there in this
-// address space resumes; with no such entry a thread is minted.  A pending span is attributed
-// to the thread either way.
-void return_to_user(unsigned int vcpu, uint64_t sp, uint64_t target_pc);
+// A block of the vCPU's thread, its entry sealed, went on at `target` by way of `branch`, where
+// a call returns to `next`: the calls and returns of kernel work are followed
+// (ThreadTable.open), and one that returns where another thread left off is that thread's from
+// here.  The Tracer's lock is taken through `hold` for kernel work.
+// PLAN 02 §5.2: "Kernel work entered from user belongs to the entering thread; the kernel
+// taking over a thread never changes its id"
+void went(std::unique_lock<std::mutex> &hold, unsigned int vcpu, const Insn &branch,
+          uint64_t next, uint64_t target);
 
 // Registers the instrument reports changed, with their values, as the rows of a register
 // file: each under its generic id.
@@ -191,17 +349,19 @@ void return_to_user(unsigned int vcpu, uint64_t sp, uint64_t target_pc);
 RegFile register_rows(const ::RegRef *regs, const uint8_t (*values)[QEMU_PLUGIN_VALUE_MAX],
                       unsigned int n);
 
-// A new thread in `space`, with its full register file sent to T9 ahead of its first entry,
-// in every segment open then.  The registers are those of the calling vCPU, as they stand; it
-// takes the Tracer's lock.  A segment that opens later is given the file by state_regfile.
+// A new thread in `space`, with its full register file `regs` sent to T9 ahead of its first
+// entry, in every segment open then.  The registers are those of the thread's first instant: a
+// starting vCPU's own, or those an event carries.  The caller holds the Tracer's lock.  A
+// segment that opens later is given the file by state_regfile.
 // PLAN 03 §T4: "A thread's full register file is emitted when the thread is minted, so no flag
 // records it."
-Thread *mint_thread(unsigned int vcpu, uint32_t space);
+Thread *mint_thread(uint32_t space, const RegFile &regs);
 
 // The full register file of the calling vCPU's thread, to every open segment that has opened
-// since the thread's file was last written.  The caller is at the entry of the block that
-// starts at `pc`, before its first instruction, so the registers are the state the thread's
-// execution there begins with, and `pc` is its program counter.  It takes the Tracer's lock.
+// since the thread's file was last written, or into the vCPU's pending span where the thread
+// is the span's.  The caller is at the entry of the block that starts at `pc`, before its
+// first instruction, so the registers are the state the thread's execution there begins with,
+// and `pc` is its program counter.  It takes the Tracer's lock.
 // PLAN 04 §3.5: "`qemu_plugin_get_registers` / `qemu_plugin_read_register` over the declared
 // regfile → `emit::regfile(thread, full)`."
 void state_regfile(unsigned int vcpu, uint64_t pc);

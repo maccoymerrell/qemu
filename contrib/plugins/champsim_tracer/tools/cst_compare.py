@@ -21,7 +21,7 @@
 # PLAN validation §3: "a run passes when every difference is a recorded choice and fails on any
 # other"
 #
-# Three sources are read here.  The golden tracer is a flawed reference: nothing below resolves a
+# Four sources are read here.  The golden tracer is a flawed reference: nothing below resolves a
 # difference toward it.  Its trace is read through its own decoder's raw view, which names
 # every field of the wire by the trace's own maps, for its dictionary.
 # PLAN validation §1: "a difference from the golden is adjudicated on correctness, never
@@ -37,6 +37,12 @@
 # wrote is read from the register lines gem5 prints beside the trace, and each pass of the
 # micro-ops of a repeated string instruction is an execution of its own.
 # PLAN validation §1: "correct path on all four; **the only arbiter of wrong-path content**"
+# PIN runs an x86-64 program on the processor itself, and tools/cst_pin.cc under it writes a
+# line for every execution of an instruction: the correct path as the hardware ran it, a
+# stream a thread, each execution with the registers it left, the memory it read and wrote
+# and the PC that executed next.
+# PLAN validation §1: "correct path: the retired instruction stream, memory addresses and
+# sizes, register values after each instruction, branch outcomes"
 #
 # Exit status: 0 every difference is recorded; 1 a disagreement; 2 the harness could not
 # compare (a decoder that fails, a view it cannot read, no content in common).
@@ -44,6 +50,7 @@
 import argparse
 import bisect
 import collections
+import functools
 import itertools
 import re
 import subprocess
@@ -72,7 +79,8 @@ Dictionary = collections.namedtuple('Dictionary', 'isa insns blocks')
 
 # One instruction a thread executed: its PC, its bytes as the instruction word and their
 # number, its opcode and branch type by name where the source names them, the registers it
-# wrote as (name, value), value None where the source carries none, the addresses it read, its
+# wrote as (name, value), value None where the source carries none and a Part where it carries
+# the value in part, its loads as (address, size), size None where the source gives none, its
 # stores as (address, size, value), the PC control went to after it and whether it was taken
 # (each None where the source does not say).  The registers written, the loads or the stores
 # are None as a whole where the source does not state them for the instruction, which is not
@@ -80,6 +88,9 @@ Dictionary = collections.namedtuple('Dictionary', 'isa insns blocks')
 # PLAN validation §3: "aligns the two streams instruction by instruction (by PC and order
 # within a thread)"
 Step = collections.namedtuple('Step', 'pc word size opcode kind writes loads stores went taken')
+
+# A value a source carries in part: `known` has the bits it states.
+Part = collections.namedtuple('Part', 'value known')
 
 # What a reader brings a source to: its dictionary (None: the source holds none) and its
 # streams, the steps of each thread in order.
@@ -241,7 +252,8 @@ def trace_step(insn, cells):
     return Step(pc=insn.pc, word=int.from_bytes(bytes.fromhex(insn.raw), 'little'),
                 size=len(insn.raw) // 2, opcode=insn.opcode, kind=insn.kind,
                 writes=[(name, value(k)) for k, name in enumerate(insn.dsts)],
-                loads=[address for address, _, _ in accesses('LOAD')], stores=accesses('STORE'),
+                loads=[(address, size) for address, size, _ in accesses('LOAD')],
+                stores=accesses('STORE'),
                 went=None if went is None else (insn.pc + went) & MASK,
                 taken=None if taken is None else bool(taken))
 
@@ -793,7 +805,7 @@ def spike_step(pc, word, tokens):
             stores.append((int(tokens[at + 1], 16), (len(datum) - 2) // 2, int(datum, 16)))
             at += 3
         elif token == 'mem' and at + 1 < len(tokens):
-            loads.append(int(tokens[at + 1], 16))
+            loads.append((int(tokens[at + 1], 16), None))
             at += 2
         elif SPIKE_REGISTER.fullmatch(token) and at + 1 < len(tokens):
             writes.append((spike_register(token), int(tokens[at + 1], 16)))
@@ -929,7 +941,7 @@ def gem5_riscv_fold(step, texts, written):
         return {'writes', 'loads', 'stores'}
     if flags & {'IsDataPrefetch', 'IsInstPrefetch'}:
         offset = int(operands.split('(')[0])
-        step.loads.append(address - (4096 if offset >= 2048 else 0))
+        step.loads.append((address - (4096 if offset >= 2048 else 0), None))
         return set()
     if 'IsStoreConditional' in flags:
         step.stores.extend([(address, None, None)] if result == 0 else [])
@@ -937,7 +949,7 @@ def gem5_riscv_fold(step, texts, written):
         step.stores.append((address, None, result))
         return set()
     elif address is not None:
-        step.loads.append(address)
+        step.loads.append((address, None))
     if result is not None and register not in (None, 'REG_ZERO'):
         step.writes.append((register, result))
     return {'stores'} if 'IsAtomic' in flags else set()
@@ -973,7 +985,7 @@ def gem5_x86_fold(step, texts, written):
     `written` the registers logged at its tick, as (class, number, value)."""
     flags, result, address = gem5_stated(step.pc, texts[-1])
     if address is not None and 'IsLoad' in flags:
-        step.loads.insert(0 if texts[0].startswith('CMPS') else len(step.loads), address)
+        step.loads.insert(0 if texts[0].startswith('CMPS') else len(step.loads), (address, None))
     elif address is not None and 'IsStore' in flags and texts[-3].split()[0] != 'cda':
         step.stores.append((address, None, result))
     for kind, number, value in written:
@@ -1086,28 +1098,146 @@ GEM5_X86 = [
         'micro-ops of 64 bits, in an order of its own'),
 ]
 
+# --- the PIN tool's lines ------------------------------------------------------------------------
 
-# Spike's log and gem5's execution trace are text as they stand.
+# A line of tools/cst_pin.cc: the thread, the PC, the instruction's bytes and XED's name of
+# it, then what the execution did, a field a fact.
+# PLAN validation §3: "PIN, Spike and gem5 need their own setup (a reader per source's trace
+# format, the same binary and inputs, the pins of 01 §3.9)"
+PIN_LINE = re.compile(r't=(\d+) pc=([0-9a-f]+) b=((?:[0-9a-f]{2})+) i=(\S+)((?: \S+)*)')
+# A field: a general or a vector register, MXCSR, the direction flag or the next PC with its
+# value; the flags with the status flags the instruction wrote a defined value to; a read
+# with its size; a write with its size and, up to 64 bytes, the datum it left; `x`: the
+# instruction writes a register the tool does not state; `a`: it accesses memory the tool
+# does not state.
+PIN_FIELD = re.compile(r'(g\d+|v\d+|m|df|n)=[0-9a-f]+|f=[0-9a-f]+/[0-9a-f]+|l=[0-9a-f]+/\d+|'
+                       r's=[0-9a-f]+/\d+(=[0-9a-f]+)?|x|a')
+
+
+# The registers are in the trace's names: the general and the vector ones by number, MXCSR as
+# the FP control register, and DF, which no status flag is ordered against, among the system
+# registers.  The flags are RFLAGS whole with the status flags the instruction wrote a defined
+# value to: every other bit is as another instruction left it, or as the processor liked.
+# PLAN 04 §3.2: "`FLAGS → REG_FLAGS`, `FPCTRL → REG_FCSR`, `VECCTRL → REG_VCTRL`"
+def pin_register(key, value):
+    """(the trace's name, the value) of a register field."""
+    if key == 'f':
+        flags, known = value.split('/')
+        return 'REG_FLAGS', Part(int(flags, 16), int(known, 16))
+    if key[0] == 'g':
+        return X86_GPR.get(int(key[1:]), 'REG_GPR' + key[1:]), int(value, 16)
+    if key[0] == 'v':
+        return 'REG_VEC' + key[1:], int(value, 16)
+    return {'df': 'REG_SYS', 'm': 'REG_FCSR'}[key], int(value, 16)
+
+
+# PIN presents a repeated string instruction an iteration at a time, and one whose count is
+# zero once with no access: the accounting of 02 §1.4 as it stands.  CMPS reads two elements
+# in an order the architecture does not fix: PIN has the one at rsi first, the trace the one
+# at rdi, and the two are put in the trace's order.  Of a thread's last instruction the tool
+# read nothing back, and its line has no next PC: what it wrote is unstated.
+# PLAN validation §1: "x86 only; its REP accounting is normalised to 02 §1.4 before comparison"
+def pin_step(found):
+    """One line of the tool as a step."""
+    step = Step(pc=int(found.group(2), 16),
+                word=int.from_bytes(bytes.fromhex(found.group(3)), 'little'),
+                size=len(found.group(3)) // 2, opcode=None, kind=None, writes=[], loads=[],
+                stores=[], went=None, taken=None)
+    unstated = set()
+    for field in found.group(5).split():
+        if not PIN_FIELD.fullmatch(field):
+            raise Failure('the tool\'s line at 0x%x has a field the reader does not know: %s'
+                          % (step.pc, field))
+        key, _, value = field.partition('=')
+        if key == 'x':
+            unstated.add('writes')
+        elif key == 'a':
+            unstated |= {'loads', 'stores'}
+        elif key == 'n':
+            step = step._replace(went=int(value, 16))
+        elif key == 'l':
+            address, size = value.split('/')
+            step.loads.append((int(address, 16), int(size)))
+        elif key == 's':
+            where, _, datum = value.partition('=')
+            address, size = where.split('/')
+            step.stores.append((int(address, 16), int(size), int(datum, 16) if datum else None))
+        else:
+            step.writes.append(pin_register(key, value))
+    if step.went is None:
+        unstated |= {'writes', 'stores'}
+    if 'CMPS' in found.group(4):
+        step.loads.reverse()
+    return step._replace(**dict.fromkeys(unstated))
+
+
+def read_pin(lines):
+    """The streams of the tool's lines, a thread each, in order."""
+    streams = collections.OrderedDict()
+    for line in lines:
+        found = PIN_LINE.fullmatch(line)
+        if not found:
+            raise Failure('the text has a line that is not cst_pin\'s: %s' % line[:80])
+        streams.setdefault(int(found.group(1)), []).append(pin_step(found))
+    if not streams:
+        raise Failure('the text holds no line: is this the output of cst_pin?')
+    return Content(None, streams)
+
+
+# The recorded differences from PIN's run of an x86-64 program.
+# PLAN validation §3: "A difference not on this list is a defect in the tracer until shown
+# otherwise and recorded here."
+PIN_X86 = [
+    Row('silent', 'writes', 'GEN_OP_SYSCALL', r'REG_SEG[05]=0x[0-9a-f]+', NOTHING,
+        'SYSCALL loads CS and SS, and every architectural write is a destination (02 §1.1, '
+        '§3.2); the operand list PIN has for it names rcx, r11 and the flags'),
+    Row('choice', 'writes', 'GEN_OP_INT_DIV', NOTHING, 'REG_FLAGS=0x0',
+        'the flags are undefined after a division and the emulated machine leaves them, as '
+        'the referee records; PIN has them written, none with a defined value'),
+    Row('silent', 'writes', 'GEN_OP_FP_.*', r'REG_SYS=0x[0-9a-f]+', NOTHING,
+        'an x87 store that pops moves the top of the register stack, which the status word '
+        'holds: the instruction writes it (02 §1.1); the operand list PIN has for it names no '
+        'register'),
+    Row('choice', 'loads', 'GEN_OP_PREFETCH|GEN_OP_CACHE_FLUSH', r'\d+:/0', r'\d+:/64',
+        'an operation by address moves no datum and its access has the size 0 (03 P2); PIN '
+        'gives its operand the size of a cache line'),
+    Row('choice', 'loads|stores', 'GEN_OP_VEC_LOAD|GEN_OP_VEC_STORE|GEN_OP_STORE',
+        r'\d+:(0x[0-9a-f]+(/[14]=0x[0-9a-f]+)?|/4)', r'0:(/32|0x[0-9a-f]+/(16|32)=0x[0-9a-f]+)',
+        'a masked load or store accesses memory element by element (02a §1); PIN gives the '
+        'operand as one access'),
+]
+
+
+# Spike's log, gem5's execution trace and the PIN tool's lines are text as they stand.
 # PLAN validation §4: "one comparison harness with a reader per source: correct path and
 # wrong-path content from each tool's own trace format"
 def plain_text(args):
     return lines_in(args.reference)
 
 
+# A register whose generic id gathers several architectural registers is compared by name
+# where the value a source gives under the name is of any one of them.  The PIN tool gives
+# under such a name the one register the trace has under it on the instruction (the status
+# flags, DF, MXCSR), and its values are compared.
+# PLAN 01 §3.4: "two architectural registers share one generic ID **exactly when a consumer
+# ordering one against the other is right, and get separate IDs when it is not**"
+BY_NAME = ('REG_FCSR', 'REG_VCSR', 'REG_FLAGS', 'REG_SYS')
+
 # A source: how its trace is brought to text, whether what it holds is of the body (the trace
-# is then decoded whole), and its reading of each ISA it is read of: the reader of the text
-# and the rows recorded.
+# is then decoded whole), and its reading of each ISA it is read of: the reader of the text,
+# the rows recorded, and the registers its values are not compared of.
 # PLAN validation §3: "each such difference is written down once (the adjudication list below)
 # and then expected"
-Reading = collections.namedtuple('Reading', 'read rows')
+Reading = collections.namedtuple('Reading', 'read rows by_name')
 Source = collections.namedtuple('Source', 'text body isas')
 SOURCES = {
-    'golden': Source(golden_text, False, {isa: Reading(read_golden, rows)
+    'golden': Source(golden_text, False, {isa: Reading(read_golden, rows, ())
                                           for isa, rows in GOLDEN_ROWS.items()}),
-    'spike': Source(plain_text, True, {'riscv64': Reading(read_spike, SPIKE_RISCV)}),
+    'spike': Source(plain_text, True, {'riscv64': Reading(read_spike, SPIKE_RISCV, BY_NAME)}),
     'gem5': Source(plain_text, True, {
-        'riscv64': Reading(lambda text: read_gem5(GEM5_OF_RISCV, text), GEM5_RISCV),
-        'x86_64': Reading(lambda text: read_gem5(GEM5_OF_X86, text), GEM5_X86)}),
+        'riscv64': Reading(lambda text: read_gem5(GEM5_OF_RISCV, text), GEM5_RISCV, BY_NAME),
+        'x86_64': Reading(lambda text: read_gem5(GEM5_OF_X86, text), GEM5_X86, BY_NAME)}),
+    'pin': Source(plain_text, True, {'x86_64': Reading(read_pin, PIN_X86, ())}),
 }
 
 
@@ -1168,27 +1298,29 @@ def compare(ours, theirs):
     return out
 
 
-# A register whose generic id gathers several architectural registers is compared by name: the
-# value a source gives under the name is of one of them.
-# PLAN 01 §3.4: "two architectural registers share one generic ID **exactly when a consumer
-# ordering one against the other is right, and get separate IDs when it is not**"
-BY_NAME = ('REG_FCSR', 'REG_VCSR', 'REG_FLAGS', 'REG_SYS')
-
-
 # What two steps state of one field, each side as the values the comparison holds against the
-# other's: the registers written (`NAME=0x<value>`), the loads (`<k>:0x<address>`), the stores
-# (`<k>:0x<address>/<size>=0x<value>`).  A value, and a store's size, is there where both
-# sides carry it.
+# other's: the registers written (`NAME=0x<value>`, both values under the bits a Part states),
+# the loads (`<k>:0x<address>` and `<k>:/<size>`), the stores
+# (`<k>:0x<address>/<size>=0x<value>`).  A value, and an access's size, is there where both
+# sides carry it; the sizes of loads are carried by a side that has loads, each with its size,
+# so a load one side alone has is a difference of its address and of nothing else.
 # PLAN validation §3: "opcode class, operand sets, access addresses and sizes, values where
 # both carry them, branch direction and target"
-def written(mine, other):
-    bare = set(BY_NAME) | {name for name, value in mine + other if value is None}
-    return [[name if name in bare else '%s=0x%x' % (name, value) for name, value in side]
-            for side in (mine, other)]
+def written(by_name, mine, other):
+    known = {name: value.known for name, value in mine + other if isinstance(value, Part)}
+    bare = set(by_name) | {name for name, value in mine + other if value is None}
+
+    def held(name, value):
+        whole = value.value if isinstance(value, Part) else value
+        return name if name in bare else '%s=0x%x' % (name, whole & known.get(name, -1))
+    return [[held(name, value) for name, value in side] for side in (mine, other)]
 
 
 def loaded(mine, other):
-    return [['%d:0x%x' % access for access in enumerate(side)] for side in (mine, other)]
+    sized = all(side and all(size is not None for _, size in side) for side in (mine, other))
+    return [['%d:0x%x' % (k, address) for k, (address, _) in enumerate(side)] +
+            ['%d:/%d' % (k, size) for k, (_, size) in enumerate(side) if sized]
+            for side in (mine, other)]
 
 
 def stored(mine, other):
@@ -1199,13 +1331,14 @@ def stored(mine, other):
              for k, (address, size, datum) in enumerate(side)] for side in (mine, other)]
 
 
-def compare_steps(ours, theirs):
+def compare_steps(ours, theirs, by_name):
     """Every field on which one executed instruction differs between the trace and the
     reference: the registers written, the loads and the stores, each where both state it,
     where control went, and the direction where the next PC shows one (a branch to its own
     fall-through has a direction it does not show)."""
     out = []
-    for field, held in (('writes', written), ('loads', loaded), ('stores', stored)):
+    for field, held in (('writes', functools.partial(written, by_name)), ('loads', loaded),
+                        ('stores', stored)):
         mine, other = getattr(ours, field), getattr(theirs, field)
         if mine is not None and other is not None:
             out += differ(field, ours.opcode, *held(mine, other))
@@ -1263,8 +1396,9 @@ def dictionary_diffs(ours, theirs):
 
 # PLAN validation §3: "aligns the two streams instruction by instruction (by PC and order
 # within a thread)"
-def stream_diffs(ours, theirs):
-    """[(subject, difference)] over the threads both hold a stream of."""
+def stream_diffs(ours, theirs, by_name):
+    """[(subject, difference)] over the threads both hold a stream of; a thread one of them
+    holds alone is one difference of the field `stream`."""
     if not set(ours) & set(theirs):
         raise Failure('the reference holds a stream of thread %s and the trace of %s: there '
                       'is nothing to compare (was the trace decoded with its body?)'
@@ -1273,9 +1407,14 @@ def stream_diffs(ours, theirs):
     for thread in sorted(set(ours) & set(theirs)):
         pairs, lone = walk(ours[thread], theirs[thread])
         found += lone + [(mine, diff) for mine, other in pairs
-                         for diff in compare_steps(mine, other)]
+                         for diff in compare_steps(mine, other, by_name)]
         print('thread %d: %d executed in the trace, %d in the reference, %d in both'
               % (thread, len(ours[thread]), len(theirs[thread]), len(pairs)))
+    for thread in sorted(set(ours) ^ set(theirs)):
+        mine, held = thread in ours, frozenset(['thread %d' % thread])
+        found.append(((ours if mine else theirs)[thread][0],
+                      Diff('stream', 'thread', held if mine else frozenset(),
+                           frozenset() if mine else held)))
     return found
 
 
@@ -1295,15 +1434,15 @@ def covered(diff, rows):
 
 # PLAN validation §3: "each such difference is written down once (the adjudication list below)
 # and then expected"
-def score(trace, reference, rows):
+def score(trace, reference, reading):
     """(recorded differences by row, disagreements) over the content both hold."""
     by_row, open_diffs, found = collections.Counter(), [], []
     if reference.dictionary is not None:
         found += dictionary_diffs(trace.dictionary, reference.dictionary)
     if reference.streams:
-        found += stream_diffs(trace.streams, reference.streams)
+        found += stream_diffs(trace.streams, reference.streams, reading.by_name)
     for subject, diff in found:
-        mine = covered(diff, rows)
+        mine = covered(diff, reading.rows)
         by_row.update(mine)
         if not mine:
             open_diffs.append((subject, diff))
@@ -1335,8 +1474,8 @@ def report(rows, by_row, open_diffs, limit):
 # PLAN validation §4: "one comparison harness with a reader per source: correct path and
 # wrong-path content from each tool's own trace format"
 def read_both(args, source):
-    """(the trace's content, the reference's, the rows recorded for the source and the
-    trace's ISA) from the files or the decoders given."""
+    """(the trace's content, the reference's, the source's reading of the trace's ISA) from
+    the files or the decoders given."""
     if args.tsv:
         trace = read_trace(lines_in(args.tsv), source.body)
     elif args.trace and args.cst_decode:
@@ -1355,16 +1494,17 @@ def read_both(args, source):
         reference = reading.read(source.text(args))
     else:
         raise Failure('give REFERENCE, or --reference-text FILE')
-    return trace, reference, reading.rows
+    return trace, reference, reading
 
 
 def main():
     parser = argparse.ArgumentParser(description='Compare a trace with a reference source.')
     parser.add_argument('trace', nargs='?', help='TRACE.cst (needs --cst-decode)')
     parser.add_argument('reference', nargs='?', help='the source\'s trace of the same program: '
-                        'the golden tracer\'s .cst, Spike\'s log (spike -l --log-commits), or '
+                        'the golden tracer\'s .cst, Spike\'s log (spike -l --log-commits), '
                         'gem5\'s execution trace (--debug-flags=ExecAll; of an x86-64 '
-                        'program, ExecAll,IntRegs,CCRegs)')
+                        'program, ExecAll,IntRegs,CCRegs), or the lines tools/cst_pin.cc '
+                        'wrote under PIN')
     parser.add_argument('--against', required=True, choices=sorted(SOURCES))
     parser.add_argument('--cst-decode', help='the cst_decode of the build under test')
     parser.add_argument('--reference-decode', help='the source\'s own decoder (golden)')
@@ -1374,12 +1514,12 @@ def main():
     args = parser.parse_args()
     source = SOURCES[args.against]
     try:
-        trace, reference, rows = read_both(args, source)
-        by_row, open_diffs = score(trace, reference, rows)
+        trace, reference, reading = read_both(args, source)
+        by_row, open_diffs = score(trace, reference, reading)
     except Failure as failure:
         print('cst_compare: cannot compare: %s' % failure, file=sys.stderr)
         return 2
-    report(rows, by_row, open_diffs, args.limit)
+    report(reading.rows, by_row, open_diffs, args.limit)
     return 1 if open_diffs else 0
 
 

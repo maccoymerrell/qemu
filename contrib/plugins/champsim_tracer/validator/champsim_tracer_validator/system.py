@@ -436,6 +436,7 @@ class Reading:
         self.unlike = []                    # a register a call made otherwise than it does
         self.entry = None
         self.ended = None
+        self.ends = {}                      # thread: whether its last entry so far ends it
 
     def inside(self, name, pc):
         lo, hi = self.guest.get(name, (0, 0))
@@ -465,6 +466,8 @@ class Reading:
             self.close()
         if kind == 'entry':
             self.entry = [int(f[2]), int(f[3]), int(f[5]), int(f[6]), None, int(f[8])]
+            # PLAN 03 §T7: "every thread still live ends here (`thread_end` on its final entry)"
+            self.ended_by(int(f[3]), 'CST_BB_FLAG_THREAD_END' in f[7].split(','))
             self.census.begin(self.start.get(int(f[2])), int(f[5]), int(f[3]))
         elif kind == 'regfile':
             self.regfile.add(int(f[1]))
@@ -481,6 +484,14 @@ class Reading:
             # PLAN 02a §1: "Each destination's value after the instruction"
             self.written[(int(f[1]), int(f[2]))] = (f[14], [x for x in f[9].split(',') if x])
             self.system[int(f[1])].add('CST_INSN_FLAG_SYSTEM' in f[7].split(','))
+
+    # PLAN 03 §T7: "every thread still live ends here (`thread_end` on its final entry)"
+    def ended_by(self, thread, ends):
+        """An entry of a thread, against the ones that end their thread: nothing of a thread
+        follows its end."""
+        if self.ends.get(thread):
+            self.count['past_end'] += 1
+        self.ends[thread] = ends
 
     # PLAN format §5.1: "``CST_FID_N_LOADS`` — count of valid load slots for this insn"
     def counted(self, f):
@@ -556,6 +567,7 @@ class Reading:
         resumes = lo == 0 or cut is not None
         if prev is None or thread in self.regfile:
             self.count['first' if prev is None else 'after_regfile'] += 1
+            self.count['unfiled'] += thread not in self.regfile
         elif prev[4] is None and prev[0] == template and prev[3] == lo:
             self.count['continued'] += 1
             resumes = False
@@ -638,7 +650,18 @@ def judged(name, r, target, interrupts):
         (name + ' register files', c['file_ok'] and not c['file_bad'],
          '%d entries begin at the PC their thread\'s file names, %d at another %s'
          % (c['file_ok'], c['file_bad'], r.files)),
-        (name + ' fault continuations', c['fault_ok'] == COUNT['PAGES'] and c['fault_bad'] == 0,
+        (name + ' first files', c['first'] > 0 and c['unfiled'] == 0,
+         '%d threads, %d of them with an entry ahead of their register file'
+         % (c['first'], c['unfiled'])),
+        # The thread that runs END ends with its block; one asleep then had its last entry
+        # on the wire already, and the mark is no part of it.
+        # PLAN format §4.2a: "a positive marker, not an exhaustive one"
+        (name + ' thread ends', len(main) == 1 and all(r.ends[thread] for thread in main) and
+         c['past_end'] == 0,
+         'the last entries of %s end their threads, main %s; %d entries follow their thread\'s '
+         'end' % (sorted(thread for thread in r.ends if r.ends[thread]), sorted(main),
+                  c['past_end'])),
+        (name + ' fault continuations',c['fault_ok'] == COUNT['PAGES'] and c['fault_bad'] == 0,
          'in sg_touch: %d at depth+1, %d not, of %d pages'
          % (c['fault_ok'], c['fault_bad'], COUNT['PAGES'])),
         (name + ' signals', c['signals'] == SIGNALLED,

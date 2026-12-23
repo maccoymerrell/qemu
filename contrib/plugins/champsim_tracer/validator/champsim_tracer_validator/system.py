@@ -74,6 +74,8 @@ SIGNALLED = COUNT['SIGNALS'] + COUNT['WAVES']
 # names the kernel's task).
 # A kernel that places itself at random is told not to: its handler is found where System.map
 # has it.
+# A kernel that would isolate its page tables from the process's is told not to either.
+# PLAN 02 §5.1: "so kernel work is traced; KPTI off is the canonical"
 # PLAN 03 §T2: "vaddr_is_kernel(start_pc); one value per block"
 Target = collections.namedtuple('Target',
                                 'qemu machine console append tool clobber irq stack privileged '
@@ -90,6 +92,11 @@ def aarch64_privileged(pc):
     return (pc >> 55) & 1 == 1
 
 
+def x86_64_privileged(pc):
+    """The upper canonical half."""
+    return pc >> 63 == 1
+
+
 TARGETS = {
     'riscv64': Target('qemu-system-riscv64', ['-M', 'virt', '-m', '512M', '-smp', '1'],
                       'ttyS0', '', 'riscv64-linux-gnu-', 't1', 'handle_riscv_irq', 14,
@@ -98,6 +105,9 @@ TARGETS = {
                       ['-M', 'virt', '-cpu', 'max', '-m', '512M', '-smp', '1'], 'ttyAMA0',
                       'nokaslr', 'aarch64-linux-gnu-', 'x9', 'gic_handle_irq', 14,
                       aarch64_privileged, False),
+    'x86_64': Target('qemu-system-x86_64', ['-M', 'pc', '-cpu', 'max', '-m', '512M', '-smp', '1'],
+                     'ttyS0', 'nokaslr nopti', 'x86_64-linux-gnu-', 'rax',
+                     'sysvec_apic_timer_interrupt', 14, x86_64_privileged, False),
 }
 
 # A program's call of the system, by its bytes, and what the architecture makes of the registers

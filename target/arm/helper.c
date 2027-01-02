@@ -750,6 +750,13 @@ static uint64_t cycles_get_count(CPUARMState *env)
     return muldiv64(qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL),
                    ARM_CPU_FREQ, NANOSECONDS_PER_SECOND);
 #else
+    /*
+     * PLAN 04 §2.6: "served by `RDTSC`/`RDTSCP`,
+     * `CNTVCT_EL0`/`CNTVCTSS_EL0`/`PMCCNTR_EL0`"
+     */
+    if (qemu_plugin_loaded()) {
+        return cpu_plugin_user_det_ticks(env_cpu(env));
+    }
     return cpu_get_host_ticks();
 #endif
 }
@@ -3491,6 +3498,14 @@ static uint64_t gt_virt_cnt_read(CPUARMState *env, const ARMCPRegInfo *ri)
      * can't call gt_get_countervalue(env), instead we directly
      * call the lower level functions.
      */
+    /*
+     * PLAN 02 §7.4: "While the tracer is loaded a user-mode guest's time
+     * reads come from one deterministic time base per process"
+     * CNTVCT_EL0 and CNTVCTSS_EL0 both read here.
+     */
+    if (qemu_plugin_loaded()) {
+        return cpu_plugin_user_det_ticks(env_cpu(env));
+    }
     return cpu_get_clock() / gt_cntfrq_period_ns(cpu);
 }
 

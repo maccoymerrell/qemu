@@ -28,6 +28,13 @@
 #include "tcg/tcg-op-common.h"
 #include "exec/translation-block.h"
 #include "exec/plugin-gen.h"
+/*
+ * A deposit into the value it keeps is stated to the decode-statement
+ * collector (tcg_gen_deposit_i32(), tcg_gen_deposit_i64()).
+ * PLAN 02a §2: "Nothing an instruction's implementation does beyond the
+ * architecture is reported: no merge reads, no temporaries"
+ */
+#include "exec/insn-facts.h"
 #include "tcg-internal.h"
 #include "tcg-has.h"
 
@@ -891,8 +898,31 @@ void tcg_gen_rotri_i32(TCGv_i32 ret, TCGv_i32 arg1, int32_t arg2)
     }
 }
 
+static void deposit_i32(TCGv_i32 ret, TCGv_i32 arg1, TCGv_i32 arg2,
+                        unsigned int ofs, unsigned int len);
+
+/*
+ * A deposit into the value it keeps is how a translator writes part of a
+ * register: the collector of the decode statements is told which ops are
+ * one.
+ * PLAN 02a §2: "Nothing an instruction's implementation does beyond the
+ * architecture is reported: no merge reads, no temporaries"
+ */
 void tcg_gen_deposit_i32(TCGv_i32 ret, TCGv_i32 arg1, TCGv_i32 arg2,
                          unsigned int ofs, unsigned int len)
+{
+    TCGOp *before = tcg_last_op();
+
+    deposit_i32(ret, arg1, arg2, ofs, len);
+    if (ret == arg1) {
+        insn_facts_own_deposit(tcg_ctx->insn_facts, before,
+                               tcgv_i32_temp(ret), tcgv_i32_temp(arg2),
+                               ofs, len);
+    }
+}
+
+static void deposit_i32(TCGv_i32 ret, TCGv_i32 arg1, TCGv_i32 arg2,
+                        unsigned int ofs, unsigned int len)
 {
     uint32_t mask;
     TCGv_i32 t1;
@@ -2626,8 +2656,32 @@ void tcg_gen_rotri_i64(TCGv_i64 ret, TCGv_i64 arg1, int64_t arg2)
     }
 }
 
+static void deposit_i64(TCGv_i64 ret, TCGv_i64 arg1, TCGv_i64 arg2,
+                        unsigned int ofs, unsigned int len);
+
+/*
+ * A deposit into the value it keeps is how a translator writes part of a
+ * register: the collector of the decode statements is told which ops are
+ * one.
+ * A 32-bit host deposits into the halves, each stated as its own.
+ * PLAN 02a §2: "Nothing an instruction's implementation does beyond the
+ * architecture is reported: no merge reads, no temporaries"
+ */
 void tcg_gen_deposit_i64(TCGv_i64 ret, TCGv_i64 arg1, TCGv_i64 arg2,
                          unsigned int ofs, unsigned int len)
+{
+    TCGOp *before = tcg_last_op();
+
+    deposit_i64(ret, arg1, arg2, ofs, len);
+    if (TCG_TARGET_REG_BITS == 64 && ret == arg1) {
+        insn_facts_own_deposit(tcg_ctx->insn_facts, before,
+                               tcgv_i64_temp(ret), tcgv_i64_temp(arg2),
+                               ofs, len);
+    }
+}
+
+static void deposit_i64(TCGv_i64 ret, TCGv_i64 arg1, TCGv_i64 arg2,
+                        unsigned int ofs, unsigned int len)
 {
     uint64_t mask;
     TCGv_i64 t1;

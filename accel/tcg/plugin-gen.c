@@ -29,6 +29,12 @@
 #include "exec/exec-all.h"
 #include "exec/plugin-gen.h"
 #include "exec/translator.h"
+/*
+ * PLAN 04 §2.1: "the statement fields a decode site wrote (`word`, `kind`,
+ * `flags`, `static_target`, `delay_slot`, the helper-access positions, the
+ * vector geometry)"
+ */
+#include "exec/insn-facts.h"
 
 enum plugin_gen_from {
     PLUGIN_GEN_FROM_TB,
@@ -386,10 +392,17 @@ static void plugin_gen_inject(struct qemu_plugin_tb *plugin_tb)
 
 bool plugin_gen_tb_start(CPUState *cpu, const DisasContextBase *db)
 {
+    /*
+     * PLAN 04 §2.1: "runs the same translator in decode-only mode
+     * (`CF_NO_GOTO_TB`, no code generation retained, no execution)"
+     * A decode-only translation collects statements whether or not a
+     * plugin translates.
+     */
     struct qemu_plugin_tb *ptb;
+    bool translating = test_bit(QEMU_PLUGIN_EV_VCPU_TB_TRANS,
+                                cpu->plugin_state->event_mask);
 
-    if (!test_bit(QEMU_PLUGIN_EV_VCPU_TB_TRANS,
-                  cpu->plugin_state->event_mask)) {
+    if (!insn_facts_tb_start(db, translating) && !translating) {
         return false;
     }
 
@@ -454,6 +467,12 @@ void plugin_gen_insn_end(void)
 
     pinsn->len = db->fake_insn ? db->record_len : db->pc_next - pinsn->vaddr;
 
+    /*
+     * PLAN 04 §2.1: "runs at each `insn_start` boundary over the ops of the
+     * instruction just translated"
+     */
+    insn_facts_finish(tcg_ctx->insn_facts);
+
     tcg_gen_plugin_cb(PLUGIN_GEN_AFTER_INSN);
 }
 
@@ -471,11 +490,19 @@ void plugin_gen_tb_end(CPUState *cpu, size_t num_insns)
     g_assert(num_insns <= ptb->n);
     ptb->n = num_insns;
 
-    /* collect instrumentation requests */
-    qemu_plugin_tb_trans_cb(cpu, ptb);
+    /*
+     * PLAN 03 §P1: "`const InsnFacts *qemu_plugin_insn_facts(const
+     * qemu_plugin_insn *)`, valid during the translation callback."
+     * A decode-only translation dispatches no callback and injects nothing.
+     */
+    if (insn_facts_tb_end(num_insns)) {
+        /* collect instrumentation requests */
+        qemu_plugin_tb_trans_cb(cpu, ptb);
 
-    /* inject the instrumentation at the appropriate places */
-    plugin_gen_inject(ptb);
+        /* inject the instrumentation at the appropriate places */
+        plugin_gen_inject(ptb);
+    }
+    insn_facts_tb_done();
 
     /* reset plugin translation state (plugin_tb is reused between blocks) */
     tcg_ctx->plugin_db = NULL;

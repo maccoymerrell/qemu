@@ -636,7 +636,7 @@ bool Writer::Impl::queue_run(std::unique_lock<std::mutex> &guard, Member member)
 }
 
 // PLAN 04 §3.11: "`write(member, buf)` blocks when full (02 §8.6: a slow sink slows the run)"
-bool Writer::write(Member member, Buffer buf)
+bool Writer::write(Member member, const Buffer &buf)
 {
     std::unique_lock<std::mutex> guard(impl_->lock);
     Buffer &run = impl_->gathered[unsigned(member)];

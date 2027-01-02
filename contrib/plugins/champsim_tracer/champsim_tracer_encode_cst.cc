@@ -362,7 +362,16 @@ struct Out {
     void swide(Wide value)
     {
         uint64_t sign = value.back() >> 63 ? ~uint64_t(0) : 0;
+        bool narrow = (value[0] >> 63 ? ~uint64_t(0) : 0) == sign;
 
+        for (size_t i = 1; narrow && i < value.size(); i++) {
+            narrow = value[i] == sign;
+        }
+        // a value its lowest limb holds whole has that limb's bytes
+        if (narrow) {
+            sleb(int64_t(value[0]));
+            return;
+        }
         for (bool more = true; more;) {
             uint8_t byte = value[0] & 0x7f;
             bool rest_is_sign = true;
@@ -759,30 +768,108 @@ Wide minus(const Wide &a, const Wide &b)
     return out;
 }
 
-// The cells of one layer: the last value written at (template, position, field).
-// PLAN format §5: "Scalar delta records update persistent field state. State is keyed by
-// ``(template_id, ins_pos, field_id)``"
-using Layer = std::unordered_map<uint32_t, std::unordered_map<uint64_t, Wide>>;
-
-// The layer a section writes and the one it falls back to: none for the correct path, the
-// correct path's for the wrong path.
-// PLAN 04 §3.10: "one table per field id for the correct path, one overlay for the wrong path,
-// lookup `wp → cp → default`, the overlay cleared per chain"
-struct Layers {
-    Layer *top;
-    const Layer *under;
+// One cell: the last value written at a position and a field of a template.
+struct Cell {
+    uint64_t key;                           // the position above the field id
+    Wide value;
 };
 
-const Wide *cell(const Layer &layer, uint32_t tid, uint64_t key)
+uint64_t key_of(uint32_t ipos, uint32_t fid)
 {
-    auto cells = layer.find(tid);
-
-    if (cells == layer.end()) {
-        return nullptr;
-    }
-    auto at = cells->second.find(key);
-    return at == cells->second.end() ? nullptr : &at->second;
+    return uint64_t(ipos) << 32 | fid;
 }
+
+bool same(const Wide &a, const Wide &b)
+{
+    uint64_t differs = 0;
+
+    for (size_t i = 0; i < a.size(); i++) {
+        differs |= a[i] ^ b[i];
+    }
+    return differs == 0;
+}
+
+// The cells of one template in one layer, ascending by key.  The fields of a block come in that
+// order, so a section is one walk along them.
+// PLAN format §5: "Writers MUST emit records in non-descending ``(ipos, fid)`` order."
+using Cells = std::vector<Cell>;
+
+// The first of `cells` at or behind `key`, from `from` on.  The next field of a block is most
+// often the next cell; a block that ran in part passes over the cells of the rest.
+size_t seek(const Cells &cells, size_t from, uint64_t key)
+{
+    for (size_t near = from + 8; from < cells.size() && cells[from].key < key; from++) {
+        if (from == near) {
+            auto at = std::lower_bound(cells.begin() + from, cells.end(), key,
+                                       [](const Cell &c, uint64_t k) { return c.key < k; });
+            return at - cells.begin();
+        }
+    }
+    return from;
+}
+
+// Whether `cells` hold a cell at `key`: looked for from `*at` on, which is left at it, or at
+// the first cell behind it.
+bool holds(const Cells &cells, size_t *at, uint64_t key)
+{
+    *at = seek(cells, *at, key);
+    return *at < cells.size() && cells[*at].key == key;
+}
+
+// The cells a section writes and those it falls back to: none for the correct path, the
+// correct path's for the wrong path.
+// PLAN format §5: "WP records lookup the WP overlay first, fall back to the CP overlay on miss,
+// then to the field's template default."
+struct Layers {
+    Cells *top;
+    const Cells *under;
+};
+
+// The delta state: what a reader holds of every field once it has read what was written.  The
+// correct path's cells are kept template by template.  The wrong path's lie over them for one
+// chain: a template takes the next of `over` when the chain first writes it, and the next chain
+// takes them again from the first, so the overlay holds nothing of an earlier chain and its
+// storage is kept from chain to chain.
+// PLAN format §5: "Scalar delta records update persistent field state. State is keyed by
+// ``(template_id, ins_pos, field_id)``"
+// PLAN 04 §3.10: "one table per field id for the correct path, one overlay for the wrong path,
+// lookup `wp → cp → default`, the overlay cleared per chain"
+struct Delta {
+    struct Kept {
+        Cells cp;
+        uint64_t chain = 0;                 // the chain that holds overlay cells of the template
+        size_t over = 0;                    // and which of `over` they are
+    };
+    std::unordered_map<uint32_t, Kept> kept;
+    std::vector<Cells> over;
+    size_t taken = 0;                       // how many of `over` the chain in hand has taken
+    uint64_t chain = 0;                     // the chains begun
+
+    void begin_chain()
+    {
+        chain++;
+        taken = 0;
+    }
+
+    Layers correct(uint32_t tid) { return Layers{ &kept[tid].cp, nullptr }; }
+
+    // The layers of a block of the chain in hand.  They hold until the next block's are asked
+    // for.
+    Layers wrong(uint32_t tid)
+    {
+        Kept &of = kept[tid];
+
+        if (of.chain != chain) {
+            of.chain = chain;
+            of.over = taken++;
+            if (over.size() < taken) {
+                over.emplace_back();
+            }
+            over[of.over].clear();
+        }
+        return Layers{ &over[of.over], &of.cp };
+    }
+};
 
 // One value an execution states: a field of an instruction, or of the block at the position
 // past its last instruction.
@@ -882,12 +969,6 @@ size_t moved_operand(const std::vector<uint64_t> &left, size_t operand, size_t n
     return operand;
 }
 
-// What an execution of a block states, for the section that carries it.
-struct Staged {
-    std::vector<Fact> facts;
-    bool depth_stated = false;              // the block ran below an exception
-};
-
 // What is captured of a block: the memory data and the register values of its path.
 struct Capture {
     bool memdata;
@@ -981,50 +1062,70 @@ void stage_values(std::vector<Fact> &facts, uint32_t ipos, const Insn &insn,
     }
 }
 
-// Every field an execution of a block states, in the order a section carries them.  `flags`
-// are the block's own events (the thread's end, what stopped its wrong path); the unresolved
-// branch and the raised positions are found here.
+// The fields of one position, those staged from `from` on, in the order a section carries them.
+// The positions follow one another as they are staged.
+// PLAN format §5: "Writers MUST emit records in non-descending ``(ipos, fid)`` order."
+void in_order(std::vector<Fact> &facts, size_t from)
+{
+    for (size_t i = from + 1; i < facts.size(); i++) {
+        for (size_t j = i; j > from && facts[j].fid < facts[j - 1].fid; j--) {
+            std::swap(facts[j], facts[j - 1]);
+        }
+    }
+}
+
+// Where the block's terminator went, at its position `term`; false where the entry does not
+// say.
+// PLAN format §5.6: "A consumer reconstructs the absolute successor as ``branch_pc +
+// displacement``"
+bool stage_outcome(std::vector<Fact> &facts, const Entry &e, uint32_t term)
+{
+    if (!e.outcome) {
+        return false;
+    }
+    uint64_t displacement = e.outcome->target - e.tmpl->insns[term]->pc;
+    Wide target = wide_of(displacement);
+
+    for (size_t i = 1; i < target.size(); i++) {
+        target[i] = int64_t(displacement) < 0 ? ~uint64_t(0) : 0;
+    }
+    facts.push_back({ term, CST_FID_BRANCH_TAKEN, wide_of(e.outcome->taken) });
+    facts.push_back({ term, CST_FID_BRANCH_TARGET, target });
+    return true;
+}
+
+// Every field an execution of a block states, into `facts` in the order a section carries them;
+// whether the block ran below an exception.  `flags` are the block's own events (the thread's
+// end, what stopped its wrong path); the unresolved branch and the raised positions are found
+// here.
 // PLAN 04 §3.10: "`BB_START`/`BB_STOP` when the range is partial, `BB_FLAGS`, `BB_FAULT_DEPTH =
 // ctx.depth`, `BB_FAULT_INSN{k}` = the raised positions (j)"
-// PLAN format §5: "Writers MUST emit records in non-descending ``(ipos, fid)`` order."
-Staged stage(const Entry &e, bool wrong_path, uint8_t flags, Capture capture, TraceISA isa)
+bool stage(std::vector<Fact> &facts, const Entry &e, bool wrong_path, uint8_t flags,
+           Capture capture, TraceISA isa)
 {
     const Template &t = *e.tmpl;
     uint32_t block_pos = uint32_t(t.insns.size());
     size_t term = terminator_index(t);
     std::vector<uint32_t> raised;
-    Staged staged;
-    std::vector<Fact> &facts = staged.facts;
 
+    facts.clear();
     for (uint32_t i = e.first; i < e.last; i++) {
-        const Insn &insn = *t.insns[i];
         const EntryInsn &ran = e.insn[i - e.first];
+        size_t from = facts.size();
 
-        stage_accesses(facts, i, insn, ran, capture);
+        stage_accesses(facts, i, *t.insns[i], ran, capture);
         if (capture.regdata) {
-            stage_values(facts, i, insn, ran, isa);
+            stage_values(facts, i, *t.insns[i], ran, isa);
         }
         if (ran.raised) {
             raised.push_back(i);
         }
-    }
-    // PLAN format §5.6: "A consumer reconstructs the absolute successor as ``branch_pc +
-    // displacement``"
-    // PLAN 03 §T9: "a cut entry whose range includes the terminator carries `BRANCH_UNRESOLVED`
-    // instead"
-    if (term >= e.first && term < e.last) {
-        if (e.outcome) {
-            uint64_t displacement = e.outcome->target - t.insns[term]->pc;
-            Wide target = wide_of(displacement);
-
-            for (size_t i = 1; i < target.size(); i++) {
-                target[i] = int64_t(displacement) < 0 ? ~uint64_t(0) : 0;
-            }
-            facts.push_back({ uint32_t(term), CST_FID_BRANCH_TAKEN, wide_of(e.outcome->taken) });
-            facts.push_back({ uint32_t(term), CST_FID_BRANCH_TARGET, target });
-        } else {
+        // PLAN 03 §T9: "a cut entry whose range includes the terminator carries
+        // `BRANCH_UNRESOLVED` instead"
+        if (i == term && !stage_outcome(facts, e, i)) {
             flags |= CST_BB_FLAG_BRANCH_UNRESOLVED;
         }
+        in_order(facts, from);
     }
     // PLAN format §j: "one per wrong-path instruction that raised or consumed a value the
     // session did not read"
@@ -1032,54 +1133,78 @@ Staged stage(const Entry &e, bool wrong_path, uint8_t flags, Capture capture, Tr
         raised.resize(CST_FID_SLOT_COUNT);
     }
     flags |= when(!raised.empty(), CST_BB_FLAG_SYNTHETIC_FAULT);
+    size_t from = facts.size();
+
     facts.push_back({ block_pos, CST_FID_BB_START, wide_of(e.first) });
     facts.push_back({ block_pos, CST_FID_BB_STOP, wide_of(e.last) });
     facts.push_back({ block_pos, CST_FID_BB_FLAGS, wide_of(flags) });
     if (!wrong_path) {
         facts.push_back({ block_pos, CST_FID_BB_FAULT_DEPTH, wide_of(e.ctx.depth) });
-        staged.depth_stated = e.ctx.depth != 0;
     }
     facts.push_back({ block_pos, CST_FID_BB_N_FAULTS, wide_of(raised.size()) });
     for (size_t k = 0; k < raised.size(); k++) {
         facts.push_back({ block_pos, FID_BB_FAULT_INSNS + uint32_t(k), wide_of(raised[k]) });
     }
-    std::stable_sort(facts.begin(), facts.end(), [](const Fact &a, const Fact &b) {
-        return a.ipos != b.ipos ? a.ipos < b.ipos : a.fid < b.fid;
-    });
-    return staged;
+    in_order(facts, from);
+    return !wrong_path && e.ctx.depth != 0;
 }
 
-// The section of a block: a record for every stated field whose value is not the one its cell
-// holds, and the cell then holds it.  A field the execution does not state has no record and
-// keeps its cell.  A datum no cell holds yet has its record whatever its value: that its cell
-// exists is how a reader tells an access with a datum of zero from one with none.
+size_t uleb_size(uint64_t value)
+{
+    size_t n = 1;
+
+    for (value >>= 7; value != 0; value >>= 7) {
+        n++;
+    }
+    return n;
+}
+
+// What a section in the making is put together in, kept for its storage from one section to
+// the next: its records, and the cells it adds to those its layer holds.
+struct Scratch {
+    Out records;
+    Cells fresh;
+};
+
+// The section of a block, written to `to`: a record for every stated field whose value is not
+// the one its cell holds, and the cell then holds it.  A field the execution does not state has
+// no record and keeps its cell.  A datum no cell holds yet has its record whatever its value:
+// that its cell exists is how a reader tells an access with a datum of zero from one with none.
+// The fields and each layer's cells ascend alike, so each layer is walked once.
 // PLAN format §5.7: "A writer MUST emit a record whenever a block's value for one of these
 // fields differs from that cell's current value"
 // PLAN format §5: "WP records lookup the WP overlay first, fall back to the CP overlay on miss,
 // then to the field's template default."
-Out section_of(const Template &t, const std::vector<Fact> &facts, Layers layers)
+void section_of(Out &to, const Template &t, const std::vector<Fact> &facts, Layers layers,
+                Scratch &scratch)
 {
-    Out records;
-    Out payload;
+    Cells &top = *layers.top;
+    Cells &fresh = scratch.fresh;
+    Out &records = scratch.records;
+    size_t at_top = 0, at_under = 0;
     uint64_t n = 0;
     uint32_t at = 0;
 
+    records.bytes.clear();
+    fresh.clear();
     for (const Fact &fact : facts) {
-        uint64_t key = uint64_t(fact.ipos) << 32 | fact.fid;
-        const Wide *held = cell(*layers.top, t.id, key);
+        uint64_t key = key_of(fact.ipos, fact.fid);
+        bool again = !fresh.empty() && fresh.back().key == key;
+        Wide *own = again ? &fresh.back().value
+                          : holds(top, &at_top, key) ? &top[at_top].value : nullptr;
+        const Wide *held = own;
+
+        if (!held && layers.under && holds(*layers.under, &at_under, key)) {
+            held = &(*layers.under)[at_under].value;
+        }
         // PLAN format §5: "``CST_FID_BB_STOP`` at ``BLOCK_POS`` it is the referenced template's
         // own ``num_insns`` (§5.7)"
-        Wide baseline = wide_of(fact.fid == CST_FID_BB_STOP ? t.insns.size() : 0);
+        Wide baseline = held ? *held
+                             : wide_of(fact.fid == CST_FID_BB_STOP ? t.insns.size() : 0);
 
-        if (!held && layers.under) {
-            held = cell(*layers.under, t.id, key);
-        }
-        if (held) {
-            baseline = *held;
-        }
         // PLAN format §5.3: "by the absence of the ``LOAD_DATA[k]`` / ``STORE_DATA[k]`` field,
         // never by its content"
-        if (fact.value == baseline && (held || !is_datum(fact.fid))) {
+        if (same(fact.value, baseline) && (held || !is_datum(fact.fid))) {
             continue;
         }
         records.uleb(fact.ipos - at);
@@ -1087,11 +1212,23 @@ Out section_of(const Template &t, const std::vector<Fact> &facts, Layers layers)
         records.swide(minus(fact.value, baseline));
         at = fact.ipos;
         n++;
-        (*layers.top)[t.id][key] = fact.value;
+        if (own) {
+            *own = fact.value;
+        } else {
+            fresh.push_back({ key, fact.value });
+        }
     }
-    payload.uleb(n);
-    payload.raw(records.bytes);
-    return payload;
+    // the cells the section adds take their places among the layer's
+    if (!fresh.empty()) {
+        size_t had = top.size();
+
+        top.insert(top.end(), fresh.begin(), fresh.end());
+        std::inplace_merge(top.begin(), top.begin() + had, top.end(),
+                           [](const Cell &a, const Cell &b) { return a.key < b.key; });
+    }
+    to.uleb(uleb_size(n) + records.bytes.size());
+    to.uleb(n);
+    to.raw(records.bytes);
 }
 
 // What a reader holds of a block's rows once it has read the block: the fields the execution
@@ -1099,26 +1236,23 @@ Out section_of(const Template &t, const std::vector<Fact> &facts, Layers layers)
 // IFRAME tells, since an IFRAME is read with nothing held.
 // PLAN format §Step6: "the values reconstructed must match the immediately-preceding ENTRY
 // exactly"
-std::vector<Fact> held_view(const Entry &e, std::vector<Fact> facts, Layers layers)
+std::vector<Fact> held_view(const Entry &e, const std::vector<Fact> &stated, Layers layers)
 {
     uint32_t block_pos = uint32_t(e.tmpl->insns.size());
-    std::unordered_set<uint64_t> stated;
+    std::vector<Fact> facts = stated;
+    std::unordered_set<uint64_t> has;
 
-    for (const Fact &fact : facts) {
-        stated.insert(uint64_t(fact.ipos) << 32 | fact.fid);
+    for (const Fact &fact : stated) {
+        has.insert(key_of(fact.ipos, fact.fid));
     }
-    for (const Layer *layer : { static_cast<const Layer *>(layers.top), layers.under }) {
-        auto cells = layer ? layer->find(e.tmpl->id) : Layer::const_iterator();
-
-        if (!layer || cells == layer->end()) {
-            continue;
-        }
-        for (const auto &held : cells->second) {
-            uint32_t ipos = uint32_t(held.first >> 32);
+    for (const Cells *cells : { static_cast<const Cells *>(layers.top), layers.under }) {
+        for (size_t i = 0; cells && i < cells->size(); i++) {
+            const Cell &held = (*cells)[i];
+            uint32_t ipos = uint32_t(held.key >> 32);
             bool of_block = (ipos >= e.first && ipos < e.last) || ipos == block_pos;
 
-            if (of_block && stated.insert(held.first).second) {
-                facts.push_back({ ipos, uint32_t(held.first), held.second });
+            if (of_block && has.insert(held.key).second) {
+                facts.push_back({ ipos, uint32_t(held.key), held.value });
             }
         }
     }
@@ -1266,8 +1400,9 @@ struct CstEncoder::Impl {
     // reverse, is a malformed trace"
     std::vector<const Template *> written;
     // The delta state: what a reader holds of every field once it has read what was written.
-    Layer cp;
-    Layer wp;
+    // PLAN format §5: "Scalar delta records update persistent field state. State is keyed by
+    // ``(template_id, ins_pos, field_id)``"
+    Delta state;
     uint32_t prev_template = 0;
     uint32_t prev_thread = 0;
     uint32_t prev_space = 0;
@@ -1288,6 +1423,13 @@ struct CstEncoder::Impl {
     bool devio = false;
     std::unordered_map<uint64_t, uint64_t> requests{};
     uint64_t next_request = 1;
+    // What a block states, the section in the making, the chain's sections and the record of
+    // an entry: each is put together in the storage the one before it left.
+    // PLAN 04 §0.4: "Hot-path allocation only from per-vCPU arenas."
+    std::vector<Fact> facts{};
+    Scratch scratch{};
+    Out chain{};
+    Out record{};
 
     Capture capture(bool wrong_path) const
     {
@@ -1330,31 +1472,34 @@ struct CstEncoder::Impl {
         }
     }
 
-    // The section of a block against the state a reader holds, which then holds the block.
-    // With `absolute`, the section of an IFRAME instead: the block told whole against nothing
-    // held, which is what it states and, for every field it does not, what the reader holds
-    // of it once it has read the block.
-    Out block(const Entry &e, bool wrong_path, uint8_t flags, Layers layers,
-              const Layers *absolute)
+    // The section of a block against the state a reader holds, which then holds the block,
+    // written to `to`.  With `absolute`, the section of an IFRAME instead: the block told whole
+    // against nothing held, which is what it states and, for every field it does not, what the
+    // reader holds of it once it has read the block.  The reader's state is brought there by the
+    // block's own section, of which nothing is written: it says what the reader has read.
+    // PLAN format §4.5: "Inside, every field-delta record is encoded against ``template_default``
+    // rather than against the persistent overlay state"
+    void block(Out &to, const Entry &e, bool wrong_path, uint8_t flags, Layers layers,
+               const Layers *absolute)
     {
-        Staged staged = stage(e, wrong_path, flags, capture(wrong_path), isa);
-        Out section = section_of(*e.tmpl, staged.facts, layers);
+        bool below = stage(facts, e, wrong_path, flags, capture(wrong_path), isa);
+        Out read;
 
-        depth_written = depth_written || staged.depth_stated;
-        if (!absolute) {
-            return section;
+        depth_written = depth_written || below;
+        section_of(absolute ? read : to, *e.tmpl, facts, layers, scratch);
+        if (absolute) {
+            section_of(to, *e.tmpl, held_view(e, facts, layers), *absolute, scratch);
         }
-        return section_of(*e.tmpl, held_view(e, std::move(staged.facts), layers), *absolute);
     }
 
     // The two sections of an entry: its own block, then its wrong path over a layer that holds
-    // nothing when the chain begins.  An IFRAME reads the entry again: the state it leaves is
-    // the state the entry left.
+    // nothing when the chain begins.  An IFRAME reads the entry again, against `fresh`, a state
+    // that holds nothing: the state it leaves is the state the entry left.
     // PLAN format §4.2: "The entry has exactly two payload members after the template delta, and
     // one of them is conditional."
     // PLAN 03 §T9: "`fetch_faulted` is `WP_FIRST_TARGET_UNAVAIL` on the entry when `blocks` is
     // empty, else `TRANSLATION_UNAVAIL` on the last block"
-    void sections(Out &out, const Entry &e, bool iframe)
+    void sections(Out &out, const Entry &e, Delta *fresh)
     {
         static const std::pmr::vector<Entry> none;
         const std::pmr::vector<Entry> &blocks = e.wrong_path ? e.wrong_path->blocks : none;
@@ -1362,27 +1507,30 @@ struct CstEncoder::Impl {
         uint8_t flags = when(e.thread_end, CST_BB_FLAG_THREAD_END) |
                         when(faulted && blocks.empty(), CST_BB_FLAG_WP_FIRST_TARGET_UNAVAIL);
         uint32_t prev = e.tmpl->id;
-        Layer fresh_cp;
-        Layer fresh_wp;
-        Layers fresh_own{ &fresh_cp, nullptr };
-        Layers fresh_over{ &fresh_wp, &fresh_cp };
-        Out chain;
+        Layers whole{};
 
-        out.section(block(e, false, flags, Layers{ &cp, nullptr }, iframe ? &fresh_own : nullptr));
+        if (fresh) {
+            whole = fresh->correct(e.tmpl->id);
+        }
+        block(out, e, false, flags, state.correct(e.tmpl->id), fresh ? &whole : nullptr);
         if (!options.wp) {
             return;
         }
         // PLAN format §4.3: "Template IDs are delta-coded within the chain."
         // The first is taken from the entry's own template.
-        wp.clear();
+        state.begin_chain();
+        chain.bytes.clear();
         chain.uleb(blocks.size());
         for (const Entry &b : blocks) {
             bool last = &b == &blocks.back();
 
+            if (fresh) {
+                whole = fresh->wrong(b.tmpl->id);
+            }
             chain.sleb(int64_t(b.tmpl->id) - int64_t(prev));
             prev = b.tmpl->id;
-            chain.section(block(b, true, when(faulted && last, CST_BB_FLAG_TRANSLATION_UNAVAIL),
-                                Layers{ &wp, &cp }, iframe ? &fresh_over : nullptr));
+            block(chain, b, true, when(faulted && last, CST_BB_FLAG_TRANSLATION_UNAVAIL),
+                  state.wrong(b.tmpl->id), fresh ? &whole : nullptr);
         }
         out.section(chain);
     }
@@ -1444,8 +1592,8 @@ struct CstEncoder::Impl {
 // PLAN format §4.1b: "tag names appear in the map only when the disk-I/O hook is active (the"
 CstEncoder::CstEncoder(Writer &writer, const Options &options, const std::string &target_name,
                        bool devio)
-    : impl_(new Impl{ writer, options, isa_of(target_name), Head(), {}, {}, {}, 0, 0, 0, false,
-                      {}, {} })
+    : impl_(new Impl{ writer, options, isa_of(target_name), Head(), {}, {}, 0, 0, 0, false, {},
+                      {} })
 {
     impl_->devio = devio;
     writer.write(Member::BODY, magic());
@@ -1482,7 +1630,7 @@ void CstEncoder::tmpl(const Template &t)
     Out framed;
 
     framed.section(template_payload(t));
-    impl_->writer.write(Member::TEMPLATES, std::move(framed.bytes));
+    impl_->writer.write(Member::TEMPLATES, framed.bytes);
     impl_->written.push_back(&t);
 }
 
@@ -1521,7 +1669,7 @@ void CstEncoder::finish()
     // segment, and every record in it is warmup."
     out.uleb(head.warmup_insns != 0 ? impl_->warmup_end : 0);
     impl_->trailer(out);
-    impl_->writer.write(Member::HEADER, std::move(out.bytes));
+    impl_->writer.write(Member::HEADER, out.bytes);
 }
 
 // PLAN format §4.2: "``previous_entry_template`` starts at 0 and updates after each CP entry."
@@ -1530,8 +1678,9 @@ void CstEncoder::finish()
 void CstEncoder::entry(const Entry &e)
 {
     Impl &s = *impl_;
-    Out out;
+    Out &out = s.record;
 
+    out.bytes.clear();
     out.u8(BODY_TAG_ENTRY);
     out.sleb(int64_t(e.tmpl->id) - int64_t(s.prev_template));
     s.prev_template = e.tmpl->id;
@@ -1542,12 +1691,12 @@ void CstEncoder::entry(const Entry &e)
         s.warm = false;
     }
     s.insns += e.last - e.first;
-    s.sections(out, e, false);
+    s.sections(out, e, nullptr);
     s.sum(e, false);
     for (size_t k = 0; e.wrong_path && k < e.wrong_path->blocks.size(); k++) {
         s.sum(e.wrong_path->blocks[k], true);
     }
-    s.writer.write(Member::BODY, std::move(out.bytes));
+    s.writer.write(Member::BODY, out.bytes);
 }
 
 // PLAN 04 §3.10: "an `IFRAME` re-encodes against fresh scratch tables and advances nothing
@@ -1557,11 +1706,14 @@ void CstEncoder::entry(const Entry &e)
 void CstEncoder::iframe(const Entry &e)
 {
     Impl &s = *impl_;
-    Out out;
+    Out &out = s.record;
+    Delta fresh;
 
+    fresh.begin_chain();
+    out.bytes.clear();
     out.u8(BODY_TAG_IFRAME);
-    s.sections(out, e, true);
-    s.writer.write(Member::BODY, std::move(out.bytes));
+    s.sections(out, e, &fresh);
+    s.writer.write(Member::BODY, out.bytes);
 }
 
 // PLAN format §4.1: "``previous_thread_id`` starts at 0. A decoder updates the current thread"
@@ -1572,7 +1724,7 @@ void CstEncoder::thread_switch(const Thread &thread)
     out.u8(BODY_TAG_THREAD_SWITCH);
     out.sleb(int64_t(thread.id) - int64_t(impl_->prev_thread));
     impl_->prev_thread = thread.id;
-    impl_->writer.write(Member::BODY, std::move(out.bytes));
+    impl_->writer.write(Member::BODY, out.bytes);
 }
 
 // PLAN format §k: "``space_index_delta`` SLEB, then on the index's first sighting ``root`` u64
@@ -1588,7 +1740,7 @@ void CstEncoder::space_switch(uint32_t space, std::optional<uint64_t> root)
         out.fixed(*root, 8);
         out.fixed(0, 8);
     }
-    impl_->writer.write(Member::BODY, std::move(out.bytes));
+    impl_->writer.write(Member::BODY, out.bytes);
 }
 
 // PLAN format §Step6: "Each `bytes[width]` payload is little-endian (the producer normalises
@@ -1613,7 +1765,7 @@ void CstEncoder::regfile(const Thread &thread, const RegFile &regs)
     out.uleb(thread.id);
     out.uleb(n);
     out.raw(rows.bytes);
-    impl_->writer.write(Member::BODY, std::move(out.bytes));
+    impl_->writer.write(Member::BODY, out.bytes);
 }
 
 // PLAN format §i: "owner is never guessed.  The record layout of §4.1b is unchanged"
@@ -1631,7 +1783,7 @@ void CstEncoder::devio_start(const DevioRequest &req, const Thread *owner)
         out.uleb(owner->id);
         out.uleb(owner->space);
     }
-    impl_->writer.write(Member::BODY, std::move(out.bytes));
+    impl_->writer.write(Member::BODY, out.bytes);
 }
 
 // A request that started before the segment opened has no start in it, and no completion.
@@ -1647,7 +1799,7 @@ void CstEncoder::devio_stop(uint64_t id)
     out.u8(BODY_TAG_DEVIO_STOP);
     out.uleb(request->second);
     impl_->requests.erase(request);
-    impl_->writer.write(Member::BODY, std::move(out.bytes));
+    impl_->writer.write(Member::BODY, out.bytes);
 }
 
 // The mappings member, whole.  Rows that touch, with the same permissions and frames that run
@@ -1695,7 +1847,7 @@ void CstEncoder::mappings(const Mappings &list)
         end = leaf.vaddr + leaf.size;
     }
     out.fixed(CST_MAGIC, 4);
-    impl_->writer.write(Member::MAPPINGS, std::move(out.bytes));
+    impl_->writer.write(Member::MAPPINGS, out.bytes);
 }
 
 // PLAN 04 §3.10: "`warmup_end_trace_insn_idx` counted by the encoder as the correct-path
@@ -1716,7 +1868,7 @@ void CstEncoder::end(uint64_t entries)
     out.u8(BODY_TAG_END);
     out.uleb(entries);
     out.fixed(CST_MAGIC, 4);
-    impl_->writer.write(Member::BODY, std::move(out.bytes));
+    impl_->writer.write(Member::BODY, out.bytes);
 }
 
 } // namespace champsim_tracer

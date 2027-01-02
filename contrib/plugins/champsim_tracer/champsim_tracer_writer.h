@@ -70,7 +70,7 @@ public:
     // the writer thread a run at a time; a call that completes a run blocks while the queue is
     // full.  The producers are serialised by the emitter's lock, so the queue has one producer
     // at a time.  False once a write has failed: the bytes are dropped.
-    bool write(Member member, Buffer buf);
+    bool write(Member member, const Buffer &buf);
 
     // Whether a write has failed.  The failure is the writer thread's to find, behind the
     // producer; the producer asks here, without the writer's lock, and closes the segment.

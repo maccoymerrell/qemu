@@ -30,6 +30,12 @@
 #include "system/cpu-timers.h"
 #include "qemu/guest-random.h"
 #include "qapi/error.h"
+/*
+ * PLAN 04 §2.3: "Arm `TTBR0_EL1` write (`vmsa_ttbr_write`) and `TTBCR`/`TCR`
+ * where the root in force changes; RISC-V `satp` write"
+ */
+#include "internals.h"
+#include "qemu/plugin.h"
 #include <stdbool.h>
 
 /* CSR function table public API */
@@ -4278,11 +4284,16 @@ static RISCVException read_satp(CPURISCVState *env, int csrno,
 static RISCVException write_satp(CPURISCVState *env, int csrno,
                                  target_ulong val)
 {
+    /*
+     * PLAN 04 §2.3: "Arm `TTBR0_EL1` write (`vmsa_ttbr_write`) and
+     * `TTBCR`/`TCR` where the root in force changes; RISC-V `satp` write"
+     */
     if (!riscv_cpu_cfg(env)->mmu) {
         return RISCV_EXCP_NONE;
     }
 
     env->satp = legalize_xatp(env, env->satp, val);
+    riscv_root_governs(env);
     return RISCV_EXCP_NONE;
 }
 

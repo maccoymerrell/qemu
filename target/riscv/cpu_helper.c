@@ -770,6 +770,33 @@ void riscv_cpu_swap_hypervisor_regs(CPURISCVState *env)
     }
 }
 
+/*
+ * PLAN 02a §3: "**A committed change of the address space governing
+ * execution** (the root register write that takes effect), with the new value"
+ * The root governs execution below machine mode.  It changes where satp is
+ * written there, and where a trap or a return goes there with another root in
+ * satp than the one that governed last: the hypervisor's and its guest's
+ * change places, or machine mode wrote it.  Each of these comes here once its
+ * new state is in place.  Machine mode translates nothing, so a thread's
+ * address space stays the thread's in the firmware it calls.
+ * The root is satp's mode and page number: a change of the address space
+ * number alone changes no root.
+ */
+void riscv_root_governs(CPURISCVState *env)
+{
+    target_ulong now = env->satp;
+
+    if (env->priv == PRV_M) {
+        return;
+    }
+    now &= ~(target_ulong)(riscv_cpu_mxl(env) == MXL_RV32 ? SATP32_ASID :
+                                                            SATP64_ASID);
+    if (now != env->plugin_satp) {
+        env->plugin_satp = now;
+        plugin_as_change(env_cpu(env));
+    }
+}
+
 target_ulong riscv_cpu_get_geilen(CPURISCVState *env)
 {
     if (!riscv_has_ext(env, RVH)) {
@@ -2598,7 +2625,16 @@ static target_ulong promote_load_fault(target_ulong orig_cause)
     return orig_cause;
 }
 
-static void riscv_do_nmi(CPURISCVState *env, target_ulong cause, bool virt)
+/*
+ * PLAN 04 §2.3: "RISC-V `riscv_cpu_do_interrupt` non-interrupt causes, MIPS
+ * `mips_cpu_do_interrupt` non-interrupt codes)"
+ * The entry to the resumable-NMI handler: of the interrupt (@async), or of an
+ * exception taken in machine mode while a trap there may not be taken (a
+ * double trap), which is the instruction's own.  The departure is the one
+ * riscv_cpu_do_interrupt() took as it began, before anything changed.
+ */
+static void riscv_do_nmi(CPURISCVState *env, target_ulong cause, bool virt,
+                         bool async)
 {
     env->mnstatus = set_field(env->mnstatus, MNSTATUS_NMIE, false);
     env->mnstatus = set_field(env->mnstatus, MNSTATUS_MNPV, virt);
@@ -2613,6 +2649,7 @@ static void riscv_do_nmi(CPURISCVState *env, target_ulong cause, bool virt)
 
     /* Trapping to M mode, virt is disabled */
     riscv_cpu_set_mode(env, PRV_M, false);
+    plugin_exc_entered(env_cpu(env), async);
 }
 
 /*
@@ -2656,9 +2693,16 @@ void riscv_cpu_do_interrupt(CPUState *cs)
     int mxlen = 16 << riscv_cpu_mxl(env);
     bool nnmi_excep = false;
 
+    /*
+     * PLAN 04 §2.3: "RISC-V `riscv_cpu_do_interrupt` non-interrupt causes,
+     * MIPS `mips_cpu_do_interrupt` non-interrupt codes)"
+     * The interrupts are the asynchronous causes.
+     */
+    plugin_exc_departs(cs);
+
     if (cpu->cfg.ext_smrnmi && env->rnmip && async) {
         riscv_do_nmi(env, cause | ((target_ulong)1U << (mxlen - 1)),
-                     env->virt_enabled);
+                     env->virt_enabled, true);
         return;
     }
 
@@ -2893,7 +2937,13 @@ void riscv_cpu_do_interrupt(CPUState *cs)
                 if (!cpu->cfg.ext_smrnmi || nnmi_excep) {
                     cpu_abort(CPU(cpu), "M-mode double trap\n");
                 } else {
-                    riscv_do_nmi(env, cause, false);
+                    /*
+                     * PLAN 04 §2.3: "RISC-V `riscv_cpu_do_interrupt`
+                     * non-interrupt causes"
+                     * The exception goes to the resumable NMI's handler and
+                     * is the instruction's own all the same.
+                     */
+                    riscv_do_nmi(env, cause, false, false);
                     return;
                 }
             }
@@ -2954,6 +3004,14 @@ void riscv_cpu_do_interrupt(CPUState *cs)
 
     env->two_stage_lookup = false;
     env->two_stage_indirect_lookup = false;
+    /*
+     * PLAN 04 §2.3: "the same delivery functions for asynchronous classes;
+     * the vCPU records `{departure_pc, root, thread pointer}`"
+     * The thread is entered from in its own address space, before the
+     * handler's governs.
+     */
+    plugin_exc_entered(cs, async);
+    riscv_root_governs(env);
 }
 
 #endif /* !CONFIG_USER_ONLY */

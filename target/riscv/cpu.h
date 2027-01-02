@@ -501,6 +501,14 @@ struct CPUArchState {
     target_ulong rnmip;
     uint64_t rnmi_irqvec;
     uint64_t rnmi_excpvec;
+
+    /*
+     * PLAN 03 §P3: "AS_CHANGE   { new_root }
+     * -- committed; governs execution from here"
+     * satp, without its address space number, as it last governed execution
+     * (riscv_root_governs()).
+     */
+    target_ulong plugin_satp;
 };
 
 /*

@@ -27,6 +27,7 @@
 #include "exec/helper-proto.h"
 /* PLAN 02a §2: "address, size, direction, and the value moved" */
 #include "qemu/plugin.h"
+#include "accel/tcg/cpu-ops.h"
 #include "trace.h"
 
 /* Exceptions processing helpers */
@@ -351,6 +352,13 @@ target_ulong helper_sret(CPURISCVState *env)
                             src_priv, src_virt);
     }
 
+    /*
+     * PLAN 04 §2.3: "each target's exception-return instruction helper
+     * (`helper_iret_protected`/`helper_sysret`/`helper_sysexit`,"
+     * The thread is returned to in its own address space, once that governs.
+     */
+    riscv_root_governs(env);
+    plugin_exc_return(env_cpu(env), retpc);
     return retpc;
 }
 
@@ -437,6 +445,12 @@ target_ulong helper_mret(CPURISCVState *env)
                             PRV_M, false);
     }
 
+    /*
+     * PLAN 04 §2.3: "after the new state is in place; `user_sp` when the new
+     * privilege is `PRIV_USER`"
+     */
+    riscv_root_governs(env);
+    plugin_exc_return(env_cpu(env), retpc);
     return retpc;
 }
 
@@ -485,6 +499,12 @@ target_ulong helper_mnret(CPURISCVState *env)
     }
     env->mnstatus = set_field(env->mnstatus, MNSTATUS_MNPELP, 0);
 
+    /*
+     * PLAN 04 §2.3: "after the new state is in place; `user_sp` when the new
+     * privilege is `PRIV_USER`"
+     */
+    riscv_root_governs(env);
+    plugin_exc_return(env_cpu(env), retpc);
     return retpc;
 }
 

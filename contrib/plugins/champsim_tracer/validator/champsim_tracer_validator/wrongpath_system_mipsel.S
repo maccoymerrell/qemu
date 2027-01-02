@@ -943,6 +943,9 @@ c_l:    lbu     $t6, 0x40($t5)
     jal     puts
     nop
     END_SEQ
+    /* END closes on the whole block it ran in: the block ends here, ahead of the power-off. */
+    b       off
+    nop
 off:
     li      $t1, SOFTRES
     li      $t2, 0x42

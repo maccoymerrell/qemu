@@ -145,6 +145,13 @@ void facts_lanes(int src_el, int dst_el, bool parallel);
 void facts_src_el(int reg, int el);
 void facts_pick(RegRole role, int reg, bool write, int bytes, int el,
                 bool half, int per, int first, int count);
+/*
+ * The lanes of vector register @reg that take part where the translation
+ * decides them: its first statement for a register takes the place of what
+ * the decode rule says, and a further one adds to it.
+ */
+void facts_lane_rule(int reg, bool write, uint64_t lanes, uint16_t rule);
+uint64_t facts_first_lanes(unsigned int n);
 /* A register no field of the encoding names; @extent 0 is all of it. */
 void facts_reg(RegRole role, int num, int extent, bool write);
 /* An immediate the translator computes, feeding every destination stated. */
@@ -153,6 +160,15 @@ void facts_imm(int64_t imm);
 void facts_offset(int64_t offset);
 /* The one position of an operation by address, which moves no datum. */
 void facts_address_only(unsigned int ea_ext);
+/*
+ * PLAN 04 §2.2: "Address-only operations fire one callback with `size = 0`
+ * at the synthesized address"
+ * What the translator delivers of memory itself, for a plugin: the address
+ * of an operation by address, and one access of @bytes it states whole.
+ */
+void gen_plugin_address_only(DisasContext *s, TCGv_i64 addr);
+void gen_plugin_whole_access(DisasContext *s, TCGv_i64 addr, int bytes,
+                             bool store);
 /*
  * The next memory position of the instruction fills, or drains, Vn/Zn @reg
  * lane for lane; with @held it is one of the @held lanes memory holds for a
@@ -167,6 +183,11 @@ void facts_vpos(int reg, bool load, unsigned int held);
  */
 void facts_zmem(DisasContext *s, int zt, int nreg, int pg, int width,
                 int bytes, bool store);
+/*
+ * Zn @reg holds the addresses, or the offsets, of a gather, a scatter or a
+ * gather prefetch that predicate @pg governs.
+ */
+void facts_zindex(DisasContext *s, int reg, int pg);
 /*
  * The one access of a whole register of @role, number @reg (negative: storage
  * that is no operand): what QEMU moves in pieces.

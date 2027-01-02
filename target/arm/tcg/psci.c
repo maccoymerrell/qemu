@@ -21,6 +21,12 @@
 #include "exec/helper-proto.h"
 #include "kvm-consts.h"
 #include "qemu/main-loop.h"
+/*
+ * PLAN 04 §2.2: "every declared register whose value differs from a snapshot
+ * taken before `do_syscall` (taken only when a plugin `after` is armed)"
+ * The snapshot, for a call served here.
+ */
+#include "qemu/plugin.h"
 #include "system/runstate.h"
 #include "internals.h"
 #include "arm-powerctl.h"
@@ -71,6 +77,13 @@ void arm_handle_psci_call(ARMCPU *cpu)
     int32_t ret = 0;
     int i;
 
+    /*
+     * PLAN 02 §3.2: "the registers it changed (the return value and whatever
+     * else it wrote) are recorded as the syscall's destinations"
+     * The emulator serves this call itself, as the host serves a system
+     * call: what it writes is the calling instruction's.
+     */
+    plugin_syscall_begins(CPU(cpu));
     for (i = 0; i < 4; i++) {
         /*
          * All PSCI functions take explicit 32-bit or native int sized

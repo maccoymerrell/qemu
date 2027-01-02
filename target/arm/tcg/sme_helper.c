@@ -470,10 +470,13 @@ void sme_ld1(CPUARMState *env, void *za, uint64_t *vg,
 
     flags = info.page[0].flags | info.page[1].flags;
     if (unlikely(flags != 0)) {
-#ifdef CONFIG_USER_ONLY
-        g_assert_not_reached();
-#else
         /*
+         * A page whose accesses a plugin is given answers the probe so in
+         * user mode too, as it does to the SVE helpers: each element is
+         * moved by itself.
+         * PLAN 03 §P2: "fires per access as it occurs, with the datum
+         * transferred"
+         *
          * At least one page includes MMIO.
          * Any bus operation can fail with cpu_transaction_failed,
          * which for ARM will raise SyncExternal.  Perform the load
@@ -502,7 +505,6 @@ void sme_ld1(CPUARMState *env, void *za, uint64_t *vg,
 
         cpy_fn(za, &scratch, reg_max);
         return;
-#endif
     }
 
     /* The entire operation is in RAM, on valid pages. */
@@ -674,10 +676,13 @@ void sme_st1(CPUARMState *env, void *za, uint64_t *vg,
 
     flags = info.page[0].flags | info.page[1].flags;
     if (unlikely(flags != 0)) {
-#ifdef CONFIG_USER_ONLY
-        g_assert_not_reached();
-#else
         /*
+         * A page whose accesses a plugin is given answers the probe so in
+         * user mode too, as it does to the SVE helpers: each element is
+         * moved by itself.
+         * PLAN 03 §P2: "fires per access as it occurs, with the datum
+         * transferred"
+         *
          * At least one page includes MMIO.
          * Any bus operation can fail with cpu_transaction_failed,
          * which for ARM will raise SyncExternal.  We cannot avoid
@@ -702,7 +707,6 @@ void sme_st1(CPUARMState *env, void *za, uint64_t *vg,
             } while (reg_off & 63);
         } while (reg_off <= reg_last);
         return;
-#endif
     }
 
     reg_off = info.reg_off_first[0];

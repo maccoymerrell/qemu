@@ -11,6 +11,8 @@
 #include "cpu-features.h"
 #include "exec/exec-all.h"
 #include "exec/helper-proto.h"
+/* PLAN 02a §2: "An instruction that raises reports the attempt it made" */
+#include "qemu/plugin.h"
 
 
 /*
@@ -191,6 +193,12 @@ void arm_deliver_fault(ARMCPU *cpu, vaddr addr,
         /* FEAT_NV2 faults on accesses via VNCR_EL2 go to EL2 */
         target_el = 2;
     }
+
+    /*
+     * PLAN 02a §2: "An instruction that raises reports the attempt it made
+     * (the faulting access) and that it did not retire"
+     */
+    plugin_attempt(CPU(cpu), addr, access_type == MMU_DATA_STORE);
 
     if (report_as_gpc_exception(cpu, current_el, fi)) {
         target_el = 3;

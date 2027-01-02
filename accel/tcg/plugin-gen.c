@@ -188,6 +188,34 @@ void plugin_gen_access(TCGv_i64 addr, TCGv_i32 bytes, int mmu_idx, bool store,
     tcg_gen_plugin_mem_cb(addr, make_plugin_meminfo(oi, rw) | mark);
 }
 
+/*
+ * The load of an instruction whose accesses its translator states, as
+ * plugin_gen_store_unless() has its store: of the datum @low, with @high of
+ * a 16-byte access, at @addr as @oi says.  The callback is upstream's,
+ * through its own placeholder.
+ * PLAN 02a §2: "The value is the datum transferred, read at the access."
+ */
+void plugin_gen_load_of(TCGv_i64 addr, TCGv_i64 low, TCGv_i64 high,
+                        MemOpIdx oi)
+{
+    struct qemu_plugin_insn *insn = tcg_ctx->plugin_insn;
+
+    if (!insn) {
+        return;
+    }
+    insn->mem_stated = true;
+    tcg_gen_st_i64(low, tcg_env,
+                   offsetof(CPUState, neg.plugin_mem_value_low) -
+                   offsetof(ArchCPU, env));
+    if (high) {
+        tcg_gen_st_i64(high, tcg_env,
+                       offsetof(CPUState, neg.plugin_mem_value_high) -
+                       offsetof(ArchCPU, env));
+    }
+    tcg_gen_plugin_mem_cb(addr, make_plugin_meminfo(oi, QEMU_PLUGIN_MEM_R) |
+                                QEMU_PLUGIN_MEMINFO_STATED);
+}
+
 /* called before finishing a TB with exit_tb, goto_tb or goto_ptr */
 void plugin_gen_disable_mem_helpers(void)
 {

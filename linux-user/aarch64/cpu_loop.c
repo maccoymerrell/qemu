@@ -26,6 +26,8 @@
 #include "semihosting/common-semi.h"
 #include "target/arm/syndrome.h"
 #include "target/arm/cpu-features.h"
+/* PLAN 04 §2.2: "Each `linux-user/<arch>/cpu_loop.c` calls" */
+#include "qemu/plugin.h"
 
 /* AArch64 main loop */
 void cpu_loop(CPUARMState *env)
@@ -42,6 +44,13 @@ void cpu_loop(CPUARMState *env)
 
         switch (trapnr) {
         case EXCP_SWI:
+            /*
+             * PLAN 04 §2.2: "every declared register whose value differs from
+             * a snapshot taken before"
+             * Leaving streaming mode is the first thing the system does to
+             * the registers for the call, so the snapshot is taken here.
+             */
+            plugin_syscall_begins(cs);
             /* On syscall, PSTATE.ZA is preserved, PSTATE.SM is cleared. */
             aarch64_set_svcr(env, 0, R_SVCR_SM_MASK);
             ret = do_syscall(env,
@@ -122,6 +131,15 @@ void cpu_loop(CPUARMState *env)
             EXCP_DUMP(env, "qemu: unhandled CPU exception 0x%x - aborting\n", trapnr);
             abort();
         }
+
+        /*
+         * PLAN 04 §2.2: "calls `plugin_syscall_completed(cpu)` after
+         * `do_syscall` returns and the result registers are written"
+         * The system call, its result in x0, and the breakpoint and the
+         * semihosting call the host answers have been serviced; a signal is
+         * delivered after the instruction is.
+         */
+        plugin_syscall_completed(cs);
 
         /* Check for MTE asynchronous faults */
         if (unlikely(env->cp15.tfsr_el[0])) {

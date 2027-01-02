@@ -306,6 +306,14 @@ enum {
     DI = 0x4,
     EI = 0x5,
 
+    /*
+     * bits 15..12 for 0x25
+     * PLAN 04 §2.1: "the `case OPC_*` arms of `translate.c` and the companion
+     * `*_translate.c*` files"
+     */
+    DVP = 0x1,
+    EVP = 0x3,
+
     /* bits 15..12 for 0x2d */
     SYNC = 0x6,
     SYSCALL = 0x8,
@@ -689,6 +697,27 @@ static void gen_andi16(DisasContext *ctx)
     gen_logic_imm(ctx, OPC_ANDI, rd, rs, decoded_imm[encoded]);
 }
 
+/*
+ * The registers LWM and SWM move, one memory position each, as the helper
+ * makes them.
+ * PLAN 04 §2.1: "one load or store position the instruction performs inside a
+ * helper, invisible to the op-walk"
+ */
+static void mips_facts_multiple(DisasContext *ctx, int reglist, bool load)
+{
+    unsigned int count = reglist & 0xf;
+
+    if (count <= ARRAY_SIZE(multiple_regs)) {
+        for (unsigned int i = 0; i < count; i++) {
+            mips_facts_helper_access(ctx, REG_ROLE_GPR, multiple_regs[i],
+                                     load, 4);
+        }
+    }
+    if (reglist & 0x10) {
+        mips_facts_helper_access(ctx, REG_ROLE_GPR, 31, load, 4);
+    }
+}
+
 static void gen_ldst_multiple(DisasContext *ctx, uint32_t opc, int reglist,
                               int base, int16_t offset)
 {
@@ -707,12 +736,19 @@ static void gen_ldst_multiple(DisasContext *ctx, uint32_t opc, int reglist,
     t1 = tcg_constant_tl(reglist);
     t2 = tcg_constant_i32(ctx->mem_idx);
 
+    /*
+     * PLAN 04 §2.1: "one load or store position the instruction performs
+     * inside a helper, invisible to the op-walk"
+     */
+    mips_facts_multiple(ctx, reglist, opc == LWM32);
     save_cpu_state(ctx, 1);
     switch (opc) {
     case LWM32:
+        MIPS_FACTS_ARM();
         gen_helper_lwm(tcg_env, t0, t1, t2);
         break;
     case SWM32:
+        MIPS_FACTS_ARM();
         gen_helper_swm(tcg_env, t0, t1, t2);
         break;
 #ifdef TARGET_MIPS64
@@ -737,24 +773,32 @@ static void gen_pool16c_insn(DisasContext *ctx)
     case NOT16 + 1:
     case NOT16 + 2:
     case NOT16 + 3:
+        MIPS_FACTS_ARM();
         gen_logic(ctx, OPC_NOR, rd, rs, 0);
         break;
     case XOR16 + 0:
     case XOR16 + 1:
     case XOR16 + 2:
     case XOR16 + 3:
+        MIPS_FACTS_ARM();
         gen_logic(ctx, OPC_XOR, rd, rd, rs);
         break;
     case AND16 + 0:
     case AND16 + 1:
     case AND16 + 2:
     case AND16 + 3:
+        /*
+         * PLAN 04 §2.1: "the `case OPC_*` arms of `translate.c` and the
+         * companion `*_translate.c*` files"
+         */
+        MIPS_FACTS_ARM();
         gen_logic(ctx, OPC_AND, rd, rd, rs);
         break;
     case OR16 + 0:
     case OR16 + 1:
     case OR16 + 2:
     case OR16 + 3:
+        MIPS_FACTS_ARM();
         gen_logic(ctx, OPC_OR, rd, rd, rs);
         break;
     case LWM16 + 0:
@@ -762,6 +806,7 @@ static void gen_pool16c_insn(DisasContext *ctx)
     case LWM16 + 2:
     case LWM16 + 3:
         {
+        MIPS_FACTS_ARM();
             static const int lwm_convert[] = { 0x11, 0x12, 0x13, 0x14 };
             int offset = ZIMM(ctx->opcode, 0, 4);
 
@@ -774,6 +819,7 @@ static void gen_pool16c_insn(DisasContext *ctx)
     case SWM16 + 2:
     case SWM16 + 3:
         {
+        MIPS_FACTS_ARM();
             static const int swm_convert[] = { 0x11, 0x12, 0x13, 0x14 };
             int offset = ZIMM(ctx->opcode, 0, 4);
 
@@ -784,6 +830,7 @@ static void gen_pool16c_insn(DisasContext *ctx)
     case JR16 + 0:
     case JR16 + 1:
         {
+            MIPS_FACTS_ARM();
             int reg = ctx->opcode & 0x1f;
 
             gen_compute_branch(ctx, OPC_JR, 2, reg, 0, 0, 4);
@@ -792,6 +839,11 @@ static void gen_pool16c_insn(DisasContext *ctx)
     case JRC16 + 0:
     case JRC16 + 1:
         {
+            /*
+             * PLAN 04 §2.1: "the `case OPC_*` arms of `translate.c` and the
+             * companion `*_translate.c*` files"
+             */
+            MIPS_FACTS_ARM();
             int reg = ctx->opcode & 0x1f;
             gen_compute_branch(ctx, OPC_JR, 2, reg, 0, 0, 0);
             /*
@@ -802,26 +854,32 @@ static void gen_pool16c_insn(DisasContext *ctx)
         break;
     case JALR16 + 0:
     case JALR16 + 1:
+        MIPS_FACTS_ARM();
         gen_compute_branch(ctx, OPC_JALR, 2, ctx->opcode & 0x1f, 31, 0, 4);
         ctx->hflags |= MIPS_HFLAG_BDS_STRICT;
         break;
     case JALR16S + 0:
     case JALR16S + 1:
+        MIPS_FACTS_ARM();
         gen_compute_branch(ctx, OPC_JALR, 2, ctx->opcode & 0x1f, 31, 0, 2);
         ctx->hflags |= MIPS_HFLAG_BDS_STRICT;
         break;
     case MFHI16 + 0:
     case MFHI16 + 1:
+        MIPS_FACTS_ARM();
         gen_HILO(ctx, OPC_MFHI, 0, uMIPS_RS5(ctx->opcode));
         break;
     case MFLO16 + 0:
     case MFLO16 + 1:
+        MIPS_FACTS_ARM();
         gen_HILO(ctx, OPC_MFLO, 0, uMIPS_RS5(ctx->opcode));
         break;
     case BREAK16:
+        MIPS_FACTS_ARM();
         generate_exception_break(ctx, extract32(ctx->opcode, 0, 4));
         break;
     case SDBBP16:
+        MIPS_FACTS_ARM();
         if (is_uhi(ctx, extract32(ctx->opcode, 0, 4))) {
             ctx->base.is_jmp = DISAS_SEMIHOST;
         } else {
@@ -837,6 +895,11 @@ static void gen_pool16c_insn(DisasContext *ctx)
     case JRADDIUSP + 1:
         {
             int imm = ZIMM(ctx->opcode, 0, 5);
+            /*
+             * PLAN 04 §2.1: "the `case OPC_*` arms of `translate.c` and the
+             * companion `*_translate.c*` files"
+             */
+            MIPS_FACTS_ARM();
             gen_compute_branch(ctx, OPC_JR, 2, 31, 0, 0, 0);
             gen_arith_imm(ctx, OPC_ADDIU, 29, 29, imm << 2);
             /*
@@ -846,6 +909,7 @@ static void gen_pool16c_insn(DisasContext *ctx)
         }
         break;
     default:
+        MIPS_FACTS_ARM();
         gen_reserved_instruction(ctx);
         break;
     }
@@ -861,6 +925,21 @@ static inline void gen_movep(DisasContext *ctx, int enc_dest, int enc_rt,
 
     rd = rd_enc[enc_dest];
     re = re_enc[enc_dest];
+    /*
+     * MOVEP moves two registers; which four its fields name is in the tables
+     * above.
+     * PLAN 04 §2.1: "every register the instruction may read and may write,
+     * from the decode rule"
+     */
+    mips_facts_word(ctx, "int.mov", false);
+    mips_facts_reg(ctx, false, REG_ROLE_GPR, rs_rt_enc[enc_rs], 0,
+                   MIPS_FACTS_PLAIN);
+    mips_facts_reg(ctx, false, REG_ROLE_GPR, rs_rt_enc[enc_rt], 0,
+                   MIPS_FACTS_PLAIN);
+    mips_facts_reg(ctx, true, REG_ROLE_GPR, rd, 0, MIPS_FACTS_PLAIN);
+    mips_facts_reg(ctx, true, REG_ROLE_GPR, re, 0, MIPS_FACTS_PLAIN);
+    mips_facts_into(REG_ROLE_GPR, rs_rt_enc[enc_rs], REG_ROLE_GPR, rd);
+    mips_facts_into(REG_ROLE_GPR, rs_rt_enc[enc_rt], REG_ROLE_GPR, re);
     gen_load_gpr(cpu_gpr[rd], rs_rt_enc[enc_rs]);
     gen_load_gpr(cpu_gpr[re], rs_rt_enc[enc_rt]);
 }
@@ -872,13 +951,16 @@ static void gen_pool16c_r6_insn(DisasContext *ctx)
 
     switch (ctx->opcode & 0xf) {
     case R6_NOT16:
+        MIPS_FACTS_ARM();
         gen_logic(ctx, OPC_NOR, rt, rs, 0);
         break;
     case R6_AND16:
+        MIPS_FACTS_ARM();
         gen_logic(ctx, OPC_AND, rt, rt, rs);
         break;
     case R6_LWM16:
         {
+            MIPS_FACTS_ARM();
             int lwm_converted = 0x11 + extract32(ctx->opcode, 8, 2);
             int offset = extract32(ctx->opcode, 4, 4);
             gen_ldst_multiple(ctx, LWM32, lwm_converted, 29, offset << 2);
@@ -888,6 +970,7 @@ static void gen_pool16c_r6_insn(DisasContext *ctx)
         if ((ctx->opcode >> 4) & 1) {
             /* JRCADDIUSP */
             int imm = extract32(ctx->opcode, 5, 5);
+            MIPS_FACTS_ARM();
             gen_compute_branch(ctx, OPC_JR, 2, 31, 0, 0, 0);
             gen_arith_imm(ctx, OPC_ADDIU, 29, 29, imm << 2);
         } else {
@@ -905,6 +988,11 @@ static void gen_pool16c_r6_insn(DisasContext *ctx)
     case MOVEP_0E:
     case MOVEP_0F:
         {
+            /*
+             * PLAN 04 §2.1: "the `case OPC_*` arms of `translate.c` and the
+             * companion `*_translate.c*` files"
+             */
+            MIPS_FACTS_ARM();
             int enc_dest = uMIPS_RD(ctx->opcode);
             int enc_rt = uMIPS_RS2(ctx->opcode);
             int enc_rs = (ctx->opcode & 3) | ((ctx->opcode >> 1) & 4);
@@ -912,37 +1000,44 @@ static void gen_pool16c_r6_insn(DisasContext *ctx)
         }
         break;
     case R6_XOR16:
+        MIPS_FACTS_ARM();
         gen_logic(ctx, OPC_XOR, rt, rt, rs);
         break;
     case R6_OR16:
+        MIPS_FACTS_ARM();
         gen_logic(ctx, OPC_OR, rt, rt, rs);
         break;
     case R6_SWM16:
         {
+            MIPS_FACTS_ARM();
             int swm_converted = 0x11 + extract32(ctx->opcode, 8, 2);
             int offset = extract32(ctx->opcode, 4, 4);
             gen_ldst_multiple(ctx, SWM32, swm_converted, 29, offset << 2);
         }
         break;
     case JALRC16: /* BREAK16, SDBBP16 */
+        MIPS_FACTS_ARM();
         switch (ctx->opcode & 0x3f) {
         case JALRC16:
         case JALRC16 + 0x20:
+            MIPS_FACTS_ARM();
             /* JALRC16 */
             gen_compute_branch(ctx, OPC_JALR, 2, (ctx->opcode >> 5) & 0x1f,
                                31, 0, 0);
             break;
         case R6_BREAK16:
+            MIPS_FACTS_ARM();
             /* BREAK16 */
             generate_exception_break(ctx, extract32(ctx->opcode, 6, 4));
             break;
         case R6_SDBBP16:
+            MIPS_FACTS_ARM();
             /* SDBBP16 */
             if (is_uhi(ctx, extract32(ctx->opcode, 6, 4))) {
                 ctx->base.is_jmp = DISAS_SEMIHOST;
             } else {
                 if (ctx->hflags & MIPS_HFLAG_SBRI) {
-                    generate_exception(ctx, EXCP_RI);
+                    gen_reserved_in_state(ctx);
                 } else {
                     generate_exception(ctx, EXCP_DBp);
                 }
@@ -951,6 +1046,11 @@ static void gen_pool16c_r6_insn(DisasContext *ctx)
         }
         break;
     default:
+        /*
+         * PLAN 04 §2.1: "the `case OPC_*` arms of `translate.c` and the
+         * companion `*_translate.c*` files"
+         */
+        MIPS_FACTS_ARM();
         generate_exception(ctx, EXCP_RI);
         break;
     }
@@ -973,6 +1073,7 @@ static void gen_ldst_pair(DisasContext *ctx, uint32_t opc, int rd,
 
     switch (opc) {
     case LWP:
+        MIPS_FACTS_ARM();
         if (rd == base) {
             gen_reserved_instruction(ctx);
             return;
@@ -986,6 +1087,7 @@ static void gen_ldst_pair(DisasContext *ctx, uint32_t opc, int rd,
         gen_store_gpr(t1, rd + 1);
         break;
     case SWP:
+        MIPS_FACTS_ARM();
         gen_load_gpr(t1, rd);
         tcg_gen_qemu_st_tl(t1, t0, ctx->mem_idx, mo_endian(ctx) | MO_UL |
                            ctx->default_tcg_memop_mask);
@@ -1029,21 +1131,31 @@ static void gen_pool32axf(CPUMIPSState *env, DisasContext *ctx, int rt, int rs)
 
     switch (extension) {
     case TEQ:
+        /*
+         * PLAN 04 §2.1: "the `case OPC_*` arms of `translate.c` and the
+         * companion `*_translate.c*` files"
+         */
+        MIPS_FACTS_ARM();
         mips32_op = OPC_TEQ;
         goto do_trap;
     case TGE:
+        MIPS_FACTS_ARM();
         mips32_op = OPC_TGE;
         goto do_trap;
     case TGEU:
+        MIPS_FACTS_ARM();
         mips32_op = OPC_TGEU;
         goto do_trap;
     case TLT:
+        MIPS_FACTS_ARM();
         mips32_op = OPC_TLT;
         goto do_trap;
     case TLTU:
+        MIPS_FACTS_ARM();
         mips32_op = OPC_TLTU;
         goto do_trap;
     case TNE:
+        MIPS_FACTS_ARM();
         mips32_op = OPC_TNE;
     do_trap:
         gen_trap(ctx, mips32_op, rs, rt, -1, extract32(ctx->opcode, 12, 4));
@@ -1051,15 +1163,22 @@ static void gen_pool32axf(CPUMIPSState *env, DisasContext *ctx, int rt, int rs)
 #ifndef CONFIG_USER_ONLY
     case MFC0:
     case MFC0 + 32:
+        MIPS_FACTS_ARM();
         check_cp0_enabled(ctx);
         if (rt == 0) {
-            /* Treat as NOP. */
+            /*
+             * Treat as NOP.
+             * PLAN 04 §2.1: "every register the instruction may read and may
+             * write, from the decode rule"
+             */
+            mips_facts_cp0(ctx, false, rs, (ctx->opcode >> 11) & 0x7);
             break;
         }
         gen_mfc0(ctx, cpu_gpr[rt], rs, (ctx->opcode >> 11) & 0x7);
         break;
     case MTC0:
     case MTC0 + 32:
+        MIPS_FACTS_ARM();
         check_cp0_enabled(ctx);
         {
             TCGv t0 = tcg_temp_new();
@@ -1070,76 +1189,106 @@ static void gen_pool32axf(CPUMIPSState *env, DisasContext *ctx, int rt, int rs)
         break;
 #endif
     case 0x2a:
+        MIPS_FACTS_ARM();
         switch (minor & 3) {
         case MADD_ACC:
+            MIPS_FACTS_ARM();
             gen_muldiv(ctx, OPC_MADD, (ctx->opcode >> 14) & 3, rs, rt);
             break;
         case MADDU_ACC:
+            MIPS_FACTS_ARM();
             gen_muldiv(ctx, OPC_MADDU, (ctx->opcode >> 14) & 3, rs, rt);
             break;
         case MSUB_ACC:
+            MIPS_FACTS_ARM();
             gen_muldiv(ctx, OPC_MSUB, (ctx->opcode >> 14) & 3, rs, rt);
             break;
         case MSUBU_ACC:
+            MIPS_FACTS_ARM();
             gen_muldiv(ctx, OPC_MSUBU, (ctx->opcode >> 14) & 3, rs, rt);
             break;
         default:
+            MIPS_FACTS_ARM();
             goto pool32axf_invalid;
         }
         break;
     case 0x32:
+        MIPS_FACTS_ARM();
         switch (minor & 3) {
         case MULT_ACC:
+            /*
+             * PLAN 04 §2.1: "the `case OPC_*` arms of `translate.c` and the
+             * companion `*_translate.c*` files"
+             */
+            MIPS_FACTS_ARM();
             gen_muldiv(ctx, OPC_MULT, (ctx->opcode >> 14) & 3, rs, rt);
             break;
         case MULTU_ACC:
+            MIPS_FACTS_ARM();
             gen_muldiv(ctx, OPC_MULTU, (ctx->opcode >> 14) & 3, rs, rt);
             break;
         default:
+            MIPS_FACTS_ARM();
             goto pool32axf_invalid;
         }
         break;
     case 0x2c:
+        MIPS_FACTS_ARM();
         switch (minor) {
         case BITSWAP:
+            MIPS_FACTS_ARM();
             check_insn(ctx, ISA_MIPS_R6);
             gen_bitswap(ctx, OPC_BITSWAP, rs, rt);
             break;
         case SEB:
+            MIPS_FACTS_ARM();
             gen_bshfl(ctx, OPC_SEB, rs, rt);
             break;
         case SEH:
+            MIPS_FACTS_ARM();
             gen_bshfl(ctx, OPC_SEH, rs, rt);
             break;
         case CLO:
+            MIPS_FACTS_ARM();
             mips32_op = OPC_CLO;
             goto do_cl;
         case CLZ:
+            MIPS_FACTS_ARM();
             mips32_op = OPC_CLZ;
         do_cl:
             check_insn(ctx, ISA_MIPS_R1);
             gen_cl(ctx, mips32_op, rt, rs);
             break;
         case RDHWR:
+            MIPS_FACTS_ARM();
             check_insn_opc_removed(ctx, ISA_MIPS_R6);
             gen_rdhwr(ctx, rt, rs, 0);
             break;
         case WSBH:
+            /*
+             * PLAN 04 §2.1: "the `case OPC_*` arms of `translate.c` and the
+             * companion `*_translate.c*` files"
+             */
+            MIPS_FACTS_ARM();
             gen_bshfl(ctx, OPC_WSBH, rs, rt);
             break;
         case MULT:
+            MIPS_FACTS_ARM();
             check_insn_opc_removed(ctx, ISA_MIPS_R6);
             mips32_op = OPC_MULT;
             goto do_mul;
         case MULTU:
+            MIPS_FACTS_ARM();
             check_insn_opc_removed(ctx, ISA_MIPS_R6);
             mips32_op = OPC_MULTU;
             goto do_mul;
         case DIV:
+            MIPS_FACTS_ARM();
             check_insn_opc_removed(ctx, ISA_MIPS_R6);
             mips32_op = OPC_DIV;
             goto do_div;
         case DIVU:
+            MIPS_FACTS_ARM();
             check_insn_opc_removed(ctx, ISA_MIPS_R6);
             mips32_op = OPC_DIVU;
             goto do_div;
@@ -1148,18 +1297,22 @@ static void gen_pool32axf(CPUMIPSState *env, DisasContext *ctx, int rt, int rs)
             gen_muldiv(ctx, mips32_op, 0, rs, rt);
             break;
         case MADD:
+            MIPS_FACTS_ARM();
             check_insn_opc_removed(ctx, ISA_MIPS_R6);
             mips32_op = OPC_MADD;
             goto do_mul;
         case MADDU:
+            MIPS_FACTS_ARM();
             check_insn_opc_removed(ctx, ISA_MIPS_R6);
             mips32_op = OPC_MADDU;
             goto do_mul;
         case MSUB:
+            MIPS_FACTS_ARM();
             check_insn_opc_removed(ctx, ISA_MIPS_R6);
             mips32_op = OPC_MSUB;
             goto do_mul;
         case MSUBU:
+            MIPS_FACTS_ARM();
             check_insn_opc_removed(ctx, ISA_MIPS_R6);
             mips32_op = OPC_MSUBU;
         do_mul:
@@ -1167,10 +1320,16 @@ static void gen_pool32axf(CPUMIPSState *env, DisasContext *ctx, int rt, int rs)
             gen_muldiv(ctx, mips32_op, 0, rs, rt);
             break;
         default:
+            /*
+             * PLAN 04 §2.1: "the `case OPC_*` arms of `translate.c` and the
+             * companion `*_translate.c*` files"
+             */
+            MIPS_FACTS_ARM();
             goto pool32axf_invalid;
         }
         break;
     case 0x34:
+        MIPS_FACTS_ARM();
         switch (minor) {
         case MFC2:
         case MTC2:
@@ -1178,16 +1337,20 @@ static void gen_pool32axf(CPUMIPSState *env, DisasContext *ctx, int rt, int rs)
         case MTHC2:
         case CFC2:
         case CTC2:
+            MIPS_FACTS_ARM();
             generate_exception_err(ctx, EXCP_CpU, 2);
             break;
         default:
+            MIPS_FACTS_ARM();
             goto pool32axf_invalid;
         }
         break;
     case 0x3c:
+        MIPS_FACTS_ARM();
         switch (minor) {
         case JALR:    /* JALRC */
         case JALR_HB: /* JALRC_HB */
+            MIPS_FACTS_ARM();
             if (ctx->insn_flags & ISA_MIPS_R6) {
                 /* JALRC, JALRC_HB */
                 gen_compute_branch(ctx, OPC_JALR, 4, rs, rt, 0, 0);
@@ -1199,69 +1362,96 @@ static void gen_pool32axf(CPUMIPSState *env, DisasContext *ctx, int rt, int rs)
             break;
         case JALRS:
         case JALRS_HB:
+            MIPS_FACTS_ARM();
             check_insn_opc_removed(ctx, ISA_MIPS_R6);
             gen_compute_branch(ctx, OPC_JALR, 4, rs, rt, 0, 2);
             ctx->hflags |= MIPS_HFLAG_BDS_STRICT;
             break;
         default:
+            /*
+             * PLAN 04 §2.1: "the `case OPC_*` arms of `translate.c` and the
+             * companion `*_translate.c*` files"
+             */
+            MIPS_FACTS_ARM();
             goto pool32axf_invalid;
         }
         break;
     case 0x05:
+        MIPS_FACTS_ARM();
         switch (minor) {
         case RDPGPR:
+            MIPS_FACTS_ARM();
             check_cp0_enabled(ctx);
             check_insn(ctx, ISA_MIPS_R2);
             gen_load_srsgpr(rs, rt);
             break;
         case WRPGPR:
+            MIPS_FACTS_ARM();
             check_cp0_enabled(ctx);
             check_insn(ctx, ISA_MIPS_R2);
             gen_store_srsgpr(rs, rt);
             break;
         default:
+            MIPS_FACTS_ARM();
             goto pool32axf_invalid;
         }
         break;
 #ifndef CONFIG_USER_ONLY
     case 0x0d:
+        MIPS_FACTS_ARM();
         switch (minor) {
         case TLBP:
+            MIPS_FACTS_ARM();
             mips32_op = OPC_TLBP;
             goto do_cp0;
         case TLBR:
+            MIPS_FACTS_ARM();
             mips32_op = OPC_TLBR;
             goto do_cp0;
         case TLBWI:
+            MIPS_FACTS_ARM();
             mips32_op = OPC_TLBWI;
             goto do_cp0;
         case TLBWR:
+            MIPS_FACTS_ARM();
             mips32_op = OPC_TLBWR;
             goto do_cp0;
         case TLBINV:
+            /*
+             * PLAN 04 §2.1: "the `case OPC_*` arms of `translate.c` and the
+             * companion `*_translate.c*` files"
+             */
+            MIPS_FACTS_ARM();
             mips32_op = OPC_TLBINV;
             goto do_cp0;
         case TLBINVF:
+            MIPS_FACTS_ARM();
             mips32_op = OPC_TLBINVF;
             goto do_cp0;
         case WAIT:
+            MIPS_FACTS_ARM();
             mips32_op = OPC_WAIT;
             goto do_cp0;
         case DERET:
+            MIPS_FACTS_ARM();
             mips32_op = OPC_DERET;
             goto do_cp0;
         case ERET:
+            MIPS_FACTS_ARM();
             mips32_op = OPC_ERET;
         do_cp0:
             gen_cp0(env, ctx, mips32_op, rt, rs);
             break;
         default:
+            MIPS_FACTS_ARM();
             goto pool32axf_invalid;
         }
         break;
     case 0x1d:
+        MIPS_FACTS_ARM();
         switch (minor) {
         case DI:
+            MIPS_FACTS_ARM();
             check_cp0_enabled(ctx);
             {
                 TCGv t0 = tcg_temp_new();
@@ -1277,6 +1467,11 @@ static void gen_pool32axf(CPUMIPSState *env, DisasContext *ctx, int rt, int rs)
             }
             break;
         case EI:
+            /*
+             * PLAN 04 §2.1: "the `case OPC_*` arms of `translate.c` and the
+             * companion `*_translate.c*` files"
+             */
+            MIPS_FACTS_ARM();
             check_cp0_enabled(ctx);
             {
                 TCGv t0 = tcg_temp_new();
@@ -1293,72 +1488,128 @@ static void gen_pool32axf(CPUMIPSState *env, DisasContext *ctx, int rt, int rs)
             }
             break;
         default:
+            MIPS_FACTS_ARM();
+            goto pool32axf_invalid;
+        }
+        break;
+    case 0x25:
+        MIPS_FACTS_ARM();
+        switch (minor) {
+        /*
+         * A core with no virtual processors takes both as no operation.
+         * PLAN 04 §2.1: "the `case OPC_*` arms of `translate.c` and the
+         * companion `*_translate.c*` files"
+         */
+        case DVP:
+        case EVP:
+            MIPS_FACTS_ARM();
+            check_cp0_enabled(ctx);
+            check_insn(ctx, ISA_MIPS_R6);
+            if (ctx->vp) {
+                TCGv t0 = tcg_temp_new();
+
+                if (minor == DVP) {
+                    gen_helper_dvp(t0, tcg_env);
+                } else {
+                    gen_helper_evp(t0, tcg_env);
+                }
+                gen_store_gpr(t0, rs);
+            }
+            break;
+        default:
+            MIPS_FACTS_ARM();
             goto pool32axf_invalid;
         }
         break;
 #endif
     case 0x2d:
+        MIPS_FACTS_ARM();
         switch (minor) {
         case SYNC:
+            MIPS_FACTS_ARM();
             gen_sync(extract32(ctx->opcode, 16, 5));
             break;
         case SYSCALL:
+            MIPS_FACTS_ARM();
             generate_exception_end(ctx, EXCP_SYSCALL);
             break;
         case SDBBP:
+            MIPS_FACTS_ARM();
             if (is_uhi(ctx, extract32(ctx->opcode, 16, 10))) {
                 ctx->base.is_jmp = DISAS_SEMIHOST;
             } else {
                 check_insn(ctx, ISA_MIPS_R1);
                 if (ctx->hflags & MIPS_HFLAG_SBRI) {
-                    gen_reserved_instruction(ctx);
+                    gen_reserved_in_state(ctx);
                 } else {
                     generate_exception_end(ctx, EXCP_DBp);
                 }
             }
             break;
         default:
+            /*
+             * PLAN 04 §2.1: "the `case OPC_*` arms of `translate.c` and the
+             * companion `*_translate.c*` files"
+             */
+            MIPS_FACTS_ARM();
             goto pool32axf_invalid;
         }
         break;
     case 0x01:
+        MIPS_FACTS_ARM();
         switch (minor & 3) {
         case MFHI_ACC:
+            MIPS_FACTS_ARM();
             gen_HILO(ctx, OPC_MFHI, minor >> 2, rs);
             break;
         case MFLO_ACC:
+            MIPS_FACTS_ARM();
             gen_HILO(ctx, OPC_MFLO, minor >> 2, rs);
             break;
         case MTHI_ACC:
+            MIPS_FACTS_ARM();
             gen_HILO(ctx, OPC_MTHI, minor >> 2, rs);
             break;
         case MTLO_ACC:
+            MIPS_FACTS_ARM();
             gen_HILO(ctx, OPC_MTLO, minor >> 2, rs);
             break;
         default:
+            MIPS_FACTS_ARM();
             goto pool32axf_invalid;
         }
         break;
     case 0x35:
+        MIPS_FACTS_ARM();
         check_insn_opc_removed(ctx, ISA_MIPS_R6);
         switch (minor) {
         case MFHI32:
+            MIPS_FACTS_ARM();
             gen_HILO(ctx, OPC_MFHI, 0, rs);
             break;
         case MFLO32:
+            MIPS_FACTS_ARM();
             gen_HILO(ctx, OPC_MFLO, 0, rs);
             break;
         case MTHI32:
+            MIPS_FACTS_ARM();
             gen_HILO(ctx, OPC_MTHI, 0, rs);
             break;
         case MTLO32:
+            /*
+             * PLAN 04 §2.1: "the `case OPC_*` arms of `translate.c` and the
+             * companion `*_translate.c*` files"
+             */
+            MIPS_FACTS_ARM();
             gen_HILO(ctx, OPC_MTLO, 0, rs);
             break;
         default:
+            MIPS_FACTS_ARM();
             goto pool32axf_invalid;
         }
         break;
     default:
+    MIPS_FACTS_ARM();
     pool32axf_invalid:
         MIPS_INVAL("pool32axf");
         gen_reserved_instruction(ctx);
@@ -1377,21 +1628,31 @@ static void gen_pool32fxf(DisasContext *ctx, int rt, int rs)
 
     switch (extension) {
     case FLOAT_1BIT_FMT(CFC1, 0):
+        MIPS_FACTS_ARM();
         mips32_op = OPC_CFC1;
         goto do_cp1;
     case FLOAT_1BIT_FMT(CTC1, 0):
+        MIPS_FACTS_ARM();
         mips32_op = OPC_CTC1;
         goto do_cp1;
     case FLOAT_1BIT_FMT(MFC1, 0):
+        MIPS_FACTS_ARM();
         mips32_op = OPC_MFC1;
         goto do_cp1;
     case FLOAT_1BIT_FMT(MTC1, 0):
+        MIPS_FACTS_ARM();
         mips32_op = OPC_MTC1;
         goto do_cp1;
     case FLOAT_1BIT_FMT(MFHC1, 0):
+        /*
+         * PLAN 04 §2.1: "the `case OPC_*` arms of `translate.c` and the
+         * companion `*_translate.c*` files"
+         */
+        MIPS_FACTS_ARM();
         mips32_op = OPC_MFHC1;
         goto do_cp1;
     case FLOAT_1BIT_FMT(MTHC1, 0):
+        MIPS_FACTS_ARM();
         mips32_op = OPC_MTHC1;
     do_cp1:
         gen_cp1(ctx, mips32_op, rt, rs);
@@ -1399,186 +1660,272 @@ static void gen_pool32fxf(DisasContext *ctx, int rt, int rs)
 
         /* Reciprocal square root */
     case FLOAT_1BIT_FMT(RSQRT_FMT, FMT_SD_S):
+        MIPS_FACTS_ARM();
         mips32_op = OPC_RSQRT_S;
         goto do_unaryfp;
     case FLOAT_1BIT_FMT(RSQRT_FMT, FMT_SD_D):
+        MIPS_FACTS_ARM();
         mips32_op = OPC_RSQRT_D;
         goto do_unaryfp;
 
         /* Square root */
     case FLOAT_1BIT_FMT(SQRT_FMT, FMT_SD_S):
+        MIPS_FACTS_ARM();
         mips32_op = OPC_SQRT_S;
         goto do_unaryfp;
     case FLOAT_1BIT_FMT(SQRT_FMT, FMT_SD_D):
+        MIPS_FACTS_ARM();
         mips32_op = OPC_SQRT_D;
         goto do_unaryfp;
 
         /* Reciprocal */
     case FLOAT_1BIT_FMT(RECIP_FMT, FMT_SD_S):
+        MIPS_FACTS_ARM();
         mips32_op = OPC_RECIP_S;
         goto do_unaryfp;
     case FLOAT_1BIT_FMT(RECIP_FMT, FMT_SD_D):
+        MIPS_FACTS_ARM();
         mips32_op = OPC_RECIP_D;
         goto do_unaryfp;
 
         /* Floor */
     case FLOAT_1BIT_FMT(FLOOR_L, FMT_SD_S):
+        MIPS_FACTS_ARM();
         mips32_op = OPC_FLOOR_L_S;
         goto do_unaryfp;
     case FLOAT_1BIT_FMT(FLOOR_L, FMT_SD_D):
+        /*
+         * PLAN 04 §2.1: "the `case OPC_*` arms of `translate.c` and the
+         * companion `*_translate.c*` files"
+         */
+        MIPS_FACTS_ARM();
         mips32_op = OPC_FLOOR_L_D;
         goto do_unaryfp;
     case FLOAT_1BIT_FMT(FLOOR_W, FMT_SD_S):
+        MIPS_FACTS_ARM();
         mips32_op = OPC_FLOOR_W_S;
         goto do_unaryfp;
     case FLOAT_1BIT_FMT(FLOOR_W, FMT_SD_D):
+        MIPS_FACTS_ARM();
         mips32_op = OPC_FLOOR_W_D;
         goto do_unaryfp;
 
         /* Ceiling */
     case FLOAT_1BIT_FMT(CEIL_L, FMT_SD_S):
+        MIPS_FACTS_ARM();
         mips32_op = OPC_CEIL_L_S;
         goto do_unaryfp;
     case FLOAT_1BIT_FMT(CEIL_L, FMT_SD_D):
+        MIPS_FACTS_ARM();
         mips32_op = OPC_CEIL_L_D;
         goto do_unaryfp;
     case FLOAT_1BIT_FMT(CEIL_W, FMT_SD_S):
+        MIPS_FACTS_ARM();
         mips32_op = OPC_CEIL_W_S;
         goto do_unaryfp;
     case FLOAT_1BIT_FMT(CEIL_W, FMT_SD_D):
+        MIPS_FACTS_ARM();
         mips32_op = OPC_CEIL_W_D;
         goto do_unaryfp;
 
         /* Truncation */
     case FLOAT_1BIT_FMT(TRUNC_L, FMT_SD_S):
+        MIPS_FACTS_ARM();
         mips32_op = OPC_TRUNC_L_S;
         goto do_unaryfp;
     case FLOAT_1BIT_FMT(TRUNC_L, FMT_SD_D):
+        MIPS_FACTS_ARM();
         mips32_op = OPC_TRUNC_L_D;
         goto do_unaryfp;
     case FLOAT_1BIT_FMT(TRUNC_W, FMT_SD_S):
+        MIPS_FACTS_ARM();
         mips32_op = OPC_TRUNC_W_S;
         goto do_unaryfp;
     case FLOAT_1BIT_FMT(TRUNC_W, FMT_SD_D):
+        /*
+         * PLAN 04 §2.1: "the `case OPC_*` arms of `translate.c` and the
+         * companion `*_translate.c*` files"
+         */
+        MIPS_FACTS_ARM();
         mips32_op = OPC_TRUNC_W_D;
         goto do_unaryfp;
 
         /* Round */
     case FLOAT_1BIT_FMT(ROUND_L, FMT_SD_S):
+        MIPS_FACTS_ARM();
         mips32_op = OPC_ROUND_L_S;
         goto do_unaryfp;
     case FLOAT_1BIT_FMT(ROUND_L, FMT_SD_D):
+        MIPS_FACTS_ARM();
         mips32_op = OPC_ROUND_L_D;
         goto do_unaryfp;
     case FLOAT_1BIT_FMT(ROUND_W, FMT_SD_S):
+        MIPS_FACTS_ARM();
         mips32_op = OPC_ROUND_W_S;
         goto do_unaryfp;
     case FLOAT_1BIT_FMT(ROUND_W, FMT_SD_D):
+        MIPS_FACTS_ARM();
         mips32_op = OPC_ROUND_W_D;
         goto do_unaryfp;
 
         /* Integer to floating-point conversion */
     case FLOAT_1BIT_FMT(CVT_L, FMT_SD_S):
+        MIPS_FACTS_ARM();
         mips32_op = OPC_CVT_L_S;
         goto do_unaryfp;
     case FLOAT_1BIT_FMT(CVT_L, FMT_SD_D):
+        MIPS_FACTS_ARM();
         mips32_op = OPC_CVT_L_D;
         goto do_unaryfp;
     case FLOAT_1BIT_FMT(CVT_W, FMT_SD_S):
+        MIPS_FACTS_ARM();
         mips32_op = OPC_CVT_W_S;
         goto do_unaryfp;
     case FLOAT_1BIT_FMT(CVT_W, FMT_SD_D):
+        MIPS_FACTS_ARM();
         mips32_op = OPC_CVT_W_D;
         goto do_unaryfp;
 
         /* Paired-foo conversions */
     case FLOAT_1BIT_FMT(CVT_S_PL, 0):
+        MIPS_FACTS_ARM();
         mips32_op = OPC_CVT_S_PL;
         goto do_unaryfp;
     case FLOAT_1BIT_FMT(CVT_S_PU, 0):
+        /*
+         * PLAN 04 §2.1: "the `case OPC_*` arms of `translate.c` and the
+         * companion `*_translate.c*` files"
+         */
+        MIPS_FACTS_ARM();
         mips32_op = OPC_CVT_S_PU;
         goto do_unaryfp;
     case FLOAT_1BIT_FMT(CVT_PW_PS, 0):
+        MIPS_FACTS_ARM();
         mips32_op = OPC_CVT_PW_PS;
         goto do_unaryfp;
     case FLOAT_1BIT_FMT(CVT_PS_PW, 0):
+        MIPS_FACTS_ARM();
         mips32_op = OPC_CVT_PS_PW;
         goto do_unaryfp;
 
         /* Floating-point moves */
     case FLOAT_2BIT_FMT(MOV_FMT, FMT_SDPS_S):
+        MIPS_FACTS_ARM();
         mips32_op = OPC_MOV_S;
         goto do_unaryfp;
     case FLOAT_2BIT_FMT(MOV_FMT, FMT_SDPS_D):
+        MIPS_FACTS_ARM();
         mips32_op = OPC_MOV_D;
         goto do_unaryfp;
     case FLOAT_2BIT_FMT(MOV_FMT, FMT_SDPS_PS):
+        MIPS_FACTS_ARM();
         mips32_op = OPC_MOV_PS;
         goto do_unaryfp;
 
         /* Absolute value */
     case FLOAT_2BIT_FMT(ABS_FMT, FMT_SDPS_S):
+        MIPS_FACTS_ARM();
         mips32_op = OPC_ABS_S;
         goto do_unaryfp;
     case FLOAT_2BIT_FMT(ABS_FMT, FMT_SDPS_D):
+        MIPS_FACTS_ARM();
         mips32_op = OPC_ABS_D;
         goto do_unaryfp;
     case FLOAT_2BIT_FMT(ABS_FMT, FMT_SDPS_PS):
+        MIPS_FACTS_ARM();
         mips32_op = OPC_ABS_PS;
         goto do_unaryfp;
 
         /* Negation */
     case FLOAT_2BIT_FMT(NEG_FMT, FMT_SDPS_S):
+        MIPS_FACTS_ARM();
         mips32_op = OPC_NEG_S;
         goto do_unaryfp;
     case FLOAT_2BIT_FMT(NEG_FMT, FMT_SDPS_D):
+        /*
+         * PLAN 04 §2.1: "the `case OPC_*` arms of `translate.c` and the
+         * companion `*_translate.c*` files"
+         */
+        MIPS_FACTS_ARM();
         mips32_op = OPC_NEG_D;
         goto do_unaryfp;
     case FLOAT_2BIT_FMT(NEG_FMT, FMT_SDPS_PS):
+        MIPS_FACTS_ARM();
         mips32_op = OPC_NEG_PS;
+        goto do_unaryfp;
+
+    do_mips3d_unaryfp:
+        /*
+         * Release 6 has no MIPS-3D: its encodings are reserved there, where
+         * upstream translated them as the Release 6 instructions that have
+         * their numbers, with a register that is none.  (And RECIP1.D is the
+         * double's, where upstream named the single's.)
+         * PLAN 02 §1.6: "Bytes the CPU cannot execute raise an
+         * illegal-instruction exception at execute."
+         */
+        if (ctx->insn_flags & ISA_MIPS_R6) {
+            gen_reserved_instruction(ctx);
+            break;
+        }
         goto do_unaryfp;
 
         /* Reciprocal square root step */
     case FLOAT_2BIT_FMT(RSQRT1_FMT, FMT_SDPS_S):
+        MIPS_FACTS_ARM();
         mips32_op = OPC_RSQRT1_S;
-        goto do_unaryfp;
+        goto do_mips3d_unaryfp;
     case FLOAT_2BIT_FMT(RSQRT1_FMT, FMT_SDPS_D):
+        MIPS_FACTS_ARM();
         mips32_op = OPC_RSQRT1_D;
-        goto do_unaryfp;
+        goto do_mips3d_unaryfp;
     case FLOAT_2BIT_FMT(RSQRT1_FMT, FMT_SDPS_PS):
+        MIPS_FACTS_ARM();
         mips32_op = OPC_RSQRT1_PS;
-        goto do_unaryfp;
+        goto do_mips3d_unaryfp;
 
         /* Reciprocal step */
     case FLOAT_2BIT_FMT(RECIP1_FMT, FMT_SDPS_S):
+        MIPS_FACTS_ARM();
         mips32_op = OPC_RECIP1_S;
-        goto do_unaryfp;
+        goto do_mips3d_unaryfp;
     case FLOAT_2BIT_FMT(RECIP1_FMT, FMT_SDPS_D):
-        mips32_op = OPC_RECIP1_S;
-        goto do_unaryfp;
+        MIPS_FACTS_ARM();
+        mips32_op = OPC_RECIP1_D;
+        goto do_mips3d_unaryfp;
     case FLOAT_2BIT_FMT(RECIP1_FMT, FMT_SDPS_PS):
+        MIPS_FACTS_ARM();
         mips32_op = OPC_RECIP1_PS;
-        goto do_unaryfp;
+        goto do_mips3d_unaryfp;
 
         /* Conversions from double */
     case FLOAT_2BIT_FMT(CVT_D, FMT_SWL_S):
+        MIPS_FACTS_ARM();
         mips32_op = OPC_CVT_D_S;
         goto do_unaryfp;
     case FLOAT_2BIT_FMT(CVT_D, FMT_SWL_W):
+        MIPS_FACTS_ARM();
         mips32_op = OPC_CVT_D_W;
         goto do_unaryfp;
     case FLOAT_2BIT_FMT(CVT_D, FMT_SWL_L):
+        /*
+         * PLAN 04 §2.1: "the `case OPC_*` arms of `translate.c` and the
+         * companion `*_translate.c*` files"
+         */
+        MIPS_FACTS_ARM();
         mips32_op = OPC_CVT_D_L;
         goto do_unaryfp;
 
         /* Conversions from single */
     case FLOAT_2BIT_FMT(CVT_S, FMT_DWL_D):
+        MIPS_FACTS_ARM();
         mips32_op = OPC_CVT_S_D;
         goto do_unaryfp;
     case FLOAT_2BIT_FMT(CVT_S, FMT_DWL_W):
+        MIPS_FACTS_ARM();
         mips32_op = OPC_CVT_S_W;
         goto do_unaryfp;
     case FLOAT_2BIT_FMT(CVT_S, FMT_DWL_L):
+        MIPS_FACTS_ARM();
         mips32_op = OPC_CVT_S_L;
     do_unaryfp:
         gen_farith(ctx, mips32_op, -1, rs, rt, 0);
@@ -1593,6 +1940,7 @@ static void gen_pool32fxf(DisasContext *ctx, int rt, int rs)
     case COND_FLOAT_MOV(MOVT, 5):
     case COND_FLOAT_MOV(MOVT, 6):
     case COND_FLOAT_MOV(MOVT, 7):
+        MIPS_FACTS_ARM();
         check_insn_opc_removed(ctx, ISA_MIPS_R6);
         gen_movci(ctx, rt, rs, (ctx->opcode >> 13) & 0x7, 1);
         break;
@@ -1604,10 +1952,16 @@ static void gen_pool32fxf(DisasContext *ctx, int rt, int rs)
     case COND_FLOAT_MOV(MOVF, 5):
     case COND_FLOAT_MOV(MOVF, 6):
     case COND_FLOAT_MOV(MOVF, 7):
+        MIPS_FACTS_ARM();
         check_insn_opc_removed(ctx, ISA_MIPS_R6);
         gen_movci(ctx, rt, rs, (ctx->opcode >> 13) & 0x7, 0);
         break;
     default:
+        /*
+         * PLAN 04 §2.1: "the `case OPC_*` arms of `translate.c` and the
+         * companion `*_translate.c*` files"
+         */
+        MIPS_FACTS_ARM();
         MIPS_INVAL("pool32fxf");
         gen_reserved_instruction(ctx);
         break;
@@ -1635,58 +1989,82 @@ static void decode_micromips32_opc(CPUMIPSState *env, DisasContext *ctx)
     op = (ctx->opcode >> 26) & 0x3f;
     switch (op) {
     case POOL32A:
+        MIPS_FACTS_ARM();
         minor = ctx->opcode & 0x3f;
         switch (minor) {
         case 0x00:
+            MIPS_FACTS_ARM();
             minor = (ctx->opcode >> 6) & 0xf;
             switch (minor) {
             case SLL32:
+                MIPS_FACTS_ARM();
                 mips32_op = OPC_SLL;
                 goto do_shifti;
             case SRA:
+                MIPS_FACTS_ARM();
                 mips32_op = OPC_SRA;
                 goto do_shifti;
             case SRL32:
+                /*
+                 * PLAN 04 §2.1: "the `case OPC_*` arms of `translate.c` and
+                 * the companion `*_translate.c*` files"
+                 */
+                MIPS_FACTS_ARM();
                 mips32_op = OPC_SRL;
                 goto do_shifti;
             case ROTR:
+                MIPS_FACTS_ARM();
                 mips32_op = OPC_ROTR;
             do_shifti:
                 gen_shift_imm(ctx, mips32_op, rt, rs, rd);
                 break;
             case SELEQZ:
+                MIPS_FACTS_ARM();
                 check_insn(ctx, ISA_MIPS_R6);
                 gen_cond_move(ctx, OPC_SELEQZ, rd, rs, rt);
                 break;
             case SELNEZ:
+                MIPS_FACTS_ARM();
                 check_insn(ctx, ISA_MIPS_R6);
                 gen_cond_move(ctx, OPC_SELNEZ, rd, rs, rt);
                 break;
             case R6_RDHWR:
+                MIPS_FACTS_ARM();
                 check_insn(ctx, ISA_MIPS_R6);
                 gen_rdhwr(ctx, rt, rs, extract32(ctx->opcode, 11, 3));
                 break;
             default:
+                MIPS_FACTS_ARM();
                 goto pool32a_invalid;
             }
             break;
         case 0x10:
+            MIPS_FACTS_ARM();
             minor = (ctx->opcode >> 6) & 0xf;
             switch (minor) {
                 /* Arithmetic */
             case ADD:
+                MIPS_FACTS_ARM();
                 mips32_op = OPC_ADD;
                 goto do_arith;
             case ADDU32:
+                MIPS_FACTS_ARM();
                 mips32_op = OPC_ADDU;
                 goto do_arith;
             case SUB:
+                MIPS_FACTS_ARM();
                 mips32_op = OPC_SUB;
                 goto do_arith;
             case SUBU32:
+                /*
+                 * PLAN 04 §2.1: "the `case OPC_*` arms of `translate.c` and
+                 * the companion `*_translate.c*` files"
+                 */
+                MIPS_FACTS_ARM();
                 mips32_op = OPC_SUBU;
                 goto do_arith;
             case MUL:
+                MIPS_FACTS_ARM();
                 check_insn_opc_removed(ctx, ISA_MIPS_R6);
                 mips32_op = OPC_MUL;
             do_arith:
@@ -1694,52 +2072,69 @@ static void decode_micromips32_opc(CPUMIPSState *env, DisasContext *ctx)
                 break;
                 /* Shifts */
             case SLLV:
+                MIPS_FACTS_ARM();
                 mips32_op = OPC_SLLV;
                 goto do_shift;
             case SRLV:
+                MIPS_FACTS_ARM();
                 mips32_op = OPC_SRLV;
                 goto do_shift;
             case SRAV:
+                MIPS_FACTS_ARM();
                 mips32_op = OPC_SRAV;
                 goto do_shift;
             case ROTRV:
+                MIPS_FACTS_ARM();
                 mips32_op = OPC_ROTRV;
             do_shift:
                 gen_shift(ctx, mips32_op, rd, rs, rt);
                 break;
                 /* Logical operations */
             case AND:
+                MIPS_FACTS_ARM();
                 mips32_op = OPC_AND;
                 goto do_logic;
             case OR32:
+                MIPS_FACTS_ARM();
                 mips32_op = OPC_OR;
                 goto do_logic;
             case NOR:
+                MIPS_FACTS_ARM();
                 mips32_op = OPC_NOR;
                 goto do_logic;
             case XOR32:
+                MIPS_FACTS_ARM();
                 mips32_op = OPC_XOR;
             do_logic:
                 gen_logic(ctx, mips32_op, rd, rs, rt);
                 break;
                 /* Set less than */
             case SLT:
+                /*
+                 * PLAN 04 §2.1: "the `case OPC_*` arms of `translate.c` and
+                 * the companion `*_translate.c*` files"
+                 */
+                MIPS_FACTS_ARM();
                 mips32_op = OPC_SLT;
                 goto do_slt;
             case SLTU:
+                MIPS_FACTS_ARM();
                 mips32_op = OPC_SLTU;
             do_slt:
                 gen_slt(ctx, mips32_op, rd, rs, rt);
                 break;
             default:
+                MIPS_FACTS_ARM();
                 goto pool32a_invalid;
             }
             break;
         case 0x18:
+            MIPS_FACTS_ARM();
             minor = (ctx->opcode >> 6) & 0xf;
             switch (minor) {
                 /* Conditional moves */
             case MOVN: /* MUL */
+                MIPS_FACTS_ARM();
                 if (ctx->insn_flags & ISA_MIPS_R6) {
                     /* MUL */
                     gen_r6_muldiv(ctx, R6_OPC_MUL, rd, rs, rt);
@@ -1749,6 +2144,7 @@ static void decode_micromips32_opc(CPUMIPSState *env, DisasContext *ctx)
                 }
                 break;
             case MOVZ: /* MUH */
+                MIPS_FACTS_ARM();
                 if (ctx->insn_flags & ISA_MIPS_R6) {
                     /* MUH */
                     gen_r6_muldiv(ctx, R6_OPC_MUH, rd, rs, rt);
@@ -1758,10 +2154,16 @@ static void decode_micromips32_opc(CPUMIPSState *env, DisasContext *ctx)
                 }
                 break;
             case MULU:
+                MIPS_FACTS_ARM();
                 check_insn(ctx, ISA_MIPS_R6);
                 gen_r6_muldiv(ctx, R6_OPC_MULU, rd, rs, rt);
                 break;
             case MUHU:
+                /*
+                 * PLAN 04 §2.1: "the `case OPC_*` arms of `translate.c` and
+                 * the companion `*_translate.c*` files"
+                 */
+                MIPS_FACTS_ARM();
                 check_insn(ctx, ISA_MIPS_R6);
                 gen_r6_muldiv(ctx, R6_OPC_MUHU, rd, rs, rt);
                 break;
@@ -1771,50 +2173,67 @@ static void decode_micromips32_opc(CPUMIPSState *env, DisasContext *ctx)
                     gen_r6_muldiv(ctx, R6_OPC_DIV, rd, rs, rt);
                 } else {
                     /* LWXS */
+                    MIPS_FACTS_ARM();
                     gen_ldxs(ctx, rs, rt, rd);
                 }
                 break;
             case MOD:
+                MIPS_FACTS_ARM();
                 check_insn(ctx, ISA_MIPS_R6);
                 gen_r6_muldiv(ctx, R6_OPC_MOD, rd, rs, rt);
                 break;
             case R6_DIVU:
+                MIPS_FACTS_ARM();
                 check_insn(ctx, ISA_MIPS_R6);
                 gen_r6_muldiv(ctx, R6_OPC_DIVU, rd, rs, rt);
                 break;
             case MODU:
+                MIPS_FACTS_ARM();
                 check_insn(ctx, ISA_MIPS_R6);
                 gen_r6_muldiv(ctx, R6_OPC_MODU, rd, rs, rt);
                 break;
             default:
+                MIPS_FACTS_ARM();
                 goto pool32a_invalid;
             }
             break;
         case INS:
+            MIPS_FACTS_ARM();
             gen_bitops(ctx, OPC_INS, rt, rs, rr, rd);
             return;
         case LSA:
+            MIPS_FACTS_ARM();
             check_insn(ctx, ISA_MIPS_R6);
             gen_lsa(ctx, rd, rt, rs, extract32(ctx->opcode, 9, 2));
             break;
         case ALIGN:
+            /*
+             * PLAN 04 §2.1: "the `case OPC_*` arms of `translate.c` and the
+             * companion `*_translate.c*` files"
+             */
+            MIPS_FACTS_ARM();
             check_insn(ctx, ISA_MIPS_R6);
             gen_align(ctx, 32, rd, rs, rt, extract32(ctx->opcode, 9, 2));
             break;
         case EXT:
+            MIPS_FACTS_ARM();
             gen_bitops(ctx, OPC_EXT, rt, rs, rr, rd);
             return;
         case POOL32AXF:
+            MIPS_FACTS_ARM();
             gen_pool32axf(env, ctx, rt, rs);
             break;
         case BREAK32:
+            MIPS_FACTS_ARM();
             generate_exception_break(ctx, extract32(ctx->opcode, 6, 20));
             break;
         case SIGRIE:
+            MIPS_FACTS_ARM();
             check_insn(ctx, ISA_MIPS_R6);
             gen_reserved_instruction(ctx);
             break;
         default:
+        MIPS_FACTS_ARM();
         pool32a_invalid:
                 MIPS_INVAL("pool32a");
                 gen_reserved_instruction(ctx);
@@ -1822,16 +2241,26 @@ static void decode_micromips32_opc(CPUMIPSState *env, DisasContext *ctx)
         }
         break;
     case POOL32B:
+        MIPS_FACTS_ARM();
         minor = (ctx->opcode >> 12) & 0xf;
         switch (minor) {
         case CACHE:
+            MIPS_FACTS_ARM();
             check_cp0_enabled(ctx);
             if (ctx->hflags & MIPS_HFLAG_ITC_CACHE) {
-                gen_cache_operation(ctx, rt, rs, imm);
+                /*
+                 * The offset is the low twelve bits: above them is the field
+                 * that says CACHE.
+                 * PLAN 02 §1.2: "a cache operation by address and a TLB
+                 * maintenance operation by address carry a synthesized
+                 * effective address"
+                 */
+                gen_cache_operation(ctx, rt, rs, SIMM(ctx->opcode, 0, 12));
             }
             break;
         case LWC2:
         case SWC2:
+            MIPS_FACTS_ARM();
             /* COP2: Not implemented. */
             generate_exception_err(ctx, EXCP_CpU, 2);
             break;
@@ -1844,6 +2273,11 @@ static void decode_micromips32_opc(CPUMIPSState *env, DisasContext *ctx)
             /* fall through */
         case LWP:
         case SWP:
+            /*
+             * PLAN 04 §2.1: "the `case OPC_*` arms of `translate.c` and the
+             * companion `*_translate.c*` files"
+             */
+            MIPS_FACTS_ARM();
             gen_ldst_pair(ctx, minor, rt, rs, SIMM(ctx->opcode, 0, 12));
             break;
 #ifdef TARGET_MIPS64
@@ -1855,324 +2289,446 @@ static void decode_micromips32_opc(CPUMIPSState *env, DisasContext *ctx)
             /* fall through */
         case LWM32:
         case SWM32:
+            MIPS_FACTS_ARM();
             gen_ldst_multiple(ctx, minor, rt, rs, SIMM(ctx->opcode, 0, 12));
             break;
         default:
+            MIPS_FACTS_ARM();
             MIPS_INVAL("pool32b");
             gen_reserved_instruction(ctx);
             break;
         }
         break;
     case POOL32F:
+        MIPS_FACTS_ARM();
         if (ctx->CP0_Config1 & (1 << CP0C1_FP)) {
             minor = ctx->opcode & 0x3f;
             check_cp1_enabled(ctx);
             switch (minor) {
             case ALNV_PS:
+                MIPS_FACTS_ARM();
                 check_insn_opc_removed(ctx, ISA_MIPS_R6);
                 mips32_op = OPC_ALNV_PS;
                 goto do_madd;
             case MADD_S:
+                MIPS_FACTS_ARM();
                 check_insn_opc_removed(ctx, ISA_MIPS_R6);
                 mips32_op = OPC_MADD_S;
                 goto do_madd;
             case MADD_D:
+                MIPS_FACTS_ARM();
                 check_insn_opc_removed(ctx, ISA_MIPS_R6);
                 mips32_op = OPC_MADD_D;
                 goto do_madd;
             case MADD_PS:
+                /*
+                 * PLAN 04 §2.1: "the `case OPC_*` arms of `translate.c` and
+                 * the companion `*_translate.c*` files"
+                 */
+                MIPS_FACTS_ARM();
                 check_insn_opc_removed(ctx, ISA_MIPS_R6);
                 mips32_op = OPC_MADD_PS;
                 goto do_madd;
             case MSUB_S:
+                MIPS_FACTS_ARM();
                 check_insn_opc_removed(ctx, ISA_MIPS_R6);
                 mips32_op = OPC_MSUB_S;
                 goto do_madd;
             case MSUB_D:
+                MIPS_FACTS_ARM();
                 check_insn_opc_removed(ctx, ISA_MIPS_R6);
                 mips32_op = OPC_MSUB_D;
                 goto do_madd;
             case MSUB_PS:
+                MIPS_FACTS_ARM();
                 check_insn_opc_removed(ctx, ISA_MIPS_R6);
                 mips32_op = OPC_MSUB_PS;
                 goto do_madd;
             case NMADD_S:
+                MIPS_FACTS_ARM();
                 check_insn_opc_removed(ctx, ISA_MIPS_R6);
                 mips32_op = OPC_NMADD_S;
                 goto do_madd;
             case NMADD_D:
+                MIPS_FACTS_ARM();
                 check_insn_opc_removed(ctx, ISA_MIPS_R6);
                 mips32_op = OPC_NMADD_D;
                 goto do_madd;
             case NMADD_PS:
+                MIPS_FACTS_ARM();
                 check_insn_opc_removed(ctx, ISA_MIPS_R6);
                 mips32_op = OPC_NMADD_PS;
                 goto do_madd;
             case NMSUB_S:
+                MIPS_FACTS_ARM();
                 check_insn_opc_removed(ctx, ISA_MIPS_R6);
                 mips32_op = OPC_NMSUB_S;
                 goto do_madd;
             case NMSUB_D:
+                MIPS_FACTS_ARM();
                 check_insn_opc_removed(ctx, ISA_MIPS_R6);
                 mips32_op = OPC_NMSUB_D;
                 goto do_madd;
             case NMSUB_PS:
+                /*
+                 * PLAN 04 §2.1: "the `case OPC_*` arms of `translate.c` and
+                 * the companion `*_translate.c*` files"
+                 */
+                MIPS_FACTS_ARM();
                 check_insn_opc_removed(ctx, ISA_MIPS_R6);
                 mips32_op = OPC_NMSUB_PS;
             do_madd:
                 gen_flt3_arith(ctx, mips32_op, rd, rr, rs, rt);
                 break;
             case CABS_COND_FMT:
+                MIPS_FACTS_ARM();
                 check_insn_opc_removed(ctx, ISA_MIPS_R6);
                 cond = (ctx->opcode >> 6) & 0xf;
                 cc = (ctx->opcode >> 13) & 0x7;
                 fmt = (ctx->opcode >> 10) & 0x3;
                 switch (fmt) {
                 case 0x0:
+                    MIPS_FACTS_ARM();
                     gen_cmpabs_s(ctx, cond, rt, rs, cc);
                     break;
                 case 0x1:
+                    MIPS_FACTS_ARM();
                     gen_cmpabs_d(ctx, cond, rt, rs, cc);
                     break;
                 case 0x2:
+                    MIPS_FACTS_ARM();
                     gen_cmpabs_ps(ctx, cond, rt, rs, cc);
                     break;
                 default:
+                    MIPS_FACTS_ARM();
                     goto pool32f_invalid;
                 }
                 break;
             case C_COND_FMT:
+                MIPS_FACTS_ARM();
                 check_insn_opc_removed(ctx, ISA_MIPS_R6);
                 cond = (ctx->opcode >> 6) & 0xf;
                 cc = (ctx->opcode >> 13) & 0x7;
                 fmt = (ctx->opcode >> 10) & 0x3;
                 switch (fmt) {
                 case 0x0:
+                    MIPS_FACTS_ARM();
                     gen_cmp_s(ctx, cond, rt, rs, cc);
                     break;
                 case 0x1:
+                    MIPS_FACTS_ARM();
                     gen_cmp_d(ctx, cond, rt, rs, cc);
                     break;
                 case 0x2:
+                    /*
+                     * PLAN 04 §2.1: "the `case OPC_*` arms of `translate.c`
+                     * and the companion `*_translate.c*` files"
+                     */
+                    MIPS_FACTS_ARM();
                     gen_cmp_ps(ctx, cond, rt, rs, cc);
                     break;
                 default:
+                    MIPS_FACTS_ARM();
                     goto pool32f_invalid;
                 }
                 break;
             case CMP_CONDN_S:
+                MIPS_FACTS_ARM();
                 check_insn(ctx, ISA_MIPS_R6);
                 gen_r6_cmp_s(ctx, (ctx->opcode >> 6) & 0x1f, rt, rs, rd);
                 break;
             case CMP_CONDN_D:
+                MIPS_FACTS_ARM();
                 check_insn(ctx, ISA_MIPS_R6);
                 gen_r6_cmp_d(ctx, (ctx->opcode >> 6) & 0x1f, rt, rs, rd);
                 break;
             case POOL32FXF:
+                MIPS_FACTS_ARM();
                 gen_pool32fxf(ctx, rt, rs);
                 break;
             case 0x00:
+                MIPS_FACTS_ARM();
                 /* PLL foo */
                 switch ((ctx->opcode >> 6) & 0x7) {
                 case PLL_PS:
+                    MIPS_FACTS_ARM();
+                    check_insn_opc_removed(ctx, ISA_MIPS_R6);
                     mips32_op = OPC_PLL_PS;
                     goto do_ps;
                 case PLU_PS:
+                    MIPS_FACTS_ARM();
+                    check_insn_opc_removed(ctx, ISA_MIPS_R6);
                     mips32_op = OPC_PLU_PS;
                     goto do_ps;
                 case PUL_PS:
+                    MIPS_FACTS_ARM();
+                    check_insn_opc_removed(ctx, ISA_MIPS_R6);
                     mips32_op = OPC_PUL_PS;
                     goto do_ps;
                 case PUU_PS:
+                    MIPS_FACTS_ARM();
+                    check_insn_opc_removed(ctx, ISA_MIPS_R6);
                     mips32_op = OPC_PUU_PS;
                     goto do_ps;
                 case CVT_PS_S:
+                    MIPS_FACTS_ARM();
                     check_insn_opc_removed(ctx, ISA_MIPS_R6);
                     mips32_op = OPC_CVT_PS_S;
                 do_ps:
                     gen_farith(ctx, mips32_op, rt, rs, rd, 0);
                     break;
                 default:
+                    /*
+                     * PLAN 04 §2.1: "the `case OPC_*` arms of `translate.c`
+                     * and the companion `*_translate.c*` files"
+                     */
+                    MIPS_FACTS_ARM();
                     goto pool32f_invalid;
                 }
                 break;
             case MIN_FMT:
+                MIPS_FACTS_ARM();
                 check_insn(ctx, ISA_MIPS_R6);
                 switch ((ctx->opcode >> 9) & 0x3) {
                 case FMT_SDPS_S:
+                    MIPS_FACTS_ARM();
                     gen_farith(ctx, OPC_MIN_S, rt, rs, rd, 0);
                     break;
                 case FMT_SDPS_D:
+                    MIPS_FACTS_ARM();
                     gen_farith(ctx, OPC_MIN_D, rt, rs, rd, 0);
                     break;
                 default:
+                    MIPS_FACTS_ARM();
                     goto pool32f_invalid;
                 }
                 break;
             case 0x08:
+                MIPS_FACTS_ARM();
                 /* [LS][WDU]XC1 */
                 switch ((ctx->opcode >> 6) & 0x7) {
                 case LWXC1:
+                    MIPS_FACTS_ARM();
                     check_insn_opc_removed(ctx, ISA_MIPS_R6);
                     mips32_op = OPC_LWXC1;
                     goto do_ldst_cp1;
                 case SWXC1:
+                    MIPS_FACTS_ARM();
                     check_insn_opc_removed(ctx, ISA_MIPS_R6);
                     mips32_op = OPC_SWXC1;
                     goto do_ldst_cp1;
                 case LDXC1:
+                    MIPS_FACTS_ARM();
                     check_insn_opc_removed(ctx, ISA_MIPS_R6);
                     mips32_op = OPC_LDXC1;
                     goto do_ldst_cp1;
                 case SDXC1:
+                    MIPS_FACTS_ARM();
                     check_insn_opc_removed(ctx, ISA_MIPS_R6);
                     mips32_op = OPC_SDXC1;
                     goto do_ldst_cp1;
                 case LUXC1:
+                    /*
+                     * PLAN 04 §2.1: "the `case OPC_*` arms of `translate.c`
+                     * and the companion `*_translate.c*` files"
+                     */
+                    MIPS_FACTS_ARM();
                     check_insn_opc_removed(ctx, ISA_MIPS_R6);
                     mips32_op = OPC_LUXC1;
                     goto do_ldst_cp1;
                 case SUXC1:
+                    MIPS_FACTS_ARM();
                     check_insn_opc_removed(ctx, ISA_MIPS_R6);
                     mips32_op = OPC_SUXC1;
                 do_ldst_cp1:
                     gen_flt3_ldst(ctx, mips32_op, rd, rd, rt, rs);
                     break;
                 default:
+                    MIPS_FACTS_ARM();
                     goto pool32f_invalid;
                 }
                 break;
             case MAX_FMT:
+                MIPS_FACTS_ARM();
                 check_insn(ctx, ISA_MIPS_R6);
                 switch ((ctx->opcode >> 9) & 0x3) {
                 case FMT_SDPS_S:
+                    MIPS_FACTS_ARM();
                     gen_farith(ctx, OPC_MAX_S, rt, rs, rd, 0);
                     break;
                 case FMT_SDPS_D:
+                    MIPS_FACTS_ARM();
                     gen_farith(ctx, OPC_MAX_D, rt, rs, rd, 0);
                     break;
                 default:
+                    MIPS_FACTS_ARM();
                     goto pool32f_invalid;
                 }
                 break;
             case 0x18:
+                MIPS_FACTS_ARM();
                 /* 3D insns */
                 check_insn_opc_removed(ctx, ISA_MIPS_R6);
                 fmt = (ctx->opcode >> 9) & 0x3;
                 switch ((ctx->opcode >> 6) & 0x7) {
                 case RSQRT2_FMT:
+                    MIPS_FACTS_ARM();
                     switch (fmt) {
                     case FMT_SDPS_S:
+                        MIPS_FACTS_ARM();
                         mips32_op = OPC_RSQRT2_S;
                         goto do_3d;
                     case FMT_SDPS_D:
+                        /*
+                         * PLAN 04 §2.1: "the `case OPC_*` arms of
+                         * `translate.c` and the companion `*_translate.c*`
+                         * files"
+                         */
+                        MIPS_FACTS_ARM();
                         mips32_op = OPC_RSQRT2_D;
                         goto do_3d;
                     case FMT_SDPS_PS:
+                        MIPS_FACTS_ARM();
                         mips32_op = OPC_RSQRT2_PS;
                         goto do_3d;
                     default:
+                        MIPS_FACTS_ARM();
                         goto pool32f_invalid;
                     }
                     break;
                 case RECIP2_FMT:
+                    MIPS_FACTS_ARM();
                     switch (fmt) {
                     case FMT_SDPS_S:
+                        MIPS_FACTS_ARM();
                         mips32_op = OPC_RECIP2_S;
                         goto do_3d;
                     case FMT_SDPS_D:
+                        MIPS_FACTS_ARM();
                         mips32_op = OPC_RECIP2_D;
                         goto do_3d;
                     case FMT_SDPS_PS:
+                        MIPS_FACTS_ARM();
                         mips32_op = OPC_RECIP2_PS;
                         goto do_3d;
                     default:
+                        MIPS_FACTS_ARM();
                         goto pool32f_invalid;
                     }
                     break;
                 case ADDR_PS:
+                    MIPS_FACTS_ARM();
                     mips32_op = OPC_ADDR_PS;
                     goto do_3d;
                 case MULR_PS:
+                    MIPS_FACTS_ARM();
                     mips32_op = OPC_MULR_PS;
                 do_3d:
                     gen_farith(ctx, mips32_op, rt, rs, rd, 0);
                     break;
                 default:
+                    MIPS_FACTS_ARM();
                     goto pool32f_invalid;
                 }
                 break;
             case 0x20:
+                /*
+                 * PLAN 04 §2.1: "the `case OPC_*` arms of `translate.c` and
+                 * the companion `*_translate.c*` files"
+                 */
+                MIPS_FACTS_ARM();
                 /* MOV[FT].fmt, PREFX, RINT.fmt, CLASS.fmt*/
                 cc = (ctx->opcode >> 13) & 0x7;
                 fmt = (ctx->opcode >> 9) & 0x3;
                 switch ((ctx->opcode >> 6) & 0x7) {
                 case MOVF_FMT: /* RINT_FMT */
+                    MIPS_FACTS_ARM();
                     if (ctx->insn_flags & ISA_MIPS_R6) {
                         /* RINT_FMT */
                         switch (fmt) {
                         case FMT_SDPS_S:
+                            MIPS_FACTS_ARM();
                             gen_farith(ctx, OPC_RINT_S, 0, rt, rs, 0);
                             break;
                         case FMT_SDPS_D:
+                            MIPS_FACTS_ARM();
                             gen_farith(ctx, OPC_RINT_D, 0, rt, rs, 0);
                             break;
                         default:
+                            MIPS_FACTS_ARM();
                             goto pool32f_invalid;
                         }
                     } else {
                         /* MOVF_FMT */
                         switch (fmt) {
                         case FMT_SDPS_S:
+                            MIPS_FACTS_ARM();
                             gen_movcf_s(ctx, rs, rt, cc, 0);
                             break;
                         case FMT_SDPS_D:
+                            MIPS_FACTS_ARM();
                             gen_movcf_d(ctx, rs, rt, cc, 0);
                             break;
                         case FMT_SDPS_PS:
+                            MIPS_FACTS_ARM();
                             check_ps(ctx);
                             gen_movcf_ps(ctx, rs, rt, cc, 0);
                             break;
                         default:
+                            MIPS_FACTS_ARM();
                             goto pool32f_invalid;
                         }
                     }
                     break;
                 case MOVT_FMT: /* CLASS_FMT */
+                    /*
+                     * PLAN 04 §2.1: "the `case OPC_*` arms of `translate.c`
+                     * and the companion `*_translate.c*` files"
+                     */
+                    MIPS_FACTS_ARM();
                     if (ctx->insn_flags & ISA_MIPS_R6) {
                         /* CLASS_FMT */
                         switch (fmt) {
                         case FMT_SDPS_S:
+                            MIPS_FACTS_ARM();
                             gen_farith(ctx, OPC_CLASS_S, 0, rt, rs, 0);
                             break;
                         case FMT_SDPS_D:
+                            MIPS_FACTS_ARM();
                             gen_farith(ctx, OPC_CLASS_D, 0, rt, rs, 0);
                             break;
                         default:
+                            MIPS_FACTS_ARM();
                             goto pool32f_invalid;
                         }
                     } else {
                         /* MOVT_FMT */
                         switch (fmt) {
                         case FMT_SDPS_S:
+                            MIPS_FACTS_ARM();
                             gen_movcf_s(ctx, rs, rt, cc, 1);
                             break;
                         case FMT_SDPS_D:
+                            MIPS_FACTS_ARM();
                             gen_movcf_d(ctx, rs, rt, cc, 1);
                             break;
                         case FMT_SDPS_PS:
+                            MIPS_FACTS_ARM();
                             check_ps(ctx);
                             gen_movcf_ps(ctx, rs, rt, cc, 1);
                             break;
                         default:
+                            MIPS_FACTS_ARM();
                             goto pool32f_invalid;
                         }
                     }
                     break;
                 case PREFX:
+                    MIPS_FACTS_ARM();
                     check_insn_opc_removed(ctx, ISA_MIPS_R6);
                     break;
                 default:
+                    MIPS_FACTS_ARM();
                     goto pool32f_invalid;
                 }
                 break;
@@ -2192,44 +2748,65 @@ static void decode_micromips32_opc(CPUMIPSState *env, DisasContext *ctx)
                     goto pool32f_invalid;               \
                 }
             case MINA_FMT:
+                /*
+                 * PLAN 04 §2.1: "the `case OPC_*` arms of `translate.c` and
+                 * the companion `*_translate.c*` files"
+                 */
+                MIPS_FACTS_ARM();
                 check_insn(ctx, ISA_MIPS_R6);
                 switch ((ctx->opcode >> 9) & 0x3) {
                 case FMT_SDPS_S:
+                    MIPS_FACTS_ARM();
                     gen_farith(ctx, OPC_MINA_S, rt, rs, rd, 0);
                     break;
                 case FMT_SDPS_D:
+                    MIPS_FACTS_ARM();
                     gen_farith(ctx, OPC_MINA_D, rt, rs, rd, 0);
                     break;
                 default:
+                    MIPS_FACTS_ARM();
                     goto pool32f_invalid;
                 }
                 break;
             case MAXA_FMT:
+                MIPS_FACTS_ARM();
                 check_insn(ctx, ISA_MIPS_R6);
                 switch ((ctx->opcode >> 9) & 0x3) {
                 case FMT_SDPS_S:
+                    MIPS_FACTS_ARM();
                     gen_farith(ctx, OPC_MAXA_S, rt, rs, rd, 0);
                     break;
                 case FMT_SDPS_D:
+                    MIPS_FACTS_ARM();
                     gen_farith(ctx, OPC_MAXA_D, rt, rs, rd, 0);
                     break;
                 default:
+                    MIPS_FACTS_ARM();
                     goto pool32f_invalid;
                 }
                 break;
             case 0x30:
+                MIPS_FACTS_ARM();
                 /* regular FP ops */
                 switch ((ctx->opcode >> 6) & 0x3) {
                 case ADD_FMT:
+                    MIPS_FACTS_ARM();
                     FINSN_3ARG_SDPS(ADD);
                     break;
                 case SUB_FMT:
+                    MIPS_FACTS_ARM();
                     FINSN_3ARG_SDPS(SUB);
                     break;
                 case MUL_FMT:
+                    /*
+                     * PLAN 04 §2.1: "the `case OPC_*` arms of `translate.c`
+                     * and the companion `*_translate.c*` files"
+                     */
+                    MIPS_FACTS_ARM();
                     FINSN_3ARG_SDPS(MUL);
                     break;
                 case DIV_FMT:
+                    MIPS_FACTS_ARM();
                     fmt = (ctx->opcode >> 8) & 0x3;
                     if (fmt == 1) {
                         mips32_op = OPC_DIV_D;
@@ -2240,23 +2817,29 @@ static void decode_micromips32_opc(CPUMIPSState *env, DisasContext *ctx)
                     }
                     goto do_fpop;
                 default:
+                    MIPS_FACTS_ARM();
                     goto pool32f_invalid;
                 }
                 break;
             case 0x38:
+                MIPS_FACTS_ARM();
                 /* cmovs */
                 switch ((ctx->opcode >> 6) & 0x7) {
                 case MOVN_FMT: /* SELEQZ_FMT */
+                    MIPS_FACTS_ARM();
                     if (ctx->insn_flags & ISA_MIPS_R6) {
                         /* SELEQZ_FMT */
                         switch ((ctx->opcode >> 9) & 0x3) {
                         case FMT_SDPS_S:
+                            MIPS_FACTS_ARM();
                             gen_sel_s(ctx, OPC_SELEQZ_S, rd, rt, rs);
                             break;
                         case FMT_SDPS_D:
+                            MIPS_FACTS_ARM();
                             gen_sel_d(ctx, OPC_SELEQZ_D, rd, rt, rs);
                             break;
                         default:
+                            MIPS_FACTS_ARM();
                             goto pool32f_invalid;
                         }
                     } else {
@@ -2265,20 +2848,29 @@ static void decode_micromips32_opc(CPUMIPSState *env, DisasContext *ctx)
                     }
                     break;
                 case MOVN_FMT_04:
+                    /*
+                     * PLAN 04 §2.1: "the `case OPC_*` arms of `translate.c`
+                     * and the companion `*_translate.c*` files"
+                     */
+                    MIPS_FACTS_ARM();
                     check_insn_opc_removed(ctx, ISA_MIPS_R6);
                     FINSN_3ARG_SDPS(MOVN);
                     break;
                 case MOVZ_FMT: /* SELNEZ_FMT */
+                    MIPS_FACTS_ARM();
                     if (ctx->insn_flags & ISA_MIPS_R6) {
                         /* SELNEZ_FMT */
                         switch ((ctx->opcode >> 9) & 0x3) {
                         case FMT_SDPS_S:
+                            MIPS_FACTS_ARM();
                             gen_sel_s(ctx, OPC_SELNEZ_S, rd, rt, rs);
                             break;
                         case FMT_SDPS_D:
+                            MIPS_FACTS_ARM();
                             gen_sel_d(ctx, OPC_SELNEZ_D, rd, rt, rs);
                             break;
                         default:
+                            MIPS_FACTS_ARM();
                             goto pool32f_invalid;
                         }
                     } else {
@@ -2287,49 +2879,68 @@ static void decode_micromips32_opc(CPUMIPSState *env, DisasContext *ctx)
                     }
                     break;
                 case MOVZ_FMT_05:
+                    MIPS_FACTS_ARM();
                     check_insn_opc_removed(ctx, ISA_MIPS_R6);
                     FINSN_3ARG_SDPS(MOVZ);
                     break;
                 case SEL_FMT:
+                    MIPS_FACTS_ARM();
                     check_insn(ctx, ISA_MIPS_R6);
                     switch ((ctx->opcode >> 9) & 0x3) {
                     case FMT_SDPS_S:
+                        MIPS_FACTS_ARM();
                         gen_sel_s(ctx, OPC_SEL_S, rd, rt, rs);
                         break;
                     case FMT_SDPS_D:
+                        MIPS_FACTS_ARM();
                         gen_sel_d(ctx, OPC_SEL_D, rd, rt, rs);
                         break;
                     default:
+                        /*
+                         * PLAN 04 §2.1: "the `case OPC_*` arms of
+                         * `translate.c` and the companion `*_translate.c*`
+                         * files"
+                         */
+                        MIPS_FACTS_ARM();
                         goto pool32f_invalid;
                     }
                     break;
                 case MADDF_FMT:
+                    MIPS_FACTS_ARM();
                     check_insn(ctx, ISA_MIPS_R6);
                     switch ((ctx->opcode >> 9) & 0x3) {
                     case FMT_SDPS_S:
+                        MIPS_FACTS_ARM();
                         mips32_op = OPC_MADDF_S;
                         goto do_fpop;
                     case FMT_SDPS_D:
+                        MIPS_FACTS_ARM();
                         mips32_op = OPC_MADDF_D;
                         goto do_fpop;
                     default:
+                        MIPS_FACTS_ARM();
                         goto pool32f_invalid;
                     }
                     break;
                 case MSUBF_FMT:
+                    MIPS_FACTS_ARM();
                     check_insn(ctx, ISA_MIPS_R6);
                     switch ((ctx->opcode >> 9) & 0x3) {
                     case FMT_SDPS_S:
+                        MIPS_FACTS_ARM();
                         mips32_op = OPC_MSUBF_S;
                         goto do_fpop;
                     case FMT_SDPS_D:
+                        MIPS_FACTS_ARM();
                         mips32_op = OPC_MSUBF_D;
                         goto do_fpop;
                     default:
+                        MIPS_FACTS_ARM();
                         goto pool32f_invalid;
                     }
                     break;
                 default:
+                    MIPS_FACTS_ARM();
                     goto pool32f_invalid;
                 }
                 break;
@@ -2337,6 +2948,11 @@ static void decode_micromips32_opc(CPUMIPSState *env, DisasContext *ctx)
                 gen_farith(ctx, mips32_op, rt, rs, rd, 0);
                 break;
             default:
+            /*
+             * PLAN 04 §2.1: "the `case OPC_*` arms of `translate.c` and the
+             * companion `*_translate.c*` files"
+             */
+            MIPS_FACTS_ARM();
             pool32f_invalid:
                 MIPS_INVAL("pool32f");
                 gen_reserved_instruction(ctx);
@@ -2347,47 +2963,61 @@ static void decode_micromips32_opc(CPUMIPSState *env, DisasContext *ctx)
         }
         break;
     case POOL32I:
+        MIPS_FACTS_ARM();
         minor = (ctx->opcode >> 21) & 0x1f;
         switch (minor) {
         case BLTZ:
+            MIPS_FACTS_ARM();
             check_insn_opc_removed(ctx, ISA_MIPS_R6);
             gen_compute_branch(ctx, OPC_BLTZ, 4, rs, -1, imm << 1, 4);
             break;
         case BLTZAL:
+            MIPS_FACTS_ARM();
             check_insn_opc_removed(ctx, ISA_MIPS_R6);
             gen_compute_branch(ctx, OPC_BLTZAL, 4, rs, -1, imm << 1, 4);
             ctx->hflags |= MIPS_HFLAG_BDS_STRICT;
             break;
         case BLTZALS:
+            MIPS_FACTS_ARM();
             check_insn_opc_removed(ctx, ISA_MIPS_R6);
             gen_compute_branch(ctx, OPC_BLTZAL, 4, rs, -1, imm << 1, 2);
             ctx->hflags |= MIPS_HFLAG_BDS_STRICT;
             break;
         case BGEZ:
+            MIPS_FACTS_ARM();
             check_insn_opc_removed(ctx, ISA_MIPS_R6);
             gen_compute_branch(ctx, OPC_BGEZ, 4, rs, -1, imm << 1, 4);
             break;
         case BGEZAL:
+            MIPS_FACTS_ARM();
             check_insn_opc_removed(ctx, ISA_MIPS_R6);
             gen_compute_branch(ctx, OPC_BGEZAL, 4, rs, -1, imm << 1, 4);
             ctx->hflags |= MIPS_HFLAG_BDS_STRICT;
             break;
         case BGEZALS:
+            MIPS_FACTS_ARM();
             check_insn_opc_removed(ctx, ISA_MIPS_R6);
             gen_compute_branch(ctx, OPC_BGEZAL, 4, rs, -1, imm << 1, 2);
             ctx->hflags |= MIPS_HFLAG_BDS_STRICT;
             break;
         case BLEZ:
+            /*
+             * PLAN 04 §2.1: "the `case OPC_*` arms of `translate.c` and the
+             * companion `*_translate.c*` files"
+             */
+            MIPS_FACTS_ARM();
             check_insn_opc_removed(ctx, ISA_MIPS_R6);
             gen_compute_branch(ctx, OPC_BLEZ, 4, rs, -1, imm << 1, 4);
             break;
         case BGTZ:
+            MIPS_FACTS_ARM();
             check_insn_opc_removed(ctx, ISA_MIPS_R6);
             gen_compute_branch(ctx, OPC_BGTZ, 4, rs, -1, imm << 1, 4);
             break;
 
             /* Traps */
         case TLTI: /* BC1EQZC */
+            MIPS_FACTS_ARM();
             if (ctx->insn_flags & ISA_MIPS_R6) {
                 /* BC1EQZC */
                 check_cp1_enabled(ctx);
@@ -2399,6 +3029,7 @@ static void decode_micromips32_opc(CPUMIPSState *env, DisasContext *ctx)
             }
             break;
         case TGEI: /* BC1NEZC */
+            MIPS_FACTS_ARM();
             if (ctx->insn_flags & ISA_MIPS_R6) {
                 /* BC1NEZC */
                 check_cp1_enabled(ctx);
@@ -2410,21 +3041,29 @@ static void decode_micromips32_opc(CPUMIPSState *env, DisasContext *ctx)
             }
             break;
         case TLTIU:
+            MIPS_FACTS_ARM();
             check_insn_opc_removed(ctx, ISA_MIPS_R6);
             mips32_op = OPC_TLTIU;
             goto do_trapi;
         case TGEIU:
+            MIPS_FACTS_ARM();
             check_insn_opc_removed(ctx, ISA_MIPS_R6);
             mips32_op = OPC_TGEIU;
             goto do_trapi;
         case TNEI: /* SYNCI */
+            /*
+             * PLAN 04 §2.1: "the `case OPC_*` arms of `translate.c` and the
+             * companion `*_translate.c*` files"
+             */
+            MIPS_FACTS_ARM();
             if (ctx->insn_flags & ISA_MIPS_R6) {
-                /* SYNCI */
                 /*
-                 * Break the TB to be able to sync copied instructions
-                 * immediately.
+                 * Release 6 has SYNCI at this number: it is translated,
+                 * and stated, once.
+                 * PLAN 02a §1: "the emulator states, from its own decode
+                 * rule, the facts that do not change between executions"
                  */
-                ctx->base.is_jmp = DISAS_STOP;
+                goto do_synci;
             } else {
                 /* TNEI */
                 mips32_op = OPC_TNEI;
@@ -2432,6 +3071,7 @@ static void decode_micromips32_opc(CPUMIPSState *env, DisasContext *ctx)
             }
             break;
         case TEQI:
+            MIPS_FACTS_ARM();
             check_insn_opc_removed(ctx, ISA_MIPS_R6);
             mips32_op = OPC_TEQI;
         do_trapi:
@@ -2440,6 +3080,7 @@ static void decode_micromips32_opc(CPUMIPSState *env, DisasContext *ctx)
 
         case BNEZC:
         case BEQZC:
+            MIPS_FACTS_ARM();
             check_insn_opc_removed(ctx, ISA_MIPS_R6);
             gen_compute_branch(ctx, minor == BNEZC ? OPC_BNE : OPC_BEQ,
                                4, rs, 0, imm << 1, 0);
@@ -2450,11 +3091,14 @@ static void decode_micromips32_opc(CPUMIPSState *env, DisasContext *ctx)
              */
             break;
         case LUI:
+            MIPS_FACTS_ARM();
             check_insn_opc_removed(ctx, ISA_MIPS_R6);
             gen_logic_imm(ctx, OPC_LUI, rs, 0, imm);
             break;
         case SYNCI:
             check_insn_opc_removed(ctx, ISA_MIPS_R6);
+        do_synci:
+            MIPS_FACTS_ARM();
             /*
              * Break the TB to be able to sync copied instructions
              * immediately.
@@ -2463,23 +3107,32 @@ static void decode_micromips32_opc(CPUMIPSState *env, DisasContext *ctx)
             break;
         case BC2F:
         case BC2T:
+            /*
+             * PLAN 04 §2.1: "the `case OPC_*` arms of `translate.c` and the
+             * companion `*_translate.c*` files"
+             */
+            MIPS_FACTS_ARM();
             check_insn_opc_removed(ctx, ISA_MIPS_R6);
             /* COP2: Not implemented. */
             generate_exception_err(ctx, EXCP_CpU, 2);
             break;
         case BC1F:
+            MIPS_FACTS_ARM();
             check_insn_opc_removed(ctx, ISA_MIPS_R6);
             mips32_op = (ctx->opcode & (1 << 16)) ? OPC_BC1FANY2 : OPC_BC1F;
             goto do_cp1branch;
         case BC1T:
+            MIPS_FACTS_ARM();
             check_insn_opc_removed(ctx, ISA_MIPS_R6);
             mips32_op = (ctx->opcode & (1 << 16)) ? OPC_BC1TANY2 : OPC_BC1T;
             goto do_cp1branch;
         case BC1ANY4F:
+            MIPS_FACTS_ARM();
             check_insn_opc_removed(ctx, ISA_MIPS_R6);
             mips32_op = OPC_BC1FANY4;
             goto do_cp1mips3d;
         case BC1ANY4T:
+            MIPS_FACTS_ARM();
             check_insn_opc_removed(ctx, ISA_MIPS_R6);
             mips32_op = OPC_BC1TANY4;
         do_cp1mips3d:
@@ -2499,29 +3152,39 @@ static void decode_micromips32_opc(CPUMIPSState *env, DisasContext *ctx)
             }
             break;
         default:
+            MIPS_FACTS_ARM();
             MIPS_INVAL("pool32i");
             gen_reserved_instruction(ctx);
             break;
         }
         break;
     case POOL32C:
+        /*
+         * PLAN 04 §2.1: "the `case OPC_*` arms of `translate.c` and the
+         * companion `*_translate.c*` files"
+         */
+        MIPS_FACTS_ARM();
         minor = (ctx->opcode >> 12) & 0xf;
         offset = sextract32(ctx->opcode, 0,
                             (ctx->insn_flags & ISA_MIPS_R6) ? 9 : 12);
         switch (minor) {
         case LWL:
+            MIPS_FACTS_ARM();
             check_insn_opc_removed(ctx, ISA_MIPS_R6);
             mips32_op = OPC_LWL;
             goto do_ld_lr;
         case SWL:
+            MIPS_FACTS_ARM();
             check_insn_opc_removed(ctx, ISA_MIPS_R6);
             mips32_op = OPC_SWL;
             goto do_st_lr;
         case LWR:
+            MIPS_FACTS_ARM();
             check_insn_opc_removed(ctx, ISA_MIPS_R6);
             mips32_op = OPC_LWR;
             goto do_ld_lr;
         case SWR:
+            MIPS_FACTS_ARM();
             check_insn_opc_removed(ctx, ISA_MIPS_R6);
             mips32_op = OPC_SWR;
             goto do_st_lr;
@@ -2562,6 +3225,11 @@ static void decode_micromips32_opc(CPUMIPSState *env, DisasContext *ctx)
             goto do_ld_lr;
 #endif
         case LL:
+            /*
+             * PLAN 04 §2.1: "the `case OPC_*` arms of `translate.c` and the
+             * companion `*_translate.c*` files"
+             */
+            MIPS_FACTS_ARM();
             mips32_op = OPC_LL;
             goto do_ld_lr;
         do_ld_lr:
@@ -2571,6 +3239,7 @@ static void decode_micromips32_opc(CPUMIPSState *env, DisasContext *ctx)
             gen_st(ctx, mips32_op, rt, rs, offset);
             break;
         case SC:
+            MIPS_FACTS_ARM();
             gen_st_cond(ctx, rt, rs, offset, mo_endian(ctx) | MO_SL, false);
             break;
 #if defined(TARGET_MIPS64)
@@ -2581,6 +3250,7 @@ static void decode_micromips32_opc(CPUMIPSState *env, DisasContext *ctx)
             break;
 #endif
         case LD_EVA:
+            MIPS_FACTS_ARM();
             if (!ctx->eva) {
                 MIPS_INVAL("pool32c ld-eva");
                 gen_reserved_instruction(ctx);
@@ -2592,34 +3262,47 @@ static void decode_micromips32_opc(CPUMIPSState *env, DisasContext *ctx)
             offset = sextract32(ctx->opcode, 0, 9);
             switch (minor2) {
             case LBUE:
+                MIPS_FACTS_ARM();
                 mips32_op = OPC_LBUE;
                 goto do_ld_lr;
             case LHUE:
+                MIPS_FACTS_ARM();
                 mips32_op = OPC_LHUE;
                 goto do_ld_lr;
             case LWLE:
+                MIPS_FACTS_ARM();
                 check_insn_opc_removed(ctx, ISA_MIPS_R6);
                 mips32_op = OPC_LWLE;
                 goto do_ld_lr;
             case LWRE:
+                /*
+                 * PLAN 04 §2.1: "the `case OPC_*` arms of `translate.c` and
+                 * the companion `*_translate.c*` files"
+                 */
+                MIPS_FACTS_ARM();
                 check_insn_opc_removed(ctx, ISA_MIPS_R6);
                 mips32_op = OPC_LWRE;
                 goto do_ld_lr;
             case LBE:
+                MIPS_FACTS_ARM();
                 mips32_op = OPC_LBE;
                 goto do_ld_lr;
             case LHE:
+                MIPS_FACTS_ARM();
                 mips32_op = OPC_LHE;
                 goto do_ld_lr;
             case LLE:
+                MIPS_FACTS_ARM();
                 mips32_op = OPC_LLE;
                 goto do_ld_lr;
             case LWE:
+                MIPS_FACTS_ARM();
                 mips32_op = OPC_LWE;
                 goto do_ld_lr;
             };
             break;
         case ST_EVA:
+            MIPS_FACTS_ARM();
             if (!ctx->eva) {
                 MIPS_INVAL("pool32c st-eva");
                 gen_reserved_instruction(ctx);
@@ -2631,14 +3314,21 @@ static void decode_micromips32_opc(CPUMIPSState *env, DisasContext *ctx)
             offset = sextract32(ctx->opcode, 0, 9);
             switch (minor2) {
             case SWLE:
+                MIPS_FACTS_ARM();
                 check_insn_opc_removed(ctx, ISA_MIPS_R6);
                 mips32_op = OPC_SWLE;
                 goto do_st_lr;
             case SWRE:
+                MIPS_FACTS_ARM();
                 check_insn_opc_removed(ctx, ISA_MIPS_R6);
                 mips32_op = OPC_SWRE;
                 goto do_st_lr;
             case PREFE:
+                /*
+                 * PLAN 04 §2.1: "the `case OPC_*` arms of `translate.c` and
+                 * the companion `*_translate.c*` files"
+                 */
+                MIPS_FACTS_ARM();
                 /* Treat as no-op */
                 if ((ctx->insn_flags & ISA_MIPS_R6) && (rt >= 24)) {
                     /* hint codes 24-31 are reserved and signal RI */
@@ -2646,26 +3336,32 @@ static void decode_micromips32_opc(CPUMIPSState *env, DisasContext *ctx)
                 }
                 break;
             case CACHEE:
+                MIPS_FACTS_ARM();
                 /* Treat as no-op */
                 if (ctx->hflags & MIPS_HFLAG_ITC_CACHE) {
                     gen_cache_operation(ctx, rt, rs, offset);
                 }
                 break;
             case SBE:
+                MIPS_FACTS_ARM();
                 mips32_op = OPC_SBE;
                 goto do_st_lr;
             case SHE:
+                MIPS_FACTS_ARM();
                 mips32_op = OPC_SHE;
                 goto do_st_lr;
             case SCE:
+                MIPS_FACTS_ARM();
                 gen_st_cond(ctx, rt, rs, offset, mo_endian(ctx) | MO_SL, true);
                 break;
             case SWE:
+                MIPS_FACTS_ARM();
                 mips32_op = OPC_SWE;
                 goto do_st_lr;
             };
             break;
         case PREF:
+            MIPS_FACTS_ARM();
             /* Treat as no-op */
             if ((ctx->insn_flags & ISA_MIPS_R6) && (rt >= 24)) {
                 /* hint codes 24-31 are reserved and signal RI */
@@ -2673,12 +3369,18 @@ static void decode_micromips32_opc(CPUMIPSState *env, DisasContext *ctx)
             }
             break;
         default:
+            MIPS_FACTS_ARM();
             MIPS_INVAL("pool32c");
             gen_reserved_instruction(ctx);
             break;
         }
         break;
     case ADDI32: /* AUI, LUI */
+        /*
+         * PLAN 04 §2.1: "the `case OPC_*` arms of `translate.c` and the
+         * companion `*_translate.c*` files"
+         */
+        MIPS_FACTS_ARM();
         if (ctx->insn_flags & ISA_MIPS_R6) {
             /* AUI, LUI */
             gen_logic_imm(ctx, OPC_LUI, rt, rs, imm);
@@ -2689,6 +3391,7 @@ static void decode_micromips32_opc(CPUMIPSState *env, DisasContext *ctx)
         }
         break;
     case ADDIU32:
+        MIPS_FACTS_ARM();
         mips32_op = OPC_ADDIU;
     do_addi:
         gen_arith_imm(ctx, mips32_op, rt, rs, imm);
@@ -2696,12 +3399,15 @@ static void decode_micromips32_opc(CPUMIPSState *env, DisasContext *ctx)
 
         /* Logical operations */
     case ORI32:
+        MIPS_FACTS_ARM();
         mips32_op = OPC_ORI;
         goto do_logici;
     case XORI32:
+        MIPS_FACTS_ARM();
         mips32_op = OPC_XORI;
         goto do_logici;
     case ANDI32:
+        MIPS_FACTS_ARM();
         mips32_op = OPC_ANDI;
     do_logici:
         gen_logic_imm(ctx, mips32_op, rt, rs, imm);
@@ -2709,20 +3415,28 @@ static void decode_micromips32_opc(CPUMIPSState *env, DisasContext *ctx)
 
         /* Set less than immediate */
     case SLTI32:
+        MIPS_FACTS_ARM();
         mips32_op = OPC_SLTI;
         goto do_slti;
     case SLTIU32:
+        MIPS_FACTS_ARM();
         mips32_op = OPC_SLTIU;
     do_slti:
         gen_slt_imm(ctx, mips32_op, rt, rs, imm);
         break;
     case JALX32:
+        /*
+         * PLAN 04 §2.1: "the `case OPC_*` arms of `translate.c` and the
+         * companion `*_translate.c*` files"
+         */
+        MIPS_FACTS_ARM();
         check_insn_opc_removed(ctx, ISA_MIPS_R6);
         offset = (int32_t)(ctx->opcode & 0x3FFFFFF) << 2;
         gen_compute_branch(ctx, OPC_JALX, 4, rt, rs, offset, 4);
         ctx->hflags |= MIPS_HFLAG_BDS_STRICT;
         break;
     case JALS32: /* BOVC, BEQC, BEQZALC */
+        MIPS_FACTS_ARM();
         if (ctx->insn_flags & ISA_MIPS_R6) {
             if (rs >= rt) {
                 /* BOVC */
@@ -2743,6 +3457,7 @@ static void decode_micromips32_opc(CPUMIPSState *env, DisasContext *ctx)
         }
         break;
     case BEQ32: /* BC */
+        MIPS_FACTS_ARM();
         if (ctx->insn_flags & ISA_MIPS_R6) {
             /* BC */
             gen_compute_compact_branch(ctx, OPC_BC, 0, 0,
@@ -2753,6 +3468,7 @@ static void decode_micromips32_opc(CPUMIPSState *env, DisasContext *ctx)
         }
         break;
     case BNE32: /* BALC */
+        MIPS_FACTS_ARM();
         if (ctx->insn_flags & ISA_MIPS_R6) {
             /* BALC */
             gen_compute_compact_branch(ctx, OPC_BALC, 0, 0,
@@ -2763,6 +3479,11 @@ static void decode_micromips32_opc(CPUMIPSState *env, DisasContext *ctx)
         }
         break;
     case J32: /* BGTZC, BLTZC, BLTC */
+        /*
+         * PLAN 04 §2.1: "the `case OPC_*` arms of `translate.c` and the
+         * companion `*_translate.c*` files"
+         */
+        MIPS_FACTS_ARM();
         if (ctx->insn_flags & ISA_MIPS_R6) {
             if (rs == 0 && rt != 0) {
                 /* BGTZC */
@@ -2782,6 +3503,7 @@ static void decode_micromips32_opc(CPUMIPSState *env, DisasContext *ctx)
         }
         break;
     case JAL32: /* BLEZC, BGEZC, BGEC */
+        MIPS_FACTS_ARM();
         if (ctx->insn_flags & ISA_MIPS_R6) {
             if (rs == 0 && rt != 0) {
                 /* BLEZC */
@@ -2803,15 +3525,23 @@ static void decode_micromips32_opc(CPUMIPSState *env, DisasContext *ctx)
         break;
         /* Floating point (COP1) */
     case LWC132:
+        MIPS_FACTS_ARM();
         mips32_op = OPC_LWC1;
         goto do_cop1;
     case LDC132:
+        /*
+         * PLAN 04 §2.1: "the `case OPC_*` arms of `translate.c` and the
+         * companion `*_translate.c*` files"
+         */
+        MIPS_FACTS_ARM();
         mips32_op = OPC_LDC1;
         goto do_cop1;
     case SWC132:
+        MIPS_FACTS_ARM();
         mips32_op = OPC_SWC1;
         goto do_cop1;
     case SDC132:
+        MIPS_FACTS_ARM();
         mips32_op = OPC_SDC1;
     do_cop1:
         gen_cop1_ldst(ctx, mips32_op, rt, rs, imm);
@@ -2828,12 +3558,15 @@ static void decode_micromips32_opc(CPUMIPSState *env, DisasContext *ctx)
             case ADDIUPC_05:
             case ADDIUPC_06:
             case ADDIUPC_07:
+                MIPS_FACTS_ARM();
                 gen_pcrel(ctx, OPC_ADDIUPC, ctx->base.pc_next & ~0x3, rt);
                 break;
             case AUIPC:
+                MIPS_FACTS_ARM();
                 gen_pcrel(ctx, OPC_AUIPC, ctx->base.pc_next, rt);
                 break;
             case ALUIPC:
+                MIPS_FACTS_ARM();
                 gen_pcrel(ctx, OPC_ALUIPC, ctx->base.pc_next, rt);
                 break;
             case LWPC_08:
@@ -2844,9 +3577,15 @@ static void decode_micromips32_opc(CPUMIPSState *env, DisasContext *ctx)
             case LWPC_0D:
             case LWPC_0E:
             case LWPC_0F:
+                /*
+                 * PLAN 04 §2.1: "the `case OPC_*` arms of `translate.c` and
+                 * the companion `*_translate.c*` files"
+                 */
+                MIPS_FACTS_ARM();
                 gen_pcrel(ctx, R6_OPC_LWPC, ctx->base.pc_next & ~0x3, rt);
                 break;
             default:
+                MIPS_FACTS_ARM();
                 generate_exception(ctx, EXCP_RI);
                 break;
             }
@@ -2854,11 +3593,13 @@ static void decode_micromips32_opc(CPUMIPSState *env, DisasContext *ctx)
             /* ADDIUPC */
             int reg = mmreg(ZIMM(ctx->opcode, 23, 3));
             offset = SIMM(ctx->opcode, 0, 23) << 2;
+            MIPS_FACTS_OUTER();
 
             gen_addiupc(ctx, reg, offset, 0, 0);
         }
         break;
     case BNVC: /* BNEC, BNEZALC */
+        MIPS_FACTS_ARM();
         check_insn(ctx, ISA_MIPS_R6);
         if (rs >= rt) {
             /* BNVC */
@@ -2873,6 +3614,7 @@ static void decode_micromips32_opc(CPUMIPSState *env, DisasContext *ctx)
         gen_compute_compact_branch(ctx, mips32_op, rs, rt, imm << 1);
         break;
     case R6_BNEZC: /* JIALC */
+        MIPS_FACTS_ARM();
         check_insn(ctx, ISA_MIPS_R6);
         if (rt != 0) {
             /* BNEZC */
@@ -2884,6 +3626,11 @@ static void decode_micromips32_opc(CPUMIPSState *env, DisasContext *ctx)
         }
         break;
     case R6_BEQZC: /* JIC */
+        /*
+         * PLAN 04 §2.1: "the `case OPC_*` arms of `translate.c` and the
+         * companion `*_translate.c*` files"
+         */
+        MIPS_FACTS_ARM();
         check_insn(ctx, ISA_MIPS_R6);
         if (rt != 0) {
             /* BEQZC */
@@ -2895,6 +3642,7 @@ static void decode_micromips32_opc(CPUMIPSState *env, DisasContext *ctx)
         }
         break;
     case BLEZALC: /* BGEZALC, BGEUC */
+        MIPS_FACTS_ARM();
         check_insn(ctx, ISA_MIPS_R6);
         if (rs == 0 && rt != 0) {
             /* BLEZALC */
@@ -2909,6 +3657,7 @@ static void decode_micromips32_opc(CPUMIPSState *env, DisasContext *ctx)
         gen_compute_compact_branch(ctx, mips32_op, rs, rt, imm << 1);
         break;
     case BGTZALC: /* BLTZALC, BLTUC */
+        MIPS_FACTS_ARM();
         check_insn(ctx, ISA_MIPS_R6);
         if (rs == 0 && rt != 0) {
             /* BGTZALC */
@@ -2924,18 +3673,27 @@ static void decode_micromips32_opc(CPUMIPSState *env, DisasContext *ctx)
         break;
         /* Loads and stores */
     case LB32:
+        MIPS_FACTS_ARM();
         mips32_op = OPC_LB;
         goto do_ld;
     case LBU32:
+        /*
+         * PLAN 04 §2.1: "the `case OPC_*` arms of `translate.c` and the
+         * companion `*_translate.c*` files"
+         */
+        MIPS_FACTS_ARM();
         mips32_op = OPC_LBU;
         goto do_ld;
     case LH32:
+        MIPS_FACTS_ARM();
         mips32_op = OPC_LH;
         goto do_ld;
     case LHU32:
+        MIPS_FACTS_ARM();
         mips32_op = OPC_LHU;
         goto do_ld;
     case LW32:
+        MIPS_FACTS_ARM();
         mips32_op = OPC_LW;
         goto do_ld;
 #ifdef TARGET_MIPS64
@@ -2951,12 +3709,15 @@ static void decode_micromips32_opc(CPUMIPSState *env, DisasContext *ctx)
         goto do_st;
 #endif
     case SB32:
+        MIPS_FACTS_ARM();
         mips32_op = OPC_SB;
         goto do_st;
     case SH32:
+        MIPS_FACTS_ARM();
         mips32_op = OPC_SH;
         goto do_st;
     case SW32:
+        MIPS_FACTS_ARM();
         mips32_op = OPC_SW;
         goto do_st;
     do_ld:
@@ -2966,6 +3727,11 @@ static void decode_micromips32_opc(CPUMIPSState *env, DisasContext *ctx)
         gen_st(ctx, mips32_op, rt, rs, imm);
         break;
     default:
+        /*
+         * PLAN 04 §2.1: "the `case OPC_*` arms of `translate.c` and the
+         * companion `*_translate.c*` files"
+         */
+        MIPS_FACTS_ARM();
         gen_reserved_instruction(ctx);
         break;
     }
@@ -2996,6 +3762,7 @@ static int decode_isa_micromips(CPUMIPSState *env, DisasContext *ctx)
         /* SB32, SH32, ADDIUPC, SWC132, SDC132, SW32 */
         case 7:
         /* LB32, LH32, LWC132, LDC132, LW32 */
+            MIPS_FACTS_ARM();
             if (ctx->hflags & MIPS_HFLAG_BDS16) {
                 gen_reserved_instruction(ctx);
                 return 2;
@@ -3007,6 +3774,7 @@ static int decode_isa_micromips(CPUMIPSState *env, DisasContext *ctx)
         /* LBU16, LHU16, LWSP16, LW16, SB16, SH16, SWSP16, SW16 */
         case 3:
         /* MOVE16, ANDI16, POOL16D, POOL16E, BEQZ16, BNEZ16, B16, LI16 */
+            MIPS_FACTS_ARM();
             if (ctx->hflags & MIPS_HFLAG_BDS32) {
                 gen_reserved_instruction(ctx);
                 return 2;
@@ -3018,6 +3786,11 @@ static int decode_isa_micromips(CPUMIPSState *env, DisasContext *ctx)
     switch (op) {
     case POOL16A:
         {
+            /*
+             * PLAN 04 §2.1: "the `case OPC_*` arms of `translate.c` and the
+             * companion `*_translate.c*` files"
+             */
+            MIPS_FACTS_ARM();
             int rd = mmreg(uMIPS_RD(ctx->opcode));
             int rs1 = mmreg(uMIPS_RS1(ctx->opcode));
             int rs2 = mmreg(uMIPS_RS2(ctx->opcode));
@@ -3025,9 +3798,11 @@ static int decode_isa_micromips(CPUMIPSState *env, DisasContext *ctx)
 
             switch (ctx->opcode & 0x1) {
             case ADDU16:
+                MIPS_FACTS_ARM();
                 opc = OPC_ADDU;
                 break;
             case SUBU16:
+                MIPS_FACTS_ARM();
                 opc = OPC_SUBU;
                 break;
             }
@@ -3044,6 +3819,7 @@ static int decode_isa_micromips(CPUMIPSState *env, DisasContext *ctx)
         break;
     case POOL16B:
         {
+            MIPS_FACTS_ARM();
             int rd = mmreg(uMIPS_RD(ctx->opcode));
             int rs = mmreg(uMIPS_RS(ctx->opcode));
             int amount = (ctx->opcode >> 1) & 0x7;
@@ -3052,9 +3828,11 @@ static int decode_isa_micromips(CPUMIPSState *env, DisasContext *ctx)
 
             switch (ctx->opcode & 0x1) {
             case SLL16:
+                MIPS_FACTS_ARM();
                 opc = OPC_SLL;
                 break;
             case SRL16:
+                MIPS_FACTS_ARM();
                 opc = OPC_SRL;
                 break;
             }
@@ -3063,6 +3841,11 @@ static int decode_isa_micromips(CPUMIPSState *env, DisasContext *ctx)
         }
         break;
     case POOL16C:
+        /*
+         * PLAN 04 §2.1: "the `case OPC_*` arms of `translate.c` and the
+         * companion `*_translate.c*` files"
+         */
+        MIPS_FACTS_ARM();
         if (ctx->insn_flags & ISA_MIPS_R6) {
             gen_pool16c_r6_insn(ctx);
         } else {
@@ -3071,6 +3854,7 @@ static int decode_isa_micromips(CPUMIPSState *env, DisasContext *ctx)
         break;
     case LWGP16:
         {
+            MIPS_FACTS_ARM();
             int rd = mmreg(uMIPS_RD(ctx->opcode));
             int rb = 28;            /* GP */
             int16_t offset = SIMM(ctx->opcode, 0, 7) << 2;
@@ -3079,6 +3863,7 @@ static int decode_isa_micromips(CPUMIPSState *env, DisasContext *ctx)
         }
         break;
     case POOL16F:
+        MIPS_FACTS_ARM();
         check_insn_opc_removed(ctx, ISA_MIPS_R6);
         if (ctx->opcode & 1) {
             gen_reserved_instruction(ctx);
@@ -3092,6 +3877,7 @@ static int decode_isa_micromips(CPUMIPSState *env, DisasContext *ctx)
         break;
     case LBU16:
         {
+            MIPS_FACTS_ARM();
             int rd = mmreg(uMIPS_RD(ctx->opcode));
             int rb = mmreg(uMIPS_RS(ctx->opcode));
             int16_t offset = ZIMM(ctx->opcode, 0, 4);
@@ -3102,6 +3888,7 @@ static int decode_isa_micromips(CPUMIPSState *env, DisasContext *ctx)
         break;
     case LHU16:
         {
+            MIPS_FACTS_ARM();
             int rd = mmreg(uMIPS_RD(ctx->opcode));
             int rb = mmreg(uMIPS_RS(ctx->opcode));
             int16_t offset = ZIMM(ctx->opcode, 0, 4) << 1;
@@ -3111,6 +3898,11 @@ static int decode_isa_micromips(CPUMIPSState *env, DisasContext *ctx)
         break;
     case LWSP16:
         {
+            /*
+             * PLAN 04 §2.1: "the `case OPC_*` arms of `translate.c` and the
+             * companion `*_translate.c*` files"
+             */
+            MIPS_FACTS_ARM();
             int rd = (ctx->opcode >> 5) & 0x1f;
             int rb = 29;            /* SP */
             int16_t offset = ZIMM(ctx->opcode, 0, 5) << 2;
@@ -3120,6 +3912,7 @@ static int decode_isa_micromips(CPUMIPSState *env, DisasContext *ctx)
         break;
     case LW16:
         {
+            MIPS_FACTS_ARM();
             int rd = mmreg(uMIPS_RD(ctx->opcode));
             int rb = mmreg(uMIPS_RS(ctx->opcode));
             int16_t offset = ZIMM(ctx->opcode, 0, 4) << 2;
@@ -3129,6 +3922,7 @@ static int decode_isa_micromips(CPUMIPSState *env, DisasContext *ctx)
         break;
     case SB16:
         {
+            MIPS_FACTS_ARM();
             int rd = mmreg2(uMIPS_RD(ctx->opcode));
             int rb = mmreg(uMIPS_RS(ctx->opcode));
             int16_t offset = ZIMM(ctx->opcode, 0, 4);
@@ -3138,6 +3932,7 @@ static int decode_isa_micromips(CPUMIPSState *env, DisasContext *ctx)
         break;
     case SH16:
         {
+            MIPS_FACTS_ARM();
             int rd = mmreg2(uMIPS_RD(ctx->opcode));
             int rb = mmreg(uMIPS_RS(ctx->opcode));
             int16_t offset = ZIMM(ctx->opcode, 0, 4) << 1;
@@ -3147,6 +3942,7 @@ static int decode_isa_micromips(CPUMIPSState *env, DisasContext *ctx)
         break;
     case SWSP16:
         {
+            MIPS_FACTS_ARM();
             int rd = (ctx->opcode >> 5) & 0x1f;
             int rb = 29;            /* SP */
             int16_t offset = ZIMM(ctx->opcode, 0, 5) << 2;
@@ -3156,6 +3952,11 @@ static int decode_isa_micromips(CPUMIPSState *env, DisasContext *ctx)
         break;
     case SW16:
         {
+            /*
+             * PLAN 04 §2.1: "the `case OPC_*` arms of `translate.c` and the
+             * companion `*_translate.c*` files"
+             */
+            MIPS_FACTS_ARM();
             int rd = mmreg2(uMIPS_RD(ctx->opcode));
             int rb = mmreg(uMIPS_RS(ctx->opcode));
             int16_t offset = ZIMM(ctx->opcode, 0, 4) << 2;
@@ -3168,39 +3969,53 @@ static int decode_isa_micromips(CPUMIPSState *env, DisasContext *ctx)
             int rd = uMIPS_RD5(ctx->opcode);
             int rs = uMIPS_RS5(ctx->opcode);
 
+            MIPS_FACTS_ARM();
             gen_arith(ctx, OPC_ADDU, rd, rs, 0);
         }
         break;
     case ANDI16:
+        MIPS_FACTS_ARM();
         gen_andi16(ctx);
         break;
     case POOL16D:
+        MIPS_FACTS_ARM();
         switch (ctx->opcode & 0x1) {
         case ADDIUS5:
+            MIPS_FACTS_ARM();
             gen_addius5(ctx);
             break;
         case ADDIUSP:
+            MIPS_FACTS_ARM();
             gen_addiusp(ctx);
             break;
         }
         break;
     case POOL16E:
+        MIPS_FACTS_ARM();
         switch (ctx->opcode & 0x1) {
         case ADDIUR2:
+            MIPS_FACTS_ARM();
             gen_addiur2(ctx);
             break;
         case ADDIUR1SP:
+            MIPS_FACTS_ARM();
             gen_addiur1sp(ctx);
             break;
         }
         break;
     case B16: /* BC16 */
+        /*
+         * PLAN 04 §2.1: "the `case OPC_*` arms of `translate.c` and the
+         * companion `*_translate.c*` files"
+         */
+        MIPS_FACTS_ARM();
         gen_compute_branch(ctx, OPC_BEQ, 2, 0, 0,
                            sextract32(ctx->opcode, 0, 10) << 1,
                            (ctx->insn_flags & ISA_MIPS_R6) ? 0 : 4);
         break;
     case BNEZ16: /* BNEZC16 */
     case BEQZ16: /* BEQZC16 */
+        MIPS_FACTS_ARM();
         gen_compute_branch(ctx, op == BNEZ16 ? OPC_BNE : OPC_BEQ, 2,
                            mmreg(uMIPS_RD(ctx->opcode)),
                            0, sextract32(ctx->opcode, 0, 7) << 1,
@@ -3211,6 +4026,7 @@ static int decode_isa_micromips(CPUMIPSState *env, DisasContext *ctx)
         {
             int reg = mmreg(uMIPS_RD(ctx->opcode));
             int imm = ZIMM(ctx->opcode, 0, 7);
+            MIPS_FACTS_ARM();
 
             imm = (imm == 0x7f ? -1 : imm);
             tcg_gen_movi_tl(cpu_gpr[reg], imm);
@@ -3219,9 +4035,11 @@ static int decode_isa_micromips(CPUMIPSState *env, DisasContext *ctx)
     case RES_29:
     case RES_31:
     case RES_39:
+        MIPS_FACTS_ARM();
         gen_reserved_instruction(ctx);
         break;
     default:
+        MIPS_FACTS_ARM();
         decode_micromips32_opc(env, ctx);
         return 4;
     }

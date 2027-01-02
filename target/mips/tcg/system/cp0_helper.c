@@ -434,6 +434,158 @@ target_ulong helper_mfc0_debug(CPUMIPSState *env)
     return t0;
 }
 
+/*
+ * A coprocessor 0 register's number, as the decode statements have it, and
+ * the field that holds it.
+ * PLAN 04 §2.2: "`dst_values[i]` = the current value of `facts->dst[i]`"
+ */
+#define CP0_AT(REG, NAME) \
+    (CP0_REGISTER_##REG * 8 + CP0_REG##REG##__##NAME)
+#define CP0_KEPT(REG, NAME, FIELD) \
+    { CP0_AT(REG, NAME), sizeof(((CPUMIPSState *)0)->FIELD), \
+      offsetof(CPUMIPSState, FIELD) }
+
+static const struct {
+    uint8_t at;
+    uint8_t size;
+    size_t offset;
+} cp0_kept[] = {
+    CP0_KEPT(00, INDEX, CP0_Index),
+    CP0_KEPT(00, VPCONTROL, CP0_VPControl),
+    CP0_KEPT(01, VPECONTROL, CP0_VPEControl),
+    CP0_KEPT(01, VPECONF0, CP0_VPEConf0),
+    CP0_KEPT(01, VPECONF1, CP0_VPEConf1),
+    CP0_KEPT(01, YQMASK, CP0_YQMask),
+    CP0_KEPT(01, VPESCHEDULE, CP0_VPESchedule),
+    CP0_KEPT(01, VPESCHEFBACK, CP0_VPEScheFBack),
+    CP0_KEPT(01, VPEOPT, CP0_VPEOpt),
+    CP0_KEPT(02, ENTRYLO0, CP0_EntryLo0),
+    CP0_KEPT(02, TCSTATUS, active_tc.CP0_TCStatus),
+    CP0_KEPT(02, TCBIND, active_tc.CP0_TCBind),
+    CP0_KEPT(02, TCRESTART, active_tc.PC),
+    CP0_KEPT(02, TCHALT, active_tc.CP0_TCHalt),
+    CP0_KEPT(02, TCCONTEXT, active_tc.CP0_TCContext),
+    CP0_KEPT(02, TCSCHEDULE, active_tc.CP0_TCSchedule),
+    CP0_KEPT(02, TCSCHEFBACK, active_tc.CP0_TCScheFBack),
+    CP0_KEPT(03, ENTRYLO1, CP0_EntryLo1),
+    CP0_KEPT(03, GLOBALNUM, CP0_GlobalNumber),
+    CP0_KEPT(04, CONTEXT, CP0_Context),
+    CP0_KEPT(04, MMID, CP0_MemoryMapID),
+    CP0_KEPT(05, PAGEMASK, CP0_PageMask),
+    CP0_KEPT(05, PAGEGRAIN, CP0_PageGrain),
+    CP0_KEPT(05, SEGCTL0, CP0_SegCtl0),
+    CP0_KEPT(05, SEGCTL1, CP0_SegCtl1),
+    CP0_KEPT(05, SEGCTL2, CP0_SegCtl2),
+    CP0_KEPT(05, PWBASE, CP0_PWBase),
+    CP0_KEPT(05, PWFIELD, CP0_PWField),
+    CP0_KEPT(05, PWSIZE, CP0_PWSize),
+    CP0_KEPT(06, WIRED, CP0_Wired),
+    CP0_KEPT(06, SRSCONF0, CP0_SRSConf0),
+    CP0_KEPT(06, SRSCONF1, CP0_SRSConf1),
+    CP0_KEPT(06, SRSCONF2, CP0_SRSConf2),
+    CP0_KEPT(06, SRSCONF3, CP0_SRSConf3),
+    CP0_KEPT(06, SRSCONF4, CP0_SRSConf4),
+    CP0_KEPT(06, PWCTL, CP0_PWCtl),
+    CP0_KEPT(07, HWRENA, CP0_HWREna),
+    CP0_KEPT(08, BADVADDR, CP0_BadVAddr),
+    CP0_KEPT(08, BADINSTR, CP0_BadInstr),
+    CP0_KEPT(08, BADINSTRP, CP0_BadInstrP),
+    CP0_KEPT(08, BADINSTRX, CP0_BadInstrX),
+    CP0_KEPT(10, ENTRYHI, CP0_EntryHi),
+    CP0_KEPT(11, COMPARE, CP0_Compare),
+    CP0_KEPT(12, STATUS, CP0_Status),
+    CP0_KEPT(12, INTCTL, CP0_IntCtl),
+    CP0_KEPT(12, SRSCTL, CP0_SRSCtl),
+    CP0_KEPT(12, SRSMAP, CP0_SRSMap),
+    CP0_KEPT(13, CAUSE, CP0_Cause),
+    CP0_KEPT(14, EPC, CP0_EPC),
+    CP0_KEPT(15, PRID, CP0_PRid),
+    CP0_KEPT(15, EBASE, CP0_EBase),
+    CP0_KEPT(15, CMGCRBASE, CP0_CMGCRBase),
+    CP0_KEPT(16, CONFIG, CP0_Config0),
+    CP0_KEPT(16, CONFIG1, CP0_Config1),
+    CP0_KEPT(16, CONFIG2, CP0_Config2),
+    CP0_KEPT(16, CONFIG3, CP0_Config3),
+    CP0_KEPT(16, CONFIG4, CP0_Config4),
+    CP0_KEPT(16, CONFIG5, CP0_Config5),
+    CP0_KEPT(16, CONFIG6, CP0_Config6),
+    CP0_KEPT(16, CONFIG7, CP0_Config7),
+    CP0_KEPT(17, MAARI, CP0_MAARI),
+    { CP0_REGISTER_21 * 8, sizeof(((CPUMIPSState *)0)->CP0_Framemask),
+      offsetof(CPUMIPSState, CP0_Framemask) },
+    CP0_KEPT(24, DEPC, CP0_DEPC),
+    CP0_KEPT(25, PERFCTL0, CP0_Performance0),
+    CP0_KEPT(26, ERRCTL, CP0_ErrCtl),
+    CP0_KEPT(28, TAGLO, CP0_TagLo),
+    CP0_KEPT(28, TAGLO1, CP0_TagLo),
+    CP0_KEPT(28, TAGLO2, CP0_TagLo),
+    CP0_KEPT(28, TAGLO3, CP0_TagLo),
+    CP0_KEPT(28, DATALO, CP0_DataLo),
+    CP0_KEPT(28, DATALO1, CP0_DataLo),
+    CP0_KEPT(28, DATALO2, CP0_DataLo),
+    CP0_KEPT(28, DATALO3, CP0_DataLo),
+    CP0_KEPT(29, TAGHI, CP0_TagHi),
+    CP0_KEPT(29, TAGHI1, CP0_TagHi),
+    CP0_KEPT(29, TAGHI2, CP0_TagHi),
+    CP0_KEPT(29, TAGHI3, CP0_TagHi),
+    CP0_KEPT(29, DATAHI, CP0_DataHi),
+    CP0_KEPT(29, DATAHI1, CP0_DataHi),
+    CP0_KEPT(29, DATAHI2, CP0_DataHi),
+    CP0_KEPT(29, DATAHI3, CP0_DataHi),
+    CP0_KEPT(30, ERROREPC, CP0_ErrorEPC),
+    CP0_KEPT(31, DESAVE, CP0_DESAVE),
+};
+
+/*
+ * The value a move from coprocessor 0 would find in register @at (its number
+ * by eight and its select), with the upper half a 64-bit one has, and
+ * nothing else come of it: the moves' own helpers that only read are called,
+ * and the count is worked out beside the one that expires the timer.  False
+ * where the processor keeps nothing there.
+ * PLAN 04 §2.2: "`dst_values[i]` = the current value of `facts->dst[i]`"
+ */
+bool mips_cp0_value(CPUMIPSState *env, unsigned int at, uint64_t *value)
+{
+    unsigned int sel = at % 8;
+
+    switch (at) {
+    case CP0_AT(00, MVPCONTROL):
+        *value = env->mvp ? env->mvp->CP0_MVPControl : 0;
+        return env->mvp;
+    case CP0_AT(09, COUNT):
+        *value = cpu_mips_peek_count(env);
+        return true;
+    case CP0_AT(17, LLADDR):
+        *value = env->CP0_LLAddr >> env->CP0_LLAddr_shift;
+        return true;
+    case CP0_AT(17, MAAR):
+        *value = env->CP0_MAAR[env->CP0_MAARI];
+        return true;
+    case CP0_AT(18, WATCHLO0) ... CP0_AT(18, WATCHLO7):
+        *value = env->CP0_WatchLo[sel];
+        return true;
+    case CP0_AT(19, WATCHHI0) ... CP0_AT(19, WATCHHI7):
+        *value = env->CP0_WatchHi[sel];
+        return true;
+    case CP0_AT(23, DEBUG):
+        *value = helper_mfc0_debug(env);
+        return true;
+    case CP0_AT(31, KSCRATCH1) ... CP0_AT(31, KSCRATCH6):
+        *value = env->CP0_KScratch[sel - CP0_REG31__KSCRATCH1];
+        return true;
+    }
+    for (int i = 0; i < ARRAY_SIZE(cp0_kept); i++) {
+        if (cp0_kept[i].at == at) {
+            const void *kept = (const char *)env + cp0_kept[i].offset;
+
+            *value = cp0_kept[i].size == 8 ? *(const uint64_t *)kept :
+                                             *(const uint32_t *)kept;
+            return true;
+        }
+    }
+    return false;
+}
+
 target_ulong helper_mftc0_debug(CPUMIPSState *env)
 {
     int other_tc = env->CP0_VPEControl & (0xff << CP0VPECo_TargTC);

@@ -521,7 +521,14 @@ struct TCState {
 #define MXU_CR_BIAS     2
 #define MXU_CR_RD_EN    1
 #define MXU_CR_MXU_EN   0
-
+    /*
+     * The enable bit of mxu_cr again, kept by what writes that: it gates the
+     * unit, as Status.CU1 does the FPU, and is an operand of no instruction.
+     * Read from mxu_cr, it would order each behind the last carry there.
+     * PLAN 01 §3.4: "a false dependency edge costs a consumer as much as a
+     * missing one"
+     */
+    bool mxu_enabled;
 };
 
 struct MIPSITUState;

@@ -131,6 +131,11 @@ static void decr_and_store(DisasContext *ctx, unsigned regidx, TCGv t0)
 {
     TCGv t1 = tcg_temp_new();
 
+    /*
+     * PLAN 04 §2.1: "every register the instruction may read and may write,
+     * from the decode rule"
+     */
+    mips_facts_reg(ctx, false, REG_ROLE_GPR, regidx, 0, MIPS_FACTS_PLAIN);
     gen_op_addr_addi(ctx, t0, t0, -4);
     gen_load_gpr(t1, regidx);
     tcg_gen_qemu_st_tl(t1, t0, ctx->mem_idx, mo_endian(ctx) | MO_UL |
@@ -146,58 +151,91 @@ static void gen_mips16_save(DisasContext *ctx,
     TCGv t1 = tcg_temp_new();
     int args, astatic;
 
+    /*
+     * SAVE stores the argument registers above the stack pointer and the
+     * registers its fields name below it, and lowers it by the frame size,
+     * which is its immediate.
+     * PLAN 04 §2.1: "every register the instruction may read and may write,
+     * from the decode rule"
+     */
+    mips_facts_word(ctx, "mem.push", false);
+    mips_facts_reg(ctx, true, REG_ROLE_GPR, 29, 0, MIPS_FACTS_PLAIN);
+    mips_facts_reg(ctx, false, REG_ROLE_GPR, 29, 0, MIPS_FACTS_ADDR);
+    mips_facts_imm(ctx, framesize, MIPS_FACTS_DST);
     switch (aregs) {
     case 0:
     case 1:
     case 2:
     case 3:
     case 11:
+        MIPS_FACTS_ARM();
         args = 0;
         break;
     case 4:
     case 5:
     case 6:
     case 7:
+        MIPS_FACTS_ARM();
         args = 1;
         break;
     case 8:
     case 9:
     case 10:
+        MIPS_FACTS_ARM();
         args = 2;
         break;
     case 12:
     case 13:
+        MIPS_FACTS_ARM();
         args = 3;
         break;
     case 14:
+        MIPS_FACTS_ARM();
         args = 4;
         break;
     default:
+        MIPS_FACTS_ARM();
         gen_reserved_instruction(ctx);
         return;
     }
 
     switch (args) {
     case 4:
+        /*
+         * PLAN 04 §2.1: "the `case OPC_*` arms of `translate.c` and the
+         * companion `*_translate.c*` files"
+         */
+        MIPS_FACTS_ARM();
         gen_base_offset_addr(ctx, t0, 29, 12);
+        /*
+         * PLAN 04 §2.1: "every register the instruction may read and may write,
+         * from the decode rule"
+         */
+        mips_facts_reg(ctx, false, REG_ROLE_GPR, 7, 0, MIPS_FACTS_PLAIN);
         gen_load_gpr(t1, 7);
         tcg_gen_qemu_st_tl(t1, t0, ctx->mem_idx, mo_endian(ctx) | MO_UL |
                            ctx->default_tcg_memop_mask);
         /* Fall through */
     case 3:
+        MIPS_FACTS_ARM();
         gen_base_offset_addr(ctx, t0, 29, 8);
+        mips_facts_reg(ctx, false, REG_ROLE_GPR, 6, 0, MIPS_FACTS_PLAIN);
         gen_load_gpr(t1, 6);
         tcg_gen_qemu_st_tl(t1, t0, ctx->mem_idx, mo_endian(ctx) | MO_UL |
                            ctx->default_tcg_memop_mask);
         /* Fall through */
     case 2:
+        MIPS_FACTS_ARM();
         gen_base_offset_addr(ctx, t0, 29, 4);
+        mips_facts_reg(ctx, false, REG_ROLE_GPR, 5, 0, MIPS_FACTS_PLAIN);
         gen_load_gpr(t1, 5);
         tcg_gen_qemu_st_tl(t1, t0, ctx->mem_idx, mo_endian(ctx) | MO_UL |
                            ctx->default_tcg_memop_mask);
         /* Fall through */
     case 1:
+        MIPS_FACTS_ARM();
         gen_base_offset_addr(ctx, t0, 29, 0);
+        mips_facts_reg(ctx, false, REG_ROLE_GPR, 4, 0, MIPS_FACTS_PLAIN);
         gen_load_gpr(t1, 4);
         tcg_gen_qemu_st_tl(t1, t0, ctx->mem_idx, mo_endian(ctx) | MO_UL |
                            ctx->default_tcg_memop_mask);
@@ -211,24 +249,35 @@ static void gen_mips16_save(DisasContext *ctx,
 
     switch (xsregs) {
     case 7:
+        MIPS_FACTS_ARM();
         decr_and_store(ctx, 30, t0);
         /* Fall through */
     case 6:
+        MIPS_FACTS_ARM();
         decr_and_store(ctx, 23, t0);
         /* Fall through */
     case 5:
+        /*
+         * PLAN 04 §2.1: "the `case OPC_*` arms of `translate.c` and the
+         * companion `*_translate.c*` files"
+         */
+        MIPS_FACTS_ARM();
         decr_and_store(ctx, 22, t0);
         /* Fall through */
     case 4:
+        MIPS_FACTS_ARM();
         decr_and_store(ctx, 21, t0);
         /* Fall through */
     case 3:
+        MIPS_FACTS_ARM();
         decr_and_store(ctx, 20, t0);
         /* Fall through */
     case 2:
+        MIPS_FACTS_ARM();
         decr_and_store(ctx, 19, t0);
         /* Fall through */
     case 1:
+        MIPS_FACTS_ARM();
         decr_and_store(ctx, 18, t0);
     }
 
@@ -245,27 +294,37 @@ static void gen_mips16_save(DisasContext *ctx,
     case 8:
     case 12:
     case 14:
+        MIPS_FACTS_ARM();
         astatic = 0;
         break;
     case 1:
     case 5:
     case 9:
     case 13:
+        MIPS_FACTS_ARM();
         astatic = 1;
         break;
     case 2:
     case 6:
     case 10:
+        /*
+         * PLAN 04 §2.1: "the `case OPC_*` arms of `translate.c` and the
+         * companion `*_translate.c*` files"
+         */
+        MIPS_FACTS_ARM();
         astatic = 2;
         break;
     case 3:
     case 7:
+        MIPS_FACTS_ARM();
         astatic = 3;
         break;
     case 11:
+        MIPS_FACTS_ARM();
         astatic = 4;
         break;
     default:
+        MIPS_FACTS_ARM();
         gen_reserved_instruction(ctx);
         return;
     }
@@ -291,6 +350,11 @@ static void decr_and_load(DisasContext *ctx, unsigned regidx, TCGv t0)
     TCGv t1 = tcg_temp_new();
     TCGv t2 = tcg_temp_new();
 
+    /*
+     * PLAN 04 §2.1: "every register the instruction may read and may write,
+     * from the decode rule"
+     */
+    mips_facts_reg(ctx, true, REG_ROLE_GPR, regidx, 0, MIPS_FACTS_PLAIN);
     tcg_gen_movi_tl(t2, -4);
     gen_op_addr_add(ctx, t0, t0, t2);
     tcg_gen_qemu_ld_tl(t1, t0, ctx->mem_idx, MO_TE | MO_SL |
@@ -306,6 +370,20 @@ static void gen_mips16_restore(DisasContext *ctx,
     int astatic;
     TCGv t0 = tcg_temp_new();
 
+    /*
+     * RESTORE loads the registers its fields name from below the stack
+     * pointer raised by the frame size, which is its immediate, and leaves
+     * the stack pointer raised by it.
+     * PLAN 04 §2.1: "every register the instruction may read and may write,
+     * from the decode rule"
+     */
+    mips_facts_word(ctx, "mem.pop", false);
+    mips_facts_reg(ctx, true, REG_ROLE_GPR, 29, 0, MIPS_FACTS_PLAIN);
+    mips_facts_reg(ctx, false, REG_ROLE_GPR, 29, 0, MIPS_FACTS_ADDR);
+    insn_facts_imm(tcg_ctx->insn_facts, framesize,
+                   insn_facts_operand(tcg_ctx->insn_facts, true, 0), true,
+                   false);
+    ctx->facts_imm = true;
     gen_op_addr_addi(ctx, t0, cpu_gpr[29], framesize);
 
     if (do_ra) {
@@ -314,24 +392,31 @@ static void gen_mips16_restore(DisasContext *ctx,
 
     switch (xsregs) {
     case 7:
+        MIPS_FACTS_ARM();
         decr_and_load(ctx, 30, t0);
         /* Fall through */
     case 6:
+        MIPS_FACTS_ARM();
         decr_and_load(ctx, 23, t0);
         /* Fall through */
     case 5:
+        MIPS_FACTS_ARM();
         decr_and_load(ctx, 22, t0);
         /* Fall through */
     case 4:
+        MIPS_FACTS_ARM();
         decr_and_load(ctx, 21, t0);
         /* Fall through */
     case 3:
+        MIPS_FACTS_ARM();
         decr_and_load(ctx, 20, t0);
         /* Fall through */
     case 2:
+        MIPS_FACTS_ARM();
         decr_and_load(ctx, 19, t0);
         /* Fall through */
     case 1:
+        MIPS_FACTS_ARM();
         decr_and_load(ctx, 18, t0);
     }
 
@@ -348,27 +433,37 @@ static void gen_mips16_restore(DisasContext *ctx,
     case 8:
     case 12:
     case 14:
+        /*
+         * PLAN 04 §2.1: "the `case OPC_*` arms of `translate.c` and the
+         * companion `*_translate.c*` files"
+         */
+        MIPS_FACTS_ARM();
         astatic = 0;
         break;
     case 1:
     case 5:
     case 9:
     case 13:
+        MIPS_FACTS_ARM();
         astatic = 1;
         break;
     case 2:
     case 6:
     case 10:
+        MIPS_FACTS_ARM();
         astatic = 2;
         break;
     case 3:
     case 7:
+        MIPS_FACTS_ARM();
         astatic = 3;
         break;
     case 11:
+        MIPS_FACTS_ARM();
         astatic = 4;
         break;
     default:
+        MIPS_FACTS_ARM();
         gen_reserved_instruction(ctx);
         return;
     }
@@ -426,7 +521,12 @@ static void decode_i64_mips16(DisasContext *ctx,
             gen_reserved_instruction(ctx);
         } else {
             offset = extended ? offset : offset << 3;
-            gen_ld(ctx, OPC_LDPC, ry, 0, offset);
+            /*
+             * The base is the PC, no general register.
+             * PLAN 04 §2.1: "every register the instruction may read and may
+             * write, from the decode rule"
+             */
+            gen_ld(ctx, OPC_LDPC, ry, -1, offset);
         }
         break;
     case I64_DADDIU5:
@@ -473,29 +573,41 @@ static int decode_extended_mips16_opc(CPUMIPSState *env, DisasContext *ctx)
      */
     switch (op) {
     case M16_OPC_ADDIUSP:
+        /*
+         * PLAN 04 §2.1: "the `case OPC_*` arms of `translate.c` and the
+         * companion `*_translate.c*` files"
+         */
+        MIPS_FACTS_ARM();
         gen_arith_imm(ctx, OPC_ADDIU, rx, 29, imm);
         break;
     case M16_OPC_ADDIUPC:
+        MIPS_FACTS_ARM();
         gen_addiupc(ctx, rx, imm, 0, 1);
         break;
     case M16_OPC_B:
+        MIPS_FACTS_ARM();
         gen_compute_branch(ctx, OPC_BEQ, 4, 0, 0, offset << 1, 0);
         /* No delay slot, so just process as a normal instruction */
         break;
     case M16_OPC_BEQZ:
+        MIPS_FACTS_ARM();
         gen_compute_branch(ctx, OPC_BEQ, 4, rx, 0, offset << 1, 0);
         /* No delay slot, so just process as a normal instruction */
         break;
     case M16_OPC_BNEQZ:
+        MIPS_FACTS_ARM();
         gen_compute_branch(ctx, OPC_BNE, 4, rx, 0, offset << 1, 0);
         /* No delay slot, so just process as a normal instruction */
         break;
     case M16_OPC_SHIFT:
+        MIPS_FACTS_ARM();
         switch (ctx->opcode & 0x3) {
         case 0x0:
+            MIPS_FACTS_ARM();
             gen_shift_imm(ctx, OPC_SLL, rx, ry, sa);
             break;
         case 0x1:
+            MIPS_FACTS_ARM();
 #if defined(TARGET_MIPS64)
             check_mips_64(ctx);
             gen_shift_imm(ctx, OPC_DSLL, rx, ry, sa);
@@ -504,9 +616,11 @@ static int decode_extended_mips16_opc(CPUMIPSState *env, DisasContext *ctx)
 #endif
             break;
         case 0x2:
+            MIPS_FACTS_ARM();
             gen_shift_imm(ctx, OPC_SRL, rx, ry, sa);
             break;
         case 0x3:
+            MIPS_FACTS_ARM();
             gen_shift_imm(ctx, OPC_SRA, rx, ry, sa);
             break;
         }
@@ -519,6 +633,11 @@ static int decode_extended_mips16_opc(CPUMIPSState *env, DisasContext *ctx)
         break;
 #endif
     case M16_OPC_RRIA:
+        /*
+         * PLAN 04 §2.1: "the `case OPC_*` arms of `translate.c` and the
+         * companion `*_translate.c*` files"
+         */
+        MIPS_FACTS_ARM();
         imm = ctx->opcode & 0xf;
         imm = imm | ((ctx->opcode >> 20) & 0x7f) << 4;
         imm = imm | ((ctx->opcode >> 16) & 0xf) << 11;
@@ -535,29 +654,42 @@ static int decode_extended_mips16_opc(CPUMIPSState *env, DisasContext *ctx)
         }
         break;
     case M16_OPC_ADDIU8:
+        MIPS_FACTS_ARM();
         gen_arith_imm(ctx, OPC_ADDIU, rx, rx, imm);
         break;
     case M16_OPC_SLTI:
+        MIPS_FACTS_ARM();
         gen_slt_imm(ctx, OPC_SLTI, 24, rx, imm);
         break;
     case M16_OPC_SLTIU:
+        MIPS_FACTS_ARM();
         gen_slt_imm(ctx, OPC_SLTIU, 24, rx, imm);
         break;
     case M16_OPC_I8:
+        MIPS_FACTS_ARM();
         switch (funct) {
         case I8_BTEQZ:
+            MIPS_FACTS_ARM();
             gen_compute_branch(ctx, OPC_BEQ, 4, 24, 0, offset << 1, 0);
             break;
         case I8_BTNEZ:
+            MIPS_FACTS_ARM();
             gen_compute_branch(ctx, OPC_BNE, 4, 24, 0, offset << 1, 0);
             break;
         case I8_SWRASP:
+            MIPS_FACTS_ARM();
             gen_st(ctx, OPC_SW, 31, 29, imm);
             break;
         case I8_ADJSP:
+            /*
+             * PLAN 04 §2.1: "the `case OPC_*` arms of `translate.c` and the
+             * companion `*_translate.c*` files"
+             */
+            MIPS_FACTS_ARM();
             gen_arith_imm(ctx, OPC_ADDIU, 29, 29, imm);
             break;
         case I8_SVRS:
+            MIPS_FACTS_ARM();
             check_insn(ctx, ISA_MIPS_R1);
             {
                 int xsregs = (ctx->opcode >> 24) & 0x7;
@@ -580,14 +712,17 @@ static int decode_extended_mips16_opc(CPUMIPSState *env, DisasContext *ctx)
             }
             break;
         default:
+            MIPS_FACTS_ARM();
             gen_reserved_instruction(ctx);
             break;
         }
         break;
     case M16_OPC_LI:
+        MIPS_FACTS_ARM();
         tcg_gen_movi_tl(cpu_gpr[rx], (uint16_t) imm);
         break;
     case M16_OPC_CMPI:
+        MIPS_FACTS_ARM();
         tcg_gen_xori_tl(cpu_gpr[24], cpu_gpr[rx], (uint16_t) imm);
         break;
 #if defined(TARGET_MIPS64)
@@ -598,25 +733,36 @@ static int decode_extended_mips16_opc(CPUMIPSState *env, DisasContext *ctx)
         break;
 #endif
     case M16_OPC_LB:
+        /*
+         * PLAN 04 §2.1: "the `case OPC_*` arms of `translate.c` and the
+         * companion `*_translate.c*` files"
+         */
+        MIPS_FACTS_ARM();
         gen_ld(ctx, OPC_LB, ry, rx, offset);
         break;
     case M16_OPC_LH:
+        MIPS_FACTS_ARM();
         gen_ld(ctx, OPC_LH, ry, rx, offset);
         break;
     case M16_OPC_LWSP:
+        MIPS_FACTS_ARM();
         gen_ld(ctx, OPC_LW, rx, 29, offset);
         break;
     case M16_OPC_LW:
+        MIPS_FACTS_ARM();
         gen_ld(ctx, OPC_LW, ry, rx, offset);
         break;
     case M16_OPC_LBU:
+        MIPS_FACTS_ARM();
         gen_ld(ctx, OPC_LBU, ry, rx, offset);
         break;
     case M16_OPC_LHU:
+        MIPS_FACTS_ARM();
         gen_ld(ctx, OPC_LHU, ry, rx, offset);
         break;
     case M16_OPC_LWPC:
-        gen_ld(ctx, OPC_LWPC, rx, 0, offset);
+        MIPS_FACTS_ARM();
+        gen_ld(ctx, OPC_LWPC, rx, -1, offset);
         break;
 #if defined(TARGET_MIPS64)
     case M16_OPC_LWU:
@@ -626,15 +772,23 @@ static int decode_extended_mips16_opc(CPUMIPSState *env, DisasContext *ctx)
         break;
 #endif
     case M16_OPC_SB:
+        MIPS_FACTS_ARM();
         gen_st(ctx, OPC_SB, ry, rx, offset);
         break;
     case M16_OPC_SH:
+        MIPS_FACTS_ARM();
         gen_st(ctx, OPC_SH, ry, rx, offset);
         break;
     case M16_OPC_SWSP:
+        MIPS_FACTS_ARM();
         gen_st(ctx, OPC_SW, rx, 29, offset);
         break;
     case M16_OPC_SW:
+        /*
+         * PLAN 04 §2.1: "the `case OPC_*` arms of `translate.c` and the
+         * companion `*_translate.c*` files"
+         */
+        MIPS_FACTS_ARM();
         gen_st(ctx, OPC_SW, ry, rx, offset);
         break;
 #if defined(TARGET_MIPS64)
@@ -643,6 +797,7 @@ static int decode_extended_mips16_opc(CPUMIPSState *env, DisasContext *ctx)
         break;
 #endif
     default:
+        MIPS_FACTS_ARM();
         gen_reserved_instruction(ctx);
         break;
     }
@@ -671,21 +826,34 @@ static int decode_ase_mips16e(CPUMIPSState *env, DisasContext *ctx)
     switch (op) {
     case M16_OPC_ADDIUSP:
         {
+            MIPS_FACTS_ARM();
             int16_t imm = ((uint8_t) ctx->opcode) << 2;
 
             gen_arith_imm(ctx, OPC_ADDIU, rx, 29, imm);
         }
         break;
     case M16_OPC_ADDIUPC:
+        /*
+         * PLAN 04 §2.1: "the `case OPC_*` arms of `translate.c` and the
+         * companion `*_translate.c*` files"
+         */
+        MIPS_FACTS_ARM();
+        /*
+         * PLAN 04 §2.1: "every register the instruction may read and may
+         * write, from the decode rule"
+         */
+        mips_facts_imm(ctx, ((uint8_t) ctx->opcode) << 2, MIPS_FACTS_DST);
         gen_addiupc(ctx, rx, ((uint8_t) ctx->opcode) << 2, 0, 0);
         break;
     case M16_OPC_B:
         offset = (ctx->opcode & 0x7ff) << 1;
         offset = (int16_t)(offset << 4) >> 4;
+        MIPS_FACTS_ARM();
         gen_compute_branch(ctx, OPC_BEQ, 2, 0, 0, offset, 0);
         /* No delay slot, so just process as a normal instruction */
         break;
     case M16_OPC_JAL:
+        MIPS_FACTS_ARM();
         offset = translator_lduw(env, &ctx->base, ctx->base.pc_next + 2);
         offset = (((ctx->opcode & 0x1f) << 21)
                   | ((ctx->opcode >> 5) & 0x1f) << 16
@@ -695,21 +863,26 @@ static int decode_ase_mips16e(CPUMIPSState *env, DisasContext *ctx)
         n_bytes = 4;
         break;
     case M16_OPC_BEQZ:
+        MIPS_FACTS_ARM();
         gen_compute_branch(ctx, OPC_BEQ, 2, rx, 0,
                            ((int8_t)ctx->opcode) << 1, 0);
         /* No delay slot, so just process as a normal instruction */
         break;
     case M16_OPC_BNEQZ:
+        MIPS_FACTS_ARM();
         gen_compute_branch(ctx, OPC_BNE, 2, rx, 0,
                            ((int8_t)ctx->opcode) << 1, 0);
         /* No delay slot, so just process as a normal instruction */
         break;
     case M16_OPC_SHIFT:
+        MIPS_FACTS_ARM();
         switch (ctx->opcode & 0x3) {
         case 0x0:
+            MIPS_FACTS_ARM();
             gen_shift_imm(ctx, OPC_SLL, rx, ry, sa);
             break;
         case 0x1:
+            MIPS_FACTS_ARM();
 #if defined(TARGET_MIPS64)
             check_insn(ctx, ISA_MIPS3);
             check_mips_64(ctx);
@@ -719,9 +892,15 @@ static int decode_ase_mips16e(CPUMIPSState *env, DisasContext *ctx)
 #endif
             break;
         case 0x2:
+            /*
+             * PLAN 04 §2.1: "the `case OPC_*` arms of `translate.c` and the
+             * companion `*_translate.c*` files"
+             */
+            MIPS_FACTS_ARM();
             gen_shift_imm(ctx, OPC_SRL, rx, ry, sa);
             break;
         case 0x3:
+            MIPS_FACTS_ARM();
             gen_shift_imm(ctx, OPC_SRA, rx, ry, sa);
             break;
         }
@@ -735,6 +914,7 @@ static int decode_ase_mips16e(CPUMIPSState *env, DisasContext *ctx)
 #endif
     case M16_OPC_RRIA:
         {
+            MIPS_FACTS_ARM();
             int16_t imm = (int8_t)((ctx->opcode & 0xf) << 4) >> 4;
 
             if ((ctx->opcode >> 4) & 1) {
@@ -752,6 +932,7 @@ static int decode_ase_mips16e(CPUMIPSState *env, DisasContext *ctx)
         break;
     case M16_OPC_ADDIU8:
         {
+            MIPS_FACTS_ARM();
             int16_t imm = (int8_t) ctx->opcode;
 
             gen_arith_imm(ctx, OPC_ADDIU, rx, rx, imm);
@@ -759,38 +940,50 @@ static int decode_ase_mips16e(CPUMIPSState *env, DisasContext *ctx)
         break;
     case M16_OPC_SLTI:
         {
+            /*
+             * PLAN 04 §2.1: "the `case OPC_*` arms of `translate.c` and the
+             * companion `*_translate.c*` files"
+             */
+            MIPS_FACTS_ARM();
             int16_t imm = (uint8_t) ctx->opcode;
             gen_slt_imm(ctx, OPC_SLTI, 24, rx, imm);
         }
         break;
     case M16_OPC_SLTIU:
         {
+            MIPS_FACTS_ARM();
             int16_t imm = (uint8_t) ctx->opcode;
             gen_slt_imm(ctx, OPC_SLTIU, 24, rx, imm);
         }
         break;
     case M16_OPC_I8:
         {
+            MIPS_FACTS_ARM();
             int reg32;
 
             funct = (ctx->opcode >> 8) & 0x7;
             switch (funct) {
             case I8_BTEQZ:
+                MIPS_FACTS_ARM();
                 gen_compute_branch(ctx, OPC_BEQ, 2, 24, 0,
                                    ((int8_t)ctx->opcode) << 1, 0);
                 break;
             case I8_BTNEZ:
+                MIPS_FACTS_ARM();
                 gen_compute_branch(ctx, OPC_BNE, 2, 24, 0,
                                    ((int8_t)ctx->opcode) << 1, 0);
                 break;
             case I8_SWRASP:
+                MIPS_FACTS_ARM();
                 gen_st(ctx, OPC_SW, 31, 29, (ctx->opcode & 0xff) << 2);
                 break;
             case I8_ADJSP:
+                MIPS_FACTS_ARM();
                 gen_arith_imm(ctx, OPC_ADDIU, 29, 29,
                               ((int8_t)ctx->opcode) << 3);
                 break;
             case I8_SVRS:
+                MIPS_FACTS_ARM();
                 check_insn(ctx, ISA_MIPS_R1);
                 {
                     int do_ra = ctx->opcode & (1 << 6);
@@ -815,18 +1008,25 @@ static int decode_ase_mips16e(CPUMIPSState *env, DisasContext *ctx)
                 break;
             case I8_MOV32R:
                 {
+                    /*
+                     * PLAN 04 §2.1: "the `case OPC_*` arms of `translate.c`
+                     * and the companion `*_translate.c*` files"
+                     */
                     int rz = xlat(ctx->opcode & 0x7);
 
                     reg32 = (((ctx->opcode >> 3) & 0x3) << 3) |
                         ((ctx->opcode >> 5) & 0x7);
+                    MIPS_FACTS_ARM();
                     gen_arith(ctx, OPC_ADDU, reg32, rz, 0);
                 }
                 break;
             case I8_MOVR32:
                 reg32 = ctx->opcode & 0x1f;
+                MIPS_FACTS_ARM();
                 gen_arith(ctx, OPC_ADDU, ry, reg32, 0);
                 break;
             default:
+                MIPS_FACTS_ARM();
                 gen_reserved_instruction(ctx);
                 break;
             }
@@ -836,11 +1036,13 @@ static int decode_ase_mips16e(CPUMIPSState *env, DisasContext *ctx)
         {
             int16_t imm = (uint8_t) ctx->opcode;
 
+            MIPS_FACTS_ARM();
             gen_arith_imm(ctx, OPC_ADDIU, rx, 0, imm);
         }
         break;
     case M16_OPC_CMPI:
         {
+            MIPS_FACTS_ARM();
             int16_t imm = (uint8_t) ctx->opcode;
             gen_logic_imm(ctx, OPC_XORI, 24, rx, imm);
         }
@@ -853,25 +1055,36 @@ static int decode_ase_mips16e(CPUMIPSState *env, DisasContext *ctx)
         break;
 #endif
     case M16_OPC_LB:
+        MIPS_FACTS_ARM();
         gen_ld(ctx, OPC_LB, ry, rx, offset);
         break;
     case M16_OPC_LH:
+        /*
+         * PLAN 04 §2.1: "the `case OPC_*` arms of `translate.c` and the
+         * companion `*_translate.c*` files"
+         */
+        MIPS_FACTS_ARM();
         gen_ld(ctx, OPC_LH, ry, rx, offset << 1);
         break;
     case M16_OPC_LWSP:
+        MIPS_FACTS_ARM();
         gen_ld(ctx, OPC_LW, rx, 29, ((uint8_t)ctx->opcode) << 2);
         break;
     case M16_OPC_LW:
+        MIPS_FACTS_ARM();
         gen_ld(ctx, OPC_LW, ry, rx, offset << 2);
         break;
     case M16_OPC_LBU:
+        MIPS_FACTS_ARM();
         gen_ld(ctx, OPC_LBU, ry, rx, offset);
         break;
     case M16_OPC_LHU:
+        MIPS_FACTS_ARM();
         gen_ld(ctx, OPC_LHU, ry, rx, offset << 1);
         break;
     case M16_OPC_LWPC:
-        gen_ld(ctx, OPC_LWPC, rx, 0, ((uint8_t)ctx->opcode) << 2);
+        MIPS_FACTS_ARM();
+        gen_ld(ctx, OPC_LWPC, rx, -1, ((uint8_t)ctx->opcode) << 2);
         break;
 #if defined(TARGET_MIPS64)
     case M16_OPC_LWU:
@@ -881,27 +1094,38 @@ static int decode_ase_mips16e(CPUMIPSState *env, DisasContext *ctx)
         break;
 #endif
     case M16_OPC_SB:
+        MIPS_FACTS_ARM();
         gen_st(ctx, OPC_SB, ry, rx, offset);
         break;
     case M16_OPC_SH:
+        MIPS_FACTS_ARM();
         gen_st(ctx, OPC_SH, ry, rx, offset << 1);
         break;
     case M16_OPC_SWSP:
+        MIPS_FACTS_ARM();
         gen_st(ctx, OPC_SW, rx, 29, ((uint8_t)ctx->opcode) << 2);
         break;
     case M16_OPC_SW:
+        MIPS_FACTS_ARM();
         gen_st(ctx, OPC_SW, ry, rx, offset << 2);
         break;
     case M16_OPC_RRR:
         {
+            /*
+             * PLAN 04 §2.1: "the `case OPC_*` arms of `translate.c` and the
+             * companion `*_translate.c*` files"
+             */
+            MIPS_FACTS_ARM();
             int rz = xlat((ctx->opcode >> 2) & 0x7);
             int mips32_op;
 
             switch (ctx->opcode & 0x3) {
             case RRR_ADDU:
+                MIPS_FACTS_ARM();
                 mips32_op = OPC_ADDU;
                 break;
             case RRR_SUBU:
+                MIPS_FACTS_ARM();
                 mips32_op = OPC_SUBU;
                 break;
 #if defined(TARGET_MIPS64)
@@ -917,6 +1141,7 @@ static int decode_ase_mips16e(CPUMIPSState *env, DisasContext *ctx)
                 break;
 #endif
             default:
+                MIPS_FACTS_ARM();
                 gen_reserved_instruction(ctx);
                 goto done;
             }
@@ -927,9 +1152,11 @@ static int decode_ase_mips16e(CPUMIPSState *env, DisasContext *ctx)
         }
         break;
     case M16_OPC_RR:
+        MIPS_FACTS_ARM();
         switch (op1) {
         case RR_JR:
             {
+                MIPS_FACTS_ARM();
                 int nd = (ctx->opcode >> 7) & 0x1;
                 int link = (ctx->opcode >> 6) & 0x1;
                 int ra = (ctx->opcode >> 5) & 0x1;
@@ -949,6 +1176,11 @@ static int decode_ase_mips16e(CPUMIPSState *env, DisasContext *ctx)
             }
             break;
         case RR_SDBBP:
+            /*
+             * PLAN 04 §2.1: "the `case OPC_*` arms of `translate.c` and the
+             * companion `*_translate.c*` files"
+             */
+            MIPS_FACTS_ARM();
             if (is_uhi(ctx, extract32(ctx->opcode, 5, 6))) {
                 ctx->base.is_jmp = DISAS_SEMIHOST;
             } else {
@@ -961,21 +1193,27 @@ static int decode_ase_mips16e(CPUMIPSState *env, DisasContext *ctx)
             }
             break;
         case RR_SLT:
+            MIPS_FACTS_ARM();
             gen_slt(ctx, OPC_SLT, 24, rx, ry);
             break;
         case RR_SLTU:
+            MIPS_FACTS_ARM();
             gen_slt(ctx, OPC_SLTU, 24, rx, ry);
             break;
         case RR_BREAK:
+            MIPS_FACTS_ARM();
             generate_exception_break(ctx, extract32(ctx->opcode, 5, 6));
             break;
         case RR_SLLV:
+            MIPS_FACTS_ARM();
             gen_shift(ctx, OPC_SLLV, ry, rx, ry);
             break;
         case RR_SRLV:
+            MIPS_FACTS_ARM();
             gen_shift(ctx, OPC_SRLV, ry, rx, ry);
             break;
         case RR_SRAV:
+            MIPS_FACTS_ARM();
             gen_shift(ctx, OPC_SRAV, ry, rx, ry);
             break;
 #if defined(TARGET_MIPS64)
@@ -986,39 +1224,59 @@ static int decode_ase_mips16e(CPUMIPSState *env, DisasContext *ctx)
             break;
 #endif
         case RR_CMP:
+            /*
+             * PLAN 04 §2.1: "the `case OPC_*` arms of `translate.c` and the
+             * companion `*_translate.c*` files"
+             */
+            MIPS_FACTS_ARM();
             gen_logic(ctx, OPC_XOR, 24, rx, ry);
             break;
         case RR_NEG:
+            MIPS_FACTS_ARM();
             gen_arith(ctx, OPC_SUBU, rx, 0, ry);
             break;
         case RR_AND:
+            MIPS_FACTS_ARM();
             gen_logic(ctx, OPC_AND, rx, rx, ry);
             break;
         case RR_OR:
+            MIPS_FACTS_ARM();
             gen_logic(ctx, OPC_OR, rx, rx, ry);
             break;
         case RR_XOR:
+            MIPS_FACTS_ARM();
             gen_logic(ctx, OPC_XOR, rx, rx, ry);
             break;
         case RR_NOT:
+            MIPS_FACTS_ARM();
             gen_logic(ctx, OPC_NOR, rx, ry, 0);
             break;
         case RR_MFHI:
+            MIPS_FACTS_ARM();
             gen_HILO(ctx, OPC_MFHI, 0, rx);
             break;
         case RR_CNVT:
+            MIPS_FACTS_ARM();
             check_insn(ctx, ISA_MIPS_R1);
             switch (cnvt_op) {
             case RR_RY_CNVT_ZEB:
+                MIPS_FACTS_ARM();
                 tcg_gen_ext8u_tl(cpu_gpr[rx], cpu_gpr[rx]);
                 break;
             case RR_RY_CNVT_ZEH:
+                MIPS_FACTS_ARM();
                 tcg_gen_ext16u_tl(cpu_gpr[rx], cpu_gpr[rx]);
                 break;
             case RR_RY_CNVT_SEB:
+                MIPS_FACTS_ARM();
                 tcg_gen_ext8s_tl(cpu_gpr[rx], cpu_gpr[rx]);
                 break;
             case RR_RY_CNVT_SEH:
+                /*
+                 * PLAN 04 §2.1: "the `case OPC_*` arms of `translate.c` and
+                 * the companion `*_translate.c*` files"
+                 */
+                MIPS_FACTS_ARM();
                 tcg_gen_ext16s_tl(cpu_gpr[rx], cpu_gpr[rx]);
                 break;
 #if defined(TARGET_MIPS64)
@@ -1034,11 +1292,13 @@ static int decode_ase_mips16e(CPUMIPSState *env, DisasContext *ctx)
                 break;
 #endif
             default:
+                MIPS_FACTS_ARM();
                 gen_reserved_instruction(ctx);
                 break;
             }
             break;
         case RR_MFLO:
+            MIPS_FACTS_ARM();
             gen_HILO(ctx, OPC_MFLO, 0, rx);
             break;
 #if defined(TARGET_MIPS64)
@@ -1064,15 +1324,23 @@ static int decode_ase_mips16e(CPUMIPSState *env, DisasContext *ctx)
             break;
 #endif
         case RR_MULT:
+            /*
+             * PLAN 04 §2.1: "the `case OPC_*` arms of `translate.c` and the
+             * companion `*_translate.c*` files"
+             */
+            MIPS_FACTS_ARM();
             gen_muldiv(ctx, OPC_MULT, 0, rx, ry);
             break;
         case RR_MULTU:
+            MIPS_FACTS_ARM();
             gen_muldiv(ctx, OPC_MULTU, 0, rx, ry);
             break;
         case RR_DIV:
+            MIPS_FACTS_ARM();
             gen_muldiv(ctx, OPC_DIV, 0, rx, ry);
             break;
         case RR_DIVU:
+            MIPS_FACTS_ARM();
             gen_muldiv(ctx, OPC_DIVU, 0, rx, ry);
             break;
 #if defined(TARGET_MIPS64)
@@ -1098,11 +1366,17 @@ static int decode_ase_mips16e(CPUMIPSState *env, DisasContext *ctx)
             break;
 #endif
         default:
+            MIPS_FACTS_ARM();
             gen_reserved_instruction(ctx);
             break;
         }
         break;
     case M16_OPC_EXTEND:
+        /*
+         * PLAN 04 §2.1: "the `case OPC_*` arms of `translate.c` and the
+         * companion `*_translate.c*` files"
+         */
+        MIPS_FACTS_ARM();
         decode_extended_mips16_opc(env, ctx);
         n_bytes = 4;
         break;
@@ -1113,6 +1387,7 @@ static int decode_ase_mips16e(CPUMIPSState *env, DisasContext *ctx)
         break;
 #endif
     default:
+        MIPS_FACTS_ARM();
         gen_reserved_instruction(ctx);
         break;
     }

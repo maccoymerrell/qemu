@@ -38,7 +38,8 @@ endif
 if get_option('plugins') and host_os != 'windows'
   add_languages('cpp', native: false)
   qemu_headers = meson.project_source_root() / 'include' / 'qemu'
-  # The gates, for the targets whose tables have landed: riscv64, x86_64 and aarch64.
+  # The gates, for the targets whose tables have landed: the decode-site gate for riscv64,
+  # x86_64, aarch64 and mipsel, the vocabulary gate for riscv64, x86_64 and aarch64.
   # PLAN 04 §3.2: "a word with no row **fails the build**: the build step runs
   # `tools/vocab_check.py` (new), which diffs every target's `insn-facts-words.tsv` against
   # the table and exits non-zero on a missing row"
@@ -59,15 +60,26 @@ if get_option('plugins') and host_os != 'windows'
                          '../../target/arm/tcg/a64.decode',
                          '../../target/arm/tcg/sve.decode',
                          '../../target/arm/tcg/sme.decode')
+  cst_mips_tables = files('../../target/mips/insn-facts-words.tsv',
+                          '../../target/mips/insn-facts-implicit.tsv',
+                          '../../target/mips/tcg/meson.build',
+                          '../../target/mips/tcg/translate.c',
+                          '../../target/mips/tcg/mxu_translate.c',
+                          '../../target/mips/tcg/micromips_translate.c.inc',
+                          '../../target/mips/tcg/mips16e_translate.c.inc',
+                          '../../target/mips/tcg/nanomips_translate.c.inc',
+                          '../../target/mips/tcg/rel6.decode',
+                          '../../target/mips/tcg/msa.decode',
+                          '../../target/mips/tcg/vr54xx.decode')
   t += custom_target('champsim_tracer-sites-check',
                      output: 'champsim_tracer-sites-check.stamp',
                      command: [python, cst_gates / 'sites_check.py',
                                '--source-root', meson.project_source_root(),
                                '--target', 'riscv64', '--target', 'x86_64',
-                               '--target', 'aarch64'],
+                               '--target', 'aarch64', '--target', 'mipsel'],
                      capture: true,
                      depend_files: cst_tables + cst_x86_tables + cst_a64_tables +
-                                   files(cst_gates / 'sites_check.py'),
+                                   cst_mips_tables + files(cst_gates / 'sites_check.py'),
                      build_by_default: true)
   t += custom_target('champsim_tracer-vocab-check',
                      output: 'champsim_tracer-vocab-check.stamp',

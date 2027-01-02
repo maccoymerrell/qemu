@@ -30,7 +30,10 @@ IMPLICIT = 'insn-facts-implicit.tsv'
 # implicit reads, its implicit writes and its system-register decisions.
 # PLAN 04 §2.1: "for each system register the writability decision with its reason; a site with
 # none says `none` explicitly"
-COLUMNS = {WORDS: 2, IMPLICIT: 4}
+# PLAN 02a §1: "the element width and lane count of each vector operand, and which operand
+# each load or store position in the dependency map fills or drains"
+LANES = 'insn-facts-lanes.tsv'
+COLUMNS = {WORDS: 2, IMPLICIT: 4, LANES: 5}
 
 
 class Failure(Exception):
@@ -435,17 +438,30 @@ def mips_compiled(root):
 # PLAN 04 §2.1: "the `case OPC_*` arms of `translate.c` and the companion `*_translate.c*`
 # files, plus the `.decode` files (`rel6`, `msa`, `octeon`, …) the 32-bit little-endian build
 # reaches"
-def sites_mipsel(root):
+#
+# An arm is one that translates an encoding.  The microMIPS, MIPS16e and nanoMIPS decoders name
+# their encodings without the prefix, so every arm of theirs is a site; translate.c names
+# Release 6's and the R5900's own R6_OPC_* and MMI_OPC_*.
+MIPS_BASE = 'target/mips/tcg/'
+MIPS_EVERY_LABEL = ('micromips_translate.c.inc', 'mips16e_translate.c.inc',
+                    'nanomips_translate.c.inc')
+MIPS_PREFIXES = ('OPC_', 'R6_OPC_', 'MMI_OPC_')
+
+
+def mips_sources(root):
+    """The arms of the 32-bit build as (site, file, first label line); its .decode files."""
     macros = {'TARGET_MIPS64': False}
-    base = 'target/mips/tcg/'
     queue = [name for name in mips_compiled(root) if re.search(r'(^|_)translate\.c$', name)]
     seen = set(queue)
     arms = []
     decodes = set()
     while queue:
         name = queue.pop(0)
-        lines = active_lines(read(root, base + name), macros)
-        arms += arm_sites(base + name, code_lines(lines), lambda label: label.startswith('OPC_'))
+        lines = active_lines(read(root, MIPS_BASE + name), macros)
+        wanted = ((lambda label: True) if name in MIPS_EVERY_LABEL else
+                  (lambda label: label.startswith(MIPS_PREFIXES)))
+        arms += [(site, MIPS_BASE + name, line) for site, line in
+                 arm_site_lines(MIPS_BASE + name, code_lines(lines), wanted)]
         for included in includes(lines):
             generated = re.fullmatch(r'decode-(.+)\.c\.inc', included)
             if generated:
@@ -454,10 +470,20 @@ def sites_mipsel(root):
                 seen.add(included)
                 queue.append(included)
     if not arms or not decodes:
-        raise Failure(f'{base}: no case arm or no decodetree file found')
-    sites = set(unique(arms))
-    for name in sorted(decodes):
-        sites |= decode_sites(root, base + name)
+        raise Failure(f'{MIPS_BASE}: no case arm or no decodetree file found')
+    names = unique([site for site, _, _ in arms])
+    return [(name, rel, line) for name, (_, rel, line) in zip(names, arms)], sorted(decodes)
+
+
+def mips_site_lines(root):
+    return mips_sources(root)[0]
+
+
+def sites_mipsel(root):
+    arms, decodes = mips_sources(root)
+    sites = {site for site, _, _ in arms}
+    for name in decodes:
+        sites |= decode_sites(root, MIPS_BASE + name)
     return sites
 
 

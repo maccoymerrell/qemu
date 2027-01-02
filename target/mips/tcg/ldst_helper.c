@@ -210,7 +210,11 @@ void helper_sdr(CPUMIPSState *env, target_ulong arg1, target_ulong arg2,
 }
 #endif /* TARGET_MIPS64 */
 
-static const int multiple_regs[] = { 16, 17, 18, 19, 20, 21, 22, 23, 30 };
+/*
+ * PLAN 04 §2.1: "one load or store position the instruction performs inside a
+ * helper, invisible to the op-walk"
+ */
+const int multiple_regs[9] = { 16, 17, 18, 19, 20, 21, 22, 23, 30 };
 
 void helper_lwm(CPUMIPSState *env, target_ulong addr, target_ulong reglist,
                 uint32_t mem_idx)

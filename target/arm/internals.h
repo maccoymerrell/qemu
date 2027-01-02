@@ -30,6 +30,11 @@
 #include "tcg/tcg-gvec-desc.h"
 #include "syndrome.h"
 #include "cpu-features.h"
+/*
+ * PLAN 04 §2.5: "**Device and global gates**, per target at the writers 02a
+ * §5's leak list names"
+ */
+#include "qemu/plugin.h"
 
 /* register banks for CPU modes */
 #define BANK_USRSYS 0
@@ -1106,10 +1111,51 @@ static inline bool regime_is_user(CPUARMState *env, ARMMMUIdx mmu_idx)
     }
 }
 
+/*
+ * PLAN 04 §2.5: "Each applies the architectural-register half (rolled back)
+ * and skips the device half."
+ * Whether the caller is the execution of @cs's own wrong-path session: what
+ * it writes in the CPU's state goes back with the rest, and the timers, the
+ * lines and the interrupt request, which are kept outside that state, are
+ * not its to move.  A timer's callback and a device's line arrive on
+ * another thread, or between two blocks, and are none of it.
+ */
+static inline bool arm_spec_own(CPUState *cs)
+{
+    return cpu_plugin_spec_mode(cs) && current_cpu == cs;
+}
+
+/*
+ * PLAN 02 §6.3: "Privilege and translation regime stay as they were at the
+ * terminator."
+ * The state the translation regime is read from.  A wrong-path session's
+ * write of a translation table base register, of a translation control
+ * register or of SCTLR is made in the CPU's state, where the session's
+ * younger reads find it; the tables walked, their geometry and whether
+ * translation is on stay the terminator's, read from the state the session
+ * began in.
+ * PLAN 02a §5: "A write to such a register still updates the value younger
+ * session reads see."
+ */
+static inline const CPUARMState *arm_regime_env(CPUARMState *env)
+{
+    const CPUARMState *held = cpu_plugin_spec_began(env_cpu(env));
+
+    return held ? held : env;
+}
+
+/*
+ * PLAN 04 §2.5: "for an exception return the restored PC) and exits the
+ * block; user mode: `outcome.target = NONE`."
+ * The instruction the syscall_vector hook is asked about beside the traps,
+ * which it is asked about by the exception each raises.
+ */
+#define ARM_VECTOR_ERET (-1)
+
 /* Return the SCTLR value which controls this address translation regime */
 static inline uint64_t regime_sctlr(CPUARMState *env, ARMMMUIdx mmu_idx)
 {
-    return env->cp15.sctlr_el[regime_el(env, mmu_idx)];
+    return arm_regime_env(env)->cp15.sctlr_el[regime_el(env, mmu_idx)];
 }
 
 /*
@@ -1125,8 +1171,14 @@ static inline uint64_t regime_sctlr(CPUARMState *env, ARMMMUIdx mmu_idx)
 /* Return the value of the TCR controlling this translation regime */
 static inline uint64_t regime_tcr(CPUARMState *env, ARMMMUIdx mmu_idx)
 {
+    /*
+     * PLAN 02 §6.3: "Privilege and translation regime stay as they were at
+     * the terminator."
+     */
+    const CPUARMState *regime = arm_regime_env(env);
+
     if (mmu_idx == ARMMMUIdx_Stage2) {
-        return env->cp15.vtcr_el2;
+        return regime->cp15.vtcr_el2;
     }
     if (mmu_idx == ARMMMUIdx_Stage2_S) {
         /*
@@ -1137,11 +1189,11 @@ static inline uint64_t regime_tcr(CPUARMState *env, ARMMMUIdx mmu_idx)
          * If a future architecture change defines bits in VSTCR_EL2 that
          * overlap with these VTCR_EL2 fields we may need to revisit this.
          */
-        uint64_t v = env->cp15.vstcr_el2 & ~VTCR_SHARED_FIELD_MASK;
-        v |= env->cp15.vtcr_el2 & VTCR_SHARED_FIELD_MASK;
+        uint64_t v = regime->cp15.vstcr_el2 & ~VTCR_SHARED_FIELD_MASK;
+        v |= regime->cp15.vtcr_el2 & VTCR_SHARED_FIELD_MASK;
         return v;
     }
-    return env->cp15.tcr_el[regime_el(env, mmu_idx)];
+    return regime->cp15.tcr_el[regime_el(env, mmu_idx)];
 }
 
 /* Return true if the translation regime is using LPAE format page tables */

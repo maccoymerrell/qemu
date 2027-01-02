@@ -2039,6 +2039,26 @@ void cpu_plugin_state_restore(CPUState *cpu)
 }
 
 /*
+ * PLAN 02 §6.3: "Privilege and translation regime stay as they were at the
+ * terminator."
+ * The state @cpu's session began in, for a target whose translation regime
+ * is registers its translated code reads in place: the session's own writes
+ * are in the vCPU's state, and the regime is read here.  Behind a system
+ * call or an exception return that is the state the instruction began in,
+ * which the session was opened from; behind any other terminator it is the
+ * state saved.  NULL where no session is open.
+ */
+const void *cpu_plugin_spec_began(const CPUState *cpu)
+{
+    const SpecSession *s = cpu->plugin_spec;
+
+    if (!cpu->plugin_spec_mode) {
+        return NULL;
+    }
+    return s->from_of ? s->from_state : s->saved_state;
+}
+
+/*
  * PLAN 02 §6.3: "Turning the wrong path on, or changing `wpdepth`, changes
  * nothing on the correct path."
  * The execution the session runs within is put aside as the session opens

@@ -239,19 +239,27 @@ static bool regime_translation_big_endian(CPUARMState *env, ARMMMUIdx mmu_idx)
     return (regime_sctlr(env, mmu_idx) & SCTLR_EE) != 0;
 }
 
-/* Return the TTBR associated with this translation regime */
+/*
+ * Return the TTBR associated with this translation regime
+ * PLAN 02 §6.3: "Privilege and translation regime stay as they were at the
+ * terminator."
+ * The tables a wrong-path session's accesses are walked from are those in
+ * force as it opened, whatever its instructions wrote to a base register.
+ */
 static uint64_t regime_ttbr(CPUARMState *env, ARMMMUIdx mmu_idx, int ttbrn)
 {
+    const CPUARMState *regime = arm_regime_env(env);
+
     if (mmu_idx == ARMMMUIdx_Stage2) {
-        return env->cp15.vttbr_el2;
+        return regime->cp15.vttbr_el2;
     }
     if (mmu_idx == ARMMMUIdx_Stage2_S) {
-        return env->cp15.vsttbr_el2;
+        return regime->cp15.vsttbr_el2;
     }
     if (ttbrn == 0) {
-        return env->cp15.ttbr0_el[regime_el(env, mmu_idx)];
+        return regime->cp15.ttbr0_el[regime_el(env, mmu_idx)];
     } else {
-        return env->cp15.ttbr1_el[regime_el(env, mmu_idx)];
+        return regime->cp15.ttbr1_el[regime_el(env, mmu_idx)];
     }
 }
 
@@ -815,6 +823,17 @@ static uint64_t arm_casq_ptw(CPUARMState *env, uint64_t old_val,
 #if defined(TARGET_AARCH64) && defined(CONFIG_TCG)
     uint64_t cur_val;
     void *host = ptw->out_host;
+
+    /*
+     * PLAN 04 §2.5: "page-table A/D writeback on all four. Each applies the
+     * architectural-register half (rolled back) and skips the device half."
+     * A wrong-path session's walk goes on as if the access flag and the
+     * dirty state had been set, and the descriptor in memory is left as it
+     * was.
+     */
+    if (cpu_plugin_spec_mode(env_cpu(env))) {
+        return new_val;
+    }
 
     if (unlikely(!host)) {
         /* Page table in MMIO Memory Region */
@@ -3791,7 +3810,13 @@ const char *arm_plugin_state(CPUState *cs, unsigned int *priv, uint64_t *root,
     ARMMMUIdx s1 = arm_stage1_mmu_idx(env);
 
     *priv = arm_current_el(env);
-    *root = env->cp15.ttbr0_el[regime_el(env, s1)] & MAKE_64BIT_MASK(1, 47);
+    /*
+     * PLAN 02 §6.3: "Privilege and translation regime stay as they were at
+     * the terminator."
+     * The root in force inside a wrong-path session is the one it opened
+     * under, so a session's write of the register changes none.
+     */
+    *root = regime_ttbr(env, s1, 0) & MAKE_64BIT_MASK(1, 47);
     *programmed = true;
     *paging = !regime_translation_disabled(env, s1, arm_security_space(env));
     return NULL;

@@ -944,6 +944,19 @@ static bool arm_cpu_exec_interrupt(CPUState *cs, int interrupt_request)
 
 #endif /* CONFIG_TCG && !CONFIG_USER_ONLY */
 
+/*
+ * PLAN 04 §2.5: "Each applies the architectural-register half (rolled back)
+ * and skips the device half."
+ * Whether a virtual interrupt's request may follow the registers now.  The
+ * bits of HCR_EL2 and HCRX_EL2 a wrong-path session's instruction wrote go
+ * back with the rest; the vCPU's interrupt request is kept outside the
+ * state a session puts back, and is not the session's to raise or to lower.
+ */
+static bool arm_virq_request_follows(CPUState *cs)
+{
+    return !arm_spec_own(cs);
+}
+
 void arm_cpu_update_virq(ARMCPU *cpu)
 {
     /*
@@ -957,7 +970,8 @@ void arm_cpu_update_virq(ARMCPU *cpu)
         !(arm_hcrx_el2_eff(env) & HCRX_VINMI)) ||
         (env->irq_line_state & CPU_INTERRUPT_VIRQ);
 
-    if (new_state != ((cs->interrupt_request & CPU_INTERRUPT_VIRQ) != 0)) {
+    if (arm_virq_request_follows(cs) &&
+        new_state != ((cs->interrupt_request & CPU_INTERRUPT_VIRQ) != 0)) {
         if (new_state) {
             cpu_interrupt(cs, CPU_INTERRUPT_VIRQ);
         } else {
@@ -979,7 +993,12 @@ void arm_cpu_update_vfiq(ARMCPU *cpu)
         !(arm_hcrx_el2_eff(env) & HCRX_VFNMI)) ||
         (env->irq_line_state & CPU_INTERRUPT_VFIQ);
 
-    if (new_state != ((cs->interrupt_request & CPU_INTERRUPT_VFIQ) != 0)) {
+    /*
+     * PLAN 04 §2.5: "Each applies the architectural-register half (rolled
+     * back) and skips the device half."
+     */
+    if (arm_virq_request_follows(cs) &&
+        new_state != ((cs->interrupt_request & CPU_INTERRUPT_VFIQ) != 0)) {
         if (new_state) {
             cpu_interrupt(cs, CPU_INTERRUPT_VFIQ);
         } else {
@@ -1001,7 +1020,12 @@ void arm_cpu_update_vinmi(ARMCPU *cpu)
                       (arm_hcrx_el2_eff(env) & HCRX_VINMI)) ||
         (env->irq_line_state & CPU_INTERRUPT_VINMI);
 
-    if (new_state != ((cs->interrupt_request & CPU_INTERRUPT_VINMI) != 0)) {
+    /*
+     * PLAN 04 §2.5: "Each applies the architectural-register half (rolled
+     * back) and skips the device half."
+     */
+    if (arm_virq_request_follows(cs) &&
+        new_state != ((cs->interrupt_request & CPU_INTERRUPT_VINMI) != 0)) {
         if (new_state) {
             cpu_interrupt(cs, CPU_INTERRUPT_VINMI);
         } else {
@@ -1021,7 +1045,12 @@ void arm_cpu_update_vfnmi(ARMCPU *cpu)
     bool new_state = (arm_hcr_el2_eff(env) & HCR_VF) &&
                       (arm_hcrx_el2_eff(env) & HCRX_VFNMI);
 
-    if (new_state != ((cs->interrupt_request & CPU_INTERRUPT_VFNMI) != 0)) {
+    /*
+     * PLAN 04 §2.5: "Each applies the architectural-register half (rolled
+     * back) and skips the device half."
+     */
+    if (arm_virq_request_follows(cs) &&
+        new_state != ((cs->interrupt_request & CPU_INTERRUPT_VFNMI) != 0)) {
         if (new_state) {
             cpu_interrupt(cs, CPU_INTERRUPT_VFNMI);
         } else {
@@ -1040,7 +1069,12 @@ void arm_cpu_update_vserr(ARMCPU *cpu)
 
     bool new_state = env->cp15.hcr_el2 & HCR_VSE;
 
-    if (new_state != ((cs->interrupt_request & CPU_INTERRUPT_VSERR) != 0)) {
+    /*
+     * PLAN 04 §2.5: "Each applies the architectural-register half (rolled
+     * back) and skips the device half."
+     */
+    if (arm_virq_request_follows(cs) &&
+        new_state != ((cs->interrupt_request & CPU_INTERRUPT_VSERR) != 0)) {
         if (new_state) {
             cpu_interrupt(cs, CPU_INTERRUPT_VSERR);
         } else {
@@ -1050,6 +1084,20 @@ void arm_cpu_update_vserr(ARMCPU *cpu)
 }
 
 #ifndef CONFIG_USER_ONLY
+static void arm_cpu_set_irq(void *opaque, int irq, int level);
+
+/*
+ * PLAN 04 §2.5: "externally caused changes to Arm `irq_line_state`, RISC-V
+ * `mip`, MIPS `Cause.IP7..2` during a session are logged outside the
+ * snapshot and re-applied over the restore; the guest's own writes roll
+ * back."
+ * The change of a line set aside, made once the session has ended.
+ */
+static void arm_spec_replay_irq(CPUState *cs, uint64_t irq, uint64_t level)
+{
+    arm_cpu_set_irq(ARM_CPU(cs), irq, level);
+}
+
 static void arm_cpu_set_irq(void *opaque, int irq, int level)
 {
     ARMCPU *cpu = opaque;
@@ -1071,6 +1119,19 @@ static void arm_cpu_set_irq(void *opaque, int irq, int level)
          * have EL2 support we don't care. (Unless the guest is doing something
          * silly this will only be calls saying "level is still 0".)
          */
+        return;
+    }
+
+    /*
+     * PLAN 04 §2.5: "externally caused changes to Arm `irq_line_state`,
+     * RISC-V `mip`, MIPS `Cause.IP7..2` during a session are logged outside
+     * the snapshot and re-applied over the restore"
+     * The level of a line is kept in the state a wrong-path session saves
+     * and puts back, and the interrupt request it drives is kept outside
+     * it: a change of the line that arrives while the session is open is
+     * set aside whole, and made when the session has ended.
+     */
+    if (cpu_plugin_spec_defer_line(cs, arm_spec_replay_irq, irq, level)) {
         return;
     }
 
@@ -2767,6 +2828,56 @@ static void arm_plugin_context(CPUState *cs, uint64_t *pc, uint64_t *tp,
     *tp = env->cp15.tpidr_el[0];
     *sp = is_a64(env) ? env->xregs[31] : env->regs[13];
 }
+
+/*
+ * PLAN 04 §2.5: "Arm `VBAR_ELx` + the synchronous offset, RISC-V
+ * `stvec`/`mtvec` by delegation, MIPS `EBase + 0x180`; for an exception
+ * return the restored PC)"
+ * Where the instruction @insn sends control, read and not performed.  A
+ * trap is asked about by the exception it raises, with the level it targets
+ * in place as the raise leaves it: it goes to that level's vector base, at
+ * the synchronous entry for the level and the stack pointer it comes from
+ * (0x0 and 0x200 from the level itself, on SP_EL0 and on its own stack
+ * pointer; 0x400 and 0x600 from a lower level, as the level just below the
+ * target is AArch64 or AArch32).  A call the emulator serves itself, of the
+ * firmware interface or of semihosting, enters no handler and goes on after
+ * itself: the PC is past a firmware call already, and at a semihosting
+ * call.  An exception return goes where its helper read it was to go, and
+ * has left that in the PC.
+ */
+static uint64_t arm_syscall_vector(CPUState *cs, int insn)
+{
+    ARMCPU *cpu = ARM_CPU(cs);
+    CPUARMState *env = &cpu->env;
+    unsigned int cur_el = arm_current_el(env);
+    unsigned int new_el = env->exception.target_el;
+    uint64_t hcr, addr;
+    bool lower_a64;
+
+    if (insn == ARM_VECTOR_ERET) {
+        return env->pc;
+    }
+    if (insn == EXCP_SEMIHOST) {
+        return env->pc + 4;
+    }
+    if ((insn == EXCP_HVC || insn == EXCP_SMC) &&
+        arm_is_psci_call(cpu, insn)) {
+        return env->pc;
+    }
+    addr = env->cp15.vbar_el[new_el];
+    if (cur_el >= new_el) {
+        return addr + (pstate_read(env) & PSTATE_SP ? 0x200 : 0);
+    }
+    lower_a64 = is_a64(env);
+    hcr = arm_hcr_el2_eff(env);
+    if (new_el == 3) {
+        lower_a64 = env->cp15.scr_el3 & SCR_RW;
+    } else if (new_el == 2 &&
+               (hcr & (HCR_E2H | HCR_TGE)) != (HCR_E2H | HCR_TGE)) {
+        lower_a64 = hcr & HCR_RW;
+    }
+    return addr + (lower_a64 ? 0x400 : 0x600);
+}
 #endif
 
 static const TCGCPUOps arm_tcg_ops = {
@@ -2798,6 +2909,12 @@ static const TCGCPUOps arm_tcg_ops = {
     .probe_translate_idx = arm_probe_translate_idx,
     .debug_translate = arm_debug_translate,
     .walk_page_tables = arm_walk_page_tables,
+    /*
+     * PLAN 04 §2.5: "Arm `VBAR_ELx` + the synchronous offset, RISC-V
+     * `stvec`/`mtvec` by delegation, MIPS `EBase + 0x180`; for an exception
+     * return the restored PC)"
+     */
+    .syscall_vector = arm_syscall_vector,
     .cpu_exec_interrupt = arm_cpu_exec_interrupt,
     .cpu_exec_halt = arm_cpu_exec_halt,
     .do_interrupt = arm_cpu_do_interrupt,

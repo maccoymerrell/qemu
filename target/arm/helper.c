@@ -1107,9 +1107,39 @@ static bool pmu_counter_enabled(CPUARMState *env, uint8_t counter)
 static void pmu_update_irq(CPUARMState *env)
 {
     ARMCPU *cpu = env_archcpu(env);
+
+    /*
+     * PLAN 04 §2.5: "Each applies the architectural-register half (rolled
+     * back) and skips the device half."
+     * The overflow status and the enables a wrong-path session's
+     * instruction wrote go back with the rest; the monitors' interrupt line
+     * is not the session's to drive.
+     */
+    if (arm_spec_own(env_cpu(env))) {
+        return;
+    }
     qemu_set_irq(cpu->pmu_interrupt, (env->cp15.c9_pmcr & PMCRE) &&
             (env->cp15.c9_pminten & env->cp15.c9_pmovsr));
 }
+
+/*
+ * PLAN 02a §5: "No write reaches guest memory, a device, page-table accessed
+ * or dirty bits, a translation or system register's effect, a TLB, an
+ * interrupt line, a timer or the halt state."
+ * The counter a wrong-path session's instruction wrote or enabled is the
+ * session's and goes back with the rest; the timer that waits for a counter
+ * of the correct path to overflow is not the session's to move.  The
+ * timer's own callback is none of a session's execution and arms it as
+ * ever.
+ */
+#ifndef CONFIG_USER_ONLY
+static void pmu_timer_anticipate(CPUARMState *env, int64_t overflow_at)
+{
+    if (!arm_spec_own(env_cpu(env))) {
+        timer_mod_anticipate_ns(env_archcpu(env)->pmu_timer, overflow_at);
+    }
+}
+#endif
 
 static bool pmccntr_clockdiv_enabled(CPUARMState *env)
 {
@@ -1199,8 +1229,11 @@ static void pmccntr_op_finish(CPUARMState *env)
 
             if (!sadd64_overflow(qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL),
                                  overflow_in, &overflow_at)) {
-                ARMCPU *cpu = env_archcpu(env);
-                timer_mod_anticipate_ns(cpu->pmu_timer, overflow_at);
+                /*
+                 * PLAN 04 §2.5: "Each applies the architectural-register
+                 * half (rolled back) and skips the device half."
+                 */
+                pmu_timer_anticipate(env, overflow_at);
             }
         }
 #endif
@@ -1256,8 +1289,13 @@ static void pmevcntr_op_finish(CPUARMState *env, uint8_t counter)
 
             if (!sadd64_overflow(qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL),
                                  overflow_in, &overflow_at)) {
-                ARMCPU *cpu = env_archcpu(env);
-                timer_mod_anticipate_ns(cpu->pmu_timer, overflow_at);
+                /*
+                 * PLAN 02a §5: "No write reaches guest memory, a device,
+                 * page-table accessed or dirty bits, a translation or system
+                 * register's effect, a TLB, an interrupt line, a timer or
+                 * the halt state."
+                 */
+                pmu_timer_anticipate(env, overflow_at);
             }
         }
 #endif
@@ -2499,6 +2537,16 @@ static void gt_update_irq(ARMCPU *cpu, int timeridx)
         irqstate = 0;
     }
 
+    /*
+     * PLAN 04 §2.5: "Each applies the architectural-register half (rolled
+     * back) and skips the device half."
+     * The control register a wrong-path session's instruction wrote goes
+     * back with the rest; the timer's line into the interrupt controller is
+     * not the session's to drive.
+     */
+    if (arm_spec_own(CPU(cpu))) {
+        return;
+    }
     qemu_set_irq(cpu->gt_timer_outputs[timeridx], irqstate);
     trace_arm_gt_update_irq(timeridx, irqstate);
 }
@@ -2648,7 +2696,17 @@ static void gt_recalc_timer(ARMCPU *cpu, int timeridx)
          * set the timer for as far in the future as possible. When the
          * timer expires we will reset the timer for any remaining period.
          */
-        if (nexttick > INT64_MAX / gt_cntfrq_period_ns(cpu)) {
+        /*
+         * PLAN 04 §2.5: "Each applies the architectural-register half
+         * (rolled back) and skips the device half."
+         * The compare value, the enable and the status a wrong-path
+         * session's instruction left are its own to read and go back with
+         * the rest; the timer that waits for the compare value the correct
+         * path wrote is not the session's to move or to stop.
+         */
+        if (arm_spec_own(CPU(cpu))) {
+            /* the session's: the timer stays as it is armed */
+        } else if (nexttick > INT64_MAX / gt_cntfrq_period_ns(cpu)) {
             timer_mod_ns(cpu->gt_timer[timeridx], INT64_MAX);
         } else {
             timer_mod(cpu->gt_timer[timeridx], nexttick);
@@ -2657,7 +2715,9 @@ static void gt_recalc_timer(ARMCPU *cpu, int timeridx)
     } else {
         /* Timer disabled: ISTATUS and timer output always clear */
         gt->ctl &= ~4;
-        timer_del(cpu->gt_timer[timeridx]);
+        if (!arm_spec_own(CPU(cpu))) {
+            timer_del(cpu->gt_timer[timeridx]);
+        }
         trace_arm_gt_recalc_disabled(timeridx);
     }
     gt_update_irq(cpu, timeridx);
@@ -3933,13 +3993,29 @@ static uint64_t pmsav7_read(CPUARMState *env, const ARMCPRegInfo *ri)
     return *u32p;
 }
 
+/*
+ * PLAN 04 §2.5: "Registers past the marker that a wrong path could write are
+ * gated at their writers instead (x86 MTRR and machine-check banks; Arm
+ * PMSA/SAU)."
+ * The region registers of the protected memory system architecture, and
+ * the registers that select among them, stand past end_reset_fields, the
+ * regions in arrays the CPU's state only points to: the state a wrong-path
+ * session puts back holds none of them, so a session's write of one is not
+ * made.  An M-profile CPU reaches its own, and the security attribution
+ * unit's, through memory, where a session's store stays in its buffer.
+ */
+static bool pmsa_spec_withheld(CPUARMState *env)
+{
+    return cpu_plugin_spec_mode(env_cpu(env));
+}
+
 static void pmsav7_write(CPUARMState *env, const ARMCPRegInfo *ri,
                          uint64_t value)
 {
     ARMCPU *cpu = env_archcpu(env);
     uint32_t *u32p = *(uint32_t **)raw_ptr(env, ri);
 
-    if (!u32p) {
+    if (!u32p || pmsa_spec_withheld(env)) {
         return;
     }
 
@@ -3954,6 +4030,9 @@ static void pmsav7_rgnr_write(CPUARMState *env, const ARMCPRegInfo *ri,
     ARMCPU *cpu = env_archcpu(env);
     uint32_t nrgs = cpu->pmsav7_dregion;
 
+    if (pmsa_spec_withheld(env)) {
+        return;
+    }
     if (value >= nrgs) {
         qemu_log_mask(LOG_GUEST_ERROR,
                       "PMSAv7 RGNR write >= # supported regions, %" PRIu32
@@ -3969,6 +4048,9 @@ static void prbar_write(CPUARMState *env, const ARMCPRegInfo *ri,
 {
     ARMCPU *cpu = env_archcpu(env);
 
+    if (pmsa_spec_withheld(env)) {
+        return;
+    }
     tlb_flush(CPU(cpu)); /* Mappings may have changed - purge! */
     env->pmsav8.rbar[M_REG_NS][env->pmsav7.rnr[M_REG_NS]] = value;
 }
@@ -3983,6 +4065,13 @@ static void prlar_write(CPUARMState *env, const ARMCPRegInfo *ri,
 {
     ARMCPU *cpu = env_archcpu(env);
 
+    /*
+     * PLAN 04 §2.5: "Registers past the marker that a wrong path could write
+     * are gated at their writers instead"
+     */
+    if (pmsa_spec_withheld(env)) {
+        return;
+    }
     tlb_flush(CPU(cpu)); /* Mappings may have changed - purge! */
     env->pmsav8.rlar[M_REG_NS][env->pmsav7.rnr[M_REG_NS]] = value;
 }
@@ -4000,8 +4089,11 @@ static void prselr_write(CPUARMState *env, const ARMCPRegInfo *ri,
     /*
      * Ignore writes that would select not implemented region.
      * This is architecturally UNPREDICTABLE.
+     * PLAN 04 §2.5: "Registers past the marker that a wrong path could write
+     * are gated at their writers instead (x86 MTRR and machine-check banks;
+     * Arm PMSA/SAU)."
      */
-    if (value >= cpu->pmsav7_dregion) {
+    if (value >= cpu->pmsav7_dregion || pmsa_spec_withheld(env)) {
         return;
     }
 
@@ -4013,6 +4105,9 @@ static void hprbar_write(CPUARMState *env, const ARMCPRegInfo *ri,
 {
     ARMCPU *cpu = env_archcpu(env);
 
+    if (pmsa_spec_withheld(env)) {
+        return;
+    }
     tlb_flush(CPU(cpu)); /* Mappings may have changed - purge! */
     env->pmsav8.hprbar[env->pmsav8.hprselr] = value;
 }
@@ -4027,6 +4122,9 @@ static void hprlar_write(CPUARMState *env, const ARMCPRegInfo *ri,
 {
     ARMCPU *cpu = env_archcpu(env);
 
+    if (pmsa_spec_withheld(env)) {
+        return;
+    }
     tlb_flush(CPU(cpu)); /* Mappings may have changed - purge! */
     env->pmsav8.hprlar[env->pmsav8.hprselr] = value;
 }
@@ -4047,6 +4145,14 @@ static void hprenr_write(CPUARMState *env, const ARMCPRegInfo *ri,
     int rmax = MIN(cpu->pmsav8r_hdregion, 32);
     value &= MAKE_64BIT_MASK(0, rmax);
 
+    /*
+     * PLAN 04 §2.5: "Registers past the marker that a wrong path could write
+     * are gated at their writers instead (x86 MTRR and machine-check banks;
+     * Arm PMSA/SAU)."
+     */
+    if (pmsa_spec_withheld(env)) {
+        return;
+    }
     tlb_flush(CPU(cpu)); /* Mappings may have changed - purge! */
 
     /* Register alias is only valid for first 32 indexes */
@@ -4081,7 +4187,7 @@ static void hprselr_write(CPUARMState *env, const ARMCPRegInfo *ri,
      * Ignore writes that would select not implemented region.
      * This is architecturally UNPREDICTABLE.
      */
-    if (value >= cpu->pmsav8r_hdregion) {
+    if (value >= cpu->pmsav8r_hdregion || pmsa_spec_withheld(env)) {
         return;
     }
 
@@ -4095,6 +4201,14 @@ static void pmsav8r_regn_write(CPUARMState *env, const ARMCPRegInfo *ri,
     uint8_t index = (extract32(ri->opc0, 0, 1) << 4) |
                     (extract32(ri->crm, 0, 3) << 1) | extract32(ri->opc2, 2, 1);
 
+    /*
+     * PLAN 04 §2.5: "Registers past the marker that a wrong path could write
+     * are gated at their writers instead (x86 MTRR and machine-check banks;
+     * Arm PMSA/SAU)."
+     */
+    if (pmsa_spec_withheld(env)) {
+        return;
+    }
     tlb_flush(CPU(cpu)); /* Mappings may have changed - purge! */
 
     if (ri->opc1 & 4) {
@@ -7194,6 +7308,18 @@ static uint64_t rndr_readfn(CPUARMState *env, const ARMCPRegInfo *ri)
 
     /* Success sets NZCV = 0000.  */
     env->NF = env->CF = env->VF = 0, env->ZF = 1;
+
+    /*
+     * PLAN 04 §2.5: "an interrupt acknowledge, an entropy read, an unmapped
+     * page: no access, value 0, the load position recorded in
+     * `cpu->plugin_spec_absent` for the instruction;"
+     * A wrong-path session draws nothing from the entropy source: what the
+     * read fed is told absent.
+     */
+    if (cpu_plugin_spec_mode(env_cpu(env))) {
+        spec_loaded(env_cpu(env), true);
+        return 0;
+    }
 
     if (qemu_guest_getrandom(&ret, sizeof(ret), &err) < 0) {
         /*

@@ -25,6 +25,11 @@
 #include "exec/exec-all.h"
 #include "exec/cpu_ldst.h"
 #include "cpregs.h"
+/*
+ * PLAN 04 §2.5: "performs nothing and sets the PC to
+ * `TCGCPUOps::syscall_vector(cpu, insn)` — the one hook that"
+ */
+#include "accel/tcg/cpu-ops.h"
 
 #define SIGNBIT (uint32_t)0x80000000
 #define SIGNBIT64 ((uint64_t)1 << 63)
@@ -42,6 +47,29 @@ int exception_target_el(CPUARMState *env)
     }
 
     return target_el;
+}
+
+/*
+ * PLAN 04 §2.5: "each target's helper, under `plugin_spec_mode`, performs
+ * nothing and sets the PC to `TCGCPUOps::syscall_vector(cpu, insn)`"
+ * A system call or a trap instruction of a wrong-path session enters no
+ * handler and is served by no one: the PC is put where the trap would have
+ * gone, and the exit that follows ends the block there.  The exception is
+ * the one the instruction raises, with the level it targets in place.  In
+ * user mode the trap goes nowhere a session can follow, and the PC stays.
+ * PLAN 04 §2.5: "and exits the block; user mode: `outcome.target = NONE`."
+ */
+static void spec_trap_redirect(CPUARMState *env, uint32_t excp)
+{
+#ifndef CONFIG_USER_ONLY
+    CPUState *cs = env_cpu(env);
+    const TCGCPUOps *ops = cs->cc->tcg_ops;
+
+    if (cpu_plugin_spec_mode(cs) && is_a64(env) && ops->syscall_vector &&
+        ops->exception_class(cs) == RAISE_TRAP) {
+        env->pc = ops->syscall_vector(cs, excp);
+    }
+#endif
 }
 
 void raise_exception(CPUARMState *env, uint32_t excp,
@@ -66,6 +94,7 @@ void raise_exception(CPUARMState *env, uint32_t excp,
     cs->exception_index = excp;
     env->exception.syndrome = syndrome;
     env->exception.target_el = target_el;
+    spec_trap_redirect(env, excp);
     cpu_loop_exit(cs);
 }
 
@@ -402,6 +431,16 @@ void HELPER(wfi)(CPUARMState *env, uint32_t insn_len)
                         target_el);
     }
 
+    /*
+     * PLAN 04 §2.5: "**No host stops**: `hlt`/`wfi`/`wait` set no `halted`
+     * and retire;"
+     * A wfi of a wrong-path session goes on to the instruction after it as
+     * any instruction does.
+     */
+    if (cpu_plugin_spec_mode(cs)) {
+        return;
+    }
+
     cs->exception_index = EXCP_HLT;
     cs->halted = 1;
     cpu_loop_exit(cs);
@@ -448,6 +487,16 @@ void HELPER(wfit)(CPUARMState *env, uint64_t timeout)
     if (target_el) {
         env->pc -= 4;
         raise_exception(env, excp, syn_wfx(1, 0xe, 0, false), target_el);
+    }
+
+    /*
+     * PLAN 04 §2.5: "**No host stops**: `hlt`/`wfi`/`wait` set no `halted`
+     * and retire;"
+     * A wfit of a wrong-path session arms no timer for its timeout and
+     * waits for none.
+     */
+    if (cpu_plugin_spec_mode(cs)) {
+        return;
     }
 
     if (uadd64_overflow(timeout, offset, &nexttick)) {
@@ -504,6 +553,13 @@ void HELPER(exception_internal)(CPUARMState *env, uint32_t excp)
 
     assert(excp_is_internal(excp));
     cs->exception_index = excp;
+    /*
+     * PLAN 04 §2.5: "each target's helper, under `plugin_spec_mode`,
+     * performs nothing and sets the PC to `TCGCPUOps::syscall_vector(cpu,
+     * insn)`"
+     * A semihosting call of a wrong-path session is served by no one.
+     */
+    spec_trap_redirect(env, excp);
     cpu_loop_exit(cs);
 }
 
@@ -966,10 +1022,52 @@ void HELPER(tidcp_el0)(CPUARMState *env, uint32_t syndrome)
     }
 }
 
+/*
+ * PLAN 04 §2.5: "Arm `ARM_CP_IO` system registers; RISC-V
+ * `riscv_cpu_interrupt`, `timecmp`;"
+ * Whether a wrong-path session is making an access to @ri that it does not
+ * make.  A register marked ARM_CP_IO whose state the CPU's own state holds
+ * (a timer's, the performance monitors', HCR_EL2) is written and read as
+ * ever, and what its write would move outside that state is held back
+ * where it is moved (arm_spec_own()).  The registers of the interrupt
+ * controller's CPU interface are the device's own: the priority mask, the
+ * active priorities and the list registers are kept in it, an acknowledge
+ * and an end of interrupt change its pending and active state, and a
+ * software-generated interrupt goes to other CPUs.  They are the registers
+ * the GIC architecture allots CRn 12 with CRm 8 and above, the priority
+ * mask at CRn 4, CRm 6, and the 64-bit AArch32 forms at CRm 12.  A session
+ * makes no access to them.
+ * PLAN 02a §5: "A device load, an interrupt acknowledge, an entropy read: the
+ * emulator performs no access and reports the value **absent**"
+ */
+static bool spec_cp_reg_withheld(CPUARMState *env, const ARMCPRegInfo *ri)
+{
+    if (!(ri->type & ARM_CP_IO) || !cpu_plugin_spec_mode(env_cpu(env))) {
+        return false;
+    }
+    if (ri->type & ARM_CP_64BIT) {
+        return ri->cp == 15 && ri->crm == 12;
+    }
+    return (ri->crn == 12 && ri->crm >= 8) || (ri->crn == 4 && ri->crm == 6);
+}
+
+/*
+ * PLAN 04 §2.5: "no access, value 0, the load position recorded in
+ * `cpu->plugin_spec_absent` for the instruction;"
+ */
+static uint64_t spec_cp_reg_absent(CPUARMState *env)
+{
+    spec_loaded(env_cpu(env), true);
+    return 0;
+}
+
 void HELPER(set_cp_reg)(CPUARMState *env, const void *rip, uint32_t value)
 {
     const ARMCPRegInfo *ri = rip;
 
+    if (spec_cp_reg_withheld(env, ri)) {
+        return;
+    }
     if (ri->type & ARM_CP_IO) {
         bql_lock();
         ri->writefn(env, ri, value);
@@ -984,6 +1082,9 @@ uint32_t HELPER(get_cp_reg)(CPUARMState *env, const void *rip)
     const ARMCPRegInfo *ri = rip;
     uint32_t res;
 
+    if (spec_cp_reg_withheld(env, ri)) {
+        return spec_cp_reg_absent(env);
+    }
     if (ri->type & ARM_CP_IO) {
         bql_lock();
         res = ri->readfn(env, ri);
@@ -999,6 +1100,9 @@ void HELPER(set_cp_reg64)(CPUARMState *env, const void *rip, uint64_t value)
 {
     const ARMCPRegInfo *ri = rip;
 
+    if (spec_cp_reg_withheld(env, ri)) {
+        return;
+    }
     if (ri->type & ARM_CP_IO) {
         bql_lock();
         ri->writefn(env, ri, value);
@@ -1013,6 +1117,13 @@ uint64_t HELPER(get_cp_reg64)(CPUARMState *env, const void *rip)
     const ARMCPRegInfo *ri = rip;
     uint64_t res;
 
+    /*
+     * PLAN 02a §5: "A device load, an interrupt acknowledge, an entropy read:
+     * the emulator performs no access and reports the value **absent**"
+     */
+    if (spec_cp_reg_withheld(env, ri)) {
+        return spec_cp_reg_absent(env);
+    }
     if (ri->type & ARM_CP_IO) {
         bql_lock();
         res = ri->readfn(env, ri);
@@ -1274,8 +1385,16 @@ void HELPER(vesb)(CPUARMState *env)
         /* Set VDISR_EL2.A along with the syndrome. */
         env->cp15.vdisr_el2 = syndrome | (1u << 31);
 
-        /* Clear pending virtual SError */
+        /*
+         * Clear pending virtual SError
+         * PLAN 04 §2.5: "Each applies the architectural-register half (rolled
+         * back) and skips the device half."
+         * The bit a wrong-path session cleared goes back with the rest; the
+         * interrupt request stays the correct path's.
+         */
         env->cp15.hcr_el2 &= ~HCR_VSE;
-        cpu_reset_interrupt(env_cpu(env), CPU_INTERRUPT_VSERR);
+        if (!cpu_plugin_spec_mode(env_cpu(env))) {
+            cpu_reset_interrupt(env_cpu(env), CPU_INTERRUPT_VSERR);
+        }
     }
 }

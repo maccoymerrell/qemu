@@ -810,6 +810,19 @@ void tlb_flush_page_by_mmuidx_all_cpus_synced(CPUState *src_cpu,
     addr &= TARGET_PAGE_MASK;
 
     /*
+     * PLAN 02a §5: "No write reaches guest memory, a device, page-table
+     * accessed or dirty bits, a translation or system register's effect, a
+     * TLB, an interrupt line, a timer or the halt state."
+     * A flush of a page a wrong-path session asks of every vCPU is of the
+     * session's own tables, now: no other vCPU hears of it, and nothing of
+     * it waits for the correct path.
+     */
+    if (cpu_plugin_spec_mode(src_cpu)) {
+        tlb_flush_page_by_mmuidx_async_0(src_cpu, addr, idxmap);
+        return;
+    }
+
+    /*
      * Allocate memory to hold addr+idxmap only when needed.
      * See tlb_flush_page_by_mmuidx for details.
      */
@@ -1020,6 +1033,18 @@ void tlb_flush_range_by_mmuidx_all_cpus_synced(CPUState *src_cpu,
     d.len = len;
     d.idxmap = idxmap;
     d.bits = bits;
+
+    /*
+     * PLAN 02a §5: "No write reaches guest memory, a device, page-table
+     * accessed or dirty bits, a translation or system register's effect, a
+     * TLB, an interrupt line, a timer or the halt state."
+     * A flush of a range a wrong-path session asks of every vCPU is of the
+     * session's own tables, now, as its flush of a page is.
+     */
+    if (cpu_plugin_spec_mode(src_cpu)) {
+        tlb_flush_range_by_mmuidx_async_0(src_cpu, d);
+        return;
+    }
 
     /* Allocate a separate data block for each destination cpu.  */
     CPU_FOREACH(dst_cpu) {

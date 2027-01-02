@@ -683,6 +683,15 @@ void spec_lines_replay(CPUState *cpu);
  */
 void cpu_plugin_state_save(CPUState *cpu);
 void cpu_plugin_state_restore(CPUState *cpu);
+/*
+ * PLAN 02 §6.3: "Privilege and translation regime stay as they were at the
+ * terminator."
+ * cpu_plugin_spec_began(): the state @cpu's session began in, NULL where
+ * none is open.  A target whose translated code reads the registers of its
+ * translation regime in place reads the regime here while a session is
+ * open.
+ */
+const void *cpu_plugin_spec_began(const CPUState *cpu);
 Session cpu_plugin_spec_begin(CPUState *cpu);
 bool cpu_plugin_spec_from(CPUState *cpu);
 void cpu_plugin_spec_set_pc(Session session, uint64_t pc);
@@ -891,6 +900,11 @@ static inline void plugin_as_change(CPUState *cpu)
 static inline bool cpu_plugin_spec_mode(const CPUState *cpu)
 {
     return false;
+}
+
+static inline const void *cpu_plugin_spec_began(const CPUState *cpu)
+{
+    return NULL;
 }
 
 static inline void spec_store(CPUState *cpu, void *addr, const void *bytes,

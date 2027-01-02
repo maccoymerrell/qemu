@@ -553,6 +553,19 @@ void hw_watchpoint_update(ARMCPU *cpu, int n)
     int mask;
     int flags = BP_CPU | BP_STOP_BEFORE_ACCESS;
 
+    /*
+     * PLAN 04 §2.5: "Each applies the architectural-register half (rolled
+     * back) and skips the device half."
+     * The value and control registers a wrong-path session's instruction
+     * wrote go back with the rest.  The watchpoint the emulator keeps for
+     * them is in the vCPU's own list, outside the state a session puts
+     * back, where the state only points to it: it stays the one the
+     * registers of the correct path made.
+     */
+    if (cpu_plugin_spec_mode(CPU(cpu))) {
+        return;
+    }
+
     if (env->cpu_watchpoint[n]) {
         cpu_watchpoint_remove_by_ref(CPU(cpu), env->cpu_watchpoint[n]);
         env->cpu_watchpoint[n] = NULL;
@@ -658,6 +671,16 @@ void hw_breakpoint_update(ARMCPU *cpu, int n)
     vaddr addr;
     int bt;
     int flags = BP_CPU;
+
+    /*
+     * PLAN 04 §2.5: "Each applies the architectural-register half (rolled
+     * back) and skips the device half."
+     * As for a watchpoint: the breakpoint the emulator keeps stays the one
+     * the registers of the correct path made.
+     */
+    if (cpu_plugin_spec_mode(CPU(cpu))) {
+        return;
+    }
 
     if (env->cpu_breakpoint[n]) {
         cpu_breakpoint_remove_by_ref(CPU(cpu), env->cpu_breakpoint[n]);

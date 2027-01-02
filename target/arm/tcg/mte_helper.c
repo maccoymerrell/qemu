@@ -111,6 +111,18 @@ uint8_t *allocation_tag_mem_probe(CPUARMState *env, int ptr_mmu_idx,
         return NULL;
     }
 
+    /*
+     * PLAN 04 §2.5: "`probe_access` and `tlb_vaddr_to_host` return `NULL`
+     * under `plugin_spec_mode` so every bulk helper takes its instrumented
+     * slow path."
+     * The allocation tags are memory a helper writes through a host
+     * pointer.  A wrong-path session's store of a tag is given none, as a
+     * page with no tag storage gives none, and the tag is not stored.
+     */
+    if (tag_access == MMU_DATA_STORE && cpu_plugin_spec_mode(env_cpu(env))) {
+        return NULL;
+    }
+
     tags = page_get_target_data(clean_ptr);
 
     index = extract32(ptr, LOG2_TAG_GRANULE + 1,
@@ -189,6 +201,18 @@ uint8_t *allocation_tag_mem_probe(CPUARMState *env, int ptr_mmu_idx,
         cpu_check_watchpoint(env_cpu(env), ptr, ptr_size, attrs, wp, ra);
     }
 
+    /*
+     * PLAN 04 §2.5: "`probe_access` and `tlb_vaddr_to_host` return `NULL`
+     * under `plugin_spec_mode` so every bulk helper takes its instrumented
+     * slow path."
+     * The allocation tags are memory a helper writes through a host
+     * pointer.  A wrong-path session's store of a tag is given none, as a
+     * page with no tag storage gives none, and the tag is not stored.
+     */
+    if (tag_access == MMU_DATA_STORE && cpu_plugin_spec_mode(env_cpu(env))) {
+        return NULL;
+    }
+
     /* Convert to the physical address in tag space.  */
     tag_paddr = ptr_paddr >> (LOG2_TAG_GRANULE + 1);
 
@@ -249,7 +273,18 @@ uint64_t HELPER(irg)(CPUARMState *env, uint64_t rn, uint64_t rm)
      * the deterministic algorithm to function.  So we force a non-zero
      * SEED for that case.
      */
-    if (unlikely(seed == 0) && rrnd) {
+    if (unlikely(seed == 0) && rrnd && cpu_plugin_spec_mode(env_cpu(env))) {
+        /*
+         * PLAN 04 §2.5: "an interrupt acknowledge, an entropy read, an
+         * unmapped page: no access, value 0, the load position recorded in
+         * `cpu->plugin_spec_absent` for the instruction;"
+         * A wrong-path session draws nothing from the entropy source: the
+         * tag is chosen from the seed the helper falls back to where the
+         * source fails, and is told absent.
+         */
+        spec_loaded(env_cpu(env), true);
+        seed = 1;
+    } else if (unlikely(seed == 0) && rrnd) {
         do {
             Error *err = NULL;
             uint16_t two;
@@ -530,8 +565,13 @@ void HELPER(stgm)(CPUARMState *env, uint64_t ptr, uint64_t val)
     /*
      * Tag store only happens if the page support tags,
      * and if the OS has enabled access to the tags.
+     * PLAN 04 §2.5: "`probe_access` and `tlb_vaddr_to_host` return `NULL`
+     * under `plugin_spec_mode` so every bulk helper takes its instrumented
+     * slow path."
+     * The tag memory was asked for as for a load, which a wrong-path
+     * session is given; what it stores there is not stored.
      */
-    if (!tag_mem) {
+    if (!tag_mem || cpu_plugin_spec_mode(env_cpu(env))) {
         return;
     }
 

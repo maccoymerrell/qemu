@@ -32,6 +32,11 @@
  * (`helper_iret_protected`/`helper_sysret`/`helper_sysexit`,"
  */
 #include "qemu/plugin.h"
+/*
+ * PLAN 04 §2.5: "performs nothing and sets the PC to
+ * `TCGCPUOps::syscall_vector(cpu, insn)` — the one hook that"
+ */
+#include "accel/tcg/cpu-ops.h"
 #include "qemu/crc32c.h"
 #include "exec/cpu-common.h"
 #include "exec/exec-all.h"
@@ -648,6 +653,23 @@ void HELPER(exception_return)(CPUARMState *env, uint64_t new_pc)
      * execution** (the root register write that takes effect), with the new"
      */
     uint64_t root = arm_plugin_root(env);
+
+    /*
+     * PLAN 04 §2.5: "for an exception return the restored PC) and exits the
+     * block; user mode: `outcome.target = NONE`."
+     * A return of a wrong-path session restores nothing: the level, the
+     * state and the stack pointer stay as they were, and the block ends at
+     * the address the return read, which the hook is asked for.
+     * PLAN 02 §6.3: "Privilege and translation regime stay as they were at
+     * the terminator."
+     */
+    if (cpu_plugin_spec_mode(env_cpu(env))) {
+        CPUState *cs = env_cpu(env);
+
+        env->pc = new_pc;
+        env->pc = cs->cc->tcg_ops->syscall_vector(cs, ARM_VECTOR_ERET);
+        return;
+    }
 #endif
 
     aarch64_save_sp(env, cur_el);
@@ -832,7 +854,13 @@ void HELPER(dc_zva)(CPUARMState *env, uint64_t vaddr_in)
      */
     mem = tlb_vaddr_to_host(env, vaddr, MMU_DATA_STORE, mmu_idx);
 
-#ifndef CONFIG_USER_ONLY
+    /*
+     * PLAN 04 §2.5: "`probe_access` and `tlb_vaddr_to_host` return `NULL`
+     * under `plugin_spec_mode` so every bulk helper takes its instrumented
+     * slow path."
+     * A user-mode emulator has the slow path too: it is the one a
+     * wrong-path session's block takes there, and no other does.
+     */
     if (unlikely(!mem)) {
         /*
          * Trap if accessing an invalid page.  DC_ZVA requires that we supply
@@ -853,7 +881,6 @@ void HELPER(dc_zva)(CPUARMState *env, uint64_t vaddr_in)
             return;
         }
     }
-#endif
 
     set_helper_retaddr(ra);
     memset(mem, 0, blocklen);
@@ -966,6 +993,30 @@ static uint64_t page_limit_rev(uint64_t addr)
  * an exception or watchpoint. We guarantee not to take any faults
  * for bytes other than the first.
  */
+/*
+ * PLAN 04 §2.5: "`probe_access` and `tlb_vaddr_to_host` return `NULL` under
+ * `plugin_spec_mode` so every bulk helper takes its instrumented slow path."
+ * How many bytes the slow path of a step moves, of the @size the step may
+ * move: one, where it is the way round a page that host memory does not
+ * serve; and in a wrong-path session, whose every access takes it, as many
+ * as an iteration of the correct path moves from host memory, so that a
+ * session's iterations are the correct path's.  A copy's are no more than
+ * lie between its two addresses (@to, @from), as mops_apart() has them.
+ * PLAN 02a §5: "reporting each as on the correct path; no clamp shortens a
+ * `REP` or MOPS"
+ */
+static uint64_t mops_slow_bytes(CPUARMState *env, uint64_t size, uint64_t to,
+                                uint64_t from)
+{
+    uint64_t apart = to < from ? from - to : to - from;
+
+    if (!cpu_plugin_spec_mode(env_cpu(env))) {
+        return 1;
+    }
+    size = MIN(size, QEMU_PLUGIN_VALUE_MAX);
+    return apart ? MIN(size, apart) : size;
+}
+
 static uint64_t set_step(CPUARMState *env, uint64_t toaddr,
                          uint64_t setsize, uint32_t data, int memidx,
                          uint32_t *mtedesc, uintptr_t ra)
@@ -993,7 +1044,6 @@ static uint64_t set_step(CPUARMState *env, uint64_t toaddr,
      */
     mem = tlb_vaddr_to_host(env, toaddr, MMU_DATA_STORE, memidx);
 
-#ifndef CONFIG_USER_ONLY
     if (unlikely(!mem)) {
         /*
          * Slow-path: just do one byte write. This will handle the
@@ -1001,10 +1051,12 @@ static uint64_t set_step(CPUARMState *env, uint64_t toaddr,
          * For clean code pages, the next iteration will see
          * the page dirty and will use the fast path.
          */
-        cpu_stb_mmuidx_ra(env, toaddr, data, memidx, ra);
-        return 1;
+        setsize = mops_slow_bytes(env, setsize, 0, 0);
+        for (uint64_t i = 0; i < setsize; i++) {
+            cpu_stb_mmuidx_ra(env, toaddr + i, data, memidx, ra);
+        }
+        return setsize;
     }
-#endif
     /* Easy case: just memset the host memory */
     set_helper_retaddr(ra);
     memset(mem, data, setsize);
@@ -1033,7 +1085,14 @@ static uint64_t set_step_tags(CPUARMState *env, uint64_t toaddr,
      */
     mem = tlb_vaddr_to_host(env, cleanaddr, MMU_DATA_STORE, memidx);
 
-#ifndef CONFIG_USER_ONLY
+    /*
+     * PLAN 04 §2.5: "`probe_access` and `tlb_vaddr_to_host` return `NULL`
+     * under `plugin_spec_mode` so every bulk helper takes its instrumented
+     * slow path."
+     * A user-mode emulator has the slow path too, for a wrong-path
+     * session's block: its store is at the address the host pointer was
+     * asked for, the one a younger load of the session reads it back at.
+     */
     if (unlikely(!mem)) {
         /*
          * Slow-path: just do one write. This will handle the
@@ -1045,11 +1104,11 @@ static uint64_t set_step_tags(CPUARMState *env, uint64_t toaddr,
          */
         uint64_t repldata = data * 0x0101010101010101ULL;
         MemOpIdx oi16 = make_memop_idx(MO_TE | MO_128, memidx);
-        cpu_st16_mmu(env, toaddr, int128_make128(repldata, repldata), oi16, ra);
+        cpu_st16_mmu(env, cleanaddr, int128_make128(repldata, repldata), oi16,
+                     ra);
         mte_mops_set_tags(env, toaddr, 16, *mtedesc);
         return 16;
     }
-#endif
     /* Easy case: just memset the host memory */
     set_helper_retaddr(ra);
     memset(mem, data, setsize);
@@ -1455,28 +1514,34 @@ static uint64_t copy_step(CPUARMState *env, uint64_t toaddr, uint64_t fromaddr,
     /* PLAN 04 §2.2: "else a read-back of the bytes just transferred" */
     copysize = mops_apart(one, copysize, wmem, rmem);
 
-#ifndef CONFIG_USER_ONLY
     /*
      * If we don't have host memory for both source and dest then just
      * do a single byte copy. This will handle watchpoints, invalid pages,
      * etc correctly. For clean code pages, the next iteration will see
      * the page dirty and will use the fast path.
+     * PLAN 04 §2.5: "`probe_access` and `tlb_vaddr_to_host` return `NULL`
+     * under `plugin_spec_mode` so every bulk helper takes its instrumented
+     * slow path."
+     * A wrong-path session's copy is all of it by this path, in user mode
+     * too, an iteration's bytes at a time: loaded, and then stored.
      */
     if (unlikely(!rmem || !wmem)) {
-        uint8_t byte;
-        if (rmem) {
-            byte = *(uint8_t *)rmem;
-        } else {
-            byte = cpu_ldub_mmuidx_ra(env, fromaddr, rmemidx, ra);
+        uint8_t bytes[QEMU_PLUGIN_VALUE_MAX];
+
+        copysize = mops_slow_bytes(env, copysize, toaddr, fromaddr);
+        for (uint64_t i = 0; i < copysize; i++) {
+            bytes[i] = rmem ? ((uint8_t *)rmem)[i] :
+                       cpu_ldub_mmuidx_ra(env, fromaddr + i, rmemidx, ra);
         }
-        if (wmem) {
-            *(uint8_t *)wmem = byte;
-        } else {
-            cpu_stb_mmuidx_ra(env, toaddr, byte, wmemidx, ra);
+        for (uint64_t i = 0; i < copysize; i++) {
+            if (wmem) {
+                ((uint8_t *)wmem)[i] = bytes[i];
+            } else {
+                cpu_stb_mmuidx_ra(env, toaddr + i, bytes[i], wmemidx, ra);
+            }
         }
-        return 1;
+        return copysize;
     }
-#endif
     /* Easy case: just memmove the host memory */
     set_helper_retaddr(ra);
     memmove(wmem, rmem, copysize);
@@ -1532,28 +1597,35 @@ static uint64_t copy_step_rev(CPUARMState *env, uint64_t toaddr,
     /* PLAN 04 §2.2: "else a read-back of the bytes just transferred" */
     copysize = mops_apart(one, copysize, wmem, rmem);
 
-#ifndef CONFIG_USER_ONLY
     /*
      * If we don't have host memory for both source and dest then just
      * do a single byte copy. This will handle watchpoints, invalid pages,
      * etc correctly. For clean code pages, the next iteration will see
      * the page dirty and will use the fast path.
+     * PLAN 04 §2.5: "`probe_access` and `tlb_vaddr_to_host` return `NULL`
+     * under `plugin_spec_mode` so every bulk helper takes its instrumented
+     * slow path."
+     * A wrong-path session's copy is all of it by this path, in user mode
+     * too, an iteration's bytes at a time from the last down: loaded, and
+     * then stored.
      */
     if (unlikely(!rmem || !wmem)) {
-        uint8_t byte;
-        if (rmem) {
-            byte = *(uint8_t *)rmem;
-        } else {
-            byte = cpu_ldub_mmuidx_ra(env, fromaddr, rmemidx, ra);
+        uint8_t bytes[QEMU_PLUGIN_VALUE_MAX];
+
+        copysize = mops_slow_bytes(env, copysize, toaddr, fromaddr);
+        for (uint64_t i = 0; i < copysize; i++) {
+            bytes[i] = rmem ? *((uint8_t *)rmem - i) :
+                       cpu_ldub_mmuidx_ra(env, fromaddr - i, rmemidx, ra);
         }
-        if (wmem) {
-            *(uint8_t *)wmem = byte;
-        } else {
-            cpu_stb_mmuidx_ra(env, toaddr, byte, wmemidx, ra);
+        for (uint64_t i = 0; i < copysize; i++) {
+            if (wmem) {
+                *((uint8_t *)wmem - i) = bytes[i];
+            } else {
+                cpu_stb_mmuidx_ra(env, toaddr - i, bytes[i], wmemidx, ra);
+            }
         }
-        return 1;
+        return copysize;
     }
-#endif
     /*
      * Easy case: just memmove the host memory. Note that wmem and
      * rmem here point to the *last* byte to copy.

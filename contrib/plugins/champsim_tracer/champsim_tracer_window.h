@@ -25,7 +25,8 @@
 // SKELETON: open_segment, close_segment and finalize are written; the clock's tick, the
 // markers, the schedule and segment_name are declarations only.  What another part brings to
 // a segment's open and close lands with that part: the page mappings at the open (P4), the
-// cuts of a close with no boundary coming (T3), the body's end (T9), the sidecar (T10).
+// cuts of a close with no boundary coming (T3), the count of entries the body ends with (T9's
+// emitter), the sidecar (T10).
 
 #ifndef CHAMPSIM_TRACER_WINDOW_H
 #define CHAMPSIM_TRACER_WINDOW_H

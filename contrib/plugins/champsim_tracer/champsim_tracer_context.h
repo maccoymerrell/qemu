@@ -314,7 +314,9 @@ struct Context {
 
 // after the `after`-th; the registers a return from an exception left, a level the span did not
 // enter; or an entry, with what names its block (where it starts, its side, its instructions
-// as the entry's context had them) and the ordinals of the segments open at its seal.
+// as the entry's context had them) and the ordinals of the segments open at its seal.  An entry
+// that retired its terminator has its wrong path in each of those segments beside the segment's
+// ordinal, absent where it has none there; an entry that was cut has none in any.
 
 enum class Policy : uint8_t { LATCH, TRACE_ALL };
 

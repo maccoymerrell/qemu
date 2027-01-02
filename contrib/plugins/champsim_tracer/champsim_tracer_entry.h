@@ -187,7 +187,13 @@ void mem(unsigned int vcpu, qemu_plugin_meminfo_t info, uint64_t vaddr, void *ud
 // 03 T3.1 to T3.5, in order: apply the events queued since the last delivery; open or
 // continue an entry; append the instruction's accesses, values and lanes; at the terminator
 // take the outcome, resolve with T7 an END owed to the block (end_closes) and seal; the run
-// ends there where that END closed the last window (close_at_end).  An instruction that raised
+// ends there where that END closed the last window (close_at_end).  At a terminator of the
+// correct path the seal is made for each open segment in turn: the block's execution joins its
+// branch's history there (T5), the wrong path is chosen from it and run (T6), and the entry
+// goes to T9 with it.
+// PLAN 03 §T3: "on the correct path update the history (T5) and run the wrong-path driver
+// (T6), which sets `open.wrong_path`; seal `open` and hand it to T9."
+// An instruction that raised
 // is no part of the entry, and what it attempted is dropped.  The vCPU's position in its block
 // is kept for every instruction that retires, and an ungated context returns once it is: where
 // execution leaves a block with no event the next instruction to arrive is not the one the

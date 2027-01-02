@@ -20,6 +20,9 @@
 
 #include "champsim_tracer_emit.h"
 #include "champsim_tracer_window.h"
+// PLAN 03 §T3: "on the correct path update the history (T5) and run the wrong-path driver
+// (T6), which sets `open.wrong_path`; seal `open` and hand it to T9."
+#include "champsim_tracer_wrongpath.h"
 
 namespace champsim_tracer {
 
@@ -406,11 +409,92 @@ void untraced(std::unique_lock<std::mutex> &hold, unsigned int vcpu, const Insn 
     }
 }
 
+// What names the block of an entry taken out of the builder: where it starts, its side of the
+// kernel/user split, and its instructions as named where the entry opened (name_block).
+struct Named {
+    uint64_t start_pc = 0;
+    bool system = false;
+    std::vector<const Insn *> block;
+};
+
+// The wrong path of the block `entry` retired the terminator of, where it has one, run with the
+// vCPU's builder between blocks and without the Tracer's lock, and recorded in the segment of
+// ordinal `ordinal`.  `next` is the PC after the block.  Returns that segment, or null where it
+// closed meanwhile.
+// PLAN 03 §T3: "on the correct path update the history (T5) and run the wrong-path driver
+// (T6), which sets `open.wrong_path`; seal `open` and hand it to T9."
+// PLAN 03 §4: "guarded by one lock held for the duration of a mutation, never across a session"
+Segment *excursion(std::unique_lock<std::mutex> &hold, unsigned int vcpu, Entry &entry,
+                   const Insn *terminator, std::optional<uint64_t> vector, uint64_t next,
+                   uint64_t ordinal)
+{
+    VcpuBuild &build = vcpu_of(vcpu).build;
+    std::optional<uint64_t> start;
+
+    build.recorded = ordinal;
+    if (const Segment *segment = recorded_in(build)) {
+        start = choose(vcpu, segment->store, entry, *terminator, *entry.outcome, vector, next);
+    }
+    if (start) {
+        hold.unlock();
+        run(vcpu, entry, *start);
+        hold.lock();
+    }
+    return recorded_in(build);
+}
+
+// T3.5 at a correct-path terminator.  The entry leaves the builder, which is between blocks for
+// the excursion.  In each open segment the block is named, this execution joins its branch's
+// history, the wrong path is chosen from that history and run, and the entry goes to T9 with
+// it: each segment has a history, and so a wrong path, of its own.
+// PLAN 03 §T7: "overlapping regions are open at once, each receiving every entry and excursion
+// independently (their histories differ, so their wrong paths may differ: each gets its own)"
+// PLAN 03 §T5: "At every correct-path terminator seal, on the entry's template: `runs++`;
+// `targets[outcome.target]++`"
+void seal_terminator(std::unique_lock<std::mutex> &hold, unsigned int vcpu,
+                     const Insn *terminator, std::optional<uint64_t> vector)
+{
+    VcpuBuild &build = vcpu_of(vcpu).build;
+    std::vector<uint64_t> ordinals;
+
+    if (!hold.owns_lock()) {
+        hold.lock();
+    }
+    Entry entry = std::move(*build.open);
+    Named named{ build.start_pc, build.system, std::move(build.block) };
+
+    build.open.reset();
+    build.block.clear();
+    entry.thread_end = build.thread_ends;
+    for (const std::unique_ptr<Segment> &segment : tracer().segments) {
+        ordinals.push_back(segment->ordinal);
+    }
+    for (uint64_t ordinal : ordinals) {
+        build.recorded = ordinal;
+        Segment *segment = recorded_in(build);
+
+        entry.wrong_path.reset();
+        if (segment == nullptr) {
+            continue;
+        }
+        entry.tmpl = segment->store.find_or_create(named.start_pc, named.block, Origin::CP,
+                                                   named.system);
+        history_update(entry);
+        segment = excursion(hold, vcpu, entry, terminator, vector,
+                            named.block.back()->next_pc(), ordinal);
+        if (segment != nullptr) {
+            emit::push(*segment, entry);
+        }
+    }
+}
+
 // An instruction of a gated context goes into the entry its block has open, or opens one; the
-// one that ends its block closes the entry, with where control went.
+// one that ends its block closes the entry, with where control went.  `terminator` is the
+// instruction whose block the delivery ends where it ends one: the branch, where the delivery
+// is its delay slot's.
 // PLAN 03 §T3: "`how ∈ {TERMINATOR, CUT}`; a CUT entry has no `outcome` and no wrong path."
 void traced(std::unique_lock<std::mutex> &hold, unsigned int vcpu, const Insn *insn,
-            const InsnExec *exec)
+            const InsnExec *exec, const Insn *terminator)
 {
     const bool regdata = tracer().options.regdata;
     Vcpu &self = vcpu_of(vcpu);
@@ -436,7 +520,8 @@ void traced(std::unique_lock<std::mutex> &hold, unsigned int vcpu, const Insn *i
     const bool closes = end_closes(hold, vcpu);
 
     self.build.thread_ends = self.build.thread_ends || closes;
-    seal_locked(hold, vcpu, SealHow::TERMINATOR);
+    seal_terminator(hold, vcpu, terminator,
+                    exec->has_vector ? std::optional<uint64_t>(exec->vector) : std::nullopt);
     // What a completed system call changed beside its stated destinations has no place in the
     // block's template: it follows the call's entry as its thread's update.
     // PLAN 02 §3.2: "return value and whatever else it wrote) are recorded as the syscall's
@@ -615,7 +700,7 @@ void completed(std::unique_lock<std::mutex> &hold, unsigned int vcpu, const Insn
     const Insn *branch = self.build.branch != nullptr ? self.build.branch : insn;
 
     if (self.ctx.gated && !self.ctx.thread->exclusion) {
-        traced(hold, vcpu, insn, exec);
+        traced(hold, vcpu, insn, exec, branch);
     } else {
         untraced(hold, vcpu, insn, exec);
     }

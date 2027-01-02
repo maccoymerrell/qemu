@@ -14,7 +14,9 @@
 // PLAN 04 §3.10: "Backend 1 (`CstEncoder`) implements `format.rst` Part II with the planned
 // changes (f)–(k)"
 //
-// SKELETON: the class only.  Part T9 writes champsim_tracer_encode_cst.cc behind it.
+// SKELETON: the body's records, the mappings member and the trailer's profile block are
+// not written yet (entry, iframe, the two switches, regfile, the device requests, mappings
+// and end stop the run); part T9's entry path writes them.
 
 #ifndef CHAMPSIM_TRACER_ENCODE_CST_H
 #define CHAMPSIM_TRACER_ENCODE_CST_H

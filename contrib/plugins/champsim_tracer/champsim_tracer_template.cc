@@ -192,29 +192,6 @@ uint64_t hash_of(const Template &tmpl)
     return hash;
 }
 
-// 03 T2.1 in each open segment's store, for the instructions of one decode: the templates that
-// expect an instruction's PC take what the log now holds from it on.
-// PLAN 03 §T2: "If `VcpuDecode.open` exists and `f.pc == open.next_pc()`"
-//
-// No template is made here.  A block begins at a branch target, and a translation begins
-// wherever the emulator began translating: at the rest of a block a fault cut, at the second page
-// of a block, at code translated again, all of them the middle of a block.  Nor is a block a
-// translation holds one that runs: the segment may close, or its gate be off, before it does,
-// and a template's id says it executed.  T3 makes the template where an entry first names the
-// block, from the log (find_or_create).
-// PLAN 02 §0: "the instructions from a branch target up to and including the"
-// PLAN 01 §3.2: "every *true basic block* the program ran (branch target → next branch)"
-void place(const std::vector<const Insn *> &decoded)
-{
-    Tracer &state = tracer();
-
-    for (std::unique_ptr<Segment> &segment : state.segments) {
-        for (const Insn *insn : decoded) {
-            segment->store.resume(insn->pc, state.decoded);
-        }
-    }
-}
-
 // The target's registers under their generic ids, made once the target's name is known.
 const RegMap &reg_map()
 {
@@ -251,17 +228,29 @@ const Insn *Decoded::put(Insn &&insn)
     return list.front();
 }
 
-const Insn *Decoded::reach(const Insn *insn) const
+void Decoded::renew(const Insn *insn)
 {
-    while (!insn->ends_block()) {
-        const Insn *next = newest(insn->next_pc(), insn->slot_follows);
+    std::vector<Insn *> &list = at[insn->pc];
+    auto held = std::find(list.begin(), list.end(), insn);
 
-        if (next == nullptr) {
+    if (held != list.begin() && held != list.end()) {
+        std::rotate(list.begin(), held, held + 1);
+        changes++;
+    }
+}
+
+std::vector<const Insn *> Decoded::block(uint64_t start_pc, bool slot) const
+{
+    std::vector<const Insn *> insns;
+
+    for (const Insn *insn = newest(start_pc, slot); insn != nullptr;
+         insn = newest(insn->next_pc(), insn->slot_follows)) {
+        insns.push_back(insn);
+        if (insn->ends_block()) {
             break;
         }
-        insn = next;
     }
-    return insn;
+    return insns;
 }
 
 const Insn *Decoded::newest(uint64_t pc, bool slot) const
@@ -298,63 +287,42 @@ const Insn *Template::terminator() const
     return first != insns.end() ? *first : nullptr;
 }
 
-// The template under the PCs it expects next (`on`), or out from under them.
-void TemplateStore::expect(Template &tmpl, bool on)
-{
-    uint64_t pcs[2] = { tmpl.next_pc(), tmpl.next_pc() };
-
-    if (!tmpl.insns.empty() && tmpl.insns.back()->undefined) {
-        pcs[1] = tmpl.insns.back()->pc;
-    }
-    for (int i = 0; i < (pcs[0] == pcs[1] ? 1 : 2); i++) {
-        if (on) {
-            expecting.emplace(pcs[i], &tmpl);
-            continue;
-        }
-        auto range = expecting.equal_range(pcs[i]);
-        auto held = std::find_if(range.first, range.second,
-                                 [&tmpl](const auto &pair) { return pair.second == &tmpl; });
-        if (held != range.second) {
-            expecting.erase(held);
-        }
-    }
-}
-
-// Whether the template still stands for the bytes in memory: each of its instructions is the
-// most recent decode at its PC of what it is there, a slot or none.  An undefined last
-// instruction of a template not yet written gives way first to a decode of the same bytes that
+// PLAN 02 §3.1: "known only up to there, is completed under the same id when the rest is fetched"
+// Whether the template is the block `block`: its instructions are the block's first ones, and
+// all of them unless its own end is not decoded yet.  An undefined last instruction of a
+// template not yet written gives way first to the block's instruction of the same bytes that
 // has a word: the guest enabled what the instruction needs and ran it again.
 // PLAN 02 §1.7: "Changed bytes under a block's start PC mint a new revision of that block"
-bool TemplateStore::current(Template &tmpl, const Decoded &log) const
+bool TemplateStore::is_block(Template &tmpl, const std::vector<const Insn *> &block) const
 {
+    const size_t held = tmpl.insns.size();
+
+    if (held > block.size() || (held < block.size() && tmpl.complete())) {
+        return false;
+    }
     if (tmpl.insns.back()->undefined && !tmpl.written) {
         const Insn *tail = tmpl.insns.back();
-        const Insn *now = log.newest(tail->pc, tail->delay_slot);
+        const Insn *now = block[held - 1];
 
-        if (now != tail && !now->undefined && now->bytes == tail->bytes) {
+        if (now != tail && !now->undefined && now->pc == tail->pc && now->bytes == tail->bytes) {
             tmpl.insns.back() = now;
         }
     }
-    return std::all_of(tmpl.insns.begin(), tmpl.insns.end(), [&log](const Insn *insn) {
-        return log.newest(insn->pc, insn->delay_slot) == insn;
-    });
+    return std::equal(tmpl.insns.begin(), tmpl.insns.end(), block.begin());
 }
 
-// 03 T2.4 and T2.5: a template whose end is not in yet takes the instructions the log holds
-// from the PC it expects, up to its terminator and the terminator's slot: after a branch that
-// has one, the decode of the next instruction as its slot.
+// 03 T2.4 and T2.5: a template whose end was not decoded takes the rest of its block, up to its
+// terminator and the terminator's slot, or as far as the block is decoded now.
 // PLAN 03 §T2: "the template is complete; compute `hash`; `by_terminator[terminator pc] +=
 // template`"
-void TemplateStore::extend(Template &tmpl, const Decoded &log)
+void TemplateStore::complete_with(Template &tmpl, const std::vector<const Insn *> &block)
 {
-    while (!tmpl.complete()) {
-        const Insn *next = log.newest(tmpl.next_pc(), tmpl.insns.back()->slot_follows);
-
-        if (next == nullptr) {
-            expect(tmpl, true);
-            return;
-        }
-        tmpl.insns.push_back(next);
+    if (tmpl.insns.size() == block.size()) {
+        return;
+    }
+    tmpl.insns.assign(block.begin(), block.end());
+    if (!tmpl.complete()) {
+        return;
     }
     tmpl.hash = hash_of(tmpl);
     if (const Insn *terminator = tmpl.terminator()) {
@@ -362,69 +330,50 @@ void TemplateStore::extend(Template &tmpl, const Decoded &log)
     }
 }
 
-void TemplateStore::resume(uint64_t pc, const Decoded &log)
-{
-    std::vector<Template *> waiting;
-    auto range = expecting.equal_range(pc);
-
-    for (auto it = range.first; it != range.second; ++it) {
-        waiting.push_back(it->second);
-    }
-    for (Template *tmpl : waiting) {
-        expect(*tmpl, false);
-        if (current(*tmpl, log)) {
-            extend(*tmpl, log);
-        } else {
-            expect(*tmpl, true);
-        }
-    }
-}
-
-Template *TemplateStore::find_or_create(uint64_t start_pc, bool slot, const Decoded &log,
+Template *TemplateStore::find_or_create(uint64_t start_pc, const std::vector<const Insn *> &block,
                                         Origin origin, bool system)
 {
     std::vector<Template *> &revisions = by_start[start_pc];
-    const Insn *first = log.newest(start_pc, slot);
 
+    // The side is the state's the block runs in, so the same instructions at one PC lie on
+    // either side where the split depends on that state: machine-mode code that a wrong path
+    // walks at another privilege.  A template made for one is not the other's, or the path
+    // that came first would say what the other's block is.
+    // PLAN 02 §6.3: "Turning the wrong path on, or changing `wpdepth`, changes nothing"
     for (Template *known : revisions) {
-        // Whether its end is still awaited is asked first: an undefined last instruction
-        // that gives way to a terminator ends the template here.
-        const bool awaited = !known->complete();
-
-        if (known->insns.front()->delay_slot != slot) {
-            continue;
-        }
-        if (awaited) {
-            expect(*known, false);
-        }
-        if (current(*known, log)) {
-            if (awaited) {
-                extend(*known, log);
-            }
+        if (known->system == system && is_block(*known, block)) {
+            complete_with(*known, block);
             return known;
-        }
-        if (awaited) {
-            expect(*known, true);
         }
     }
 
     auto made = std::make_unique<Template>();
     Template *tmpl = made.get();
+    const Insn *first = block.front();
 
     tmpl->id = origin == Origin::STATIC ? next_static_id++ : next_id++;
     tmpl->start_pc = start_pc;
-    tmpl->insns.push_back(first);
     tmpl->origin = origin;
     // PLAN 03 §T2: "vaddr_is_kernel(start_pc); one value per block"
     tmpl->system = system;
     tmpl->symbol = first->symbol != nullptr ? first->symbol : "";
     by_id[tmpl->id] = std::move(made);
     revisions.insert(revisions.begin(), tmpl);
-    extend(*tmpl, log);
+    complete_with(*tmpl, block);
     return tmpl;
 }
 
 namespace {
+// The emulator's callback before an instruction that writes the stack pointer otherwise than
+// by arithmetic on it, or returns from an exception, in system mode: T4 reads the register as
+// it stands, which the instruction's delivery cannot give any more.
+// PLAN 02 §5.2: "each live thread's stack is its own memory, so no two live threads of one
+// address space enter or leave the kernel at the same stack pointer"
+void stack_ahead(unsigned int vcpu, void *)
+{
+    sp_ahead(vcpu);
+}
+
 // The `after` callback for the instruction last decoded: the marker's, where it ends a whole
 // START or END sequence of the translation, which is then the instructions before it by whole
 // slots; plain T3.after otherwise.  Each slot must be one instruction of the slot's width, so
@@ -452,6 +401,30 @@ qemu_plugin_after_insn_cb_t marker_ending(const std::vector<const Insn *> &decod
     }
     return after;
 }
+
+// The callbacks at a translation block's entry, and what they are told of the block.  They read
+// the registers: a thread's register file is read there, at the block's start.  The caller
+// holds the Tracer's lock.
+// PLAN 04 §3.7: "the `vcpu_tb_exec` callback registered per translation block with `udata =
+// n_insns`"
+void entry_callbacks(struct qemu_plugin_tb *tb)
+{
+    Tracer &state = tracer();
+    const BlockHead &head =
+        *state.heads.insert(BlockHead{ qemu_plugin_tb_vaddr(tb), qemu_plugin_tb_n_insns(tb) })
+             .first;
+
+    // `tick` runs where the vCPU's instructions are delivered or an event waits to be drained,
+    // and the emulator makes no call for it on a vCPU that has neither.  A vCPU another one
+    // asked to read its gate again is told so first, by its slot.
+    // PLAN 04 §3.7: "an inline add on a per-vCPU scoreboard plus a conditional callback at the
+    // next boundary"
+    qemu_plugin_register_vcpu_tb_exec_cond_cb(tb, asked, QEMU_PLUGIN_CB_NO_REGS,
+                                              QEMU_PLUGIN_COND_NE, state.refreshing, 0,
+                                              const_cast<BlockHead *>(&head));
+    qemu_plugin_register_vcpu_tb_exec_owed_cb(tb, tick, QEMU_PLUGIN_CB_R_REGS,
+                                              const_cast<BlockHead *>(&head));
+}
 } // namespace
 
 void translate(qemu_plugin_id_t, struct qemu_plugin_tb *tb)
@@ -476,33 +449,43 @@ void translate(qemu_plugin_id_t, struct qemu_plugin_tb *tb)
         // (template.id, index)`"
         // PLAN 03 §T2: "Marker test (T7.marker): the START and END sequences arrive whole
         // inside one translation block (P7)"
-        qemu_plugin_register_after_insn_cb(insn, marker_ending(decoded),
-                                           const_cast<Insn *>(logged));
+        const qemu_plugin_after_insn_cb_t ending = marker_ending(decoded);
+
+        qemu_plugin_register_after_insn_cb(insn, ending, const_cast<Insn *>(logged));
+        // The instruction that ends a marker is delivered wherever it runs.  In the kernel of a
+        // context that is not traced T4 is told the writes of the stack pointer that are not
+        // arithmetic on it, where the kernel goes from one thread's work to another's
+        // (`moved`), and the calls and returns, where it begins a thread (`went`).  The stack
+        // pointer is read ahead of an instruction that writes it otherwise than by arithmetic
+        // on it or returns from an exception, by the emulator's own callback before the
+        // instruction (`sp_ahead`): T4 judges the write by both its ends.
+        // PLAN 03 §T4: "an ungated context's `after` callbacks apply events and return."
+        // PLAN 02 §5.2: "each live thread's stack is its own memory, so no two live threads of
+        // one address space enter or leave the kernel at the same stack pointer"
+        const bool ahead = logged->sp_write >= SpWrite::FRAME || logged->kind == KIND_ERET;
+        const bool watched = state.system && (logged->sp_write >= SpWrite::FRAME ||
+                                              (logged->flags & (FLAG_CALL | FLAG_RETURN)) != 0);
+
+        qemu_plugin_after_insn_mark(insn, ending != after ? QEMU_PLUGIN_AFTER_ALWAYS
+                                          : watched       ? QEMU_PLUGIN_AFTER_WATCH
+                                                          : QEMU_PLUGIN_AFTER_UNMARKED);
+        if (state.system && ahead) {
+            qemu_plugin_register_vcpu_insn_exec_cb(insn, stack_ahead, QEMU_PLUGIN_CB_R_REGS,
+                                                   nullptr);
+        }
         qemu_plugin_register_vcpu_mem_cb(insn, mem, QEMU_PLUGIN_CB_NO_REGS, QEMU_PLUGIN_MEM_RW,
                                          const_cast<Insn *>(logged));
     }
-    place(decoded);
-    // PLAN 04 §3.7: "the `vcpu_tb_exec` callback registered per translation block with `udata =
-    // n_insns`"
-    // It reads the registers: a thread's register file is read there, at the block's start.
-    const BlockHead &head =
-        *state.heads.insert(BlockHead{ qemu_plugin_tb_vaddr(tb), qemu_plugin_tb_n_insns(tb) })
-             .first;
-
-    qemu_plugin_register_vcpu_tb_exec_cb(tb, tick, QEMU_PLUGIN_CB_R_REGS,
-                                         const_cast<BlockHead *>(&head));
+    entry_callbacks(tb);
 }
 
 // PLAN 04 §2.1: "returns the facts up to and including the first `kind != NONE` instruction
 // and, on MIPS, its slot"
 void decoded_at(const InsnFacts *facts, size_t n)
 {
-    std::vector<const Insn *> decoded;
-
     for (size_t i = 0; i < n; i++) {
-        decoded.push_back(tracer().decoded.put(decoded_insn(reg_map(), facts[i], nullptr)));
+        tracer().decoded.put(decoded_insn(reg_map(), facts[i], nullptr));
     }
-    place(decoded);
 }
 
 } // namespace champsim_tracer

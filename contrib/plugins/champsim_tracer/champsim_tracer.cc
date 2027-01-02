@@ -22,11 +22,14 @@
 // parsing options and refusing as §3.1"
 
 #include <algorithm>
+#include <atomic>
+#include <cassert>
 #include <cstdint>
 #include <cstdlib>
 #include <fstream>
 #include <iterator>
 #include <limits>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -41,10 +44,34 @@ namespace champsim_tracer {
 
 namespace {
 
-// The per-vCPU table: one `Vcpu *` per vCPU, kept in QEMU's own per-vCPU storage, which grows
-// with the vCPUs and is read without a lock.
-// PLAN 04 §2.8: "`_atexit_cb`; `qemu_plugin_scoreboard_*`, `qemu_plugin_u64_*`"
-struct qemu_plugin_scoreboard *vcpu_board;
+// The per-vCPU table: one `Vcpu *` per vCPU index, in chunks that are made as indexes are
+// first used and never move, so a callback reads its vCPU's record with two loads and no call
+// into the emulator.
+// PLAN 03 §4: "Per-vCPU structures are touched only by their vCPU's thread."
+constexpr unsigned VCPU_CHUNK_BITS = 10;
+constexpr unsigned VCPU_CHUNKS = 1u << 12;
+using VcpuSlot = std::atomic<Vcpu *>;
+std::atomic<VcpuSlot *> vcpu_chunks[VCPU_CHUNKS];
+std::mutex vcpu_chunks_lock;
+
+// The slot of vCPU `vcpu`, its chunk made if it is the chunk's first.
+VcpuSlot &vcpu_slot(unsigned int vcpu)
+{
+    assert((vcpu >> VCPU_CHUNK_BITS) < VCPU_CHUNKS);
+    std::atomic<VcpuSlot *> &chunk = vcpu_chunks[vcpu >> VCPU_CHUNK_BITS];
+    VcpuSlot *slots = chunk.load(std::memory_order_acquire);
+
+    if (slots == nullptr) {
+        std::lock_guard<std::mutex> hold(vcpu_chunks_lock);
+
+        slots = chunk.load(std::memory_order_acquire);
+        if (slots == nullptr) {
+            slots = new VcpuSlot[1u << VCPU_CHUNK_BITS]();
+            chunk.store(slots, std::memory_order_release);
+        }
+    }
+    return slots[vcpu & ((1u << VCPU_CHUNK_BITS) - 1)];
+}
 
 // One `key=value` piece of the plugin's arguments or of a window's key list.
 struct Arg {
@@ -473,11 +500,11 @@ void check_root(unsigned int vcpu)
 // `Exclusion`, the access buffer"
 void vcpu_init(qemu_plugin_id_t, unsigned int vcpu)
 {
-    Vcpu **slot = static_cast<Vcpu **>(qemu_plugin_scoreboard_find(vcpu_board, vcpu));
+    VcpuSlot &slot = vcpu_slot(vcpu);
 
     check_root(vcpu);
-    if (*slot == nullptr) {
-        *slot = new Vcpu();
+    if (slot.load() == nullptr) {
+        slot.store(new Vcpu());
     } else {
         // qemu-user gives a new thread the index of a vCPU that has ended: the entry the
         // ended thread left open is sealed before the record serves the new one.
@@ -487,7 +514,7 @@ void vcpu_init(qemu_plugin_id_t, unsigned int vcpu)
         std::lock_guard<std::mutex> hold(tracer().lock);
 
         seal(vcpu, SealHow::CUT);
-        (*slot)->build.thread_ends = false;
+        slot.load()->build.thread_ends = false;
     }
     // A segment opened before any vCPU started, the whole run's among them, has its page
     // mappings from the first that does: the program is loaded by then, and none of it has
@@ -496,21 +523,12 @@ void vcpu_init(qemu_plugin_id_t, unsigned int vcpu)
     // separate member of the trace container"
     record_mappings(vcpu);
     // A user-mode vCPU is one guest thread for as long as it runs, in the process's one
-    // address space: its thread is minted as it starts, with the registers the loader or the
-    // clone call left it.  A system-mode thread is minted where it first returns to user.
+    // address space; a system-mode vCPU starts in a thread of the kernel's own, which its work
+    // is until the kernel is seen to switch.  Its gate is read as it starts.
     // PLAN 02 §5.3: "In user mode each `clone` is its own thread and its exit is recorded"
-    if (!tracer().system) {
-        Context &ctx = (*slot)->ctx;
-        const char *reason = nullptr;
-        uint64_t root = 0;
-
-        qemu_plugin_addr_space_root(vcpu, &root, &reason);
-        ctx.space = space_index(root);
-        ctx.thread = mint_thread(vcpu, ctx.space);
-    }
     // PLAN 03 §T4: "It is called at every `AS_CHANGE`, at vCPU start, and at the vCPU's next tick
     // after a latch change"
-    refresh(vcpu);
+    start_context(vcpu);
     // PLAN 04 §3.1: "system mode or `marker` window), `cpu_events_set(on)` per vCPU at init"
     qemu_plugin_cpu_events_set(vcpu, true);
 }
@@ -546,13 +564,16 @@ Tracer &tracer()
 
 Vcpu &vcpu_of(unsigned int vcpu)
 {
-    return **static_cast<Vcpu **>(qemu_plugin_scoreboard_find(vcpu_board, vcpu));
+    return *vcpu_chunks[vcpu >> VCPU_CHUNK_BITS].load(std::memory_order_relaxed)
+                [vcpu & ((1u << VCPU_CHUNK_BITS) - 1)].load(std::memory_order_relaxed);
 }
 
 // PLAN 04 §3.5: "T7 sets the flag on every vCPU at each latch change"
 Vcpu *vcpu_record(unsigned int vcpu)
 {
-    return *static_cast<Vcpu **>(qemu_plugin_scoreboard_find(vcpu_board, vcpu));
+    const VcpuSlot *slots = vcpu_chunks[vcpu >> VCPU_CHUNK_BITS].load(std::memory_order_acquire);
+
+    return slots != nullptr ? slots[vcpu & ((1u << VCPU_CHUNK_BITS) - 1)].load() : nullptr;
 }
 
 } // namespace champsim_tracer
@@ -584,7 +605,6 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_install(qemu_plugin_id_t id, const qemu_info_
 
     // PLAN 04 §3.1: "`vcpu_tb_trans` (T2.translate + T7.tick registration)"
     // Every other part's registration is added by the part's own commit.
-    vcpu_board = qemu_plugin_scoreboard_new(sizeof(Vcpu *));
     qemu_plugin_register_vcpu_init_cb(id, vcpu_init);
     qemu_plugin_register_vcpu_tb_trans_cb(id, translate);
     // PLAN 04 §3.1: "`atexit`/`vm_shutdown`/`vm_reset` (T7 closes)"
@@ -594,6 +614,8 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_install(qemu_plugin_id_t id, const qemu_info_
     if (marker_window(state.options)) {
         register_markers();
     }
+    // PLAN 04 §3.5: "T7 sets the flag on every vCPU at each latch change"
+    state.refreshing = qemu_plugin_scoreboard_u64(qemu_plugin_scoreboard_new(sizeof(uint64_t)));
     // PLAN 02 §8.1: "With no `trace_window` a user-mode run is traced whole, from process start
     // to exit."
     if (!state.options.window) {

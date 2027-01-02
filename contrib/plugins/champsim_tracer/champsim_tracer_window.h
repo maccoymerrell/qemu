@@ -168,13 +168,18 @@ struct Vcpu {
     // PLAN 04 §0.4: "Hot-path allocation only from per-vCPU arenas."
     std::pmr::unsynchronized_pool_resource arena;
     // No VcpuDecode: a block whose terminator is not decoded yet is found through its
-    // segment's store, by the PC it expects next (TemplateStore::expecting).
+    // segment's store, by the instructions it has (TemplateStore::find_or_create), where an
+    // entry of the block is next sealed.
     VcpuBuild build;
     Context ctx;
-    std::optional<Exclusion> exclusion;     // present while a handler is being excluded
+    // No Exclusion: an excluded handler is its thread's (Thread.exclusion), as the thread may
+    // resume on another vCPU while other threads run on this one.
+    // PLAN 02 §4: "What runs in between belongs to whichever threads run (§5)."
     std::vector<Access> accesses;           // the access buffer: mem fills it, after empties it
     // PLAN 04 §3.5: "T7 sets the flag on every vCPU at each latch change"
     std::atomic<bool> refresh_owed{false};
+    // Which of the vCPU's instructions the instrument was last told to deliver (set_level).
+    qemu_plugin_after_level level = QEMU_PLUGIN_AFTER_ALL;
 };
 
 // The record of vCPU `vcpu`.  The table is champsim_tracer.cc's, which allocates a record in
@@ -204,6 +209,11 @@ struct BlockHead {
 // PLAN 03 §4: "`ThreadTable`, `SpaceTable`, `LatchSet` and the encoder are guarded by one lock
 // held for the duration of a mutation, never across a session."
 struct Tracer {
+    // One slot a vCPU: a latch changed and the vCPU has not read its gate again.  Another
+    // vCPU sets it (owe_refresh), and the emulator tests it at each block's entry (asked).
+    // PLAN 04 §3.7: "an inline add on a per-vCPU scoreboard plus a conditional callback at the
+    // next boundary"
+    qemu_plugin_u64 refreshing = {};
     qemu_plugin_id_t id = 0;                // the plugin, as the emulator names it
     Options options;
     bool system = false;                    // a *-softmmu run
@@ -221,10 +231,6 @@ struct Tracer {
     // PLAN 04 §1.1: "the START/END byte sequences per ISA (the same encodings `cst_attach`
     // writes)"
     CstMarkerSeq markers[2] = {};
-    // The block each thread ran END in, by its start PC, while its terminator has not sealed.
-    // PLAN 03 §T7: "END's `after` (correct path, `gated`): close the window at the end of the
-    // block END fired in"
-    std::unordered_map<const Thread *, uint64_t> ends_owed;
     // Whether an END has closed the last window: the run is ending, and an END another vCPU
     // runs meanwhile ends nothing more.
     // PLAN 02 §8.4: "**END kills the tracer**, regardless of SimPoints, just as a"
@@ -263,6 +269,11 @@ Tracer &tracer();
 // PLAN 04 §3.5: "at the vCPU's next `tick` when its `refresh_owed` flag is set"
 // PLAN 02 §9.4: "each thread's full register file at its first appearance in a segment"
 void tick(unsigned int vcpu, void *udata);
+
+// The block-entry callback of a vCPU that owes a refresh, ahead of `tick`: its instructions are
+// delivered from here, so the refresh is made at the next block that begins (set_level).
+// PLAN 04 §3.5: "at the vCPU's next `tick` when its `refresh_owed` flag is set"
+void asked(unsigned int vcpu, void *udata);
 
 // Fill the Tracer's START and END sequences for the target and register them with the
 // instrument as never-split sequences.  Install calls it for a marker window.

@@ -32,8 +32,8 @@
 #define CHAMPSIM_TRACER_ENTRY_H
 
 #include <memory_resource>
+#include <mutex>
 #include <optional>
-#include <unordered_map>
 #include <vector>
 
 #include "champsim_tracer_common.h"
@@ -42,6 +42,7 @@
 namespace champsim_tracer {
 
 struct Thread;      // T4, champsim_tracer_context.h
+struct Segment;     // T7, champsim_tracer_window.h
 struct Vcpu;        // T7, champsim_tracer_window.h
 
 using Arena = std::pmr::memory_resource;
@@ -107,11 +108,14 @@ struct Entry {
     explicit Entry(Arena *arena) : insn(arena) {}
 };
 
-// A cut entry awaiting its continuation: the block it is of and the index it resumes at.
+// A cut entry awaiting its continuation: the block it is of, the side of the kernel/user split
+// that block is on, the index it resumes at, and the END owed to the block, if one ran in it.
 // PLAN 02 §3.4: "A `sigreturn` to the PC where an entry was cut continues that block."
 struct Cut {
     uint64_t start_pc = 0;
     uint32_t index = 0;
+    bool system = false;
+    std::vector<uint64_t> ends;
 };
 
 // Per vCPU (03 T3 `VcpuBuild`).
@@ -132,12 +136,24 @@ struct VcpuBuild {
     bool tb_system = false;                 // the running translation block's side
     bool system = false;                    // the side of the block execution is in
     uint32_t index = 0;                     // its instructions retired so far
-    uint64_t expect = 0;                    // the PC of the next of them
+    uint64_t expect = 0;                    // the PC of the next of them; between blocks, of
+                                            // the instruction the next block begins with
     const Insn *branch = nullptr;           // the last of them, if a delay slot follows it
-    std::vector<const Insn *> ran;          // the instructions `open` holds, in order
-    // PLAN 03 §T3: "cuts: thread → (resume_pc → (template, index)) -- cut entries awaiting their
-    // continuation"
-    std::unordered_map<const Thread *, std::unordered_map<uint64_t, Cut>> cuts;
+    // The block `open` is an entry of: its instructions from its start on, as the context that
+    // runs it had them where the entry opened (name_block).  The log of decodes is one for
+    // every address space, so the block is asked of it once, by the context that runs it, and
+    // the entry's template is the revision that is this block.
+    // PLAN 02 §1.7: "revision again; a record names the bytes that executed"
+    std::vector<const Insn *> block;
+    // An END that ran in the block, in a gated context: the latched addresses whose START its
+    // context mapped there, which the block's end unlatches.  It is the block's, whatever
+    // thread or address space the block goes on in, and goes with its cut.
+    // PLAN 03 §T7: "close the window at the end of the block END fired in: `LatchSet.remove(v')`
+    // for every latched `v'` the current context maps"
+    std::vector<uint64_t> ends;
+    // No cuts: a cut block is kept with the departure it was cut at, a program's with its thread
+    // (Thread.cuts) and the kernel's with the place an exception left open
+    // (ThreadTable.interrupted), as it may resume on another vCPU.
     // PLAN 03 §T3: "present while an excursion runs on this vCPU (wrong-path mode)"
     Session session = nullptr;
     // PLAN 03 §T3: "`thread_end` is set when the thread's exit was reported in this `after`
@@ -163,9 +179,33 @@ void mem(unsigned int vcpu, qemu_plugin_meminfo_t info, uint64_t vaddr, void *ud
 // ends there where that END closed the last window (close_at_end).  An instruction that raised
 // is no part of the entry, and what it attempted is dropped.  The vCPU's position in its block
 // is kept for every instruction that retires, and an ungated context returns once it is: where
-// execution leaves a block the next instruction to arrive is not the one the position expects,
-// and the entry is sealed there as cut, with the block kept as cut there for its thread.
+// execution leaves a block with no event the next instruction to arrive is not the one the
+// position expects, and the entry is sealed there as cut.
 void after(unsigned int vcpu, const InsnExec *exec, void *udata);
+
+// The instructions the instrument did not deliver moved the vCPU's place in its block, and the
+// place is brought up to them before anything reads it: at the start of every delivery and of
+// every block-entry callback, ahead of the events drained there, since no event lies among the
+// instructions skipped.  A block entered among them is the one the vCPU is in, from its start.
+// PLAN 02 §5.1: "The change happens inside a kernel block, so the verdict can turn mid-block;
+// the block follows the entry rule (§0)"
+// PLAN 02 §0: "its extent follows from its bytes, it is never minted at another length, and it
+// is keyed solely by its start PC"
+// `pc` is where the vCPU is: the instruction being delivered, or the first of the translation
+// block entered.
+void catch_up(std::unique_lock<std::mutex> &hold, unsigned int vcpu, uint64_t pc);
+
+// Which of the vCPU's instructions the instrument delivers from here: every one of a context
+// that is traced, or whose gate is to be read again at its next block (a latch changed: START's
+// own block, and an END in it, run to their terminator in view); in the kernel of any other
+// context the calls and returns, which T4 follows on every vCPU (`went`); and otherwise only
+// what follows an event.  Set at the end of every delivery and of every block-entry callback,
+// with `pc` where the vCPU is.  Where the level turns to every
+// instruction inside a translation block, the block's side is read here, as the block-entry
+// callback would have read it.  The vCPU's slot stays on until a refresh it owes is made.
+// PLAN 03 §T4: "Only a gated context is traced (entries, excursions, clock); an ungated
+// context's `after` callbacks apply events and return."
+void set_level(unsigned int vcpu, uint64_t pc);
 
 // `after` for the instruction that ends a whole START or END sequence in its translation (T2.6),
 // followed, once the instruction has retired, by T7's marker.  `udata` is the instruction.
@@ -191,8 +231,25 @@ void seal(unsigned int vcpu, SealHow how);
 // PLAN 02 §2: "fault in a slot re-executes the branch: neither retires, and the entry's range"
 void branch_restarts(VcpuBuild &build);
 
+// Execution leaves the block the vCPU is in: the entry open there is sealed as cut, and the cut
+// is returned, with the PC the block would have gone on at left in the position's `expect`; none
+// where the vCPU was between blocks, as it is afterwards.  What took execution away keeps the
+// cut, by the place its return goes back to (T4).  The caller holds the Tracer's lock where an
+// entry is open.
+// PLAN 03 §T4: "`INT_ENTER`: seal `open` as CUT; `cuts[thread][departure_pc] = (template,
+// last)`."
+std::optional<Cut> leave_block(unsigned int vcpu);
+
+// A return of the machine's (an exception's, a `sigreturn`) takes the vCPU to `pc`: the block
+// `cut` was made in goes on there, or with no cut the vCPU is between blocks.  No branch resumes
+// a cut: code that comes to the PC by itself, a handler's or a loop's, begins a block there.
+// PLAN 02 §0: "If the block resumes at that PC, the rest is a **continuation entry** of the
+// same template at the next index"
+void resume_block(VcpuBuild &build, uint64_t pc, const std::optional<Cut> &cut);
+
 // Whether the vCPU's thread begins a block at `pc`, where its next translation block starts: it
-// goes on neither the block it is in nor one it was cut in.
+// does not go on the block it is in or came back to.  A thread inside a handler excluded from it
+// begins no block of its own.  The events queued before the translation block are applied.
 // PLAN 03 §T7: "open the segment now; this block is traced whole (entries begin at its first
 // instruction)"
 bool begins_block(Vcpu &self, uint64_t pc);

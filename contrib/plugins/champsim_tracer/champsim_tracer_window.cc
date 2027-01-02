@@ -200,6 +200,8 @@ void owe_refresh()
         Vcpu *record = vcpu_record(vcpu);
         if (record != nullptr) {
             record->refresh_owed = true;
+            // The vCPU is told at its next block's entry (asked).
+            qemu_plugin_u64_set(tracer().refreshing, vcpu, 1);
         }
     }
 }
@@ -236,9 +238,12 @@ void marker_start(unsigned int vcpu, const Insn *last)
     record_mappings(vcpu);
 }
 
-// The gate is read with the lock let go, as refresh reads it.
+// The gate and the addresses are read here, through the context END ran in, with the lock let
+// go, as refresh reads them, on a copy of what is latched.  What the context maps is what the
+// END closes, and is owed to the block (`VcpuBuild::ends`): the block may go on under another
+// thread's name, in another address space or on another vCPU before it ends.
 // PLAN 03 §T7: "END's `after` (correct path, `gated`): close the window at the end of the
-// block END fired in"
+// block END fired in: `LatchSet.remove(v')` for every latched `v'` the current context maps"
 // PLAN 03 §T7: "An END with nothing latched: hard failure (02 §8.4). END in an ungated context:
 // ignored."
 void marker_end(unsigned int vcpu, const Insn *)
@@ -253,47 +258,40 @@ void marker_end(unsigned int vcpu, const Insn *)
     if (state.latches.vaddrs.empty()) {
         fail_run("an END marker ran with no START latched");
     }
+    const std::vector<uint64_t> latched(state.latches.vaddrs.begin(),
+                                        state.latches.vaddrs.end());
+    const bool every = state.latches.policy == Policy::TRACE_ALL;
+
     hold.unlock();
     if (self.refresh_owed ? !content_gate() : !self.ctx.gated) {
         return;
     }
-    hold.lock();
-    state.ends_owed[self.ctx.thread] = self.build.start_pc;
+    self.build.ends.clear();
+    std::copy_if(latched.begin(), latched.end(), std::back_inserter(self.build.ends),
+                 maps_start);
+    if (self.build.ends.empty() && !every) {
+        fail_run("an END marker closed no window: no latched START is mapped where it ran");
+    }
 }
 
-// The read that decides each address is the vCPU's whose block ends, through the context END ran
-// in: the block's terminator runs in it.  The reads are made with the lock let go, as refresh
-// makes them, on a copy of what is latched; what they find mapped is unlatched once the lock is
-// held again.
+// The block an END ran in has ended: what the END closes is unlatched.
 // PLAN 02 §8.4: "The segment closes when every latched window is closed."
 // PLAN 03 §4: "guarded by one lock held for the duration of a mutation, never across a session"
 bool end_closes(std::unique_lock<std::mutex> &hold, unsigned int vcpu)
 {
     Tracer &state = tracer();
-    const Vcpu &self = vcpu_of(vcpu);
-    std::vector<uint64_t> mapped;
+    const std::vector<uint64_t> ends = std::exchange(vcpu_of(vcpu).build.ends, {});
 
+    if (ends.empty()) {
+        return false;
+    }
     if (!hold.owns_lock()) {
         hold.lock();
     }
-    auto owed = state.ends_owed.find(self.ctx.thread);
-
-    if (owed == state.ends_owed.end() || owed->second != self.build.start_pc) {
+    if (state.closing) {
         return false;
     }
-    state.ends_owed.erase(owed);
-    std::vector<uint64_t> latched(state.latches.vaddrs.begin(), state.latches.vaddrs.end());
-
-    hold.unlock();
-    std::copy_if(latched.begin(), latched.end(), std::back_inserter(mapped), maps_start);
-    hold.lock();
-    if (state.closing || (mapped.empty() && state.latches.policy == Policy::TRACE_ALL)) {
-        return false;
-    }
-    if (mapped.empty()) {
-        fail_run("an END marker closed no window: no latched START is mapped where it ran");
-    }
-    for (uint64_t v : mapped) {
+    for (uint64_t v : ends) {
         state.latches.vaddrs.erase(v);
     }
     state.closing = state.latches.vaddrs.empty();
@@ -343,12 +341,42 @@ void close_at_end(std::unique_lock<std::mutex> &hold, unsigned int vcpu)
     hold.lock();
 }
 
+void asked(unsigned int vcpu, void *udata)
+{
+    set_level(vcpu, static_cast<const BlockHead *>(udata)->pc);
+}
+
 // The clock, the window decision and the sweeps are written with the windows that use them.
 void tick(unsigned int vcpu, void *udata)
 {
     Vcpu &self = vcpu_of(vcpu);
     const BlockHead &head = *static_cast<const BlockHead *>(udata);
+    std::unique_lock<std::mutex> hold(tracer().lock, std::defer_lock);
+    size_t queued = 0;
+    const Event *events = qemu_plugin_drain_cpu_events(vcpu, &queued);
+    const Event *taken = std::find_if(events, events + queued, [](const Event &e) {
+        return e.type == EVENT_EXC_ENTER || e.type == EVENT_INT_ENTER;
+    });
 
+    // Instructions the emulator did not deliver ran up to the PC an exception or interrupt took
+    // the vCPU from, where one did before this block; with none they ran up to this block.
+    // PLAN 02a §3: "with the departure PC, and the return to that PC in the"
+    catch_up(hold, vcpu, taken != events + queued ? taken->pc : head.pc);
+    // What happened since the last instruction ran (a delivery, a return, a change of the
+    // root) precedes this block, and the vCPU's registers already are as it left them: it is
+    // applied before the gate and the thread are read here, so the file read below is of the
+    // context as it stands.
+    // PLAN 03 §P3: "drains at the start of every `after` callback, so each event is applied
+    // before the facts of the"
+    if (queued != 0 && !hold.owns_lock()) {
+        hold.lock();
+    }
+    for (size_t i = 0; i < queued; i++) {
+        apply(hold, vcpu, &events[i]);
+    }
+    if (hold.owns_lock()) {
+        hold.unlock();
+    }
     // A translation block runs in one state from before its first instruction, and the halves
     // of a split lie apart, so the side of its first PC is the side of all of it.
     // PLAN 04 §2.4: "`vaddr_is_kernel(cpu, vaddr)`: the target's own kernel/user split of the
@@ -362,11 +390,16 @@ void tick(unsigned int vcpu, void *udata)
         self.refresh_owed = false;
         refresh(vcpu);
     }
+    // A thread inside a handler excluded from it runs with the handler's registers, which are
+    // none of its own: the file it is owed is the one it leaves the handler with.
     // PLAN 02 §9.4: "each thread's full register file at its first appearance in a segment"
-    if (self.ctx.gated && self.ctx.thread != nullptr &&
+    // PLAN 02 §4: "The handler and everything it runs are excluded, from delivery to the return
+    // to the interrupted PC"
+    if (self.ctx.gated && self.ctx.thread != nullptr && !self.ctx.thread->exclusion &&
         self.ctx.thread->stated != tracer().opened) {
         state_regfile(vcpu, head.pc);
     }
+    set_level(vcpu, head.pc);
 }
 
 } // namespace champsim_tracer

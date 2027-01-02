@@ -68,7 +68,8 @@ std::optional<uint64_t> choose(unsigned int vcpu, const Entry &entry, const Insn
 // `start`; end the session.
 //
 // The session translates wrong-path code, and what it translates takes no part in the
-// correct path's unfinished blocks (TemplateStore::expecting).
+// correct path's unfinished blocks: a template takes the rest of its block where an entry of
+// the block is sealed (TemplateStore::find_or_create), never at a translation.
 // PLAN 04 §3.6: "a session translates wrong-path code and must not extend a correct-path open
 // template"
 // PLAN 03 §T6: "Inside the session the context does not change (02 §6.3): `ctx` is read, never

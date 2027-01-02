@@ -119,7 +119,8 @@ struct Insn {
     SpWrite sp_write = SpWrite::NONE;
     // QEMU's symbol at pc; the string lives for the run.  Only a translation brings it.
     const char *symbol = nullptr;
-    // Decoded::changes when the log was last seen to hold the rest of the block from here on.
+    // Decoded::changes when an entry last opened at this instruction with the log holding the
+    // block of the context that ran it: no decode has taken another's place since.
     mutable Count whole_at;
 
     uint64_t next_pc() const { return pc + bytes.size(); }
@@ -130,8 +131,15 @@ struct Insn {
 };
 
 // Every decode of the run, by PC.  The list at a PC holds one instruction per distinct decode
-// of the bytes there, the most recent decode first.
+// of the bytes there, the most recent first.
 // PLAN 02 §1.7: "bytes that return to an earlier form are that earlier revision again"
+//
+// The log is one for every address space, and two programs may have other code at one address:
+// the most recent decode at a PC is the last context's that decoded there, not the code of
+// whichever context runs.  So the log is asked for a block only where an entry opens, by the
+// context that runs the block, once what that context executes is the most recent again
+// (`renew`, and a decode through the live context where the log has moved): what it answers
+// then names the block for that execution (T3 `VcpuBuild::block`).
 //
 // The bytes at one PC can be a branch's delay slot and, reached by a jump, the first
 // instruction of a block.  Those are two decodes, each the most recent of its own kind: the
@@ -148,13 +156,17 @@ struct Decoded {
     // The log's instruction for this decode: the one already held where the bytes at its PC
     // decoded to the same before, a new one otherwise; either way the most recent at its PC.
     const Insn *put(Insn &&insn);
+    // `insn` executes: the bytes at its PC are its own, and it is the most recent decode there.
+    // PLAN 02 §1.7: "revision again; a record names the bytes that executed"
+    void renew(const Insn *insn);
     // The most recent decode at `pc` as a delay slot (`slot`) or as none; null where nothing
     // was decoded so.
     const Insn *newest(uint64_t pc, bool slot) const;
-    // The last instruction held of the block `insn` is in, from `insn` on: the one that ends
-    // the block, unless some of what follows was never decoded.
+    // The block that starts at `start_pc`, its first instruction a delay slot or not as `slot`
+    // says: the most recent decodes in order, to the one that ends the block, or as far as
+    // anything was decoded.  Empty where nothing was decoded at `start_pc`.
     // PLAN 02 §0: "its extent follows from its bytes, it is never minted at another length"
-    const Insn *reach(const Insn *insn) const;
+    std::vector<const Insn *> block(uint64_t start_pc, bool slot) const;
 };
 
 enum class Origin : uint8_t { CP, WP, STATIC };
@@ -210,13 +222,6 @@ struct TemplateStore {
     std::unordered_map<uint32_t, std::unique_ptr<Template>> by_id;    // owns every template
     // PLAN 03 §T2: "every template ending at this branch (overlapping blocks share one)"
     std::unordered_map<uint64_t, std::vector<Template *>> by_terminator;
-    // The templates whose terminator has not been decoded yet, by the PC each expects next: the
-    // PC after its last instruction and, where that instruction is undefined, its own PC as
-    // well, since the bytes there may decode once the guest has enabled what they need.  03
-    // keeps one such block per vCPU; a block is completed by whichever translation fetches the
-    // rest, whatever was translated in between and whichever vCPU translates it.
-    // PLAN 02 §3.1: "completed under the same id when the rest is fetched"
-    std::unordered_multimap<uint64_t, Template *> expecting;
 
     uint32_t next_id = 1;                   // executed templates: 1, 2, 3, ...
     // PLAN 03 §T2: "STATIC templates: from a high base, written at close (02 §9.2)"
@@ -224,41 +229,38 @@ struct TemplateStore {
     uint64_t wp_bytes = 0;                  // size of the wrong-path-minted templates held
     uint64_t wp_limit = 0;                  // the memory limit on them (02 §8.6)
 
-    // 03 T2.1: every template that expects `pc` and still stands for the bytes in memory takes
-    // the instructions the log holds from there on.
-    void resume(uint64_t pc, const Decoded &log);
-    // 03 T2.2: the revision at start_pc whose instructions are the log's most recent decodes,
-    // extended as far as the log knows the block; a new template with the next id when no
-    // revision matches.  The log must hold a decode at start_pc, as the delay slot or not that
-    // `slot` says the block's first instruction is.  It is none in every flow the architecture
-    // has; the emulator enters a block at a slot where it goes on from a call it served in a
-    // branch's slot with the branch still pending.  A new template lies on the side of the
-    // kernel/user split `system` names: the block's, judged by the caller in the state the
-    // block runs in.
+    // 03 T2.2: the revision at start_pc that is the block `block`, the instructions an
+    // execution's context has from start_pc on (Decoded::block); a new template with the next
+    // id when none is.  A revision is the block where its instructions are the block's: all of
+    // them, or, while its end is not decoded, the block's first ones, and it then takes the
+    // rest.  An undefined last instruction of a revision not yet written is the block's
+    // instruction of the same bytes that has a word: the guest enabled what it needs and ran
+    // it again.  A template lies on the side of the kernel/user split `system` names: the
+    // block's, judged by the caller in the state the block runs in, and a revision is the
+    // block only where it lies on that side.
     // PLAN 03 §T2: "a revision whose bytes match the bytes at `f.pc` exists and is complete,
     // select it"
+    // PLAN 02 §3.1: "completed under the same id when the rest is fetched"
     // PLAN 03 §T2: "`by_terminator[terminator pc] += template`; `system`, `symbol` from P4"
-    Template *find_or_create(uint64_t start_pc, bool slot, const Decoded &log, Origin origin,
-                             bool system);
+    Template *find_or_create(uint64_t start_pc, const std::vector<const Insn *> &block,
+                             Origin origin, bool system);
 
 private:
-    bool current(Template &tmpl, const Decoded &log) const;
-    void extend(Template &tmpl, const Decoded &log);
-    void expect(Template &tmpl, bool on);
+    bool is_block(Template &tmpl, const std::vector<const Insn *> &block) const;
+    void complete_with(Template &tmpl, const std::vector<const Insn *> &block);
 };
 
 // PLAN 04 §3.3: "the translation callback, 03 T2.1–T2.7 step for step"
 //
-// Every instruction of the translation goes into the run's log.  Then, in the store of each
-// open segment, a template that expects one of the translation's PCs takes the instructions the
-// log holds from there on (T2.1), until its terminator, or its slot, is in (T2.4, T2.5).  No
-// template is made at translation: where a block begins is known only from execution, and T3
-// makes the template where an entry first names the block (TemplateStore::find_or_create).
+// Every instruction of the translation goes into the run's log.  No template is made or
+// extended at a translation: where a block begins, and which context's code it is, is known
+// only from execution, and T3 names the block where an entry of it opens and makes the
+// template where the entry is sealed (TemplateStore::find_or_create).
 void translate(qemu_plugin_id_t id, struct qemu_plugin_tb *tb);
 
 // The facts of a decode the tracer asked for itself go where a translation's do: into the
-// run's log and, in each open segment's store, onto the templates that expect them.  Nothing
-// executed, so no callback is registered.  The caller holds the Tracer's lock.
+// run's log.  Nothing executed, so no callback is registered.  The caller holds the Tracer's
+// lock.
 // PLAN 04 §2.1: "runs the same translator in decode-only mode (`CF_NO_GOTO_TB`, no code
 // generation retained, no execution)"
 void decoded_at(const InsnFacts *facts, size_t n);

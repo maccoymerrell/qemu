@@ -566,16 +566,32 @@ static const Property mips_cpu_properties[] = {
  * The exits the emulator serves itself are taken by no handler, in a slot
  * as out of one, and execution goes on after the instruction: a semihosting
  * call, and in a user-mode build a system call.
+ *
+ * In a wrong-path session no trap is taken, and the instruction goes where
+ * its trap would have gone, in a slot as out of one: the branch is squashed
+ * with the rest of the path.
+ * PLAN 02 §6.3: "is fetched, recorded with its branch type, and takes its
+ * evaluated path, as every wrong-path branch does"
+ * And an address the translator refuses to fetch from, a PC that is no
+ * instruction's, has fetched nothing there.  The correct path is not told
+ * so: its exception is asked about again at its entry, where any answer but
+ * the first one says an instruction retired.
+ * PLAN 04 §2.2: "a fault whose address is the instruction fetch is `IFETCH`"
  */
 static int mips_exception_class(CPUState *cs)
 {
+    CPUMIPSState *env = cpu_env(cs);
     int excp = cs->exception_index;
-    bool at_branch = cpu_env(cs)->hflags & MIPS_HFLAG_BMASK;
+    bool spec = cpu_plugin_spec_mode(cs);
+    bool at_branch = !spec && (env->hflags & MIPS_HFLAG_BMASK);
 
 #ifdef CONFIG_USER_ONLY
     at_branch &= excp != EXCP_SYSCALL;
 #endif
     switch (excp) {
+    case EXCP_AdEL:
+        return spec && (env->error_code & EXCP_INST_NOTAVAIL) ? RAISE_IFETCH
+                                                              : RAISE_REEXEC;
     case EXCP_SEMIHOST:
         return RAISE_TRAP;
     case EXCP_SYSCALL:
@@ -588,6 +604,29 @@ static int mips_exception_class(CPUState *cs)
     default:
         return RAISE_REEXEC;
     }
+}
+
+/*
+ * PLAN 02 §6.2: "MIPS: a normal slot executes on both sides, so the wrong
+ * path starts after it."
+ * The instruction in a delay slot of a wrong-path session did not retire,
+ * and its branch goes all the same, as it does past a slot that retires:
+ * where to, which is @next, the instruction after the slot, where it is not
+ * taken, and which way.  The branch is pending no longer.  A slot a session
+ * reaches is one its branch did not annul, so a branch likely is taken
+ * there.
+ * PLAN 02 §6.3: "The instruction is marked, its result is absent, and the
+ * walk continues at the next instruction."
+ */
+static uint64_t mips_spec_slot_branch(CPUState *cs, uint64_t next,
+                                      bool *taken)
+{
+    CPUMIPSState *env = cpu_env(cs);
+    uint32_t pending = env->hflags & MIPS_HFLAG_BMASK_BASE;
+
+    env->hflags &= ~MIPS_HFLAG_BMASK;
+    *taken = pending != MIPS_HFLAG_BC || env->bcond;
+    return *taken ? env->btarget : next;
 }
 
 #if !defined(CONFIG_USER_ONLY)
@@ -645,6 +684,41 @@ static void mips_plugin_context(CPUState *cs, uint64_t *pc, uint64_t *tp,
     *tp = env->active_tc.CP0_UserLocal;
     *sp = env->active_tc.gpr[29];
 }
+
+/*
+ * PLAN 04 §2.5: "RISC-V `stvec`/`mtvec` by delegation, MIPS `EBase +
+ * 0x180`; for an exception return the restored PC)"
+ * Where the instruction @insn sends control, read and not performed, as
+ * the delivery and the returns would have it.  A system call, a breakpoint
+ * and a trap go to the general exception vector, 0x180 past the base EBase
+ * names or past the boot vectors while Status.BEV is set; the vector at
+ * 0x200 is the interrupt's under Cause.IV, which no instruction enters.  A
+ * debug breakpoint goes to the debug vector.  A return goes to EPC, at
+ * error level to ErrorEPC, and from debug mode to DEPC.  A semihosting call
+ * is served by the emulator and goes on after itself.
+ */
+static uint64_t mips_syscall_vector(CPUState *cs, int insn)
+{
+    CPUMIPSState *env = cpu_env(cs);
+
+    switch (insn) {
+    case MIPS_VECTOR_ERET:
+        return env->CP0_Status & (1 << CP0St_ERL) ? env->CP0_ErrorEPC
+                                                   : env->CP0_EPC;
+    case MIPS_VECTOR_DERET:
+        return env->CP0_DEPC;
+    case EXCP_SEMIHOST:
+        return env->active_tc.PC + env->error_code;
+    case EXCP_DBp:
+        return env->exception_base + 0x480;
+    default:
+        break;
+    }
+    if (env->CP0_Status & (1 << CP0St_BEV)) {
+        return env->exception_base + 0x200 + 0x180;
+    }
+    return (env->CP0_EBase & ~0xfff) + 0x180;
+}
 #endif /* !CONFIG_USER_ONLY */
 
 /*
@@ -682,6 +756,11 @@ static const TCGCPUOps mips_tcg_ops = {
     .synchronize_from_tb = mips_cpu_synchronize_from_tb,
     .restore_state_to_opc = mips_restore_state_to_opc,
     .exception_class = mips_exception_class,
+    /*
+     * PLAN 02 §6.2: "MIPS: a normal slot executes on both sides, so the
+     * wrong path starts after it."
+     */
+    .spec_slot_branch = mips_spec_slot_branch,
     .active_lanes = mips_active_lanes,
 
 #if !defined(CONFIG_USER_ONLY)
@@ -702,6 +781,11 @@ static const TCGCPUOps mips_tcg_ops = {
     .probe_translate_idx = mips_probe_translate_idx,
     .debug_translate = mips_debug_translate,
     .walk_page_tables = mips_walk_page_tables,
+    /*
+     * PLAN 04 §2.5: "RISC-V `stvec`/`mtvec` by delegation, MIPS `EBase +
+     * 0x180`; for an exception return the restored PC)"
+     */
+    .syscall_vector = mips_syscall_vector,
 #endif /* !CONFIG_USER_ONLY */
 };
 #endif /* CONFIG_TCG */

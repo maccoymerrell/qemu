@@ -15,6 +15,11 @@
 #include "cpu.h"
 /* the lanes: PLAN 02 §1.3: "computed from the active-lane state at this" */
 #include "hw/registerfields.h"
+/*
+ * PLAN 02 §6.3: "Privilege and translation regime stay as they were at the
+ * terminator."
+ */
+#include "qemu/plugin.h"
 
 /*
  * MMU types, the first four entries have the same layout as the
@@ -235,8 +240,35 @@ void cpu_mips_store_compare(CPUMIPSState *env, uint32_t value);
 void cpu_mips_start_count(CPUMIPSState *env);
 void cpu_mips_stop_count(CPUMIPSState *env);
 
+/*
+ * PLAN 04 §2.5: "RISC-V `stvec`/`mtvec` by delegation, MIPS `EBase +
+ * 0x180`; for an exception return the restored PC)"
+ * The instructions the syscall_vector hook is asked about: a trap by the
+ * exception it raises, and each exception return by one of these.
+ */
+enum {
+    MIPS_VECTOR_ERET = -1,
+    MIPS_VECTOR_DERET = -2,
+};
+
+/*
+ * PLAN 02a §5: "The service fetches whatever the plugin has judged fetchable
+ * (§4); it never stops for a host reason (02 §6.4)"
+ * Bit 0 of a PC names the compressed instruction set on a processor that has
+ * one, as the translator's own jump to a register has it.  On any other it
+ * is a bit of the address: the PC is kept whole, and the fetch there is the
+ * address error the architecture makes of it.  (Upstream set the mode on
+ * every processor, and one with no decoder for it translated a block of no
+ * length, which ends the emulator: an exception return to an odd EPC did
+ * it, and so does the odd target a wrong path jumps to.)
+ */
 static inline void mips_env_set_pc(CPUMIPSState *env, target_ulong value)
 {
+    if (!(env->insn_flags & (ASE_MIPS16 | ASE_MICROMIPS | ISA_NANOMIPS32))) {
+        env->active_tc.PC = value;
+        env->hflags &= ~MIPS_HFLAG_M16;
+        return;
+    }
     env->active_tc.PC = value & ~(target_ulong)1;
     if (value & 1) {
         env->hflags |= MIPS_HFLAG_M16;
@@ -317,8 +349,18 @@ static inline int mips_vp_active(CPUMIPSState *env)
     return 1;
 }
 
+/*
+ * PLAN 02 §6.3: "Privilege and translation regime stay as they were at the
+ * terminator."
+ * The flags that say the mode execution is in: the level, and with it the
+ * use of coprocessor 0 and the MMU index.
+ */
+#define MIPS_HFLAG_PRIV (MIPS_HFLAG_KSU | MIPS_HFLAG_CP0 | MIPS_HFLAG_ERL)
+
 static inline void compute_hflags(CPUMIPSState *env)
 {
+    const uint32_t was = env->hflags;
+
     env->hflags &= ~(MIPS_HFLAG_COP1X | MIPS_HFLAG_64 | MIPS_HFLAG_CP0 |
                      MIPS_HFLAG_F64 | MIPS_HFLAG_FPU | MIPS_HFLAG_KSU |
                      MIPS_HFLAG_AWRAP | MIPS_HFLAG_DSP | MIPS_HFLAG_DSP_R2 |
@@ -432,6 +474,17 @@ static inline void compute_hflags(CPUMIPSState *env)
         if (env->CP0_PageGrain & (1 << CP0PG_ELPA)) {
             env->hflags |= MIPS_HFLAG_ELPA;
         }
+    }
+    /*
+     * PLAN 02a §5: "A write to such a register still updates the value
+     * younger session reads see."
+     * Status as a wrong-path session's instruction wrote it is what its
+     * younger reads find, and the mode the session executes in is the one
+     * it began in: the write of a squashed path changes no privilege.
+     */
+    if (cpu_plugin_spec_mode(env_cpu(env))) {
+        env->hflags = (env->hflags & ~MIPS_HFLAG_PRIV) |
+                      (was & MIPS_HFLAG_PRIV);
     }
 }
 

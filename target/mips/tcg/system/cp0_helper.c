@@ -248,6 +248,19 @@ target_ulong helper_mfc0_mvpconf1(CPUMIPSState *env)
 
 target_ulong helper_mfc0_random(CPUMIPSState *env)
 {
+    /*
+     * PLAN 04 §2.5: "an interrupt acknowledge, an entropy read, an unmapped
+     * page: no access, value 0, the load position recorded in
+     * `cpu->plugin_spec_absent` for the instruction;"
+     * Random is drawn from a sequence the processor keeps outside its
+     * registers, which also picks the entry the next TLBWR replaces.  A
+     * wrong-path session draws nothing from it: what the read fed is told
+     * absent.
+     */
+    if (cpu_plugin_spec_mode(env_cpu(env))) {
+        spec_loaded(env_cpu(env), true);
+        return 0;
+    }
     return (int32_t)cpu_mips_get_random(env);
 }
 
@@ -1075,6 +1088,28 @@ void helper_mtc0_segctl2(CPUMIPSState *env, target_ulong arg1)
     tlb_flush(cs);
 }
 
+/*
+ * PLAN 02 §6.3: "Privilege and translation regime stay as they were at the
+ * terminator."
+ * An instruction of a wrong-path session is about to write one of the
+ * walker's registers, or has written PWBase over @base.  The four are held
+ * as they stood, once, and the walker goes by what is held (env->spec_pw)
+ * until the session ends; the registers take the write as ever, for the
+ * session's younger reads of them.
+ * PLAN 02a §5: "A write to such a register still updates the value younger
+ * session reads see."
+ */
+static void spec_pw_hold(CPUMIPSState *env, target_ulong base)
+{
+    if (cpu_plugin_spec_mode(env_cpu(env)) && !env->spec_pw.held) {
+        env->spec_pw.held = true;
+        env->spec_pw.base = base;
+        env->spec_pw.field = env->CP0_PWField;
+        env->spec_pw.size = env->CP0_PWSize;
+        env->spec_pw.ctl = env->CP0_PWCtl;
+    }
+}
+
 void helper_mtc0_pwfield(CPUMIPSState *env, target_ulong arg1)
 {
 #if defined(TARGET_MIPS64)
@@ -1126,6 +1161,8 @@ void helper_mtc0_pwfield(CPUMIPSState *env, target_ulong arg1)
             mask &= ~(0x3F << CP0PF_PTW);
         }
     }
+    /* PLAN 02 §6.3: "regime stay as they were at the terminator." */
+    spec_pw_hold(env, env->CP0_PWBase);
     env->CP0_PWField = arg1 & mask;
 
     if ((new_ptew >= 32) ||
@@ -1139,6 +1176,8 @@ void helper_mtc0_pwfield(CPUMIPSState *env, target_ulong arg1)
 
 void helper_mtc0_pwsize(CPUMIPSState *env, target_ulong arg1)
 {
+    /* PLAN 02 §6.3: "regime stay as they were at the terminator." */
+    spec_pw_hold(env, env->CP0_PWBase);
 #if defined(TARGET_MIPS64)
     env->CP0_PWSize = arg1 & 0x3F7FFFFFFFULL;
 #else
@@ -1174,6 +1213,7 @@ void helper_mtc0_pwctl(CPUMIPSState *env, target_ulong arg1)
     bool was = extract32(env->CP0_PWCtl, CP0PC_PWEN, 1);
     bool now;
 
+    spec_pw_hold(env, env->CP0_PWBase);
     env->CP0_PWCtl = (arg1 & 0x800000FF);
     now = extract32(env->CP0_PWCtl, CP0PC_PWEN, 1);
     if (was && !now) {
@@ -1192,6 +1232,7 @@ void helper_mtc0_pwctl(CPUMIPSState *env, target_ulong arg1)
  */
 void helper_plugin_pwbase_written(CPUMIPSState *env, target_ulong was)
 {
+    spec_pw_hold(env, was);
     if (extract32(env->CP0_PWCtl, CP0PC_PWEN, 1) && env->CP0_PWBase != was) {
         plugin_as_change(env_cpu(env));
     }

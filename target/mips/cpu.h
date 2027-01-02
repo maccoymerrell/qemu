@@ -714,6 +714,19 @@ typedef struct CPUArchState {
      * fell.  A core out of reset has its walker off on root 0.
      */
     target_ulong CP0_PWBase_off;
+    /*
+     * PLAN 02 §6.3: "Privilege and translation regime stay as they were at
+     * the terminator."
+     * The walker's registers as they stood when an instruction of a
+     * wrong-path session first wrote one of them.  While the session lasts
+     * the walker goes by these, and the registers hold what the session
+     * wrote, for its younger reads; the session's end puts all of it back.
+     */
+    struct {
+        bool held;
+        target_ulong base, field, size;
+        int32_t ctl;
+    } spec_pw;
     int32_t CP0_SRSConf0_rw_bitmask;
     int32_t CP0_SRSConf0;
 #define CP0SRSC0_M      31

@@ -33,9 +33,26 @@
  */
 #include "qemu/plugin.h"
 
+/*
+ * PLAN 02a §5: "No write reaches guest memory, a device, page-table accessed
+ * or dirty bits, a translation or system register's effect, a TLB, an
+ * interrupt line, a timer or the halt state."
+ * The TLB is the processor's, kept outside the state a wrong-path session
+ * saves and puts back, the entries the emulator keeps behind a replaced one
+ * with it.  An instruction of a session writes no entry of it, invalidates
+ * none and discards none; what it reads of the TLB it reads.
+ */
+static bool spec_keeps_tlb(CPUMIPSState *env)
+{
+    return cpu_plugin_spec_mode(env_cpu(env));
+}
+
 /* TLB management */
 static void r4k_mips_tlb_flush_extra(CPUMIPSState *env, int first)
 {
+    if (spec_keeps_tlb(env)) {
+        return;
+    }
     /* Discard entries from env->tlb[first] onwards.  */
     while (env->tlb->tlb_in_use > first) {
         r4k_invalidate_tlb(env, --env->tlb->tlb_in_use, 0);
@@ -285,13 +302,24 @@ static void r4k_helper_tlbr(CPUMIPSState *env)
     }
 }
 
+/*
+ * PLAN 02 §6.3: "Nothing the wrong path writes reaches memory, a device, a
+ * translation or system register, a TLB, an interrupt mask, a timer or the
+ * guest"
+ */
 void helper_tlbwi(CPUMIPSState *env)
 {
+    if (spec_keeps_tlb(env)) {
+        return;
+    }
     env->tlb->helper_tlbwi(env);
 }
 
 void helper_tlbwr(CPUMIPSState *env)
 {
+    if (spec_keeps_tlb(env)) {
+        return;
+    }
     env->tlb->helper_tlbwr(env);
 }
 
@@ -307,11 +335,17 @@ void helper_tlbr(CPUMIPSState *env)
 
 void helper_tlbinv(CPUMIPSState *env)
 {
+    if (spec_keeps_tlb(env)) {
+        return;
+    }
     env->tlb->helper_tlbinv(env);
 }
 
 void helper_tlbinvf(CPUMIPSState *env)
 {
+    if (spec_keeps_tlb(env)) {
+        return;
+    }
     env->tlb->helper_tlbinvf(env);
 }
 
@@ -528,6 +562,15 @@ void cpu_mips_tlb_flush(CPUMIPSState *env)
 {
     /* Flush qemu's TLB and discard all shadowed entries.  */
     tlb_flush(env_cpu(env));
+    /*
+     * PLAN 02a §5: "interrupt lines, timers and deadlines, TLB contents,
+     * monitors, counters, random-number state."
+     * The flush a wrong-path session asks for is of the session's own
+     * tables; the entries kept behind replaced ones stay (spec_keeps_tlb()).
+     */
+    if (spec_keeps_tlb(env)) {
+        return;
+    }
     env->tlb->tlb_in_use = env->tlb->nb_tlb;
 }
 
@@ -589,6 +632,17 @@ static void raise_mmu_exception(CPUMIPSState *env, target_ulong address,
             exception = EXCP_TLBL;
         }
         break;
+    }
+    /*
+     * PLAN 02 §6.3: "**A back-end fault is never taken on a squashed
+     * path**: the squash beats it to commit."
+     * BadVAddr, Context and EntryHi are written as the exception is taken.
+     * The fault of a wrong-path session is told and writes none of them.
+     */
+    if (cpu_plugin_spec_mode(cs)) {
+        cs->exception_index = exception;
+        env->error_code = error_code;
+        return;
     }
     /* Raise exception */
     if (!(env->hflags & MIPS_HFLAG_DM)) {
@@ -759,7 +813,7 @@ static int walk_directory(CPUMIPSState *env, uint64_t *vaddr,
  * With @query the walk is the TLB refill made as a query: the entry is
  * filled there, and written into no TLB.
  */
-static bool page_table_walk_refill(CPUMIPSState *env, vaddr address,
+static bool page_table_walk_as_set(CPUMIPSState *env, vaddr address,
                                    int ptw_mmu_idx, r4k_tlb_t *query)
 {
     int gdw = (env->CP0_PWSize >> CP0PS_GDW) & 0x3F;
@@ -987,6 +1041,44 @@ refill:
 }
 
 /*
+ * PLAN 02 §6.3: "Privilege and translation regime stay as they were at the
+ * terminator."
+ * The walker's registers change places with what a wrong-path session
+ * holds of them (env->spec_pw), where it holds them: twice, around a walk,
+ * so that the walk goes by the registers as the session found them and the
+ * session's younger reads find what it wrote.
+ */
+static void spec_pw_swap(CPUMIPSState *env)
+{
+    target_ulong base = env->CP0_PWBase, field = env->CP0_PWField;
+    target_ulong size = env->CP0_PWSize;
+    int32_t ctl = env->CP0_PWCtl;
+
+    if (!env->spec_pw.held) {
+        return;
+    }
+    env->CP0_PWBase = env->spec_pw.base;
+    env->CP0_PWField = env->spec_pw.field;
+    env->CP0_PWSize = env->spec_pw.size;
+    env->CP0_PWCtl = env->spec_pw.ctl;
+    env->spec_pw.base = base;
+    env->spec_pw.field = field;
+    env->spec_pw.size = size;
+    env->spec_pw.ctl = ctl;
+}
+
+static bool page_table_walk_refill(CPUMIPSState *env, vaddr address,
+                                   int ptw_mmu_idx, r4k_tlb_t *query)
+{
+    bool walked;
+
+    spec_pw_swap(env);
+    walked = page_table_walk_as_set(env, address, ptw_mmu_idx, query);
+    spec_pw_swap(env);
+    return walked;
+}
+
+/*
  * Memory reads during hardware page table walking are performed
  * as if they were kernel-mode load instructions.
  */
@@ -1007,8 +1099,21 @@ bool mips_cpu_tlb_fill(CPUState *cs, vaddr address, int size,
 
     /* data access */
     /* XXX: put correct access by using cpu_restore_state() correctly */
-    ret = get_physical_address(env, &physical, &prot, address,
-                               access_type, mmu_idx);
+    /*
+     * PLAN 04 §2.5: "page-table A/D writeback on all four. Each applies the
+     * architectural-register half (rolled back) and skips the device half."
+     * What this machine's walker writes back is the TLB entry it loads,
+     * at a place drawn from the Random sequence.  The miss of a wrong-path
+     * session is answered as the walker would answer it, and nothing of
+     * the answer is written anywhere (mips_translate_query()).
+     */
+    if (cpu_plugin_spec_mode(cs)) {
+        ret = mips_translate_query(env, &physical, &prot, address,
+                                   access_type, mmu_idx);
+    } else {
+        ret = get_physical_address(env, &physical, &prot, address,
+                                   access_type, mmu_idx);
+    }
     switch (ret) {
     case TLBRET_MATCH:
         qemu_log_mask(CPU_LOG_MMU,
@@ -1028,7 +1133,8 @@ bool mips_cpu_tlb_fill(CPUState *cs, vaddr address, int size,
         return true;
     }
 #if !defined(TARGET_MIPS64)
-    if ((ret == TLBRET_NOMATCH) && (env->tlb->nb_tlb > 1)) {
+    if ((ret == TLBRET_NOMATCH) && (env->tlb->nb_tlb > 1) &&
+        !cpu_plugin_spec_mode(cs)) {
         /*
          * PLAN 04 §5: "`get_physical_address` + `page_table_walk`
          * (`tlb_helper.c`)"

@@ -25,6 +25,12 @@
 #include "exec/helper-proto.h"
 #include "exec/exec-all.h"
 #include "exec/translation-block.h"
+/*
+ * PLAN 04 §2.5: "each target's helper, under `plugin_spec_mode`, performs
+ * nothing and sets the PC to `TCGCPUOps::syscall_vector(cpu, insn)`"
+ */
+#include "accel/tcg/cpu-ops.h"
+#include "qemu/plugin.h"
 
 target_ulong exception_resume_pc(CPUMIPSState *env)
 {
@@ -69,8 +75,17 @@ void helper_wait(CPUMIPSState *env)
 {
     CPUState *cs = env_cpu(env);
 
-    cs->halted = 1;
-    cpu_reset_interrupt(cs, CPU_INTERRUPT_WAKE);
+    /*
+     * PLAN 04 §2.5: "**No host stops**: `hlt`/`wfi`/`wait` set no `halted`
+     * and retire;"
+     * A wait of a wrong-path session halts nothing and wakes nothing.  It
+     * leaves as ever, by the exit that says it completed, and the session
+     * goes on at the instruction after it.
+     */
+    if (!cpu_plugin_spec_mode(cs)) {
+        cs->halted = 1;
+        cpu_reset_interrupt(cs, CPU_INTERRUPT_WAKE);
+    }
     /*
      * Last instruction in the block, PC was updated before
      * - no need to recover PC and icount.
@@ -148,5 +163,27 @@ void do_raise_exception_err(CPUMIPSState *env, uint32_t exception,
     cs->exception_index = exception;
     env->error_code = error_code;
 
+#ifndef CONFIG_USER_ONLY
+    /*
+     * PLAN 04 §2.5: "each target's helper, under `plugin_spec_mode`,
+     * performs nothing and sets the PC to `TCGCPUOps::syscall_vector(cpu,
+     * insn)`"
+     * A system call, a breakpoint or a trap of a wrong-path session enters
+     * no handler.  The state is put back as the instruction found it, the
+     * PC is put where its trap would have gone, with no branch left pending
+     * behind it, and the exit ends the block there.  In user mode the trap
+     * goes nowhere a session can follow, and the PC stays.
+     */
+    if (cpu_plugin_spec_mode(cs)) {
+        const TCGCPUOps *ops = cs->cc->tcg_ops;
+
+        cpu_restore_state(cs, pc);
+        if (ops->exception_class(cs) == RAISE_TRAP) {
+            env->active_tc.PC = ops->syscall_vector(cs, exception);
+            env->hflags &= ~MIPS_HFLAG_BMASK;
+        }
+        cpu_loop_exit(cs);
+    }
+#endif
     cpu_loop_exit_restore(cs, pc);
 }

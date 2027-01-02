@@ -5675,6 +5675,11 @@ static void gen_trap(DisasContext *ctx, uint32_t opc,
      */
     insn_facts_branch(tcg_ctx->insn_facts, KIND_SYSCALL, FLAG_CONDITIONAL, 0,
                       false);
+    /*
+     * PLAN 04 §2.5: "also supplies `InsnExec.vector` for an unfired
+     * conditional trap (P2)"
+     */
+    insn_facts_trap(tcg_ctx->insn_facts, EXCP_TRAP);
     /* Load needed operands */
     switch (opc) {
     case OPC_TEQ:

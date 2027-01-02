@@ -1636,10 +1636,25 @@ static void spec_deliver_raise(CPUState *cpu)
 #endif
         plugin_after_deliver(cpu, &exec);
     } else {
+        const TCGCPUOps *ops = cpu->cc->tcg_ops;
         uint64_t next = rec->next_pc;
 
         exec.raised = kind >= 0;
         exec.raise_kind = MAX(kind, 0);
+        /*
+         * PLAN 02 §6.3: "The instruction is marked, its result is absent,
+         * and the walk continues at the next instruction."
+         * After a delay slot the next instruction is where the slot's
+         * branch goes, and a slot that raised says so as one that retires
+         * does at its exit: it is the block's outcome.
+         * PLAN 02 §6.2: "MIPS: a normal slot executes on both sides, so the
+         * wrong path starts after it."
+         */
+        if (exec.raised && rec->slot && ops->spec_slot_branch) {
+            exec.has_outcome = exec.has_target = true;
+            exec.target = next = ops->spec_slot_branch(cpu, next,
+                                                       &exec.taken);
+        }
         plugin_after_deliver(cpu, &exec);
         if (kind >= 0) {
             cpu_set_pc(cpu, next);

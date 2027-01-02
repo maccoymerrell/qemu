@@ -2593,6 +2593,15 @@ void insn_facts_finish(InsnFactsCtx *ctx)
     if (undefined_encoding(ctx)) {
         fill_undefined(&ctx->st, s);
         s->gap = IF_GAP_NONE;
+        /*
+         * PLAN 04 §2.1: "An instruction whose decode produced no ops but an
+         * exception raise (an undefined encoding) gets `word = UNDEFINED`
+         * with its length and no operands."
+         * With no operand there is no lane of one: the lanes a site stated
+         * before the translator found the encoding undefined go with the
+         * rest of its statement.
+         */
+        plugin_gen_lanes(NULL, NULL, 0);
     } else {
         fill_facts(ctx, s);
         if (!ctx->st.word) {

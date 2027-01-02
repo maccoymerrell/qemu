@@ -344,6 +344,16 @@ struct TCGCPUOps {
      */
     int (*exception_class)(CPUState *cpu);
     /**
+     * @spec_slot_branch: The instruction in a delay slot did not retire in
+     * @cpu's wrong-path session, and its branch goes all the same: the PC
+     * it goes to, which is @next, the instruction after the slot, where it
+     * is not taken, with its direction in @taken.  No branch is left
+     * pending.  A target with delay slots has the hook.
+     * PLAN 02 §6.2: "MIPS: a normal slot executes on both sides, so the
+     * wrong path starts after it."
+     */
+    uint64_t (*spec_slot_branch)(CPUState *cpu, uint64_t next, bool *taken);
+    /**
      * @active_lanes: The lanes of each vector operand that take part in the
      * execution @cpu is about to make, from the state it reads.  @rule is
      * what the target's translator stated for each of the @n operands

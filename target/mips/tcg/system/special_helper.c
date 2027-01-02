@@ -30,6 +30,11 @@
  * state is in place"
  */
 #include "qemu/plugin.h"
+/*
+ * PLAN 04 §2.5: "performs nothing and sets the PC to
+ * `TCGCPUOps::syscall_vector(cpu, insn)` — the one hook that"
+ */
+#include "accel/tcg/cpu-ops.h"
 
 /* Specials */
 target_ulong helper_di(CPUMIPSState *env)
@@ -126,8 +131,31 @@ static inline void exception_return(CPUMIPSState *env)
     plugin_exc_return(env_cpu(env), env->active_tc.PC);
 }
 
+/*
+ * PLAN 04 §2.5: "for an exception return the restored PC) and exits the
+ * block; user mode: `outcome.target = NONE`."
+ * A return of a wrong-path session restores nothing: the level, the mode
+ * and the link of a load-linked stay as they were, and the block ends at
+ * the PC the return would restore.  Says whether a session has the return.
+ * PLAN 02 §6.3: "Privilege and translation regime stay as they were at the
+ * terminator."
+ */
+static bool spec_returns(CPUMIPSState *env, int insn)
+{
+    CPUState *cs = env_cpu(env);
+
+    if (!cpu_plugin_spec_mode(cs)) {
+        return false;
+    }
+    mips_env_set_pc(env, cs->cc->tcg_ops->syscall_vector(cs, insn));
+    return true;
+}
+
 void helper_eret(CPUMIPSState *env)
 {
+    if (spec_returns(env, MIPS_VECTOR_ERET)) {
+        return;
+    }
     exception_return(env);
     env->CP0_LLAddr = 1;
     env->lladdr = 1;
@@ -135,11 +163,17 @@ void helper_eret(CPUMIPSState *env)
 
 void helper_eretnc(CPUMIPSState *env)
 {
+    if (spec_returns(env, MIPS_VECTOR_ERET)) {
+        return;
+    }
     exception_return(env);
 }
 
 void helper_deret(CPUMIPSState *env)
 {
+    if (spec_returns(env, MIPS_VECTOR_DERET)) {
+        return;
+    }
     debug_pre_eret(env);
 
     env->hflags &= ~MIPS_HFLAG_DM;

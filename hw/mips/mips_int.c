@@ -25,6 +25,25 @@
 #include "hw/irq.h"
 #include "system/kvm.h"
 #include "kvm_mips.h"
+/*
+ * PLAN 04 §2.5: "**Interrupt-line replay**: externally caused changes to
+ * Arm `irq_line_state`, RISC-V `mip`, MIPS `Cause.IP7..2`"
+ */
+#include "qemu/plugin.h"
+
+static void cpu_mips_irq_request(void *opaque, int irq, int level);
+
+/*
+ * PLAN 04 §2.5: "externally caused changes to Arm `irq_line_state`, RISC-V
+ * `mip`, MIPS `Cause.IP7..2` during a session are logged outside the
+ * snapshot and re-applied over the restore; the guest's own writes roll
+ * back."
+ * The change of a line set aside, made once the session has ended.
+ */
+static void mips_spec_replay_irq(CPUState *cs, uint64_t irq, uint64_t level)
+{
+    cpu_mips_irq_request(MIPS_CPU(cs), irq, level);
+}
 
 static void cpu_mips_irq_request(void *opaque, int irq, int level)
 {
@@ -38,6 +57,18 @@ static void cpu_mips_irq_request(void *opaque, int irq, int level)
 
     BQL_LOCK_GUARD();
 
+    /*
+     * PLAN 04 §2.5: "externally caused changes to Arm `irq_line_state`,
+     * RISC-V `mip`, MIPS `Cause.IP7..2` during a session are logged outside
+     * the snapshot and re-applied over the restore"
+     * A line a device or another processor moves while this one's
+     * wrong-path session is open is set aside whole, its bit of Cause
+     * with it: the bit is within the snapshot.
+     */
+    if (cpu_plugin_spec_defer_line(cs, mips_spec_replay_irq, irq, level)) {
+        return;
+    }
+
     if (level) {
         env->CP0_Cause |= 1 << (irq + CP0Ca_IP);
     } else {
@@ -48,6 +79,18 @@ static void cpu_mips_irq_request(void *opaque, int irq, int level)
         kvm_mips_set_interrupt(cpu, irq, level);
     }
 
+    /*
+     * PLAN 04 §2.5: "Each applies the architectural-register half (rolled
+     * back) and skips the device half."
+     * What comes this far in a session is its own instruction's: a
+     * software interrupt it wrote into Cause, the timer's line as its
+     * write of Compare lowers it or its read of Count finds it due.  The
+     * bit of Cause goes back with the rest; the processor's interrupt
+     * request is not the session's to raise or to lower.
+     */
+    if (cpu_plugin_spec_mode(cs)) {
+        return;
+    }
     if (env->CP0_Cause & CP0Ca_IP_mask) {
         cpu_interrupt(cs, CPU_INTERRUPT_HARD);
     } else {

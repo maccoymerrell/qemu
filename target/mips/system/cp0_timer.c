@@ -40,6 +40,19 @@ static void cpu_mips_timer_update(CPUMIPSState *env)
     uint64_t now_ns, next_ns;
     uint32_t wait;
 
+    /*
+     * PLAN 04 §2.5: "MIPS Count/Compare, VPE control, `Random`; page-table
+     * A/D writeback on all four. Each applies the architectural-register
+     * half (rolled back) and skips the device half."
+     * Count and Compare as an instruction of a wrong-path session wrote
+     * them, and the Count it read past its match, go back with the rest;
+     * the timer that waits for the correct path's registers to match is
+     * not the session's to move.  The timer's own callback, which comes
+     * here too, is none of the session's execution and arms it as ever.
+     */
+    if (cpu_plugin_spec_mode(env_cpu(env)) && current_cpu == env_cpu(env)) {
+        return;
+    }
     now_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
     wait = env->CP0_Compare - cpu_mips_get_count_val(env);
     /* Clamp interval to overflow if virtual time had not progressed */

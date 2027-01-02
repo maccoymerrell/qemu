@@ -244,6 +244,16 @@ void helper_pmon(CPUMIPSState *env, int function)
         break;
     case 3:
     case 12:
+        /*
+         * PLAN 02 §6.3: "Nothing the wrong path writes reaches memory, a
+         * device, a translation or system register, a TLB, an interrupt
+         * mask, a timer or the guest"
+         * The firmware's console is the emulator's own output, and an
+         * instruction of a wrong-path session prints nothing there.
+         */
+        if (cpu_plugin_spec_mode(env_cpu(env))) {
+            break;
+        }
         printf("%c", (char)(env->active_tc.gpr[4] & 0xFF));
         break;
     case 17:
@@ -283,7 +293,13 @@ void mips_cpu_do_unaligned_access(CPUState *cs, vaddr addr,
     int error_code = 0;
     int excp;
 
-    if (!(env->hflags & MIPS_HFLAG_DM)) {
+    /*
+     * PLAN 02 §6.3: "**A back-end fault is never taken on a squashed
+     * path**: the squash beats it to commit."
+     * BadVAddr is written as the exception is taken, and the fault of a
+     * wrong-path session is taken by no one.
+     */
+    if (!(env->hflags & MIPS_HFLAG_DM) && !cpu_plugin_spec_mode(cs)) {
         env->CP0_BadVAddr = addr;
     }
 

@@ -1,549 +1,343 @@
 Extending the tracer
 ====================
 
-The tracer extends in two directions.  An **incremental addition**
-within the ISAs already supported — a new generic opcode, register ID,
-branch type, or dynamic field — touches a small, predictable set of
-files, because the carve-outs in ``champsim_tracer_generic_ids.h`` and
-the descriptor-driven design of ``champsim_tracer_output.cc`` size
-everything off ``*_COUNT`` sentinels and resolve names through the
-per-trace encoding maps.  Porting to a **whole new target ISA** is a
-larger job with a fixed shape; the ordered guide directly below walks
-it, and the incremental-addition sections after it are the reference
-for the individual edits.
+.. index::
+   single: extending
+   single: porting; ISA
+   single: decode site
+   single: build gate
+   single: vocabulary
 
-For an incremental addition the rule is uniform: **add the ID at one
-place in the C-side enum and its name at one place in the inline
-``*_name`` switch.**  Everything else follows from the count sentinels
-and the encoding maps.
+This page gives the steps of each kind of change, and for each the check that
+catches a step left out.  Some steps have no such check, and the page says so.
+:doc:`architecture` describes the parts that the steps name, and paths without
+a directory are in ``contrib/plugins/champsim_tracer/``.
 
-Porting to a new ISA
---------------------
+The two build gates
+-------------------
 
-A new target ISA comes up one subsystem at a time, in the order below.
-Each step is independently testable, so the port stays green as it
-grows: correct-path tracing is functional after step 2 and complete
-after step 5, and wrong-path simulation follows in
-*Wrong-path in system mode*.  Two prerequisites come first — the
-target's own decode rules must state their generic words through
-``qemu-plugin-dataflow.h`` (see :doc:`qemu_modifications`), and
-``TraceISA`` in ``champsim_tracer_generic_ids.h`` gets the new
-enumerator (the value the header's ``isa`` byte carries).
+What an instruction is, the target's own decode rules state.  A *decode site*
+is one place where a target decodes: a ``trans_*`` function on AArch64 and
+RISC-V, a table row or switch arm on x86, either of these on MIPS.  Each target
+has tables that say what its sites state:
 
-The declarative hub for everything below is **one row** in the
-``isa_properties[]`` table in ``champsim_tracer_mnemonics.h``, keyed by
-the new ``TraceISA`` enumerator.  The plugin never branches on
-``trace_isa`` in its shared paths; it reads that row.  A row carries the
-target-name prefixes that resolve the ISA (``target_prefixes``), the
-branch-delay convention (``branch_delay_slots``) and the referee's
-implicit-register convention (``include_implicit_regs``, read offline,
-not by the plugin), the value-shaping hooks
-(``flags_to_metaflags``, ``canonicalize_addr``, ``reg_alias_inserter``),
-the install-time behaviour flags (``xlate_bypass_priv`` for a
-translation-bypass privilege level, ``pin_reuse_asid`` for a narrow
-recycled ASID space, ``has_be_variant`` for a big-endian target), and
-the guest window-marker descriptor (``marker_encode_seq`` /
-``marker_insn_bytes`` / ``marker_seq_insns``, step 5).  Adding the row
-is the port's spine; the steps below fill in the tables and hooks it
-names.
+``insn-facts-words.tsv``
+   the generic word of each site, such as ``int.add``;
+``insn-facts-implicit.tsv``
+   the registers a site reads and writes without naming them in the encoding,
+   its immediate, and the decisions on system registers.  A site with none
+   says ``none``;
+``insn-facts-lanes.tsv``
+   the vector geometry of a site, on AArch64 and MIPS.
 
-1. **Say what each instruction does — the words at the decode sites.**
-   Every decode rule in the target's own translator states a generic
-   word (``int.add``, ``fp.mul``, ``branch.cond`` ...) beside the
-   registers it reads and writes.  The word set is closed: a word this
-   build cannot read is refused, because it means the emulator and the
-   plugin disagree about the vocabulary rather than that an
-   instruction is unclassifiable.  New words are added to the one
-   table in ``champsim_tracer_vocabulary.cc`` with their
-   ``GenericOpcode`` / ``BranchType``, never per ISA.
-   *Verify:* the exit-time "Generic opcode breakdown" on a sample
-   workload, cross-read against the offline referee
-   (``tools/cst_referee.py --isa <isa>``), whose vocabulary comes from
-   ``champsim_tracer_mnemonic_audit.py``.  Rows the two disagree on
-   are what ``tools/score_referee.sh`` reports.
+They are in ``target/riscv/``, ``target/i386/``, ``target/arm/`` and
+``target/mips/``.  Code generated from them states the facts during
+translation; ``scripts/decodetree.py --help`` gives the syntax of a row.
 
-2. **Reach the register values — the generated regmap.**
-   ``scripts/cst-regmap.py`` joins the names the target registers its
-   registers under to the generic ids the wire publishes, emitting
-   ``champsim_tracer_regmap_<isa>.h`` (the TCG-global spelling) and
-   ``champsim_tracer_gdbmap_<isa>.h`` (the gdbstub spelling the
-   register-handle cache reads values through).  The TSVs under
-   ``champsim_tracer/regmap/`` carry the adjudicated rows; the
-   generator refuses in both directions, so a registered name with no
-   row, or a row naming nothing the target registers, fails the build.
-   *Verify:* the build itself, plus the exit-time
-   register-attribution tables showing no unmapped register.
+Two scripts compare the tables with the source.  The build runs both, and
+stops if either fails.
 
-3. **Assign lane-mask kinds — vector instructions.**
-   Each vector encoding's ``lane_mask_kind`` (``LaneMaskKind`` in
-   ``champsim_tracer_mnemonics.h``) tells the reader *where* to read
-   the active-lane count: ``LANE_MASK_KIND_STATIC`` for an
-   encoding-fixed width, or an ISA-specific kind (e.g.
-   ``LANE_MASK_KIND_RISCV_VTYPE``, which reads ``vl`` at run time).
-   The four per-operand masks (src / dst / load / store) are then
-   computed dynamically from the operand and memop layout; the kind
-   only selects the source of the active-lane value.
-   *Verify:* ``cst_decode --show-lanes`` annotates each vector operand
-   with its lane set — check that a known SIMD op partitions correctly.
+``tools/sites_check.py``
+   finds the sites in the target's source.  It fails on a site with no row in
+   the words table or the implicit table, on a row that names no site, on a
+   second row for one site and on a row with an empty field.  On RISC-V it also
+   requires one decision for every CSR in ``target/riscv/csr.c``.
+``tools/vocab_check.py``
+   fails on a word that has no row in the vocabulary.
 
-4. **Wire branch types and wrong-path targets.**
-   The terminal branch of every block carries a ``BranchType`` set on
-   its classification row.  ``resolve_wrong_target`` in
-   ``champsim_tracer.cc`` chooses the speculative target per branch
-   type; an unmapped type is simply not speculated — no harm, no
-   coverage.
-   *Verify:* ``cst_decode --verify-branch`` cross-checks each block's
-   recorded direction and target against the entry where its context
-   resumes the target's instruction stream — the next entry on a
-   user-mode trace, and the post-excursion resumption point on a
-   system-mode one.
+Both fail as well when they have nothing to check, such as a missing or empty
+words table.  They can be run by hand from the top of the source tree.  A gate
+that passes prints nothing:
 
-5. **Encode the marker — window control.**
-   ``champsim_marker.h`` holds one encoder per ISA (x86
-   ``mov $imm,%eax``, RISC-V ``lui`` / ``addi``, MIPS ``lui`` / ``ori``).
-   A new ISA adds its magic-immediate instruction sequence there, then
-   names it from its ``isa_properties[]`` row: ``marker_encode_seq``
-   points at the encoder and ``marker_insn_bytes`` / ``marker_seq_insns``
-   give the fixed insn width and count that the translation-time
-   whole-sequence matcher reads.  ``marker_seq_init`` builds the pattern
-   from the row, so a traced process can open and close its own window
-   from inside the guest with no new special case in the detector.
-   The matcher imposes one requirement on the encoding: the sequence must
-   be a **fixed run of fixed-width instruction slots**.  Detection looks
-   backward from the sequence's terminating instruction by
-   ``marker_seq_insns``\ -1 slots of ``marker_insn_bytes`` each and
-   compares them whole, and that backward look is exact only because
-   every slot's width and offset is known in advance.  An encoder that
-   emitted mixed-width instructions would leave nothing to look back
-   from.
-   *Verify:* run a workload that emits the marker sequence and confirm
-   the window opens where the marker runs.
+.. code-block:: sh
 
-Correct-path tracing is complete at this point.  Wrong-path simulation
-on the new ISA needs the QEMU-base sandbox hooks described in
-*Wrong-path in system mode*, below.
+   python3 contrib/plugins/champsim_tracer/tools/sites_check.py --source-root . --target riscv64
+   python3 contrib/plugins/champsim_tracer/tools/vocab_check.py --source-root . --target riscv64 --vocab contrib/plugins/champsim_tracer/champsim_tracer_vocab.cc
+
+``--list`` prints the sites of a target and checks no table:
+
+.. code-block:: sh
+
+   python3 contrib/plugins/champsim_tracer/tools/sites_check.py --source-root . --target riscv64 --list
+
+The gates see that a row exists, and not that it is right.  Two later checks
+look at the content.
+
+* At translation, ``insn_facts_finish()`` compares what a site stated with the
+  operations the translator made.  A register read or written that the site
+  did not state aborts the run and names the site, the register and the PC.
+* After a run, ``tools/cst_referee.py`` decodes the recorded bytes of a trace
+  with LLVM and with Capstone and scores the opcode class, the registers, the
+  accesses and the branch kind.  It is an offline script.  Neither the plugin
+  nor the emulator uses either library.
+
+Adding a generic word
+---------------------
+
+A word says what an instruction does, as ``domain.operation``.  It does not
+say that the instruction branches, calls or is conditional; the branch kind and
+flags say that.
+
+1. Use the word in the ``insn-facts-words.tsv`` of each target that needs it.
+2. Give it a row in ``rows[]`` of ``champsim_tracer_vocab.cc``, with its opcode.
+   The rows are sorted by the bytes of the word, because the lookup is a binary
+   search.  A word in the ``atomic`` domain carries the atomic flag.
+
+*Checks.*  ``tools/vocab_check.py`` catches a missing row.  It does not look at
+the order: a row out of place can be missed by the lookup, and the run is then
+refused with ``has no row in the vocabulary`` at the first instruction that
+states the word.
 
 Adding a generic opcode
 -----------------------
 
-Use this when the existing 69-value ``GenericOpcode`` enum doesn't
-classify some new instruction class — for example, a new vector-fma
-variant, a cryptographic primitive, or a hardware-transactional-memory
-op.  The wire format reserves one ``u8`` per insn for the opcode, so
-there's room up to 255 entries before the format itself has to change.
+1. Add the enumerator to ``GenericOpcode`` in ``champsim_tracer_vocab.h``, at
+   the end.
+2. Give it a name in ``OPCODES`` of ``champsim_tracer_encode_cst.cc``.
+3. ``GEN_OP_VEC_ALU_LONG`` stands for the last opcode in the size of
+   ``OPCODES``, in ``champsim_tracer_stats.h`` and in the loop of
+   ``champsim_tracer_stats.cc``.  Put the added one in its place.
+4. Point the words at it in ``champsim_tracer_vocab.cc``.
+5. Add it to the mnemonic rules of ``tools/cst_referee.py`` for each ISA that
+   has it, and to :ref:`generic-opcodes`.
 
-1. **Define the ID** in
-   ``champsim_tracer_generic_ids.h``: pick the next free integer
-   inside ``enum GenericOpcode``.  The enum runs ``GEN_OP_UNKNOWN = 0``
-   through ``GEN_OP_VEC_ALU_LONG = 68``, so the lowest free value is
-   69; place the new entry immediately before the ``GEN_OP_COUNT``
-   sentinel, which autoadvances.  Call-shaped control flow has no
-   separate opcode — it folds into ``GEN_OP_BRANCH`` (value 25) — so
-   adding a call opcode is not the way to model a call.
+*Checks.*  A ``static_assert`` fails the build when ``OPCODES`` and the last
+opcode disagree.  An opcode added behind ``GEN_OP_VEC_ALU_LONG`` with neither
+step 2 nor step 3 passes it; the reader then rejects the trace, because the
+value has no entry in the ``opcode`` map.  The referee reports an instruction
+whose class differs from its own rules.
 
-   .. code-block:: c
-
-      GEN_OP_AES_ENC = 69,
-      GEN_OP_COUNT,
-
-2. **Name the ID** in the same header's ``generic_opcode_name``
-   switch.  Keep the case order in lockstep with the enum value order
-   for readability — there's no hash table, just a switch:
-
-   .. code-block:: c
-
-      case GEN_OP_AES_ENC:    return "GEN_OP_AES_ENC";
-
-3. **Give the word a meaning.**  Two edits, in two places, and
-   neither of them is per-ISA.
-
-   At the decode site, the target's own rule states the word — this is
-   the ISA-aware half, and it lives in the target's translator, beside
-   the encoding:
-
-   .. code-block:: c
-
-      insn_dataflow_set_opcode(ctx, "vec.aes.enc");
-
-   In ``champsim_tracer_vocabulary.cc``, one row says what that word
-   means on the wire.  The rows are a sorted array and a bisection;
-   keep them sorted:
-
-   .. code-block:: c
-
-      { "vec.aes.enc", GEN_OP_AES_ENC, BRANCH_NONE },
-
-   A word with no row is **refused**, not guessed: the lookup returns
-   false and writes nothing, so a build whose emulator and plugin
-   disagree about the vocabulary says so instead of silently
-   publishing ``GEN_OP_UNKNOWN``.  That refusal is the coverage check —
-   there is no separate diff to run.
-
-4. **Update the generic-id name lookup.**  Both the plugin's writer
-   and the offline tools share ``champsim_tracer_generic_ids.h``;
-   adding ``GEN_OP_AES_ENC`` to the ``GenericOpcode`` enum and
-   ``"AES_ENC"`` to ``generic_opcode_name()``'s switch is enough for
-   ``cst_decode`` and ``cst_audit`` to pretty-print the new opcode
-   even when the trace's encoding-maps section does not list it.
-
-5. **Build and verify.**  The C-side ``static_assert`` in
-   ``champsim_tracer.cc`` (``GEN_OP_COUNT <= 256``) keeps the wire
-   format from quietly growing past one byte.  After
-   ``ninja contrib/plugins/libchampsim_tracer.so`` the new opcode
-   appears in the exit-time summary's "Generic opcode breakdown"
-   table on workloads that use it.
-
-Existing ``u8`` opcode IDs simply gain a new legal value.  No
-wire-format change is required because the per-trace encoding map
-in the header carries the (id, name) pair so any reader that walks
-the map picks up the new opcode without a code change.
-
-Adding a register ID
+Adding a register id
 --------------------
 
-Adding an architectural register that doesn't fit the existing dense
-banks (GPR0..63, FPR0..63, VEC0..63, PRED0..31, SEG0..5) or the
-special-purpose singletons (SP, FLAGS, IP, LR, REG_FP_REG, ZERO,
-MATRIX, SYS, FCSR, VCTRL).
+A target names a register by role and number.  ``RegMap`` in
+``champsim_tracer_vocab.cc`` maps the pair to a generic id.
 
-The IDs in ``GenericRegId`` are *not* dense — they leave gaps between
-banks deliberately so the dense banks can be hashed by base-relative
-offset.  Pick from the unallocated holes (currently 246..249) for a
-new singleton, or extend a dense bank cleanly.
+A register that belongs to an existing id needs only its row:
 
-1. **Pick an ID** in ``champsim_tracer_generic_ids.h``.  Stay below
-   255 so it still fits in a ``uint8_t``.  ``REG_ID_COUNT`` (255) is
-   the count sentinel; the ``reg`` map carries whatever ids are
-   used, so adding one is absorbed by the per-trace map and needs
-   no ``CST_MAGIC`` change.  Needing more than 255 ids is a
-   structural change (it no longer fits ``uint8_t``) — the kind a
-   formal-release magic bump would cover.
+* a register of a bank: the size of the bank, in the target's row of
+  ``known[]``;
+* a system register: a row in the target's table, ``riscv64_sys`` for example.
+  One without a row is ``REG_SYS``.
 
-   .. code-block:: c
+An id of its own takes these steps.
 
-      REG_NEW_THING = 246,
+1. Add it to ``GenericRegId`` in ``champsim_tracer_common.h``.  The ids fill
+   one byte, so the space has to come from a bank with slots to spare.
+2. Give it a row in ``REG_NAMES`` of ``champsim_tracer_encode_cst.cc``, or
+   correct the count of the bank that gave up the slot.
+3. Map the register to it in ``champsim_tracer_vocab.cc``.
+4. Add it to the referee's names for the target, and to :ref:`registers`.
 
-2. **Name it** in ``generic_reg_name``.  Singletons get a literal
-   ``case REG_NEW_THING: return "REG_NEW_THING";`` block.  A new
-   dense bank gets a range check that snprintfs into the thread-local
-   buffer:
+*Checks.*  A ``static_assert`` holds the number of ids at 255.  A number past
+its bank is refused at the first instruction that names it.  A role that
+``RegMap`` does not handle fails the build.  An id with no name is rejected by
+the reader, as a value with no entry in the ``reg`` map.  Nothing but the
+referee notices a system register left at ``REG_SYS``.
 
-   .. code-block:: c
+If the emulator does not declare the register, it has no value in the register
+file or in ``regdata=1``.  The target declares its registers in the calls of
+``insn_facts_regfile_role()`` and the functions beside it.
 
-      } else if (id >= REG_NEW_BANK0 && id < REG_NEW_BANK0 + 16) {
-          snprintf(buf, sizeof(buf), "REG_NEW_BANK%u", id - REG_NEW_BANK0);
+Adding a branch kind or flag
+----------------------------
 
-3. **Map the target's registers to it.**  Add the row to the ISA's
-   TSV under ``champsim_tracer/regmap/`` — ``<isa>.tsv`` for the
-   spelling the target registers TCG globals under, ``<isa>.gdb.tsv``
-   for the gdbstub feature/name the register-handle cache reads values
-   through — and rebuild.  ``scripts/cst-regmap.py`` re-emits
-   ``champsim_tracer_regmap_<isa>.h`` and
-   ``champsim_tracer_gdbmap_<isa>.h`` from them:
+The kinds and flags are the emulator's to state: ``Kind`` and ``Flags`` in
+``include/qemu/qemu-plugin.h``.
 
-   .. code-block:: text
+For a kind:
 
-      # <isa>.gdb.tsv
-      rbp    REG_NEW_THING    org.gnu.gdb.i386.core
+1. Add the enumerator to ``Kind``, and state it with ``insn_facts_branch()``
+   where the target decodes the instruction.
+2. In ``champsim_tracer_encode_cst.cc``, add a ``BranchType``, its name in
+   ``BRANCH_TYPES`` and its arm in ``branch_type()``.
+3. ``KIND_SELFLOOP`` stands for the last kind in ``champsim_tracer_stats.h``
+   and ``champsim_tracer_stats.cc``.  Put the added one in its place.
+4. Decide what the other side of the branch is: ``other_side()`` in
+   ``champsim_tracer_wrongpath.cc`` for its wrong path, and ``untaken_side()``
+   and ``successors()`` in ``champsim_tracer_static.cc`` for static templates.
+5. Decide whether it is taken when it goes to its fall-through.
+   ``direction_ok()`` in ``tools/cst_decode.cc`` checks the direction of each
+   branch by its kind.
+6. Add it to ``tools/cst_referee.py`` and to :ref:`branch-types`.
 
-   Do not hand-edit the generated headers.  The generator refuses in
-   both directions — a name the target registers with no adjudicated
-   row, or a row naming nothing the target registers — so a missing or
-   misspelled row fails the build rather than shipping a map one
-   register short.  The ``depend_files`` list in
-   ``contrib/plugins/meson.build`` is what makes that refusal timely:
-   a target that adds a register re-runs the join.
+*Checks.*  The compiler warns of the missing arm in ``branch_type()``, and the
+instruction would then be written as ``BRANCH_NONE``.  Every kind but
+``KIND_NONE`` ends a block without a further step.  A kind left out of step 4
+is treated as an unconditional branch, whose other side is its fall-through;
+nothing reports it.
 
-4. **Mirror the addition in the generic-id table.**
-   ``generic_reg_name`` in ``champsim_tracer_generic_ids.h`` covers
-   the canonical name for each ``GenericRegId`` and is consumed by
-   both the plugin and the offline tools.  Add the new singleton or
-   bank entry alongside the existing ones.  The trace's
-   encoding-maps section carries names from the writer side too, so
-   an offline tool whose table lacks the new id still resolves it
-   when reading a trace that lists it; updating the table covers
-   traces whose encoding-maps section does not carry the name.
+For a flag, add the bit to ``Flags``, an ``InsnFlag`` with its name in
+``INSN_FLAGS``, and its line in ``insn_flags()``.  A reader ignores a flag bit
+that it does not know, so nothing reports a missing name.
 
-Per-register attribution counters in ``g_stats`` (``cp_src_reg_uses``,
-``cp_dst_reg_writes``, ``wp_src_reg_uses``, ``wp_dst_reg_writes``) are
-sized by ``REG_ID_COUNT``, so they automatically cover the new ID.
+Adding a field to the record
+----------------------------
 
-Adding a branch type
+The layout of the wire is frozen before the first release, and
+:doc:`format` is its definition.  ``CST_MAGIC`` identifies the epoch of the
+format.  A field that carries a fact of an execution can join without a change
+of layout, because each record of a delta section begins with a field id that
+the trace itself names.
+
+1. Capture the fact: in ``Access`` or ``EntryInsn`` for an instruction, in
+   ``Entry`` for a block.
+2. In ``champsim_tracer_encode_cst.cc``, add the id.  A field with one value is
+   a ``FieldId`` with a row in ``SINGLE_FIELDS``.  A field with one value for
+   each access, register or operand is a ``SlotFamily`` with its name in
+   ``SLOT_FAMILY_NAMES``.
+3. Put its value into the list that ``stage()`` builds.  The comparison with
+   the held value, the wrong path's layer and the IFRAME need no change.
+4. In ``tools/cst_reader.h``, add the family to ``Fam`` and its name to
+   ``fam_name()``, in the same order; ``fam_slotted()`` and ``fam_block()``
+   test ranges of that enumeration, so the place matters.  Add it to what the
+   reader hands to the tools, in ``insn_cells()`` or the functions it calls.
+5. Print it in ``tools/cst_decode.cc``.
+6. Define it in :doc:`format` and list it in :ref:`field-ids`.
+
+*Checks.*  The reader rejects a field id that the ``field_id`` map does not
+name.  A family that the writer names and the reader does not know is read and
+skipped, as the format requires, so a missing step 4 shows only as a field
+absent from the output.  A validator cell that reads the field is what catches
+it.  ``cst_audit`` has a line for the bytes of each family the reader knows.
+
+A field in a template's descriptor, in the header or in a body record of
+another kind does change the layout.  Those structures carry no ids that a
+reader could skip by.
+
+Adding an option
+----------------
+
+1. Add the member to ``Options`` in ``champsim_tracer_window.h``, with its
+   default.
+2. Add a row to ``FLAG_FIELDS``, ``COUNT_FIELDS`` or ``TEXT_FIELDS`` in
+   ``champsim_tracer.cc``.  An option with a range or a default taken from
+   another option goes into ``set_special()``.
+3. Refuse in ``check_install()`` the configurations it makes impossible.  A
+   refusal goes through ``refuse()`` and says what the user has to change.
+4. If a reader has to know the setting, state it in ``header_flags()`` of
+   ``champsim_tracer_encode_cst.cc``.
+5. Document it in :ref:`plugin-args`.
+
+*Checks.*  An option with no row is refused as an ``unknown plugin argument``.
+Nothing catches a missing refusal, a missing header flag or a missing entry in
+the documentation.  Behaviour depends on options alone, and no environment
+variable is read.
+
+Adding a window mode
 --------------------
 
-Use this if some control-flow class isn't captured by the existing
-``BRANCH_DIRECT_JUMP`` / ``BRANCH_INDIRECT_JUMP`` / ``BRANCH_RETURN`` /
-``BRANCH_SYSCALL_TYPE`` / ``BRANCH_COND_DIRECT`` / ``BRANCH_REP`` /
-``BRANCH_DIRECT_CALL`` / ``BRANCH_INDIRECT_CALL`` set — for example, a
-predicated branch with a specific microarchitectural flavour, or a
-trap-style branch that you want to model differently from a syscall.
+1. Add the enumerator to ``WindowMode`` in ``champsim_tracer_window.h``.
+2. In ``champsim_tracer.cc``, add the mode and its keys to ``MODES``, write the
+   function that checks the keys and fills in their defaults, and call it from
+   ``window_of()``.
+3. In ``champsim_tracer_window.cc``, make ``arm_window()`` prepare it.  A mode
+   that opens at a position fills the schedule, and ``count()`` opens and closes
+   it with no further step.  A mode that opens at an event calls
+   ``restart_clock()`` and ``open_segment()`` at that event, then
+   ``record_mappings()`` with the lock let go.
+4. If its segments are regions with names of their own, say so in
+   ``scheduled()``.
+5. Decide in ``check_install()`` whether system mode allows it.  System mode
+   accepts only a marker window, because only a marker says whose instructions
+   the clock counts.
+6. Add its cells to the validator, and document it in :doc:`quickstart` and
+   :doc:`reference`.
 
-1. **Define the ID** in ``champsim_tracer_generic_ids.h``.  The wire
-   format encodes branch type as ``u8`` so there is plenty of room.
-   ``BRANCH_TYPE_COUNT`` autoadvances.
+*Checks.*  A mode with no row in ``MODES`` is refused as an ``unknown window
+mode``, and a key of another mode is refused by name.  The compiler warns of a
+mode that ``window_of()`` does not handle.  A mode that never opens a segment
+leaves no trace and raises no alarm; a cell has to look for it.
 
-2. **Name it** in ``branch_type_name``.
+Adding a validator cell
+-----------------------
 
-3. **Wire ISAs into it.**  The word the decode rule states carries the
-   branch type: give the branching word its ``BranchType`` in the
-   ``champsim_tracer_vocabulary.cc`` row, and state that word at the
-   target's decode site.  Nothing per-ISA is generated for this.
+A cell holds one property of a trace against what a model computed for the
+program.  :doc:`validator` describes the harness.
 
-4. **Teach the WP target resolver** in
-   ``champsim_tracer.cc::resolve_wrong_target`` how to choose the WP
-   target for the new type.  This is the only piece of code that's
-   *not* sized off the enum — it's a switch on branch_type.  Forgetting
-   this step results in WP simulation skipping branches of the new
-   type (no harm, but no coverage).
+1. In ``validator/champsim_tracer_validator/cells.py``, write a function that
+   takes the context and the report.  It calls ``report.hold()`` with its name,
+   the verdict and a text that says how much it compared, or ``report.none()``
+   where the program or the ISA has no such subject.
+2. Add it to ``CELLS``.
+3. Make the verdict false when nothing was compared.
+4. Give it a defect to find before trusting it: change a trace, a table or the
+   plugin so that the property is broken, and see the cell fail.
 
-5. **Verify decoders still surface the new type.**  The writer stamps
-   the symbolic name into the trace's ``branch_type`` encoding map
-   (see :doc:`/format` *Part I, Step 3*), and ``cst_decode.cc``
-   looks branch types up by string at decode time — so a new branch
-   id auto-flows through to the decoded view without a tools-side
-   rebuild for the wire format itself.  If the new type should also
-   render with a short objdump-style mnemonic (``jmp`` / ``jcc`` /
-   ``rep`` / ...), add a row to ``branch_mnem_from_name`` in
-   ``contrib/plugins/champsim_tracer/tools/cst_decode_main.cc`` —
-   otherwise the renderer falls back to a generic ``br`` annotation.
+.. code-block:: sh
 
-Per-branch-type counters and the histogram tables are sized by
-``BRANCH_TYPE_COUNT``, so they pick up the new entry automatically.
+   cd contrib/plugins/champsim_tracer/validator
+   python3 -m champsim_tracer_validator all --isa riscv64 --seed 4242 --build-dir BUILD -o OUT
 
-Adding a dynamic field
-----------------------
+``BUILD`` is the build directory under test and ``OUT`` a directory for the
+results.  The run ends with its count::
 
-Dynamic fields are the per-execution observations the wire format
-records as deltas against template defaults — memop addresses,
-memop data values, source-register snapshots, instruction-encoding
-mutations.  Adding a new one is the most invasive change because it
-touches the wire format.
+   [all] riscv64 seed 4242: 120 held, 0 failed, 10 n/a
 
-Field IDs are ULEB128 values, not a fixed-width ``u8`` space; the
-canonical authority for the layout is the wire-format spec
-:doc:`/format` §5.1, and the constants live next to each other in
-``champsim_tracer.h``.  Slotted families (load/store addresses,
-load/store data, destination-register snapshots, load/store/dst-register
-byte widths) each span
-``CST_FID_SLOT_COUNT`` (512) slots, interleaved by slot with a
-per-family stride of ``CST_FID_SLOT_STRIDE`` so slot 0 of every family
-plus the hot singletons occupy the cheap low-ID range.  The lane-mask
-block follows at ``CST_FID_LANE_BLOCK_BASE`` (stride
-``CST_FID_LANE_BLOCK_STRIDE``); the cold instruction-metadata scalars
-follow that, and ``CST_FID_EXTENDED`` is the reserved escape.  After
-the escape come the physical-page block (``CST_FID_PPAGE_BLOCK_BASE``
-— the ``physaddr=1`` ``CST_FID_LOAD_PPAGE`` / ``STORE_PPAGE``
-families) and the terminal-branch block (``CST_FID_BRANCH_BLOCK_BASE``:
-``CST_FID_BRANCH_TAKEN`` / ``CST_FID_BRANCH_TARGET``).
-``CST_FID_COUNT`` is the count sentinel.
+*Checks.*  A cell that is not in ``CELLS`` does not run and nothing reports it;
+the count above shows whether it did.  Properties that need a program or a
+machine of their own have modules beside ``cells.py``, such as ``windows.py``
+and ``memory_limit.py``, which are run by themselves.
 
-1. **Pick an ID range** in ``champsim_tracer.h`` next to the existing
-   ``CST_FID_*`` constants.  A scalar gets a single ID; a slotted
-   family gets a ``CST_FID_NEW_BASE`` plus ``CST_FID_SLOT_COUNT``
-   slots.  Document the payload encoding in the same comment, and add
-   the byte-level layout to the format spec — it is the canonical
-   authority.
+Adding an ISA
+-------------
 
-2. **Define a ``FieldDescriptor``** in
-   ``champsim_tracer_output.cc``.  Each field family has a row of
-   four callbacks: ``extract`` (reads the current value), ``baseline``
-   (current overlay value), ``template_default`` (zero-default for
-   first sighting), ``writer`` (encodes one record's payload).  The
-   existing rows are heavily commented; copy the closest match and
-   adjust.
+The tracer covers x86-64, AArch64, RV64 and 32-bit little-endian MIPS.  A
+further ISA needs work in the emulator's target first; what each piece is for
+is in :doc:`qemu_modifications`.
 
-3. **Optionally feed runtime values** into
-   ``BodyEntry`` / ``WPBBEntry`` so the extract callback has somewhere
-   to read from.  Loads / stores are recorded by
-   ``MemAccessRecorder`` and live in ``BodyEntry::dyn_params``;
-   register snapshots come from ``RegSnapCollector`` and live in
-   ``BodyEntry::reg_snaps``.  A new family typically wants a parallel
-   vector with the field's payloads.
+In the target:
 
-4. **Mirror the field-ID handling** in
-   ``contrib/plugins/champsim_tracer/tools/cst_decode.cc``.  The
-   field-delta walker is where new FIDs need parsing logic; the
-   shared ``cst_common.h`` carries the FID_* constants.
+1. Write ``insn-facts-words.tsv`` and ``insn-facts-implicit.tsv``, and
+   ``insn-facts-lanes.tsv`` if its vector sites need one.
+2. Generate the statements from them in the target's ``meson.build``.  A target
+   that decodes through decodetree passes ``--insn-facts-words`` and
+   ``--insn-facts-implicit`` to ``scripts/decodetree.py``.  One that decodes in
+   C needs a generator like ``tools/x86_facts_gen.py`` or
+   ``tools/mips_facts_gen.py``.
+3. State the branches with ``insn_facts_branch()``, and the accesses that a
+   helper makes with ``insn_facts_helper_access()``.
+4. Declare the register file with ``insn_facts_regfile_role()`` and the
+   functions beside it.
+5. Supply the target's hooks in ``TCGCPUOps``
+   (``include/accel/tcg/cpu-ops.h``): ``exception_class`` in both modes,
+   ``active_lanes`` for vectors, ``spec_slot_branch`` for delay slots, and for
+   system mode ``plugin_state``, ``plugin_context``, ``vaddr_is_kernel``,
+   ``probe_translate``, ``walk_page_tables`` and ``syscall_vector``, and
+   ``debug_translate`` where a privilege can translate an address to another
+   page than the level in force does.
 
-5. **Document the field** under :doc:`/format`.  The encoding-map
-   "field_id" entry the writer emits is enough for an external
-   reader to know the new ID exists; the byte-level layout and
-   semantics belong in the wire-format spec.
+In the plugin and its tools:
 
-Adding a SimPoint-style segmentation flag
------------------------------------------
+6. Add the target to ``TARGETS`` of ``tools/sites_check.py``, with a function
+   that finds its sites, and to both gates in ``contrib/plugins/meson.build``
+   with its tables as dependencies.
+7. Add its row to ``known[]`` in ``champsim_tracer_vocab.cc``: the size of each
+   bank, the numbers of the zero register, stack pointer, link register and
+   frame pointer, and its system registers.
+8. Add its START and END sequences to ``champsim_tracer_marker.h``, and its
+   registers and system-call instruction to ``tools/cst_attach.cc``.
+9. Give it a number in ``TraceISA`` and a row in ``isa_of()`` of
+   ``champsim_tracer_encode_cst.cc``, and list it in :ref:`isa-ids`.  If it has
+   an integer flags register, add its bits to ``metaflags()`` and the number to
+   ``isa_has_flags()`` in ``tools/cst_reader.h``.
+10. Add its rules to ``tools/cst_referee.py``, and a module of its name to
+    ``validator/champsim_tracer_validator/``.  The module holds the instructions
+    the generator uses, each with what it does on the model, and the facts the
+    cells ask for, such as ``HAS_SLOT`` and ``HAS_FLAGS``.
 
-Easier scenario.  You want a new way to slice a run into segments —
-for example, periodic time-based segments, or a trigger from a sync
-hint.
+*Checks.*
 
-1. Add a ``key=value`` plugin option in
-   ``champsim_tracer_plugin_config.{h,cc}`` (a setter function, an
-   options-table row, and a field on ``PluginConfig``).
-2. Plumb the field through to a new manager class alongside
-   ``SimPointManager``, exposing the same surface
-   (``current() -> SimPointEntry *``, ``advance()``, ``is_active()``).
-3. In ``champsim_tracer.cc::vcpu_tb_exec``'s window-management block,
-   add a branch that consults the new manager when its option was
-   set.  Cf. how SimPoint mode and stop-only mode coexist there.
+* The gates cover a target only once ``meson.build`` names it.  Until then
+  nothing compares its tables with its source.
+* A target with no row in ``known[]`` is refused at install as an ``unknown
+  target``, and one with no marker sequence is refused under a marker window.
+* A register that a site does not state aborts the translation.
+* A CPU model with no root register is refused in system mode.
+* A target missing from ``isa_of()`` gets the number 0 in the header, and
+  nothing in the plugin reports it.  The validator's ``TRACE_ISA`` is compared
+  with the header and does.
 
-Wrong-path in system mode
--------------------------
-
-The steps in *Porting to a new ISA* bring up correct-path tracing.
-Supporting the **wrong-path simulator in system mode** on the new ISA
-additionally requires a few QEMU-base hooks, because speculative
-execution must be both *bounded* (the MMU faults stop it) and
-*side-effect-free* (nothing escapes the discarded path).  The
-load/store/atomic sandbox and the translation-fault handling are
-already ISA-generic in the TCG memory path; what a new target must
-supply is everything that is expressed in *that target's* code.  These
-are edits in the target's own QEMU tree (``target/<isa>/``), not in the
-plugin; :doc:`qemu_modifications` is the reference description of each,
-and its *Per-ISA translator call sites* and *synchronous-fault resume
-stack* sections name the exact functions the four shipped targets touch,
-which a new target mirrors.
-
-#. **State introspection** — implement ``TCGCPUOps::get_plugin_state``
-   (``#if CONFIG_PLUGIN && !CONFIG_USER_ONLY``) to report ``priv``,
-   ``asid``, and ``mmu_on``.  ``mmu_on`` is load-bearing: the plugin
-   does not speculate when paging is off, because without the MMU there
-   is no instruction-fetch fault to bound a wrong-path branch into
-   non-code (it would decode data as an endless no-branch run).  Report
-   it from the ISA's paging-enable state (x86 ``CR0.PG``, Arm
-   ``SCTLR.M``, RISC-V ``SATP``-mode, …).
-
-#. **Suppress device / global side effects** under
-   ``cpu->plugin_spec_mode``.  Find the ISA's helpers that write an
-   emulated device or global CPU state — interrupt-controller and timer
-   registers, the interrupt-request line, page-table accessed/dirty-bit
-   writeback — and skip the device/global part on the speculative path
-   while still applying any architectural-register part (it is rolled
-   back at walk end regardless).  Arm's ``ARM_CP_IO`` flag is a ready
-   marker for the device-bearing system registers; other ISAs gate the
-   specific timer / interrupt helpers.
-
-#. **Abort on unsandboxable instructions** — the ISA's halt / wait
-   instruction (do not let ``cs->halted`` persist past the walk) and any
-   instruction that writes guest *physical* memory through a path that
-   bypasses the softmmu helpers, or performs a complete mode switch.
-   Call ``cpu_loop_exit`` under ``plugin_spec_mode`` to end the walk,
-   the same way ``hlt`` does.
-
-#. **Deliver path-event causality** (optional; enriches system-mode
-   traces).  Call ``cpu_plugin_fault_push`` / ``cpu_plugin_fault_pop``
-   from the target's re-executing-fault and exception-return paths, and
-   set ``plugin_in_async_int`` on asynchronous exception entry, so faults
-   and interrupts appear as ordered path events; both fault calls are
-   no-ops on the wrong path.  For sharper wrong-path speculation, also
-   call ``plugin_gen_record_branch_target`` at the target's direct-branch
-   decode sites (indirect forms deliberately do not, falling back to
-   observed-target history).  See :doc:`qemu_modifications` for the
-   per-target call-site inventory.
-
-The :doc:`validator` runs only in linux-user, so it does not exercise
-these system-mode hooks; validate a new ISA's wrong-path-in-system-mode
-support by tracing a real guest process with paging on and confirming
-the run neither leaks memory nor mutates device state.
-
-Verifying changes
------------------
-
-After any of the above, two scripts give you fast confidence:
-
-* ``build/contrib/plugins/cst_audit`` decodes a sample trace and
-  verifies every section's byte budget rolls up to the file size.
-  A field-format mistake shows up either as a decode error or as the
-  "section overhead" line going wildly negative.
-
-* ``tools/score_referee.sh`` runs the offline referee
-  (``tools/cst_referee.py``, the Python Capstone bindings) over the
-  corpora a ``CST_CAPTURE`` build records and reports every row where
-  the two decoders disagree — the check that a newly stated word means
-  on the wire what the encoding actually does.
-
-Committing a change
--------------------
-
-The tracer is developed in one shared working tree, and more than one
-session edits it at a time — each on its own files, each expecting its
-commit to carry those files and no others.  Stage by explicit path::
-
-    $ git add contrib/plugins/champsim_tracer/champsim_tracer_vocabulary.cc \
-              contrib/plugins/champsim_tracer/docs/decoder.rst
-    $ git diff --cached --stat
-
-Read that ``--stat`` before every commit and confirm each path listed
-is one you edited; ``git restore --staged <path>`` takes back anything
-that is not yours.  Re-read the tip (``git rev-parse HEAD``) at the
-same moment, since a peer may have landed since you started.
-
-**Do not commit with** ``-a``.  ``git commit -a`` stages every tracked
-file that differs from ``HEAD``, which in a shared tree is your work
-plus whatever a concurrent session has half-finished, and it does so
-without printing what it took.
-
-What the sweep costs is the record rather than the code.  The message
-is the only durable description a diff ever gets, and a swept-in file
-falsifies two of them at once: the commit that ends up carrying the
-foreign hunks describes something else, so ``git log -S`` and
-``git blame`` answer a question about that code with a subject that
-has nothing to do with it, and the change those hunks belonged to
-lands with no commit describing it at all.  Neither is repairable
-afterwards — the message is part of the sha, and a sha other work has
-already built on cannot be amended or rebased away.  The corrections
-below exist because two commits are in that state.
-
-Where a subject does not describe its diff
-------------------------------------------
-
-Two commits carry substantially more than their subjects name.  Both
-are ancestors of later work and are permanent as written, so this
-section is where their contents are recorded: a ``git log -S`` or
-``git blame`` that lands on either sha is reconciled here rather than
-against the subject line.
-
-``25ad3052ea`` — *"a sweep close ends every context unstamped, and the
-oracle says so instead of failing"*.  The subject describes the
-thread-end ruling and its oracle, which the commit does contain:
-:doc:`format`'s thread-end paragraph naming the two sweep close
-routes, ``parse_close_reason`` and the sweep arm of
-``_check_thread_end_flags`` in the validator's ``validator.py``, and
-``deadlatch_test``'s retired tolerance in ``__main__.py``.  The
-message describes nothing else, and the commit also contains four
-unrelated bodies of work:
-
-* the ``exec_lock`` acquisition bracket in ``champsim_tracer.cc`` and
-  the matching extension of ``champsim_tracer_delay.{cc,h}`` — the
-  delay instrument's lock-wait term, whose introducing commit
-  ``git log -S cst_delay_lock_wait_begin`` reports as this one;
-* the sidecar-resolution rework in ``tools/cst_audit_main.cc``, which
-  enumerates the four ``outfile=`` spellings and makes a stats log it
-  cannot find a failure instead of a green ``NOT CHECKED``, together
-  with the :doc:`decoder` section that documents it;
-* the guest-time-transparency rewording in :doc:`architecture` and
-  :doc:`qemu_modifications`, which restates the tick-storm outcome as
-  what those layers exclude rather than a hazard that survives them;
-* the wrong-path cost and time-transparency material in
-  :doc:`limitations`, including the ``wp-time-transparency`` anchor.
-
-``c7cdf3eddf`` — *"the extent a close publishes for a peer is sampled
-while the capture still records"*.  The subject describes the
-close-time extent snapshot, which the commit does contain:
-``retired_close_extent_arm`` / ``_disarm``, the in-flight arm of
-``retired_executed_of``, the sample taken as ``finish_trace_segment``'s
-first statement, the drift census in ``smp_close_peer_extent_note``,
-and the two ``Stats`` rows and report lines that carry it.  The commit
-additionally introduces the *caller* of the exit-syscall seal: the
-``close_seal_at_terminator`` declaration in
-``champsim_tracer_path_builder.h`` and its call in
-``PathBuilder::flush_final``, where it suppresses the stop rule's
-tail-instruction drop.  That function's definition and the reasoning
-behind it arrive one commit later, in ``c6ca18a0d8`` (*"a block whose
-terminator ran does not owe the wire a dispatch"*), so ``git blame``
-on the call site answers ``c7cdf3eddf`` while the change that explains
-the seal is ``c6ca18a0d8``.  The same commit also removes the
-``last_emit_fault_depth`` mirror and collapses ``CstDepthSrc`` to the
-provenance values that still exist — write-only leftovers of the
-close-walk decomposition that had already deleted
-``flush_frame_unwound`` — which the message likewise does not mention.
+Start with the validator's one-thread program in user mode, then its two-thread
+program, then system mode.  The referee should score a trace of each instruction
+set extension the CPU model has.

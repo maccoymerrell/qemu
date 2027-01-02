@@ -69,6 +69,7 @@ if get_option('plugins') and host_os != 'windows'
                      build_by_default: true)
   t += shared_module('champsim_tracer',
                      files('champsim_tracer/champsim_tracer.cc',
+                           'champsim_tracer/champsim_tracer_template.cc',
                            'champsim_tracer/champsim_tracer_vocab.cc',
                            'champsim_tracer/champsim_tracer_writer.cc'),
                      include_directories: 'champsim_tracer',

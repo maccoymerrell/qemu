@@ -48,8 +48,10 @@ LAST = 'CST_BB_FLAG_TRANSLATION_UNAVAIL'
 # the numbers the program fails with where the correct path finds the leak.
 # PLAN 04 §2.5: "each row is a function or gate above and a validator cell that drives a wrong
 # path at exactly that leak and compares the machine with a `wp=0` run"
-# `past` is, by leak, the instructions no wrong path may reach: those behind more instructions
-# with no terminator among them than twice any budget.  `loads` are the loads behind a system
+# `past` is, by leak, the instructions no wrong path may reach: of UNBOUNDED those behind more
+# instructions with no terminator among them than twice any budget (and a chain must have been
+# cut at its bound), of another leak those its gate keeps a wrong path from.  `loads` are the
+# loads behind a system
 # call of the correct path, each with the datum a wrong path reads there by the registers
 # the call began with; the call's answer leaves another.
 # PLAN 02 §6.1: "Past a syscall or an exception-return instruction, fetch therefore continues
@@ -59,6 +61,15 @@ Gadgets = collections.namedtuple('Gadgets', 'source cc cpu rows past loads',
 
 UNBOUNDED = 'a wrong path with no terminator runs past its budget'
 ANSWERED = "the wrong path behind a system call sees the call's answer"
+
+# MIPS's own.  A branch whose delay slot raises on a wrong path still goes where it goes; an
+# address no instruction can be at is not fetched from; and the console call the emulator
+# serves as a PMON firmware would prints nothing for a wrong path.
+# PLAN 04 §2.5: "then **continues at `pc + len`** (the PC is written and `spec_exec_block`'s
+# loop resumes)"
+SLOT = 'a delay slot that raises leaves its branch to go'
+ODD = "a PC that is no instruction's is fetched from"
+OWN = "the emulator's own output is written"
 
 GADGETS = {
     'riscv64': Gadgets('wrongpath_riscv64.S', ['-march=rv64gcv_zicboz', '-mabi=lp64d'],
@@ -106,6 +117,28 @@ GADGETS = {
         (UNBOUNDED, ('u7_run',), (17,)),
         (ANSWERED, ('u8_ld',), (18,)),
     ), {UNBOUNDED: ('u7_far',)}, {'u8_ld': 0xb2}),
+    # PLAN 02 §6.2: "MIPS: a normal slot executes on both sides, so the wrong path starts after
+    # it."
+    # The console call's wrong paths would print "FAIL 99"; a PC of an odd address has no check
+    # of the program's own.
+    'mipsel': Gadgets('wrongpath_mipsel.S',
+                      ['-march=mips32r2', '-mabi=32', '-EL', '-mno-abicalls', '-fno-pic',
+                       '-mnan=2008'], ['-cpu', 'P5600'], (
+        ('a wrong-path store reaches guest memory', ('u1_sw', 'u1_lw', 'u1_sb'), (1, 2)),
+        ('a wrong-path atomic mutates memory', ('u2_ll', 'u2_sc', 'u2_lw'), (3,)),
+        ('a bulk helper writes through a host pointer', ('u3_swl', 'u3_swr', 'u3_lwl'),
+         (4, 5)),
+        ('a wrong-path fault reaches the guest as a signal',
+         ('u4_lw', 'u4_sw', 'u4_ill', 'u4_una', 'u4_nxt'), (6,)),
+        (SLOT, ('u12_b', 'u12_slot', 'u12_far', 'u12_bn', 'u12_ns', 'u12_nfall', 'u12_bt',
+                'u12_ts', 'u12_tfar', 'u12_bv', 'u12_vs', 'u12_vfar'), (7,)),
+        ('a wrong-path syscall is performed', ('u5_sys',), (8, 9)),
+        (OWN, ('u14_pm',), (99,)),
+        (ODD, ('u13_jr', 'u13_j2'), (0,)),
+        (UNBOUNDED, ('u6_run',), (10,)),
+        (ANSWERED, ('u7_lw',), (11,)),
+    ), {UNBOUNDED: ('u6_far',), SLOT: ('u12_fall', 'u12_nfar', 'u12_tfall', 'u12_vfall'),
+        ODD: ('u13_odd',)}, {'u7_lw': 0xb2}),
 }
 
 FAULT = 'a wrong-path fault reaches the guest as a signal or handler'
@@ -125,11 +158,16 @@ PAST = 'a register past the snapshot marker is written'
 # the datum each load reads where the wrong path left nothing.  `behind` are the correct
 # path's own system calls and exception returns, which leave their privilege, and where the
 # wrong path behind each begins: at its fall-through, at the privilege the instruction began
-# in, or nowhere, where no address is translated at that privilege.
+# in, or nowhere, where no address is translated at that privilege; and its traps on a
+# condition that do not fire, behind which the wrong path begins at the handler (At, its
+# label): the gadget machines run at the kernel's privilege.  `past` are, by leak, the
+# instructions its gate keeps every wrong path from; `echo` are the leaks only what the
+# machine prints at its end shows, whose rows hold where the traced boot prints what the
+# untraced one printed.
 # PLAN 04 §2.5: "Containment, one row per place a squashed path could reach the machine"
 Machine = collections.namedtuple(
-    'Machine', 'source script cc qemu board guests vectors faults loads says behind',
-    defaults=({}, {}))
+    'Machine', 'source script cc qemu board guests vectors faults loads says behind past echo',
+    defaults=({}, {}, {}, ()))
 
 # Where the wrong path behind a terminator began (behind()): at the fall-through, at a label of
 # the guest, or nowhere.
@@ -141,6 +179,7 @@ FAULTED = 'nowhere: the first fetch would fault'
 REGIME = 'privilege or the translation regime changes'
 PERFORMED = 'a wrong-path syscall is performed'
 WORLDS = 'a switch of worlds writes the host\'s memory'
+WRITTEN = 'a TLB is written'
 
 # The rows RISC-V's gadget machine drives on one hart, under either clock.
 RISCV64_ONE_HART = (
@@ -281,6 +320,51 @@ MACHINES = {
         ('s3_vec',), ('s2_ld', 's2_str', 's2_ill'),
         {'s7_l1': 0xa1, 's7_l2': 0xb2, 's7_l3': 0xb2, 's7_l4': 0xb2, 's7_l5': 0xb2},
         behind={'p_svc': THERE, 'k_ert': THERE}),
+    # PLAN 04 §2.5: "MIPS Count/Compare, VPE control, `Random`; page-table A/D writeback on all
+    # four."
+    # The board has its global control registers only with a second processor, so the guest
+    # of one processor boots with two and leaves the second where it starts.  What a wrong
+    # path's read of Random or its write of the TLB would leave, the machine prints at its end.
+    'mipsel': Machine(
+        'wrongpath_system_mipsel.S', 'wrongpath_system_mipsel.ld',
+        ['-march=mips32r2', '-mabi=32', '-EL', '-mno-abicalls', '-fno-pic', '-mnan=2008'],
+        'qemu-system-mipsel',
+        ['-M', 'malta', '-cpu', 'P5600', '-m', '64M', '-no-reboot', '-semihosting'], (
+            ('one processor', [], ['-smp', '2'], (
+                ('an inline TLB-hit store bypasses the helpers', ('s1_sw', 's1_sb'), (1, 2)),
+                (FAULT, ('s2_lw', 's2_sw', 's2_ill', 's2_una', 's2_nxt'), (3,)),
+                (SLOT, ('s12_b', 's12_slot', 's12_far', 's12_bn', 's12_ns', 's12_nfall',
+                        's12_bt', 's12_ts', 's12_tfar'), (4,)),
+                (PERFORMED, ('s3_sys', 'k_vec2', 's3_ret', 's3_l', 's3_rnc', 's3_erl', 's16_b',
+                             's16_sys', 's19_sys', 's17_semi', 's18_dbp', 's20_deret',
+                             's20_d2'), (5, 6)),
+                (DEVICE, ('s4_cmp', 's4_cnt', 's4_low', 's4_sw'), (7, 8)),
+                ('the halt state persists', ('s9_wait',), (0,)),
+                (READ, ('s5_rnd',), (9,)),
+                (WRITTEN, ('s6_wi', 's6_wr', 's6_inv', 's6_iv', 's8_tlbr2', 's8_tlbr',
+                           's8_tlbp'), (9, 10)),
+                ('page-table accessed/dirty bits written', ('s7_lw', 's7_sw', 's7_dev'),
+                 (10,)),
+                (REGIME, ('s10_st', 's10_l', 's11_pb', 's11_l', 's11_pc', 's11_l2', 's11_pf',
+                          's11_l3', 's11_ps', 's11_l4', 'c_ft', 'k_ft'), (10,)),
+                (OWN, ('s14_pm',), (99,)),
+                (ODD, ('s13_jr', 's13_j2'), (0,)),
+            )),
+            ('two processors', ['-DSMP2=1'], ['-smp', '2'], (
+                ('an interrupt asserted during the session is lost', ('s15_sw',),
+                 (11, 12, 13)),
+            )),
+        ),
+        ('vec_refill', 'k_vec'), ('s2_lw', 's2_sw', 's2_ill', 's2_una'), {},
+        says={FAULT: {'s2_l': 0xb0, 's2_l2': 0xb0},
+              SLOT: {'s12_fl': 0xd1, 's12_tl': 0xd1},
+              PERFORMED: {'s3_l': 0xe1, 's3_l0': 0xe0},
+              REGIME: {'s10_l': 0xc1, 's11_l': 0xa1, 's11_l2': 0xa3, 's11_l3': 0xa3,
+                       's11_l4': 0xa3, 'c_l': 0xe0, 'k_l': 0xe1}},
+        behind={'c_sys': THERE, 'k_ert': THERE, 'k21_teq': At('k_vec')},
+        past={SLOT: ('s12_fall', 's12_nfar', 's12_tfall'),
+              PERFORMED: ('s16_far', 's20_never'), ODD: ('s13_odd',)},
+        echo=(READ, WRITTEN, 'page-table accessed/dirty bits written')),
 }
 
 
@@ -561,7 +645,8 @@ def gadget_cells(cfg, out, gadgets):
     for leak, beyond in gadgets.past.items():
         ran = [label for label in beyond if labels[label] in executed]
         also[leak] = (('; a wrong path ran on to %s' % ', '.join(ran) if ran else '') +
-                      ('' if ends['bound'] else '; no chain was cut at its bound'))
+                      ('' if ends['bound'] or leak != UNBOUNDED else
+                       '; no chain was cut at its bound'))
     loaded = watched(base + '.tsv', {labels[label]: label for label in gadgets.loads})[0]
     misread = {label: sorted(map(hex, loaded[label]))
                for label, value in gadgets.loads.items() if loaded[label] != {value}}
@@ -814,6 +899,16 @@ def machine_judged(cfg, machine, name, table, status, base):
     if elsewhere:
         also[REGIME] = also.get(REGIME, '') + (
             '; the wrong path behind a transfer began: %s' % elsewhere)
+    # PLAN 02 §6.3: "After the excursion every architectural register, every byte of memory,
+    # every device, interrupt line, timer, TLB entry, monitor and counter is what it would be
+    # had it not run"
+    for leak, beyond in machine.past.items():
+        ran = [label for label in beyond if labels[label] in executed]
+        if ran:
+            also[leak] = also.get(leak, '') + '; a wrong path ran on to %s' % ', '.join(ran)
+    if said(base + '.stdout').strip() != said(base + '.bare.stdout').strip():
+        for leak in machine.echo:
+            also[leak] = also.get(leak, '') + '; the machine says another thing than untraced'
     prefix = 'system, %s: ' % name
     return [chain_cell('system, %s' % name, ends, wrong)] + judged(
         table, labels, status, said(base + '.stdout'), executed, also=also, prefix=prefix)

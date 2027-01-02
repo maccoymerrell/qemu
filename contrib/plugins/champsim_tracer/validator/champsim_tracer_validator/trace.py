@@ -50,7 +50,8 @@ class Trace:
         # thread -> [its instructions, the PC of the last of them, the entry that one is of]
         self.threads = collections.OrderedDict()
         self.ends = collections.defaultdict(list)   # thread -> its entries flagged as its end
-        self.regfiles = {}                          # thread -> {register: value}
+        self.regfiles = {}                          # thread -> {register: value}: its file
+        self.records = collections.Counter()        # thread -> its file and the updates behind
         self.regfile_first = {}                     # thread -> its file came before its entries
         self.families = collections.Counter()       # the cells of each family
         self.end = None
@@ -68,9 +69,14 @@ class Trace:
                                                  [name for name in row[9].split(',') if name],
                                                  (int(row[10]), int(row[11])))
         elif kind == 'regfile':
+            # PLAN 02 §9.4: "each thread's full register file at its first appearance in a
+            # segment and wherever its registers change with no instruction to show it"
             thread = int(row[1])
-            self.regfile_first.setdefault(thread, thread not in self.threads)
-            self.regfiles.setdefault(thread, {})[row[2]] = int(row[4], 16)
+            if row[2] == '0':                       # the row a record begins with
+                self.regfile_first.setdefault(thread, thread not in self.threads)
+                self.records[thread] += 1
+            if self.records[thread] == 1:           # its file: the records behind are updates
+                self.regfiles.setdefault(thread, {})[row[3]] = int(row[5], 16)
         elif kind == 'entry':
             self.count(self.entry(row))
         elif kind == 'cell' and row[2] == '-1':

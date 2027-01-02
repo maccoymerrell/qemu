@@ -1,377 +1,265 @@
 What's in a ``.cst`` trace
 ==========================
 
-This page is the "qualitative" answer to the question that the
-:doc:`format` page answers byte-for-byte: what does a ChampSim Tracer
-trace actually contain, and what kinds of research is it designed to
-enable?  Read this before the wire-format spec if you're trying to
-decide whether the tracer is the right tool for your work.
+A trace holds what a machine executing a program does, instruction by
+instruction: which instructions ran, what registers they read and wrote, what
+memory they touched, where each branch went, and what the machine would have
+fetched had it mispredicted that branch.  It is the input of a
+microarchitectural simulator.  This page says what the trace contains and what
+each part means; :doc:`format` says how it is laid out in bytes, and
+:doc:`reference` lists the names it uses.
 
-The high-level picture
-----------------------
+The emulator is the instrument.  Every fact about an instruction comes from the
+emulator's own decoding and execution of it, and what the emulator does for its
+own purposes (its translation blocks, its temporaries) is no part of the trace.
 
-A ``.cst`` file is a basic-block-granularity execution trace plus a
-deduplicated dictionary of every static basic block the program ever
-ran.  Two halves:
+The container
+-------------
 
-**Templates** (the dictionary).  One entry per *true* basic block —
-the run of architectural instructions from a branch target up to and
-including the next branch.  Each template carries the static shape:
-PC sequence, generic opcode, branch type, source / destination
-register IDs, immediate, raw instruction bytes.  Templates are
-shared across every dynamic invocation of that BB; if a hot loop
-runs a million times the template is in the trace exactly once.
-A template's true identity is its ``template_id``, not its
-``start_pc``: self-modifying code mints a fresh template — a new
-``template_id`` at the same ``start_pc`` — each time the correct path
-re-executes a changed block, whether the rewrite patched bytes in
-place or re-cut the block into a different number of instructions, so
-a decoder resolves a block by the ``template_id`` a body entry names,
-never by address alone (see :doc:`limitations`).  With
-``static_templates=1`` (off by default) the dictionary also gains
-never-executed entries: at every branch the correct or wrong path
-evaluates, the plugin mints the untaken side's true BB if it isn't
-already covered, giving a trace-inferred wrong-path consumer
-fetch/decode coverage of code the traced execution itself never
-reaches.  This coverage is convergent over the run rather than an
-eager sweep of the binary's executable footprint (see
-:doc:`limitations`).
-Each template also carries a small **run-aggregated profile block**
-— PGO-style metadata accumulated over the whole run (execution
-counts, terminal-branch behaviour, per-instruction memory-access
-shape).  It is pure annotation: it does not affect replay, and a
-consumer that does not model PGO can discard it at decode.
+A ``.cst`` file is a tar archive of up to four members, each a stream of its
+own:
 
-**Body** (the timeline).  One record per dynamic invocation of a
-basic block.  Each record points at a basic block by ID and adds the
-runtime data: per-instruction memory addresses, optional data values,
-optional destination-register data snapshots, and (when wrong-path
-simulation is enabled) the speculative chain a mispredicting CPU
-*would have* run from the just-finished branch.
+- the **body**, the timeline: one record after another in the order things
+  happened;
+- the **templates**, the dictionary of the code the body refers to;
+- the **header**: the ISA, the window, the command line, and the maps that name
+  every number the other members use;
+- the **mappings**: the pages mapped when the trace began.
 
-Trace size on a measured workload — ``sha256sum`` over a fixed 5 MiB
-input (14.5 M architectural instructions, x86_64), captured in three
-plugin configurations and compressed with ``xz -T0``.  Numbers are
-bytes per architectural instruction:
+The mappings member tells a simulator that starts in the middle of a program
+which pages exist at that moment, and so which accesses fault.  In system mode
+it gives the physical page of each as well.  It is a picture of one instant;
+what the program maps later is in the execution.
 
-.. list-table::
-   :header-rows: 1
-   :widths: 50 16 16 18
+A run writes one such file, or one for each region of a SimPoint schedule.  Each
+stands alone: it has its own dictionary, its own header and its own branch
+history, and nothing in it refers to another.
 
-   * - Configuration
-     - Raw B/insn
-     - xz B/insn
-     - Ratio
-   * - CP-only, addresses only
-       (``wp=0,memdata=0``)
-     - 0.234
-     - 0.015
-     - 15×
-   * - CP+WP, addresses only
-       (``wp=1,memdata=0``)
-     - 1.23
-     - 0.058
-     - 21×
-   * - CP+WP full
-       (``wp=1,memdata=1,regdata=1``)
-     - 7.62
-     - 4.12
-     - 1.8×
+Templates
+---------
 
-Compression ratio falls as more entropy is captured: the CP-only
-trace is dominated by sparse delta records that compress well, while
-memop addresses are nearly random and load / store / register values
-are entropy-rich.  This workload is an extreme of that trend — its
-full-capture register data is SHA hash state, near-incompressible, so
-the full row compresses under 2×; a workload with lower-entropy
-register values compresses several times better.  The :doc:`decoder`
-``cst_audit`` tool breaks any trace down into this byte structure
-exactly.
+A **basic block** runs from where control arrives (a branch's target, the
+instruction after a branch, the start of a handler) to the next branch, that
+branch included, and on MIPS its delay slot as well.  A **template** is the part
+of a block that is the same each time it runs:
 
-Read these as **upper bounds**, not as typical figures.  They come
-from the same ``sha256sum`` cell as the performance table in
-:doc:`architecture`, a tight compute kernel that charges the tracer's
-per-instruction cost on every cycle the guest runs; no re-measurement
-on a realistic workload has been made, so no lower bound and no
-typical figure is published.  Run ``cst_audit`` on a representative
-slice of your own workload before sizing storage for a long run.
+- the address, the bytes and the length of each instruction;
+- its generic opcode, its branch type and its flags;
+- its source and destination registers, as generic ids, and its immediate;
+- its **dependency map**: which sources and which loads each destination
+  depends on, which registers each address is computed from, and what each store
+  takes its data from.
 
-What a body entry represents
-----------------------------
+A block belongs to the program, not to the emulator, which translates code in
+pieces of its own choosing.  A loop that runs a million times has one template.
 
-One ``BODY_TAG_ENTRY`` is one *invocation* of one basic block on the
-correct path.  Each body entry combines:
+A record names its template by id, never by address alone, because one address
+can have several templates.  A program that rewrites its code gets a template
+for each form of the block, and a form that comes back is the template it was
+before.  Overlapping blocks, where a branch goes to the middle of another
+block, are separate templates that end at the same instruction.
 
-* The template ID (``BB`` number) that gives the static instruction
-  sequence.
-* Every per-instruction load and store address (and value, if
-  ``memdata=1``) recorded between this BB's entry and its branch.
-* The post-execution snapshot of every destination register written
-  by this BB (if ``regdata=1``).
-* The wrong-path chain: a sequence of speculative basic-block
-  invocations the CPU would have run if its branch predictor had
-  resolved the just-completed branch the other way.  Each WP entry
-  has its own per-instruction memops and (optionally) its own
-  destination-register snapshots.
+Bytes that do not decode to an instruction have a place in their block too,
+with the opcode ``GEN_OP_UNKNOWN``.
 
-Body entries are emitted in *correct-path execution order*.  The
-trace is a faithful step-by-step record of the architectural
-correct path, with speculative side-trips attached at every branch.
+With ``static_templates=1`` the dictionary also holds blocks that never ran: the
+side a branch did not take, and what follows from there.  They serve a consumer
+that forms wrong paths of its own.  No record names one.
 
-Run-aggregated profile (PGO metadata)
--------------------------------------
+Entries
+-------
 
-Every template carries a profile block summarizing what happened
-across the *whole* run — final totals, serialized at segment
-finish, never running snapshots.  It is the trace's built-in
-profile-guided-optimization layer: a consumer can size structures
-or pick policies from it without a separate profiling pass.  Pure
-metadata — skipping it changes nothing about replay.
+An **entry** is one uninterrupted stretch of one execution of a block.  It
+names the template and the range of its instructions that ran, and carries what
+is particular to that execution.
 
-Per basic block:
+Most entries cover their whole block.  Where something takes execution away in
+the middle, a fault, an interrupt or a change of address space, the entry ends
+there.  When the block goes on, the rest of it is a second entry of the same
+template that begins where the first ended.  The block itself is never cut into
+a shorter template.  The direction and the target of the branch, and the wrong
+path, are on the entry in which the branch executed.  A branch that executed
+and whose destination was not observed is marked unresolved.
 
-* **Execution counts** — ``exec_cp`` / ``exec_wp``: how many times
-  the BB ran on the correct and wrong paths.  ``0`` / ``0`` is
-  valid: a REP string-op self-loop sub-template is pre-declared at
-  translation but only emitted once the REP iterates twice or more,
-  so a REP that never iterated leaves an unexercised 0/0 template.
+Here the disassembler shows one entry of a loop, with memory and register data
+captured:
 
-* **Terminal-branch edges.**  Both edges of the BB's terminating
-  branch are always known — the correct path supplies whichever it
-  took, the wrong-path resolver supplies the other — so they are
-  recorded even if the correct path never took the branch.  The
-  not-taken edge is the template's ``fall_through_pc``.  The taken
-  edge(s) are a per-BB target list: exactly one entry for a
-  non-indirect branch (its single taken target, valid even on the
-  wrong path since it is architecturally fixed); for an
-  indirect / return branch, the set of distinct **correct-path**
-  targets observed (wrong-path indirect targets depend on
-  speculative register state and are deliberately excluded — they
-  would poison the very pool the wrong-path resolver mines).
+.. code-block:: sh
 
-* **Per-target taken / not-taken counts** (CP and WP).  For a
-  non-indirect branch this is the conditional's taken-vs-fall-
-  through split; for an indirect branch the CP counts are per
-  target.
+   qemu-x86_64 -seed 1 -pid 1000 \
+       -plugin build/contrib/plugins/libchampsim_tracer.so,outfile=run,memdata=1,regdata=1 \
+       ./loop
+   build/contrib/plugins/cst_decode run.cst
 
-* **Per-instruction memory shape.**  For each instruction:
-  correct- and wrong-path mem-op counts, the effective-address
-  range touched, a *data-is-address* flag (a loaded / stored value
-  whose page a real correct-path mem-op also touched — a pointer-
-  chasing signal), and an **access-pattern class** — one of
-  ``regular``, ``irregular``, or ``random``.
+.. code-block:: text
 
-  Each memop is classified individually and tallied into a
-  per-instruction histogram; the reported class is the argmax bin
-  — the regime the instruction spends most of its lifetime in.
-  Two complementary tests run per memop:
+   ...
+   ; ----- BB 3 entry pc=0x40100c insns=6 seq=4 tid=0 space=0 branch=not-taken target=0x40101e -----
+   ; profile: exec_cp=3 exec_wp=11
+   ; target[0]: pc=0x40100c taken_cp=2 nottaken_cp=1 taken_wp=11 nottaken_wp=0
+   ; target[1]: pc=0x40101e taken_cp=1 nottaken_cp=2 taken_wp=0 nottaken_wp=0
+   0x00000040100c: 48 8b 03                MOV  %gpr3 -> %gpr0[0x9/w8]  ld(0x402018)=0x9/w8  prof: memops_cp=3 memops_wp=11 pat=0x5 cp=[0x402008-0x402018] wp=[0x402020-0x402070]
+   0x00000040100f: 48 01 c8                INT_ADD  %gpr0, %gpr1 -> %flags[0x206/w8], %gpr0[0xa/w8], %mflags[P]
+   0x000000401012: 48 89 43 08             MOV  %gpr3, %gpr0 ->  st(0x402020)=0xa/w8  prof: memops_cp=3 memops_wp=11 pat=0x5 cp=[0x402010-0x402020] wp=[0x402028-0x402078]
+   0x000000401016: 48 83 c3 08             INT_ADD  %gpr3, $8 -> %flags[0x212/w8], %gpr3[0x402020/w8], %mflags[-]
+   0x00000040101a: ff c9                   DEC  %flags, %gpr1 -> %flags[0x246/w8], %gpr1[0x0/w8], %mflags[ZP]
+   0x00000040101c: 75 ee                   BRANCH  %flags, %pc, $-18 ->  # 0x40101e not-taken
+   ; ..... wp[0] BB 3 n_insns=6 -----
+   0x00000040100c: 48 8b 03                MOV  %gpr3 -> %gpr0[0xa/w8]  ld(0x402020)=0xa/w8  prof: memops_cp=3 memops_wp=11 pat=0x5 cp=[0x402008-0x402018] wp=[0x402020-0x402070]
+   ...
 
-  1. A **polynomial chain** in absolute-magnitude space — walk
-     derivative levels :math:`0 \dots K-1` (where :math:`K =
-     \texttt{CST\_PAT\_POLY\_DEPTH} = 4`).  Each level is the
-     abs difference of the previous level: level 0 is
-     :math:`|\Delta f|`, level 1 is :math:`||\Delta f|_n -
-     |\Delta f|_{n-1}|`, and so on.  Convergence at level 0
-     (``|delta_n| == |delta_{n-1}|``) tags the step ``regular``;
-     convergence at any deeper level tags it ``irregular``.
-     :math:`K = 4` covers polynomial address streams up to
-     degree 4.  Absolute magnitudes prevent bounded-complexity
-     patterns whose signed deltas oscillate (e.g. addresses
-     ``0,1,3,4,6,7`` ⇒ deltas ``1,2,1,2,1`` ⇒ signed ddeltas
-     ``+1,-1,+1,-1`` but ``|ddelta|=1`` everywhere) from being
-     labelled higher-order than they structurally are.
-  2. A **geometric rescue** — constant-ratio detection on the
-     last three magnitudes at every level the polynomial walk
-     descends past, using the exact-integer cross-multiply
-     :math:`|x_n|\,|x_{n-2}| = |x_{n-1}|^2`.  Catches pure
-     exponential patterns (e.g. ``2^n``-stride binary walks) and
-     any polynomial-plus-exponential mixture up to polynomial
-     degree :math:`K-2`: the polynomial part annihilates by
-     some level and the exponential survives with a constant
-     ratio.  Fires the rescue (overriding ``random`` to
-     ``irregular``) only when the polynomial chain found no
-     convergence.
-
-  Two trackers contribute to the histogram in parallel — a
-  per-insn classifier keyed by issuing PC, and a cross-instruction
-  *spatial* classifier keyed by page (within-page offset deltas —
-  picks up stencil sweeps where each insn looks chaotic but the
-  basic block stripes a page linearly).  Each tracker takes its
-  own argmax, and the emitted class is the lower (more regular)
-  of the two.
-
-The exact byte layout is in :doc:`format` (Step 4.6 / §6); the
-:doc:`decoder` renders it inline per BB and ``cst_audit`` shows
-how many trace bytes it costs.
-
-System-mode traces
-------------------
-
-The tracer runs against both of QEMU's TCG emulators.  Under
-``qemu-<isa>`` (user mode) the trace covers one process's user-space
-execution; system-call boundaries appear as ``GEN_OP_SYSCALL``
-instructions and kernel execution is invisible — user-mode QEMU passes
-each syscall through to the host kernel, which services it outside the
-guest.  Under ``qemu-system-<isa>`` QEMU emulates a whole guest OS; the
-tracer targets one chosen process inside it, and the kernel becomes part
-of the picture:
-
-* **The window is guest-driven and marker-scoped.**  A process runs a
-  magic marker instruction sequence at its entry; the plugin latches
-  that sequence's virtual address as a window.  From then on, at every
-  committed address-space change, it reads the sequence bytes at each
-  latched vaddr through the live context — mapping them is the whole
-  test for being traced.  Under the default ``policy=latch`` every
-  process that runs the START marker latches a window and is traced
-  concurrently until its own END marker; ``policy=trace-all`` instead
-  widens the first START to capture every context.  Each captured entry carries a
-  ``(thread_id, asid)`` context — rebased by ``BODY_TAG_ASID_SWITCH``
-  records — so a consumer can separate interleaved processes in the one
-  body stream.  The window budget counts the *user-space* instructions
-  of the marker process that pins the clock, so a system-mode window
-  covers the same workload instructions a user-mode run would, with the
-  kernel's contribution added rather than substituted.
-* **Synchronous kernel code is first-class.**  The syscalls the
-  workload makes and the fault handlers it triggers (page faults,
-  TLB refills) are traced as ordinary basic blocks.  Kernel-context
-  instructions carry the ``SYSTEM`` flag bit, so a consumer can
-  model or filter them; entries executed inside a fault handler
-  additionally carry the handler's nesting depth, and a basic block
-  a fault interrupts emits its executed prefix at the fault and the
-  remainder as a continuation entry of the same template after the
-  handler returns, each entry declaring the executed range it is
-  complete for.  (See :doc:`format` for the flag bit and the
-  block-level executed-range and fault-depth records.)  Setting
-  ``faults=0`` excludes the synchronous handler instead — the
-  handler excursion is suspended and every entry's fault depth
-  stays ``0``.
-* **Asynchronous interrupts are excluded by default.**  Timer ticks,
-  device IRQs, and the scheduling they trigger are OS noise
-  uncorrelated with the traced workload, so the whole
-  delivery-to-return excursion is left out of the trace.  Setting
-  ``interrupts=1`` traces the handler instead — its kernel blocks
-  appear at exception depth ``>= 1`` between the interrupted context's
-  entries, attributed to the interrupted process — for a model that
-  wants the asynchronous OS overhead too.
-* **The wrong path crosses the privilege boundary.**  Speculative
-  chains run through kernel code like any other, bounded by the
-  same MMU rules a real speculative fetch obeys.
-
-.. important::
-
-   **Run system mode with kernel page-table isolation disabled**
-   (``nopti`` / ``pti=off`` on x86, and the analogous
-   page-table-isolation switch on other ISAs).  This is the canonical
-   system-mode configuration.  With KPTI off the kernel lives in each
-   process's page tables under that process's own address-space root,
-   so the kernel *shares the process's ASID* — one address space per
-   process, kernel included.  A kernel basic block is then tagged with
-   the **owning process's** ASID (distinguished from user code by the
-   per-insn ``SYSTEM`` bit), and the same kernel code at the same
-   address is one template rather than one per process.
-
-   OS-level isolation (KPTI and similar side-channel mitigations) is
-   **modeled by the consumer**, not captured in the trace.  This is
-   fully reconstructible: every block carries the ``SYSTEM`` bit, so
-   kernel and user execution are exact, and kernel data pages never
-   share virtual addresses with user pages — so a consumer can
-   re-impose any isolation policy on the address stream without
-   ambiguity.  Booting *with* KPTI enabled still produces a valid
-   trace, but it bakes one specific mitigation configuration into the
-   address stream (the isolated kernel root becomes visible) instead
-   of leaving the consumer free to model it, and is not the supported
-   baseline.
-
-The mechanics — marker detection, the address-space pin, fault
-excursions, async exclusion — are described in
-:doc:`architecture`.
-
-Research questions the trace is designed to answer
---------------------------------------------------
-
-The trace is sized and shaped for cache-, branch-, and prefetcher-
-research.  Specifically:
-
-**Cache simulation.**  Each load and store in the body stream
-carries its virtual address (``ld@`` / ``st@`` in the disasm dump),
-and optionally the data value.  Drop the trace into a cache
-simulator and you have a per-instruction reference stream.  The
-wrong-path stream lets you study cache pollution from speculation:
-what cache lines a mispredicting machine would have brought in and
-later evicted.
-
-**Branch prediction.**  Every branch instruction in the trace carries
-a ``branch_type`` (direct / indirect jump, direct / indirect call,
-return, conditional, syscall) and, on every branch-terminated block —
-correct path and each wrong-path chain block — two always-present
-singletons that give its dynamic outcome directly:
-``CST_FID_BRANCH_TAKEN`` (taken vs fell through) and
-``CST_FID_BRANCH_TARGET`` (the landing PC as a signed offset from the
-branch), so a consumer recovers direction and target without decoding
-ahead to the successor.  The wrong-path chain models which alternate
-path a misprediction would have entered, bounded by ``wpdepth``
-instructions, and it walks *through* a syscall or trap at the
-fall-through rather than stopping there — a real frontend fetches
-around one and squashes it at retire.  A *conditional* trap
-(MIPS ``teq`` family, x86 ``into`` / ``bound``) is not a branch at
-all: it carries no target, nothing predicts it, and the block simply
-runs on through it.  Useful for predictor accuracy, branch-history
-length studies, and BTB capacity work.
-
-**Prefetcher evaluation.**  Software prefetch hints
-(``GEN_OP_PREFETCH``) are surfaced as synthetic loads carrying
-the prefetch target; cache-line clean / flush / invalidate ops
-(``GEN_OP_CACHE_FLUSH``) and TLB-shootdown ops
-(``GEN_OP_TLB_FLUSH``) similarly carry the addressed line.  A
-prefetcher simulator gets address streams for both real demand
-loads and the workload's prefetch hints in one place, plus a
-wrong-path stream that exposes prefetcher-training behavior under
-speculation.
-
-**Value prediction.**  Pass ``regdata=1,memdata=1`` and every
-destination-register write and every memop value lands in the
-trace.  Value-prediction researchers can train and evaluate
-predictors against the recorded post-execution values.
-
-**Microarchitectural design-space exploration.**  The combination
-of templates + dynamic memops + wrong-path chains is enough for
-detailed simulators (ChampSim and similar) to model out-of-order
-issue, BTB hits, branch prediction, cache pollution from speculation, 
-and prefetcher training in one pass.
-
-What the trace is *not* designed for
+What an instruction's record carries
 ------------------------------------
 
-A few categories the trace deliberately does not cover — see
-:doc:`limitations` for the full list:
+**Registers.**  The sources are every register the architecture lets the
+instruction read, and the destinations every register it may write, whether or
+not this execution made use of them: a conditional move lists both of its
+sources.  With ``regdata=1`` each destination has its value after the
+instruction.  A source's value is not repeated: it is what the last write to
+the register left.
 
-* **Whole-system behavior.**  A system-mode trace is marker-scoped:
-  it captures the marker-owned process (or, under ``policy=trace-all``,
-  every context) plus the kernel code they synchronously invoke, not
-  processes that never run a marker, not asynchronous interrupt
-  handling, and not the OS at large.  In a user-mode
-  trace, kernel execution is invisible entirely — system-call
-  boundaries appear as ``GEN_OP_SYSCALL`` instructions and nothing
-  more.
-* **Microarchitectural timing.**  The trace is a functional record
-  of *what executed*, not a cycle-accurate description of *when*.
-  Timing models live in the consumer simulator.
-* **Branch nesting beyond the initial mispredict.**  The wrong-
-  path chain follows a single mispredicted branch; subsequent
-  branches inside the speculative window are followed in their
-  statically-resolved direction without spawning further nested 
-  wrong-path chains.  This matches what most cache- and 
-  prefetcher-research workloads need; if your research depends 
-  on multiple-mispredict speculation chains (e.g. transient-execution 
-  side-channel work), the chain will under-cover that domain.
+**Memory accesses.**  Each access the instruction made has its address, its
+size and its direction, and with ``memdata=1`` the value it moved.  An access
+the architecture makes whole is one access, however the emulator performs it.
+An x86-64 ``REP`` string instruction and an AArch64 memory copy or memory set
+instruction are recorded one iteration to an entry, each with its own accesses
+and values.
 
-Reading on
-----------
+**Vector lanes.**  Each vector operand has a mask of the lanes this execution
+used, computed from the predicate, mask or vector length in force, and each
+access of a vector load or store has the lanes it filled or drained.
 
-* :doc:`quickstart` — install, run, and read a trace.
-* :doc:`format` — byte-for-byte wire format.
-* :doc:`decoder` — the offline tools (``cst_decode``, ``cst_audit``).
-* :doc:`reference` — symbolic IDs for opcode / branch type / register
-  / field-id used inside the trace.
-* :doc:`architecture` — internal design of the plugin.
-* :doc:`limitations` — what the tracer doesn't do.
+**The canonical flags.**  On x86-64 and AArch64 an instruction that writes the
+condition flags carries zero, negative, carry, overflow and parity in one form
+as well (:ref:`metaflags`).
+
+**A value the tracer did not observe is absent.**  It is never guessed and
+never written as zero.
+
+**System calls in user mode.**  The operating system is outside the trace.  The
+registers it changed are recorded as the system call's own destinations; the
+memory it wrote is not recorded.  Where a signal starts or leaves its handler,
+the registers the system changed are recorded as an update of the thread's
+register file.
+
+The wrong path
+--------------
+
+A frontend that mispredicts a branch fetches down a path that is later thrown
+away.  Each entry in which a branch executed can carry that path: the one a
+mispredict of that branch would have led to.  It is chosen from what the program
+did, never from a model of a predictor:
+
+- for a conditional branch, the side it did not take;
+- for an indirect branch or a return, the target it has gone to most often other
+  than this one, and the fall-through where there is none yet;
+- for a direct jump or call, a system call or an exception return, the
+  instructions after it, which a frontend fetches when it does not know a branch
+  is there.
+
+An iteration of ``REP`` or of a memory copy has none.
+
+The emulator executes the path for the trace and then undoes it.  The blocks on
+it carry the same facts as any other, with addresses always recorded and values
+under ``wp_memdata`` and ``wp_regdata``, and each branch on it goes where it
+evaluates to.  Nothing the path does reaches the program: its stores are seen by
+its own later loads alone.  An instruction on it that would raise an exception
+is marked, and the path goes on after it.
+
+A wrong path ends for one of two reasons, and the trace says which: it has
+executed ``wpdepth`` instructions and come to the end of its block, or the next
+fetch would have faulted.
+
+The wrong path is a layer over the correct path.  It is a section of its own in
+the entry, it changes nothing the correct path's records say, and a consumer
+that does not want it skips the section unread.
+
+The profile
+-----------
+
+Each template ends with a summary of the whole run: how often the block
+executed on each path, where its branch went and how often, and for each
+instruction that accessed memory the number of accesses, the range of addresses
+and an access-pattern class (:ref:`mem-access-pattern`).  Everything in it is a
+sum over the entries.  It is there to let a tool look at a trace without reading
+the body, and a consumer may ignore it.
+
+Threads and program order
+-------------------------
+
+Each entry belongs to a guest thread.  Within one thread the entries are in
+program order.  Between threads the order is the one in which the tracer
+received them, and nothing is claimed by it.  A thread id names a thread of the
+guest, never a processor: a thread that moves to another vCPU keeps its id.
+
+A thread's whole register file is recorded at its first appearance in a trace,
+so a simulator can start it from there.
+
+In user mode a thread is one the program made, and its end is recorded.  System
+mode has to find the threads from what the machine does, as the next section
+describes.
+
+System mode
+-----------
+
+Under ``qemu-system-<target>`` the tracer follows one program inside a whole
+operating system, and the kernel's work for that program is part of the trace.
+Four notions appear that user mode does not need.
+
+**What is traced: content at an address.**  The program runs a START marker, a
+short sequence of instructions with a fixed encoding, and the tracer latches the
+virtual address it ran at.  From then on, at every change of address space, the
+tracer reads that address.  A context in which it finds the marker's bytes is
+traced; any other is not.  No process id, address-space number or page-table
+address decides it.  The consequence is that whatever maps the same bytes at the
+same address is traced, a second process included (:ref:`limits-one-process`).
+``policy=trace-all`` traces every context from the first START on instead.
+Before a window opens nothing is recorded.
+
+**Threads.**  The machine has no register that names a thread.  A thread is
+one context of execution from its beginning to its end, and what every
+operating system gives each is a stack of its own: no two live threads run on
+one stack.  A thread is therefore followed by its stack.  Inside the kernel a
+load of the stack pointer with another thread's is a switch, and the work that
+follows belongs to the thread that was left resting there.  A return to user
+resumes the thread that entered the kernel at that stack pointer in that
+address space, and a kernel's work belongs to the thread that entered.  A
+thread traced in system mode is the thread a user-mode trace of the same
+program shows, whole, with its kernel work added one level deeper.
+
+**Nesting depth.**  An exception takes its thread one level deeper, and the
+return brings it back.  The handler's blocks are recorded in program order at
+their depth, between the part of the interrupted block that ran before and the
+part that ran after.  Each instruction's ``CST_INSN_FLAG_SYSTEM`` says whether
+its block lies in the kernel's part of the address space.
+
+**The address space.**  Each entry's address space is the root of the page
+tables in force, and a change is recorded where it happens.  Two processes that
+use the same virtual address are told apart by it.
+
+Interrupts come from devices and timers and have nothing to do with the program
+they interrupt.  Their handlers are left out unless ``interrupts=1`` asks for
+them; the interrupted block goes on in a second entry.  Handlers of faults,
+which the program caused, are recorded unless ``faults=0``.  Requests to block
+devices are recorded where they are issued and where they complete, each with
+the thread that issued it where that was observed, and without the data moved.
+
+A wrong path from kernel code follows the same rules.  A wrong path runs at the
+privilege of the branch it follows and never changes it: it ends where its next
+fetch would be refused at that privilege.
+
+What a trace is for
+-------------------
+
+A trace drives a simulator of caches, TLBs, branch predictors, prefetchers,
+value predictors and out-of-order cores.  Each of these finds what it needs in
+the record: addresses and values, resolved branches and the path behind each
+mispredict, registers and dependencies, vector lanes, privilege and address
+space.
+
+It is not a record of time.  A trace says what executed, never when: it holds no
+cycles, no latencies and no pipeline state, and the order of entries from two
+processors is no measurement.  Time is the simulator's to supply.  A trace also
+holds no predictor, cache or replacement policy: a wrong path is where one
+mispredicted branch would have led, not a claim that some predictor would have
+mispredicted it.

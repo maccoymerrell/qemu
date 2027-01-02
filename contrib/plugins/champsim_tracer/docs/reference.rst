@@ -1,909 +1,789 @@
-Reference: symbolic IDs
-=======================
+Reference: names, arguments and the statistics sidecar
+======================================================
 
-Opcodes, branch types, register IDs, and field IDs travel on the
-wire as integers, but the integers are **not** part of the contract:
-every trace's encoding-maps section (see :doc:`/format`) carries the
-name for each value inside the file, and a decoder resolves every
-value through that map.  A producer is free to assign whatever
-numbers it likes as long as it lists them in the maps.
+Opcodes, branch types, registers, flags, field ids and body tags travel in a
+trace as integers, and the integers are the writer's choice: the encoding maps
+in every trace's header give the name of each value, and a reader resolves every
+value through them (:doc:`format`, "Encoding Maps").  This page is the
+reference for the names: what each one means and when the tracer writes it.  It
+gives no numbers, with one exception, the ISA byte of the header, which has no
+map (:ref:`isa-ids`).
 
-This page is the reference for the *symbolic* side of that contract
-— the canonical names and what each one means.  It assigns
-no numeric values on purpose: hard-coding a number here would invite
-consumers to bypass the per-trace map and is exactly the kind of
-mistake the self-describing format exists to prevent.  The names
-below are the set a conforming decoder must recognize; a producer
-may emit additional names, but consumers (most importantly
-ChampSim's decoder) are not required to handle names outside it.
-A conforming decoder is required to resolve only a small structural
-name set plus an entry for every value a given trace actually uses
-(see :doc:`format`, Step 3.3); the in-tree writer emits the full
-canonical set in every trace by convention, not because the format
-demands it.
+The page also lists every plugin argument, every line of the statistics
+sidecar, and the conditions behind the close reasons and the alerts.
 
 .. _generic-opcodes:
 
-Generic opcodes (``GenericOpcode``)
------------------------------------
+Generic opcodes
+---------------
 
-ISA-agnostic instruction classes.  Source of truth:
-``champsim_tracer_generic_ids.h``.  Wire payload is a ``u8`` per
-instruction in the templates section and (when an instance differs
-from the template) inside ``CST_FID_INSN_OPCODE`` field-delta
-records.
+An instruction's opcode is a portable class.  It is reached in two steps:
+
+1. The emulator's own decoder names a **word** for the instruction, such as
+   ``int.add`` or ``mem.load``.  Each target has a table that gives every decode
+   site its word: ``target/arm/insn-facts-words.tsv``,
+   ``target/i386/insn-facts-words.tsv``, ``target/mips/insn-facts-words.tsv``
+   and ``target/riscv/insn-facts-words.tsv``.  Where one site decodes several
+   instructions, its row lists the words with the condition for each.
+2. The vocabulary in ``champsim_tracer_vocab.cc`` maps the word to one
+   ``GEN_OP_*`` name.  The vocabulary is one table for all four targets.
+
+The build runs ``tools/vocab_check.py``, which fails when a target's table uses
+a word the vocabulary has no row for, and ``tools/sites_check.py``, which fails
+when a decode site has no row in its target's tables.
+
+The opcode names the operation, not the memory traffic.  An x86-64
+``mov (%rbx), %rax`` is a ``GEN_OP_MOV`` whose record carries one load; whether
+an instruction loads or stores is read from its accesses, never from its
+opcode.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 26 36 38
+
+   * - Opcode
+     - Operation
+     - Words
+   * - ``GEN_OP_UNKNOWN``
+     - bytes the target does not decode to an instruction
+     - ``undefined``
+   * - ``GEN_OP_INT_ADD``
+     - integer addition
+     - ``int.add``, ``atomic.add``
+   * - ``GEN_OP_INT_SUB``
+     - integer subtraction
+     - ``int.sub``, ``atomic.sub``
+   * - ``GEN_OP_INT_MUL``
+     - integer and carry-less multiplication
+     - ``int.mul``, ``int.clmul``
+   * - ``GEN_OP_INT_DIV``
+     - integer division and remainder
+     - ``int.div``
+   * - ``GEN_OP_AND``
+     - bitwise and
+     - ``int.and``, ``atomic.and``
+   * - ``GEN_OP_OR``
+     - bitwise or
+     - ``int.or``, ``atomic.or``
+   * - ``GEN_OP_XOR``
+     - bitwise exclusive or
+     - ``int.xor``, ``atomic.xor``
+   * - ``GEN_OP_NOT``
+     - bitwise complement
+     - ``int.not``, ``atomic.not``
+   * - ``GEN_OP_SHL``
+     - shift left
+     - ``int.shl``
+   * - ``GEN_OP_SHR``
+     - shift right, logical or arithmetic
+     - ``int.shr``
+   * - ``GEN_OP_ROL``
+     - rotate left
+     - ``int.rol``
+   * - ``GEN_OP_ROR``
+     - rotate right
+     - ``int.ror``
+   * - ``GEN_OP_BITMANIP``
+     - bit counts, field moves, byte reversal, scalar cryptography
+     - ``int.bitmanip``, ``int.crypto``
+   * - ``GEN_OP_MOV``
+     - a move, including a move to or from a system register
+     - ``int.mov``, ``sys.mov``
+   * - ``GEN_OP_LOAD``
+     - load to a register
+     - ``mem.load``, ``atomic.load``
+   * - ``GEN_OP_STORE``
+     - store from a register
+     - ``mem.store``, ``atomic.store``
+   * - ``GEN_OP_PUSH``
+     - push on the stack
+     - ``mem.push``
+   * - ``GEN_OP_POP``
+     - pop from the stack
+     - ``mem.pop``
+   * - ``GEN_OP_LEA``
+     - an address computed and not accessed
+     - ``int.addr``
+   * - ``GEN_OP_MOVSX``
+     - move with sign extension
+     - ``int.sext``
+   * - ``GEN_OP_MOVZX``
+     - move with zero extension
+     - ``int.zext``
+   * - ``GEN_OP_XCHG``
+     - exchange, compare-and-exchange, atomic minimum and maximum
+     - ``atomic.swap``, ``atomic.cas``, ``atomic.max``, ``atomic.min``
+   * - ``GEN_OP_CMP``
+     - compare
+     - ``int.cmp``
+   * - ``GEN_OP_TEST``
+     - test bits
+     - ``int.test``, ``atomic.test``
+   * - ``GEN_OP_BRANCH``
+     - a jump, call or conditional branch
+     - ``branch``
+   * - ``GEN_OP_RET``
+     - a return, and an exception return
+     - ``ret``, ``sys.ret``
+   * - ``GEN_OP_FP_ADD``
+     - floating-point addition
+     - ``fp.add``
+   * - ``GEN_OP_FP_SUB``
+     - floating-point subtraction
+     - ``fp.sub``
+   * - ``GEN_OP_FP_MUL``
+     - floating-point multiplication
+     - ``fp.mul``
+   * - ``GEN_OP_FP_DIV``
+     - floating-point division, and the x87 elementary functions
+     - ``fp.div``, ``fp.elementary``
+   * - ``GEN_OP_FP_SQRT``
+     - floating-point square root
+     - ``fp.sqrt``
+   * - ``GEN_OP_FP_MOV``
+     - floating-point move
+     - ``fp.mov``
+   * - ``GEN_OP_FP_CVT``
+     - conversion and rounding to an integral value
+     - ``fp.cvt``, ``fp.round``
+   * - ``GEN_OP_FP_CMP``
+     - floating-point compare, classify, minimum and maximum
+     - ``fp.cmp``, ``fp.class``, ``fp.max``, ``fp.min``
+   * - ``GEN_OP_VEC_ADD``
+     - vector addition and conversion
+     - ``vec.add``, ``vec.cvt``
+   * - ``GEN_OP_VEC_SUB``
+     - vector subtraction, compare, minimum and maximum
+     - ``vec.sub``, ``vec.cmp``, ``vec.max``, ``vec.min``
+   * - ``GEN_OP_VEC_MUL``
+     - vector multiplication, carry-less included
+     - ``vec.mul``, ``vec.clmul``
+   * - ``GEN_OP_VEC_DIV``
+     - vector division
+     - ``vec.div``
+   * - ``GEN_OP_VEC_SQRT``
+     - vector square root
+     - ``vec.sqrt``
+   * - ``GEN_OP_VEC_MOV``
+     - vector move, element insert and extract
+     - ``vec.mov``, ``vec.ext``
+   * - ``GEN_OP_VEC_LOAD``
+     - vector load
+     - ``vec.load``
+   * - ``GEN_OP_VEC_STORE``
+     - vector store
+     - ``vec.store``
+   * - ``GEN_OP_VEC_SHUF``
+     - vector permute
+     - ``vec.shuf``
+   * - ``GEN_OP_VEC_LOGIC``
+     - vector logic, shifts, rotates, bit operations, classification and
+       cryptography
+     - ``vec.logic``, ``vec.shl``, ``vec.shr``, ``vec.rol``, ``vec.ror``,
+       ``vec.bitmanip``, ``vec.class``, ``vec.crypto``
+   * - ``GEN_OP_NOP``
+     - no operation, and the instructions that wait for an event
+     - ``nop``, ``sys.wait``
+   * - ``GEN_OP_SYSCALL``
+     - a system call or an unconditional or conditional trap
+     - ``sys.call``
+   * - ``GEN_OP_FENCE``
+     - a memory or instruction barrier
+     - ``fence``
+   * - ``GEN_OP_CMOV``
+     - conditional move and select, integer minimum and maximum
+     - ``int.cmov``, ``int.max``, ``int.min``, ``fp.cmov``
+   * - ``GEN_OP_SETCC``
+     - a condition written to a register
+     - ``int.setcond``
+   * - ``GEN_OP_NEG``
+     - integer negation
+     - ``int.neg``, ``atomic.neg``
+   * - ``GEN_OP_INC``
+     - increment
+     - ``int.inc``, ``atomic.inc``
+   * - ``GEN_OP_DEC``
+     - decrement
+     - ``int.dec``, ``atomic.dec``
+   * - ``GEN_OP_INT_MADD``
+     - integer multiply-add
+     - ``int.madd``
+   * - ``GEN_OP_INT_MSUB``
+     - integer multiply-subtract
+     - ``int.msub``
+   * - ``GEN_OP_FP_MADD``
+     - floating-point multiply-add
+     - ``fp.madd``
+   * - ``GEN_OP_FP_MSUB``
+     - floating-point multiply-subtract
+     - ``fp.msub``
+   * - ``GEN_OP_VEC_MADD``
+     - vector multiply-add
+     - ``vec.madd``
+   * - ``GEN_OP_VEC_MSUB``
+     - vector multiply-subtract
+     - ``vec.msub``
+   * - ``GEN_OP_PREFETCH``
+     - software prefetch
+     - ``mem.prefetch``
+   * - ``GEN_OP_CACHE_FLUSH``
+     - cache maintenance: clean, flush, invalidate
+     - ``cache.clean``, ``cache.flush``, ``cache.inval``
+   * - ``GEN_OP_TLB_FLUSH``
+     - TLB maintenance
+     - ``tlb.flush``
+   * - ``GEN_OP_VEC_PREFETCH``
+     - vector prefetch
+     - ``vec.prefetch``
+   * - ``GEN_OP_INT_ALU_SHORT``, ``GEN_OP_INT_ALU_LONG``,
+       ``GEN_OP_FP_ALU_SHORT``, ``GEN_OP_FP_ALU_LONG``,
+       ``GEN_OP_VEC_ALU_SHORT``, ``GEN_OP_VEC_ALU_LONG``
+     - reserved latency classes, in the encoding map of every trace
+     - none: no instruction has them
+
+A software prefetch, and a cache or TLB maintenance operation by address,
+carries an access of size 0 at the address it names, so that a model of the
+memory system sees it in the order of the demand accesses.
+
+.. _branch-types:
+
+Branch types and flags
+----------------------
+
+Every instruction has one branch type and a set of flags.  Every type but
+``BRANCH_NONE`` ends a basic block.
 
 .. list-table::
    :header-rows: 1
    :widths: 26 74
 
-   * - Name
-     - Notes
-   * - ``GEN_OP_UNKNOWN``
-     - Default for instructions the per-ISA classifier didn't recognize.
-       A non-zero count in the exit-time summary's "Generic opcode
-       breakdown" suggests the ``insn_classification`` table needs a row.
-   * - ``GEN_OP_INT_ADD``
-     - Integer addition.
-   * - ``GEN_OP_INT_SUB``
-     - Integer subtraction.
-   * - ``GEN_OP_INT_MUL``
-     - Integer multiplication.
-   * - ``GEN_OP_INT_DIV``
-     - Integer division / modulus.
-   * - ``GEN_OP_AND``
-     - Bitwise AND (integer).
-   * - ``GEN_OP_OR``
-     - Bitwise OR.
-   * - ``GEN_OP_XOR``
-     - Bitwise XOR. ``xor reg,reg`` is an idiomatic zero-clear and still
-       classifies as XOR; the destination value is whatever semantic the
-       consumer chooses.
-   * - ``GEN_OP_NOT``
-     - Bitwise complement.
-   * - ``GEN_OP_SHL``
-     - Logical shift left.
-   * - ``GEN_OP_SHR``
-     - Logical shift right. Arithmetic shift right (SAR) folds here — the
-       sign behaviour is a value distinction, not a latency / dataflow
-       one the consumer models.
-   * - ``GEN_OP_ROL``
-     - Rotate left.
-   * - ``GEN_OP_ROR``
-     - Rotate right.
-   * - ``GEN_OP_BITMANIP``
-     - Scalar bit-field / bit-count manipulation: BMI/BMI2 (``bextr``,
-       ``blsi`` / ``blsmsk`` / ``blsr``, ``bzhi``, ``pdep``, ``pext``),
-       ``popcnt``, ``lzcnt`` / ``tzcnt``, ``bsf`` / ``bsr``. Distinct
-       from the boolean ``GEN_OP_AND`` / ``OR`` / ... class: these
-       rearrange / extract / count bits and on real cores occupy a
-       separate port with multi-cycle latency.
-   * - ``GEN_OP_MOV``
-     - Data movement. The classifier maps a mnemonic to ``MOV`` *as a
-       whole* — operand inspection does not split memory-form and
-       register-form variants. On x86 this means ``mov`` is always
-       ``GEN_OP_MOV`` whether the operands are reg-reg, reg-mem, mem-reg,
-       or mem-imm; the resulting trace records memory addresses for the
-       mem-form executions via ``CST_FID_LOAD_ADDR*`` /
-       ``CST_FID_STORE_ADDR*`` and the opcode stays ``MOV``. On AArch64 /
-       RISC-V / MIPS where load and store have distinct mnemonics,
-       ``MOV`` covers only the register-transfer family.
-   * - ``GEN_OP_LOAD``
-     - Memory read. Fall-through classification: used when nothing *else*
-       happens beyond fetching data. Heavy on AArch64 (``ldr``/``ld1``
-       families), RISC-V (``lw``, ``ld``, ``fld``), and MIPS. On x86,
-       common ``mov`` from memory is ``GEN_OP_MOV`` instead; ``LOAD`` is
-       reserved for specialized forms — FPU control-word loads
-       (``fldcw``, ``fldenv``), state-restore (``xrstor``, ``fxrstor``),
-       gather (``vgather*``, ``vpgather*``), MPX (``bndldx``), and
-       segment / system loads (``lds``, ``lgdt``, ``ltr``). Pairs with
-       ``CST_FID_LOAD_ADDR*`` / ``CST_FID_LOAD_DATA*``.
+   * - Branch type
+     - Meaning
+   * - ``BRANCH_NONE``
+     - the instruction does not end a block
+   * - ``BRANCH_DIRECT``
+     - the target is in the encoding
+   * - ``BRANCH_INDIRECT``
+     - the target comes from a register or from memory
+   * - ``BRANCH_SYSCALL``
+     - a system call or a trap: control goes to an exception handler
+   * - ``BRANCH_ERET``
+     - an exception return
+   * - ``BRANCH_REP``
+     - one iteration of an x86-64 ``REP`` string instruction or an AArch64
+       memory copy or memory set instruction (:ref:`fanout-self-loop-bbs`)
 
-       Exclusive-monitor primitives — MIPS ``ll`` / ``lld`` / ``lle`` /
-       ``llwp``, RISC-V ``lr.{w,d}.*``, AArch64 ``ldxr`` / ``ldaxr`` /
-       ``ldxp`` / ``ldaxp`` and their byte / halfword variants — are
-       individually just tagged loads, so they classify as ``LOAD``
-       *with* ``MF_ATOMIC``. Load-acquire (AArch64 ``ldar`` / ``ldapr`` /
-       ``ldlar``, RISC-V ``.aq`` hints) are memory-ordered single loads
-       and stay plain ``LOAD`` without ``MF_ATOMIC``.
+Three instruction flags refine the type:
 
-       x86 gather (``vgather*`` / ``vpgather*``) classifies as
-       ``GEN_OP_VEC_LOAD`` (SIMD-indexed load), not plain ``LOAD``.
-   * - ``GEN_OP_STORE``
-     - Memory write. Fall-through classification; mirror of ``LOAD``.
-       Dominant on AArch64 (``str``/``st1``), RISC-V (``sw``, ``sd``,
-       ``fsd``), and MIPS, marginal on x86 where ``mov`` to memory is
-       ``GEN_OP_MOV``. x86 ``STORE`` covers FPU state-save (``fxsave``,
-       ``xsave*``, ``fnstcw``, ``fnstenv``), scatter (``vscatter*``,
-       ``maskmov*``), MPX (``bndstx``), system register stores (``sgdt``,
-       ``stmxcsr``), and shadow-stack ops (``clrssbsy``, ``clzero``).
-       Pairs with ``CST_FID_STORE_ADDR*`` / ``CST_FID_STORE_DATA*``.
+- ``CST_INSN_FLAG_BRANCH_COND``: the instruction may go either way.
+- ``CST_INSN_FLAG_CALL``: it leaves a return address.
+- ``CST_INSN_FLAG_RETURN``: it is a return by the architecture's own
+  convention, which a frontend steers by its return-address stack.
 
-       Exclusive-monitor primitives — MIPS ``sc`` / ``scd`` / ``sce`` /
-       ``scwp``, RISC-V ``sc.{w,d}.*``, AArch64 ``stxr`` / ``stlxr`` /
-       ``stxp`` / ``stlxp`` and their byte / halfword variants — are
-       individually just tagged stores, so they classify as ``STORE``
-       *with* ``MF_ATOMIC``. Store- release (AArch64 ``stlr`` /
-       ``stllr``, RISC-V ``.rl`` hints) are memory-ordered single stores
-       and stay plain ``STORE`` without ``MF_ATOMIC``.
+.. list-table::
+   :header-rows: 1
+   :widths: 40 26 34
 
-       x86 string ops with implicit pointer arithmetic (``lodsb/w/d/q``,
-       ``stosb/w/d/q``, ``insb/w/d``, ``outsb/w/d``) are *not* classified
-       as ``LOAD`` / ``STORE`` — the implicit ``RSI`` / ``RDI ± op_size``
-       advance is more specific than the data motion, so those
-       instructions classify as ``GEN_OP_INT_ADD``. AArch64 ``ldr`` /
-       ``str`` / ``ldp`` / ``stp`` with writeback addressing modes
-       (``[Xn]!`` / ``[Xn], #imm``) take the same path: the runtime
-       refiner detects the implicit base-register write and reclassifies
-       to ``INT_ADD``.
+   * - Instruction
+     - Type
+     - Flags
+   * - conditional branch
+     - ``BRANCH_DIRECT``
+     - conditional
+   * - direct jump
+     - ``BRANCH_DIRECT``
+     - none
+   * - direct call
+     - ``BRANCH_DIRECT``
+     - call; also conditional for a conditional MIPS call
+   * - indirect jump
+     - ``BRANCH_INDIRECT``
+     - none
+   * - indirect call
+     - ``BRANCH_INDIRECT``
+     - call
+   * - return
+     - ``BRANCH_INDIRECT``
+     - return
+   * - RISC-V ``jalr`` whose ``rd`` and ``rs1`` are both link registers and
+       differ
+     - ``BRANCH_INDIRECT``
+     - return and call
+   * - system call, breakpoint, unconditional trap
+     - ``BRANCH_SYSCALL``
+     - none
+   * - conditional trap (MIPS ``teq`` and its family, x86 ``into`` and ``bound``)
+     - ``BRANCH_SYSCALL``
+     - conditional: taken when it fires
+   * - exception return
+     - ``BRANCH_ERET``
+     - none
 
-       x86 scatter (``vscatter*`` / ``vpscatter*``) classifies as
-       ``GEN_OP_VEC_STORE``; ``maskmov*`` stays ``STORE``.
-   * - ``GEN_OP_PUSH``
-     - Stack push (memory write + SP update). Almost exclusively x86
-       (``push``, ``pusha*``, ``pushf*``, ``enter``); a few AArch64 /
-       RISC-V mnemonics for shadow-stack and zcmp compressed-instruction
-       families.
-   * - ``GEN_OP_POP``
-     - Stack pop. Same distribution as ``GEN_OP_PUSH``.
-   * - ``GEN_OP_LEA``
-     - Address computation: the instruction computes an
-       address-shaped value into a register and performs no memory
-       access. x86 ``lea``, AArch64 ``adr`` / ``adrp``, RISC-V
-       ``auipc`` / ``la`` / ``sh{1,2,3}add``, MIPS ``aluipc`` /
-       ``auipc`` / ``la`` / ``dla``.
-   * - ``GEN_OP_MOVSX``
-     - Sign-extending move.
-   * - ``GEN_OP_MOVZX``
-     - Zero-extending move.
-   * - ``GEN_OP_XCHG``
-     - Exchange. Reserved for instructions whose semantic IS a swap
-       (register ↔ memory). Every classifier row that maps to ``XCHG``
-       also sets ``MF_ATOMIC`` so the resulting insn sets the
-       ``CST_INSN_FLAG_ATOMIC`` bit. Examples: x86 ``xchg`` /
-       ``cmpxchg`` / ``cmpxchg8b`` / ``cmpxchg16b``; AArch64 ``cas{p}`` /
-       ``swp`` / ``ldsmax`` / ``ldsmin`` / ``ldumax`` / ``ldumin``;
-       RISC-V ``amoswap`` / ``amocas`` / ``amomax{u}`` / ``amomin{u}``;
-       MIPS ``saa`` / ``saad``.
+The direction and the target of each executed branch are in its record
+(:doc:`format`, "Branch Outcome").
 
-       Atomic RMW with a *specific* arithmetic op on the loaded data
-       (AArch64 ``ldadd`` / ``ldclr`` / ``ldeor`` / ``ldset``, RISC-V
-       ``amoadd`` / ``amoand`` / ``amoor`` / ``amoxor``, x86 ``xadd``)
-       classifies as the arithmetic op with ``MF_ATOMIC``, *not* as
-       ``XCHG`` — the swap is incidental to the modify.
-   * - ``GEN_OP_CMP``
-     - Compare (subtract-and-discard, sets flags). Examples: x86 ``cmp``
-       and MPX bound-check (``bndcl`` / ``bndcu``); AArch64 ``ccmp`` /
-       ``ccmn``; RISC-V CV-extension ``cv_cmp*``.
-   * - ``GEN_OP_TEST``
-     - Bitwise test (and-and-discard, sets flags). x86 ``test`` and
-       bit-test family ``bt`` / ``btc`` / ``btr`` / ``bts``; AArch64
-       ``tst*``; uncommon on RISC-V / MIPS where the compare op is fused
-       into the branch.
-   * - ``GEN_OP_BRANCH``
-     - Control flow. Direction (taken / not-taken / fall-through) lives
-       at runtime; the static branch flavour lives in ``branch_type``.
-       Jumps, conditional jumps, and calls all share this opcode; the
-       flavour split (``BRANCH_DIRECT_JUMP`` / ``BRANCH_INDIRECT_JUMP`` /
-       ``BRANCH_DIRECT_CALL`` / ``BRANCH_INDIRECT_CALL`` /
-       ``BRANCH_COND_DIRECT`` / ``BRANCH_RETURN``) is in ``branch_type``.
-       Calls are kept distinct from jumps so a consumer can drive a
-       return-address stack (see the branch-type table below).
-   * - ``GEN_OP_RET``
-     - Return from call. Always paired with ``branch_type =
-       BRANCH_RETURN``. x86 ``ret`` / ``retf*`` / ``iret*`` get this;
-       AArch64 ``ret`` gets this; RISC-V ``cm.popret*`` / ``dret`` and
-       MIPS exception-return ``eret`` / ``deret`` get this.  Plain RISC-V
-       ``ret`` (``jalr x0, ra, 0``) is recognized too — Capstone prints
-       the ``ret`` alias and the decoder maps it to ``BRANCH_RETURN`` —
-       but MIPS ``jr $ra`` is **not**: Capstone prints it as ``jr`` (no
-       return alias) and the classifier does not inspect the ``ra``
-       operand, so a MIPS function return is classified as a general
-       ``BRANCH_INDIRECT_JUMP``.
-   * - ``GEN_OP_FP_ADD``
-     - Floating-point add.
-   * - ``GEN_OP_FP_SUB``
-     - Floating-point sub.
-   * - ``GEN_OP_FP_MUL``
-     - Floating-point mul.
-   * - ``GEN_OP_FP_DIV``
-     - Floating-point divide.
-   * - ``GEN_OP_FP_SQRT``
-     - Floating-point square root.
-   * - ``GEN_OP_FP_MOV``
-     - Floating-point move.
-   * - ``GEN_OP_FP_CVT``
-     - Floating-point conversion (between FP formats or to/from integer).
-   * - ``GEN_OP_FP_CMP``
-     - Floating-point compare.
-   * - ``GEN_OP_VEC_ADD``
-     - SIMD / vector add.
-   * - ``GEN_OP_VEC_SUB``
-     - SIMD / vector sub.
-   * - ``GEN_OP_VEC_MUL``
-     - SIMD / vector multiply.
-   * - ``GEN_OP_VEC_DIV``
-     - Packed FP / integer divide and reciprocal approximation
-       (``rcpps``, ``vrcp14p*``, ``vrcp28*``).
-   * - ``GEN_OP_VEC_SQRT``
-     - Packed square root and reciprocal-sqrt approximation (``sqrtps``,
-       ``rsqrtps``, ``vrsqrt14p*``).
-   * - ``GEN_OP_VEC_MOV``
-     - SIMD / vector move, incl. vector loads/stores (``vmovdqa`` /
-       ``vmovups``, AArch64 NEON/SVE ``ld1``/``ld2``/``ld3``/``ld4`` and
-       ``st1``..``st4`` structure loads/stores).
+Instruction flags
+-----------------
 
-       A pure SIMD-width load/store with no compute may instead be
-       ``GEN_OP_VEC_LOAD`` / ``GEN_OP_VEC_STORE`` (currently x86
-       gather/scatter; the AArch64/RISC-V/MIPS vector-memory families
-       still map here).
-   * - ``GEN_OP_VEC_LOAD``
-     - SIMD-width or SIMD-indexed (gather) load with no substantial
-       compute — worth distinguishing from scalar ``GEN_OP_LOAD``. Per
-       the load/store-yield rule, an instruction doing real compute is
-       classified by that compute instead. x86 ``vgather*`` /
-       ``vpgather*``.
-   * - ``GEN_OP_VEC_STORE``
-     - SIMD-width or SIMD-indexed (scatter) store; vector-store
-       counterpart of ``GEN_OP_VEC_LOAD``. x86 ``vscatter*`` /
-       ``vpscatter*``.
-   * - ``GEN_OP_VEC_SHUF``
-     - SIMD permute / shuffle / blend, incl. element insert/extract
-       (``pinsr*`` / ``pextr*`` / ``insertps`` / ``extractps``).
-   * - ``GEN_OP_VEC_LOGIC``
-     - Bitwise operations on vector registers.
-   * - ``GEN_OP_NOP``
-     - No-op (architectural or padding).
-   * - ``GEN_OP_SYSCALL``
-     - System call, software interrupt or unconditional trap. Pairs with
-       ``branch_type = BRANCH_SYSCALL_TYPE``. In WP simulation the chain
-       continues past it at the fall-through; the call is suppressed. A
-       *conditional* trap (MIPS ``teq`` family, x86 ``into`` / ``bound``)
-       is not in this class — it carries no target, so it is a
-       ``GEN_OP_CMP`` that may except.
-   * - ``GEN_OP_FENCE``
-     - Memory / instruction barrier. Every classifier row that maps to
-       ``FENCE`` has ``MF_ATOMIC``, so the resulting insn always sets
-       the ``CST_INSN_FLAG_ATOMIC`` bit. Examples: x86 ``mfence`` /
-       ``lfence`` / ``sfence``, cache-wide ops without an address
-       (``invd``, ``wbinvd``, ``serialize``); AArch64 ``dmb`` / ``dsb`` /
-       ``isb`` / ``clrex``; RISC-V ``fence`` / ``fence.i``. Cache- and
-       TLB-management opcodes that *carry an address operand* map to
-       ``GEN_OP_CACHE_FLUSH`` / ``GEN_OP_TLB_FLUSH`` /
-       ``GEN_OP_PREFETCH`` instead — see those rows below.
-   * - ``GEN_OP_CMOV``
-     - Conditional move.
-   * - ``GEN_OP_SETCC``
-     - Set-on-condition (writes 0 or 1 to a destination register).
-   * - ``GEN_OP_NEG``
-     - Two's-complement negate.
-   * - ``GEN_OP_INC``
-     - Integer increment-by-one (idiomatic ``inc reg``).
-   * - ``GEN_OP_DEC``
-     - Integer decrement-by-one.
-   * - ``GEN_OP_INT_MADD``
-     - Integer multiply-and-add.
-   * - ``GEN_OP_INT_MSUB``
-     - Integer multiply-and-sub.
-   * - ``GEN_OP_FP_MADD``
-     - Floating-point fused multiply-add.
-   * - ``GEN_OP_FP_MSUB``
-     - Floating-point fused multiply-sub.
-   * - ``GEN_OP_VEC_MADD``
-     - Vector fused multiply-add.
-   * - ``GEN_OP_VEC_MSUB``
-     - Vector fused multiply-sub.
-   * - ``GEN_OP_PREFETCH``
-     - Software prefetch hint. QEMU's TCG translates these to no-ops, so
-       no real memop is emitted; the tracer synthesises a load memop
-       carrying the computed effective address by reading base / index
-       registers at exec time and applying ``ea = base + (index <<
-       shift_amount) * scale + disp`` from the Capstone operand metadata.
-       Examples: x86 ``prefetch*``, AArch64 ``prfm`` / ``prfum`` /
-       ``pli``, RISC-V ``prefetch.{i,r,w}``, MIPS ``pref`` / ``prefe`` /
-       ``prefx``.
-   * - ``GEN_OP_CACHE_FLUSH``
-     - Cache-line clean / flush / invalidate addressed at a specific
-       line. Same synthetic-EA capture as ``GEN_OP_PREFETCH``. Always
-       sets the ``CST_INSN_FLAG_ATOMIC`` bit. Examples: x86
-       ``clflush*`` / ``clwb`` / ``cldemote``, AArch64 ``dc.*`` /
-       ``ic.*``, RISC-V ``cbo.{clean,flush,inval}``, MIPS ``cache`` /
-       ``cachee``. Cache-wide forms with no address (``invd``,
-       ``wbinvd``) stay under ``GEN_OP_FENCE``.
-   * - ``GEN_OP_TLB_FLUSH``
-     - TLB-entry invalidation addressed at a specific page. Same
-       synthetic-EA capture. Always sets the
-       ``CST_INSN_FLAG_ATOMIC`` bit. Examples: x86 ``invlpg`` /
-       ``invlpga``, AArch64 ``tlbi``, RISC-V ``sfence.vma`` /
-       ``hfence.{g,v}vma`` / ``hinval.{g,v}vma`` / ``sinval.vma``, MIPS
-       ``tlbp`` / ``tlbr`` / ``tlbwi`` / ``tlbwr`` / ``ginv*`` /
-       ``tlbg*`` / ``tlbinv*``.
-   * - ``GEN_OP_VEC_PREFETCH``
-     - SIMD / gather-prefetch hint — one or more SIMD-indexed cache-line
-       warms (x86 ``vgatherpf*`` / ``vscatterpf*``). Same synthetic-EA
-       capture as ``GEN_OP_PREFETCH``; the address(es) ride the
-       load-memop slot.
-   * - ``GEN_OP_INT_ALU_SHORT``
-     - *Reserved fallback.* Coarse "single-cycle integer ALU op" bucket
-       for external trace writers that lack ISA-specific opcode metadata.
-       Never emitted by the in-tree tracer. Consumers should accept it so
-       foreign traces decode.
-   * - ``GEN_OP_INT_ALU_LONG``
-     - *Reserved fallback.* Coarse "long-latency integer op" bucket
-       (multi-cycle multiplier, divider, etc.). Never emitted by the
-       in-tree tracer.
-   * - ``GEN_OP_FP_ALU_SHORT``
-     - *Reserved fallback.* Single-cycle floating-point op bucket. Never
-       emitted by the in-tree tracer.
-   * - ``GEN_OP_FP_ALU_LONG``
-     - *Reserved fallback.* Long-latency floating-point op bucket (FDIV,
-       FSQRT, transcendentals, etc.). Never emitted by the in-tree
-       tracer.
-   * - ``GEN_OP_VEC_ALU_SHORT``
-     - *Reserved fallback.* Single-cycle vector / SIMD op bucket. Never
-       emitted by the in-tree tracer.
-   * - ``GEN_OP_VEC_ALU_LONG``
-     - *Reserved fallback.* Long-latency vector / SIMD op bucket. Never
-       emitted by the in-tree tracer.
+Besides the three branch flags an instruction of a template carries:
 
-       ``GEN_OP_COUNT`` is the in-tree enum sentinel; per-CP and
-       per-WP attribution arrays in ``Stats`` are sized by it so
-       adding a new opcode automatically extends the histograms.
+.. list-table::
+   :header-rows: 1
+   :widths: 36 64
 
-Numeric IDs are the current in-tree enum assignment, **not** a wire
-contract: every trace embeds an opcode encoding map (Step 3 of
-:doc:`format`) and consumers resolve names through it.  ``GEN_OP_COUNT``
-is the enum sentinel; the per-CP / per-WP attribution arrays in
-``Stats`` are sized by it so adding an opcode extends the
-histograms automatically.
+   * - Flag
+     - Set when
+   * - ``CST_INSN_FLAG_HAS_IMM``
+     - the instruction has an immediate, which the template then holds
+   * - ``CST_INSN_FLAG_ATOMIC``
+     - the opcode rule below says so (:ref:`atomic-flag`)
+   * - ``CST_INSN_FLAG_VEC``
+     - the instruction has vector operands, so its records carry lane masks
+   * - ``CST_INSN_FLAG_LANE_PARALLEL``
+     - it has, and each lane of its result depends on that lane of its sources
+       alone
+   * - ``CST_INSN_FLAG_HAS_DEP_BLOCK``
+     - the template states the instruction's dependency map; without it every
+       destination and store is taken to depend on every source and load
+   * - ``CST_INSN_FLAG_SYSTEM``
+     - the block lies in the kernel's part of the address space
 
-.. _branch-types:
+.. _atomic-flag:
 
-Branch types (``BranchType``)
------------------------------
+Atomic flag
+-----------
 
-``u8`` field on every template instruction; sparse-recorded via
-``CST_FID_INSN_BRANCH_TYPE`` when an instance overrides the template.
+``CST_INSN_FLAG_ATOMIC`` is set by the word and the opcode, by one rule for all
+targets (``Vocab::atomic`` in ``champsim_tracer_vocab.cc``): it is set for every
+word of the ``atomic`` domain, and for every instruction whose opcode is
+``GEN_OP_XCHG``, ``GEN_OP_FENCE``, ``GEN_OP_CACHE_FLUSH`` or
+``GEN_OP_TLB_FLUSH``.  An x86-64 instruction with a ``LOCK`` prefix takes the
+``atomic`` word of its operation, so a locked add is a ``GEN_OP_INT_ADD`` with
+the flag and an unlocked one is a ``GEN_OP_INT_ADD`` without it.
+
+.. _registers:
+
+Register ids
+------------
+
+Registers are generic: one set of names serves the four targets.  The rule that
+decides an architectural register's id is this: **two registers share one id
+exactly when a consumer that orders an access to one against an access to the
+other is right to do so, and have separate ids when it is not.**  A false
+dependency costs a simulation as much as a missing one.
+
+The emulator states each register an instruction names by its role and its
+architectural number.  The register map in ``champsim_tracer_vocab.cc`` turns
+the pair into an id.  A read or a write of a zero register is recorded, as
+``REG_ZERO``.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 30 70
+
+   * - Id
+     - Registers
+   * - ``REG_NONE``
+     - no register; never written into a template
+   * - ``REG_GPR0`` .. ``REG_GPR59``
+     - general-purpose registers by architectural number, less those with an id
+       of their own below
+   * - ``REG_SP``
+     - the stack pointer
+   * - ``REG_FP_REG``
+     - the frame pointer
+   * - ``REG_LR``
+     - the link register
+   * - ``REG_ZERO``
+     - the register that always reads zero
+   * - ``REG_PC``
+     - the program counter, where an instruction reads it as an operand
+   * - ``REG_FLAGS``
+     - the condition flags; on RISC-V, ``mstatus`` and its view ``sstatus``
+   * - ``REG_FPR0`` .. ``REG_FPR63``
+     - scalar floating-point registers that are no part of a vector register
+   * - ``REG_VEC0`` .. ``REG_VEC63``
+     - vector registers
+   * - ``REG_PRED0`` .. ``REG_PRED31``
+     - predicate registers and floating-point condition codes
+   * - ``REG_FCSR``
+     - floating-point control and status
+   * - ``REG_VCTRL``
+     - vector configuration
+   * - ``REG_VSTART``
+     - RISC-V ``vstart``
+   * - ``REG_VCSR``
+     - the vector unit's own control word: RISC-V ``vxsat``, ``vxrm`` and
+       ``vcsr``; MIPS ``MSACSR``
+   * - ``REG_ACC0`` .. ``REG_ACC3``, ``REG_ACCHI0`` .. ``REG_ACCHI3``
+     - the low and the high halves of the MIPS accumulators
+   * - ``REG_DSPCTRL``
+     - MIPS ``DSPControl``
+   * - ``REG_SEG0`` .. ``REG_SEG5``
+     - x86-64 segment registers: cs, ds, es, fs, gs, ss
+   * - ``REG_BOUND0`` .. ``REG_BOUND3``
+     - x86-64 bound registers
+   * - ``REG_CTRL``
+     - x86-64 control registers; AArch64 ``SCTLR`` of each exception level
+   * - ``REG_DEBUG``
+     - x86-64 debug registers; AArch64 ``MDSCR_EL1``
+   * - ``REG_TLS``
+     - the per-thread pointer register, where it is no general register or
+       segment
+   * - ``REG_SYS``
+     - every other system register
+   * - ``REG_MATRIX``
+     - a name for matrix registers that no target's map yields
+       (:ref:`limits-modelling`)
+
+How each target fills the banks:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 18 21 21 20 20
+
+   * -
+     - x86-64
+     - AArch64
+     - RISC-V
+     - MIPS
+   * - ``REG_GPR0`` and up
+     - 16: the number in the encoding
+     - ``x0`` .. ``x28``
+     - ``x3`` and up, except ``x8``
+     - ``$1`` .. ``$28``
+   * - ``REG_SP``
+     - ``rsp``
+     - ``sp``
+     - ``x2``
+     - ``$29``
+   * - ``REG_FP_REG``
+     - ``rbp``
+     - ``x29``
+     - ``x8``
+     - ``$30``
+   * - ``REG_LR``
+     - none
+     - ``x30``
+     - ``x1``
+     - ``$31``
+   * - ``REG_ZERO``
+     - none
+     - ``xzr``
+     - ``x0``
+     - ``$0`` and MXU ``XR0``
+   * - ``REG_FPR0`` and up
+     - 8: the x87 registers, which the MMX registers share
+     - none: a floating-point register is the low part of its vector register
+     - ``f0`` .. ``f31``
+     - none: a floating-point register is the low half of its MSA register
+   * - ``REG_VEC0`` and up
+     - 16: ``xmm`` and ``ymm``
+     - 32: ``v`` and ``z``
+     - 32
+     - 32 MSA registers, then the MXU registers
+   * - ``REG_PRED0`` and up
+     - none
+     - ``p0`` .. ``p15``
+     - none: the mask is ``v0``
+     - the eight condition codes of the ``FCSR``
+   * - ``REG_FCSR``
+     - ``MXCSR`` and the x87 control word
+     - ``FPCR`` and ``FPSR``
+     - ``frm``, ``fflags``, ``fcsr``
+     - ``FCSR``
+   * - ``REG_VCTRL``
+     - none
+     - the vector length and ``FFR``
+     - ``vl`` and ``vtype``
+     - none
+   * - the per-thread pointer
+     - the fs segment, ``REG_SEG3``
+     - ``TPIDR_EL0`` and ``TPIDRRO_EL0``, ``REG_TLS``
+     - ``x4``, ``REG_GPR4``
+     - ``UserLocal``, ``REG_TLS``
+
+Three placements deserve a consumer's attention:
+
+- The x86-64 direction flag and the x87 status word are ``REG_SYS``, apart from
+  the condition flags and from the control word that arithmetic rounds by.
+- A RISC-V instruction that writes a floating-point or vector register also
+  names ``REG_FLAGS`` as a destination: it marks that state dirty in
+  ``mstatus``.
+- An access to part of a register names the whole register.
+
+An x86-64 ``WRMSR`` states the value it wrote as ``EDX:EAX`` held it.  Where a
+model-specific register has read-only bits, its content can differ.
+
+.. _field-ids:
+
+Field ids
+---------
+
+The fields of an entry are named by the ``field_id`` map.  :doc:`format`
+("Field-Delta Sections") holds each field's meaning and encoding; this is the
+list of the names the map has.
+
+One id each:
+
+- the branch outcome, ``CST_FID_BRANCH_TAKEN`` and ``CST_FID_BRANCH_TARGET``;
+- the access counts, ``CST_FID_N_LOADS`` and ``CST_FID_N_STORES``;
+- the canonical flags byte, ``CST_FID_METAFLAGS`` (:ref:`metaflags`);
+- the fields of the whole block, ``CST_FID_BB_START``, ``CST_FID_BB_STOP``,
+  ``CST_FID_BB_FLAGS``, ``CST_FID_BB_FAULT_DEPTH`` and ``CST_FID_BB_N_FAULTS``;
+- names the map holds and no entry carries, since the template states the fact:
+  ``CST_FID_INSN_BYTES_LO``, ``CST_FID_INSN_BYTES_HI``,
+  ``CST_FID_INSN_OPCODE``, ``CST_FID_INSN_BRANCH_TYPE``,
+  ``CST_FID_INSN_FLAGS``, ``CST_FID_INSN_IMMEDIATE``, ``CST_FID_INSN_SIZE`` and
+  ``CST_FID_EXTENDED``.
+
+One id for each of the 512 slots of a family (the slot number follows the
+name):
+
+.. list-table::
+   :header-rows: 1
+   :widths: 50 50
+
+   * - Family
+     - Written
+   * - ``CST_FID_LOAD_ADDR``, ``CST_FID_STORE_ADDR``
+     - for every access
+   * - ``CST_FID_LOAD_SIZE``, ``CST_FID_STORE_SIZE``
+     - for every access
+   * - ``CST_FID_LOAD_DATA``, ``CST_FID_STORE_DATA``
+     - with memory data captured, for an access that has a value
+   * - ``CST_FID_LOAD_PPAGE``, ``CST_FID_STORE_PPAGE``
+     - with ``physaddr=1`` in system mode, for an access that reaches memory
+   * - ``CST_FID_DST_REG``, ``CST_FID_DST_REG_WIDTH``
+     - with register data captured, for each destination that has a value
+   * - ``CST_FID_SRC_LANE_MASK``, ``CST_FID_DST_LANE_MASK``
+     - for each operand of a vector instruction
+   * - ``CST_FID_LOAD_DATA_LANE_MASK``, ``CST_FID_STORE_DATA_LANE_MASK``
+     - for each access of a vector instruction that fills or drains lanes
+   * - ``CST_FID_BB_FAULT_INSN``
+     - for each wrong-path instruction that raised, its position in the block
+
+The block flags are ``CST_BB_FLAG_SYNTHETIC_FAULT`` (an instruction of the block
+raised on a wrong path), ``CST_BB_FLAG_TRANSLATION_UNAVAIL`` and
+``CST_BB_FLAG_WP_FIRST_TARGET_UNAVAIL`` (the next fetch of the wrong path, or
+its first, would have faulted), ``CST_BB_FLAG_THREAD_END`` (the thread's last
+entry) and ``CST_BB_FLAG_BRANCH_UNRESOLVED`` (the branch retired and where it
+went was not observed).
+
+.. _metaflags:
+
+Canonical integer-flags byte
+----------------------------
+
+With register data captured, an instruction that writes the condition flags
+carries them a second time in one form for every ISA, ``CST_FID_METAFLAGS``.
+The byte is derived from the recorded value of ``REG_FLAGS``.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 30 26 22 22
+
+   * - Bit
+     - Meaning
+     - x86-64 ``EFLAGS``
+     - AArch64 ``NZCV``
+   * - ``CST_METAFLAGS_Z``
+     - zero
+     - bit 6
+     - bit 30
+   * - ``CST_METAFLAGS_N``
+     - negative
+     - bit 7
+     - bit 31
+   * - ``CST_METAFLAGS_C``
+     - carry
+     - bit 0
+     - bit 29
+   * - ``CST_METAFLAGS_V``
+     - overflow
+     - bit 11
+     - bit 28
+   * - ``CST_METAFLAGS_P``
+     - parity
+     - bit 2
+     - none: reads 0
+
+Each bit is the architecture's own, copied: after a subtraction the x86-64
+carry is a borrow and the AArch64 carry is its complement.  RISC-V and MIPS have
+no integer flags register, and their traces carry no such byte.
+
+.. _mem-access-pattern:
+
+Access-pattern classes
+----------------------
+
+A template's profile gives each instruction that accessed memory one class for
+its correct path and one for its wrong path.  The encoder follows the distances
+between the addresses of successive accesses of that instruction, then the
+differences between those distances, four levels in all:
 
 .. list-table::
    :header-rows: 1
    :widths: 28 72
 
-   * - Name
-     - Notes
-   * - ``BRANCH_NONE``
-     - Not a branch.  Templates default to this for all but the
-       last instruction (after delay-slot normalization, where
-       applicable).
-   * - ``BRANCH_DIRECT_JUMP``
-     - Plain jump with a direct target encoded in the instruction
-       (``jmp imm``), plus — when the per-ISA classifier flagged the
-       row ``MF_CONDITIONAL`` *but* the table left it ``DIRECT_JUMP``
-       — conditional direct branches that didn't get the dedicated
-       ``COND_DIRECT`` classification.  Calls have their own types
-       (below).  WP-target resolution treats a taken instance as
-       fall-through; if the instance was *also* conditional and fell
-       through, the WP target is the translator-resolved static
-       target reported by ``qemu_plugin_insn_branch_target_pc`` (not
-       Capstone's branch immediate, whose encoding is ISA-specific).
-   * - ``BRANCH_INDIRECT_JUMP``
-     - Plain jump to a computed (register/memory) target.  WP-target
-       picking: with ≥2 distinct historic targets observed, return
-       the most-frequent target other than this execution's actual
-       one; with one observed target, fall back to the fall-through
-       PC (so single-target indirect jumps in trampolines don't
-       produce all-CP WP slices).
-   * - ``BRANCH_DIRECT_CALL``
-     - Call with a static (immediate/relative) target — links the
-       return address.  aarch64 ``bl``, mips ``jal``/``bal``, x86
-       ``call imm``, riscv ``jal`` (rd != x0).  An unconditional
-       direct call has a single target, so it produces no wrong
-       path.  Pairs ~1:1 with ``BRANCH_RETURN`` (modulo tail calls /
-       PIC thunks / setjmp).
-   * - ``BRANCH_INDIRECT_CALL``
-     - Call to a computed (register/memory) target.  aarch64
-       ``blr``, mips ``jalr``/``jialc``, x86 ``call reg``/``call mem``
-       (the per-row refine rewrites ``DIRECT_CALL`` to this when the
-       target operand isn't an immediate), riscv ``jalr`` (rd != x0).
-       WP-target picking is the indirect rule (grouped with
-       ``BRANCH_INDIRECT_JUMP`` / ``BRANCH_RETURN``).
-   * - ``BRANCH_RETURN``
-     - Indirect via return address.  Grouped with
-       ``BRANCH_INDIRECT_JUMP`` in WP-target picking — same rule.
-   * - ``BRANCH_SYSCALL_TYPE``
-     - System-call-style transfer: a syscall (``syscall``, ``svc``,
-       ``ecall``), a software interrupt (``int``) or an unconditional
-       trap (``ud2``, ``brk``, ``ebreak``, ``break``) — anything that
-       always transfers to a vector.  Its taken side is a privilege
-       escalation the speculative model cannot follow, so on the wrong
-       path it behaves as an unfollowable taken edge: the block is
-       sealed there and the excursion continues on the NOT-taken side,
-       the architectural fall-through, exactly as for any other branch.
-       The instruction raises (that is how it leaves speculative
-       execution) so the block carries ``CST_BB_FLAG_SYNTHETIC_FAULT``
-       with ``CST_FID_BB_FAULT_INSN`` at it, and
-       the call is never performed — the syscall's result registers hold
-       the deterministic placeholder.  A *conditional* trap has no
-       target and does not belong here; see ``GEN_OP_CMP``.
-   * - ``BRANCH_COND_DIRECT``
-     - PC-relative conditional.  WP target is the *not-taken*
-       static target when CP took the branch (i.e., the
-       fall-through PC), and the static taken target — the
-       translator-resolved value from
-       ``qemu_plugin_insn_branch_target_pc``, not the raw encoded
-       immediate — when CP fell through.
-   * - ``BRANCH_REP``
-     - Self-loop terminator for an instruction whose memory fan-out
-       is bounded only by a register value: an x86 REP / REPNZ
-       string op (MOVS / STOS / LODS / CMPS / SCAS / INS / OUTS) or
-       an AArch64 FEAT_MOPS bulk copy/set (CPYP / CPYM / CPYE,
-       CPYFP / CPYFM / CPYFE, SETP / SETM / SETE, SETGP / SETGM /
-       SETGE and their option-suffixed variants).  Conditional
-       self-loop: target = the instruction's own PC, fall-through =
-       the next PC.  The tracer fans each iteration of the loop into
-       its own true-BB visit; iter 1 stays on the BB that *enters*
-       the loop, iter 2..N each emit on a 1-insn self-loop
-       sub-template at the instruction's PC carrying that
-       iteration's memops.  One iteration is one architectural
-       element on x86 (1 load + 1 store for MOVS, 2 loads for CMPS,
-       etc.) and one memory access on MOPS, which has no
-       architectural iteration to count.  Distinguished from
-       ``BRANCH_COND_DIRECT`` so simulators that model branch
-       behaviour can skip target-diversity tracking here (target is
-       always self-PC) and so the fan-out shape is obvious at
-       template-parse time.
+   * - Class
+     - An access is counted here when
+   * - ``CST_PAT_NONE``
+     - the instruction made no access on that path
+   * - ``CST_PAT_REGULAR``
+     - its distance from the access before it is the one seen last; the first
+       two accesses of an instruction count here
+   * - ``CST_PAT_IRREGULAR``
+     - a deeper level repeats, or a level grows by a constant factor
+   * - ``CST_PAT_RANDOM``
+     - none of these holds
 
-Per-block branch outcome (``CST_FID_BRANCH_TAKEN`` / ``CST_FID_BRANCH_TARGET``)
--------------------------------------------------------------------------------
+The class written is the one most accesses fell in, and the more regular of two
+that tie.  Two bits beside the class, ``CST_PROFILE_ADDR_CP`` and
+``CST_PROFILE_ADDR_WP``, say that a value the instruction moved lies in a page
+the correct path had accessed, which suggests a pointer; they are found only
+with memory data captured.  The profile is a summary for a reader's
+convenience, and a consumer may ignore it.
 
-``branch_type`` above is the *static* flavour of a template's terminating
-branch.  Its *dynamic* per-execution outcome rides two always-advertised
-singleton field-IDs on every branch-terminated block — on the correct path
-**and** on every wrong-path chain block — so a consumer recovers the branch's
-direction and landing PC directly, without decoding ahead to the successor:
+.. _isa-ids:
 
-* ``CST_FID_BRANCH_TAKEN`` — ``1`` if control transferred, ``0`` if the
-  branch fell through.
-* ``CST_FID_BRANCH_TARGET`` — the branch's landing PC encoded as a *signed
-  displacement* from the branch instruction's own PC
-  (``successor − branch_pc``), reconstructed as ``branch_pc + displacement``.
-  It resolves to the template's ``fall_through_pc`` when not taken, so it is
-  the architectural successor either way.
+ISA identifiers
+---------------
 
-Both delta-encode against the terminating branch instruction's own previous
-value (baseline ``0``), so a static direct branch costs its two records once
-and nothing thereafter, while the bytes concentrate on indirect targets and
-direction flips.  The displacement encoding keeps even a first sighting a
-small sleb.  On the wrong path the singletons delta through the same
-per-chain WP field-state overlay as ``LOAD_ADDR``
-(``wp_state → CP → default``), so WP branch overhead tracks CP branch
-overhead instead of paying a fresh baseline per excursion.  They appear only
-on blocks whose template ends in a branch; a page-split continuation and an
-entry the segment-final flush emitted with no observed successor (the guest
-stopped there) carry neither, while a segment closed by its icount or
-simpoint budget ends on a normally sealed, branch-resolved entry.  A ``REP``
-fan-out reports each iteration's
-self-loop (taken to the REP PC) until the final iteration exits.  The encoded
-target is the ARCHITECTURAL successor, which on a system-mode trace is not
-always the next record: a fault, a syscall, an interrupt, an interleaved
-kernel strand or a gated-out address space can stand between a branch and
-its target's first retired instruction.  ``cst_decode --verify-branch``
-cross-checks each CP entry's stored outcome against the entry where its
-context resumes the target's instruction stream (its singular resume PC,
-``insn_pcs[bb_start]``), and each non-final WP block against the next chain
-block's ``start_pc``.  See :doc:`format` §5.6 for the wire contract and the
-diversion semantics.
-
-.. _registers:
-
-Register IDs (``GenericRegId``)
--------------------------------
-
-Each architectural register the per-ISA classification table maps to
-a generic-domain register.  A register travels on the wire as one
-integer whose name comes from the trace's ``reg`` map; the names
-below are the contract.  A banked name such as ``REG_GPR0`` denotes
-slot 0 of a contiguous family — for the GPR bank the names run
-``REG_GPR0`` .. ``REG_GPR63``, index ``n`` selecting slot ``n`` —
-without implying any particular numeric base.
+The ISA byte of the header has fixed numbers:
 
 .. list-table::
    :header-rows: 1
-   :widths: 26 74
+   :widths: 14 40 46
 
-   * - Register / bank
-     - Notes
-   * - ``REG_NONE``
-     - Sentinel the per-ISA register classifier returns when it
-       can't map a Capstone register to a generic-domain register.
-       ``decode.cc::add_src_reg`` / ``add_dst_reg`` *skip* any
-       classification that yields ``REG_NONE``, so it is never
-       written into a template's ``src_regs`` / ``dst_regs`` and
-       consumers will not see it on the wire.  The decoder reserves
-       the name purely as a debugging fallback.
-   * - ``REG_GPR0`` .. ``REG_GPR59``
-     - General-purpose integer registers.  The band stops at 59 because
-       no supported target has more than 32, and the four ids freed at
-       its top carry ``REG_ACCHI0``..``REG_ACCHI3``.
-   * - ``REG_ACCHI0`` .. ``REG_ACCHI3``
-     - Accumulator HIGH halves — MIPS ``HI0``..``HI3``, the half
-       ``mfhi`` reads and ``mthi`` writes.  Paired with ``REG_ACC0``..
-       ``REG_ACC3`` below, which are the low halves.
-   * - ``REG_FPR0`` .. ``REG_FPR63``
-     - Scalar floating-point registers.
-   * - ``REG_VEC0`` .. ``REG_VEC63``
-     - Vector / SIMD registers.  The full width is whatever the
-       guest ISA exposes (XMM, YMM, ZMM on x86; Q on aarch64;
-       V on RISC-V).  Snapshot capture truncates to 512 bits.
-   * - ``REG_PRED0`` .. ``REG_PRED31``
-     - Predicate / mask registers (SVE ``p0``..``p15`` and their
-       predicate-as-counter ``pn`` view, AVX-512 ``k`` regs, RVV
-       mask, MIPS floating-point condition codes ``$fcc0``..``$fcc7``).
-       On SVE these carry the governing-predicate dependency in full: a
-       predicate producer (``ptrue``, ``whilelt``, the
-       predicate-writing compares, ``brka``/``brkb``) records its
-       destination here, a predicated operation records its governing
-       predicate as a source, and the predicate-to-predicate logical
-       ops record both.  The predicate's runtime *value* is not
-       evaluated — see :doc:`limitations` for what that costs and what
-       it does not.
-   * - ``REG_SEG0`` .. ``REG_SEG5``
-     - x86 segment registers, in Capstone's order: ``REG_SEG0`` =
-       ``cs``, ``REG_SEG1`` = ``ds``, ``REG_SEG2`` = ``es``,
-       ``REG_SEG3`` = ``fs``, ``REG_SEG4`` = ``gs``, ``REG_SEG5`` =
-       ``ss``.  They appear as a source whenever a memory operand
-       carries a segment override — the override's base is part of
-       the effective address, so ``mov %fs:0x28, %rax`` reads
-       ``REG_SEG3`` and lists it in that load's address-dep mask.
-       Other ISAs leave this family empty.
-   * - ``REG_CTRL``
-     - Architectural control register family (CR0..N on x86,
-       SCTLR on aarch64).
-   * - ``REG_DEBUG``
-     - Debug-control register family (DR0..N, MDSCR).
-   * - ``REG_BOUND0`` .. ``REG_BOUND3``
-     - x86 MPX bound registers.
-   * - ``REG_ACC0`` .. ``REG_ACC3``
-     - Accumulator LOW halves — MIPS ``LO0``..``LO3``, the half ``mflo``
-       reads and ``mtlo`` writes.  ``mfhi`` and ``mflo`` read different
-       hardware, so the two halves of an accumulator are two registers
-       with two ids; the DSP name ``$ac<n>`` denotes the pair and
-       therefore both ids at once.
-   * - ``REG_ZERO``
-     - Hardwired-zero register (RISC-V ``x0``, MIPS ``$zero``,
-       aarch64 ``xzr``).
-   * - ``REG_MATRIX``
-     - Tile/matrix register family (AMX TMM, SME ZA).  An SME
-       ``ldr``/``str``/``mova`` names the ZA tile here and the ``w12``
-       slice-index GPR alongside it.
-   * - ``REG_SYS``
-     - Generic system register: the long tail of the per-arch MSR /
-       MRS / CSR / CP0 space — everything the decode boundary does not
-       give a role of its own.  AArch64 ``mrs``/``msr`` and RISC-V
-       ``csrr``/``csrrw`` reach it through the
-       ``QEMU_PLUGIN_OP_SYSREG`` operand, which carries the
-       architectural role (``QEMU_PLUGIN_SYSREG_OTHER`` here) rather
-       than a decoder register id — Capstone has one for almost none of
-       these registers.
-   * - ``REG_FCSR``
-     - Floating-point control / status register (RISC-V ``frm`` /
-       ``fflags`` / ``fcsr``, AArch64 ``FPCR`` / ``FPSR`` / ``FPMR``,
-       MIPS ``FCR``\ *n*).  Read by FP arithmetic wherever the rounding
-       mode is an input: on RISC-V that is any FP encoding whose ``rm``
-       field is ``DYN``, on AArch64 every FP form.  The cumulative
-       exception-status half (AArch64 ``FPSR``, RISC-V ``fflags``
-       accumulation) is deliberately not modelled as a per-instruction
-       write — see :doc:`limitations`.
-   * - ``REG_VCTRL``
-     - Vector **configuration**: RVV ``vl`` and ``vtype``, SVE ``ZCR`` /
-       ``FFR`` / ``VG``.  On RISC-V this carries the
-       vector-configuration edge — ``vsetvli`` / ``vsetivli`` /
-       ``vsetvl`` write ``vl`` and ``vtype`` as a pair and every vector
-       instruction reads them, so a vector kernel's operations are
-       ordered against the configuration that decides how many elements
-       they process.  Deliberately *only* configuration; see
-       ``REG_VCSR`` and ``REG_VSTART``, and note that RVV ``vlenb`` is a
-       read-only implementation constant and lives in ``REG_SYS`` with
-       the other identification registers, so reading it takes no edge
-       from a ``vsetvli`` that cannot change it.
-   * - ``REG_TLS``
-     - Thread pointer: AArch64 ``TPIDR_EL0`` / ``TPIDRRO_EL0``, and the
-       MIPS CP0 UserLocal word ``rdhwr $29`` reads.  Distinct from
-       ``REG_SYS`` because every thread-local access reads it, and on
-       the shared ID each of those reads would be ordered behind
-       whatever unrelated system register the last ``mrs`` or ``mfc0``
-       happened to touch.  AArch64 ``TPIDR_EL1``, the kernel's per-CPU
-       base, is a different register and stays ``REG_SYS``.
-   * - ``REG_VSTART``
-     - RISC-V ``vstart``, the element index a partially executed vector
-       instruction resumes from.  Distinct from ``REG_VCTRL`` because
-       every vector instruction clears it: on the shared ID each vector
-       op would look like it redefined ``vl`` and ``vtype``, replacing a
-       kernel's edges onto its configuring ``vsetvli`` with edges onto
-       its own predecessor.  Only the explicit accesses — a ``csrr`` or
-       ``csrrw`` naming ``vstart`` — appear; the per-vector-op clear is
-       not modelled, see :doc:`limitations`.
-   * - ``REG_DSPCTRL``
-     - MIPS ``DSPControl``.  One ID for one architectural register: its
-       ``ccond``, ``carry``, ``ouflag``, ``pos``, ``scount`` and
-       ``EFI`` fields all land here.  ``rddsp`` and ``wrdsp`` move the
-       whole word, ``bposge32`` branches on ``pos``, ``mthlip`` reads
-       and updates it, and the saturating DSP arithmetic writes
-       ``ouflag``.
-   * - ``REG_VCSR``
-     - The vector unit's rounding-mode and status word: RISC-V ``vcsr``
-       and its ``vxrm`` / ``vxsat`` fields, MIPS ``MSACSR``.  Separate
-       from ``REG_VCTRL`` because it is *status, not configuration* — a
-       saturating fixed-point op writes ``vxsat`` without touching
-       ``vl``, and sharing the ID would make every one of them look as
-       though it redefined the vector length its neighbours read.
-       Separate from ``REG_SYS`` because Capstone renders MSACSR as a
-       coprocessor register, which would place it beside every CP0
-       access and leave a ``cfcmsa`` reading whatever the last ``mtc0``
-       wrote.
-   * - ``REG_SP``
-     - Stack pointer.
-   * - ``REG_FLAGS``
-     - Flags / condition-code register (RFLAGS, NZCV, ``mstatus``).
-   * - ``REG_PC``
-     - Instruction / program counter.
-   * - ``REG_LR``
-     - Link register (return address) on architectures that have
-       one architecturally.
-   * - ``REG_FP_REG``
-     - Frame pointer (rbp / x29 / ``s0``).
+   * - Value
+     - Name
+     - Target
+   * - 0
+     - ``TRACE_ISA_UNKNOWN``
+     - none; the tracer refuses a target it has no register map for
+   * - 1
+     - ``TRACE_ISA_X86``
+     - ``x86_64``
+   * - 2
+     - ``TRACE_ISA_AARCH64``
+     - ``aarch64``
+   * - 3
+     - ``TRACE_ISA_RISCV``
+     - ``riscv64``
+   * - 4
+     - ``TRACE_ISA_MIPS``
+     - ``mipsel``
 
-.. _atomic-flag:
+Header flags
+------------
 
-Atomic flag (``CST_INSN_FLAG_ATOMIC``)
---------------------------------------
+.. list-table::
+   :header-rows: 1
+   :widths: 30 70
 
-Single bit in the per-instruction template flags byte.  QEMU's own
-translator states the fact — ``insn_dataflow_note_property``
-(``INSN_DF_P_ATOMIC``) at the emitter of each atomic family, and at
-x86's decoder for any instruction carrying the ``LOCK`` prefix — and
-the plugin's qdep seating pass reads it back through
-``QEMU_PLUGIN_DF_P_ATOMIC``.  In practice this fires on every
-``GEN_OP_XCHG`` (the ``cmpxchg`` / ``xadd`` / ``xchg`` / AArch64
-``cas`` / RISC-V ``amo*`` / MIPS ``ll`` family) and on every
-``GEN_OP_CACHE_FLUSH`` / ``GEN_OP_TLB_FLUSH`` row (``clflush``,
-``clwb``, ``invlpg``, ``cbo.*``, ``tlbi``, ``sfence.vma``, ...).
-Thread switches are recorded out-of-band via
-``BODY_TAG_THREAD_SWITCH`` body records, not as a per-insn flag.
+   * - Flag
+     - Set when
+   * - ``CST_FLAG_MEM_DATA``
+     - ``memdata=1``, or ``wp_memdata=1`` with the wrong path on
+   * - ``CST_FLAG_REG_DATA``
+     - ``regdata=1``, or ``wp_regdata=1`` with the wrong path on
+   * - ``CST_FLAG_PROFILE``
+     - the templates carry profile blocks
+   * - ``CST_FLAG_WP``
+     - ``wp=1``: every entry has a wrong-path section
+   * - ``CST_FLAG_FAULT``
+     - a block of the trace ran inside an exception handler
+   * - ``CST_FLAG_PHYSADDR``
+     - ``physaddr=1`` in system mode
 
-.. _field-ids:
+Body tags
+---------
 
-Field-ID space (``CST_FID_*``)
-------------------------------
-
-Per-instruction dynamic observations the body stream encodes as
-deltas against template defaults.  Detailed semantics are in
-:doc:`/format` (Reference §5.1); the table below is the at-a-glance
-mapping.
-
-.. note::
-
-   **Numeric field-IDs are non-normative.**  They are ULEB128 on
-   the wire and the writer chooses the (id → name) assignment to
-   keep hot fields in the 1-byte range; decoders MUST resolve every
-   field by *name* via the header's ``field_id`` encoding map, never
-   by a hard-coded number.  The eight memop / register slotted
-   families are *interleaved by slot* (slot ``k`` of every family
-   co-located) with a stride of 8 — ``CST_FID_SLOT_STRIDE`` —
-   rather than family-then-slot; the four lane-mask families form a
-   separate block after them, interleaved by slot with a stride of
-   4 (``CST_FID_LANE_BLOCK_STRIDE``).  Each slotted family has
-   exactly 512 slots — ``CST_FID_SLOT_COUNT`` — so the slot index
-   ``k`` runs over ``[0, 512)``.  The ceiling bounds what the wire can
-   *address*, not what a decoder must allocate: size per-slot storage
-   by the highest slot a trace actually uses.
+Each record of the body begins with a tag.  :doc:`format` ("Body Stream") gives
+each record's layout.
 
 .. list-table::
    :header-rows: 1
    :widths: 34 66
 
-   * - Family (canonical name)
-     - Payload / gating
-   * - ``CST_FID_N_LOADS`` / ``CST_FID_N_STORES``
-     - Scalar delta — current valid load / store slot count for
-       this execution; baseline default zero.
-   * - ``CST_FID_METAFLAGS``
-     - Canonical Z/N/C/V/P byte for ALU insns that write the ISA's
-       integer-flags register (see :ref:`metaflags`).  Gated by
-       ``CST_FLAG_REG_DATA``; emitted only when the insn's template
-       sets ``writes_int_flags`` (its dst maps to a
-       ``RegClassification`` row with ``.is_int_flags = true``).
-   * - ``CST_FID_LOAD_ADDR{k}`` / ``CST_FID_STORE_ADDR{k}``,
-       ``k ∈ [0, 512)``
-     - Scalar delta of the load / store access vaddr for memop
-       slot ``k``.
-   * - ``CST_FID_LOAD_DATA{k}`` / ``CST_FID_STORE_DATA{k}``,
-       ``k ∈ [0, 512)``
-     - Scalar delta of the loaded / stored value for memop slot
-       ``k`` (up to 512 bits, ``SLEB_WIDE``).  Gated by
-       ``CST_FLAG_MEM_DATA``.
-   * - ``CST_FID_DST_REG{k}``, ``k ∈ [0, 512)``
-     - Scalar delta of the destination-register post-execution
-       snapshot for ``dst_regs[k]``.  Gated by
-       ``CST_FLAG_REG_DATA``.  Source-register values are not
-       emitted — consumers reconstruct them from the regfile.
-   * - ``CST_FID_LOAD_SIZE{k}`` / ``CST_FID_STORE_SIZE{k}`` /
-       ``CST_FID_DST_REG_WIDTH{k}``, ``k ∈ [0, 512)``
-     - Scalar delta — byte width (1..``CST_MAX_WIDE_BYTES``) of the
-       memop value / destination-register write for slot ``k``, for
-       value-prediction consumers (the width is not recoverable from
-       the magnitude-suppressed value, nor static across ISAs — RVV
-       ``SEW`` / SVE ``VL``).  The size families ride with their value
-       families: ``LOAD_SIZE`` / ``STORE_SIZE`` gated by
-       ``CST_FLAG_MEM_DATA``, ``DST_REG_WIDTH`` by ``CST_FLAG_REG_DATA``.
-   * - ``CST_FID_SRC_LANE_MASK{k}`` /
-       ``CST_FID_DST_LANE_MASK{k}``, ``k ∈ [0, 512)``
-     - Scalar delta — per-source / per-destination vector lane
-       participation bitmap (bit ``j`` = lane ``j`` active).
-       Emitted only when the insn's ``CST_INSN_FLAG_VEC`` bit is
-       set; src and dst masks are independent.
-   * - ``CST_FID_LOAD_DATA_LANE_MASK{k}`` /
-       ``CST_FID_STORE_DATA_LANE_MASK{k}``, ``k ∈ [0, 512)``
-     - Scalar delta — which lanes take their value from / are
-       drained by memop slot ``k``, computed per memop from its
-       address + size vs the access base and element width.  Gated
-       by ``CST_INSN_FLAG_VEC``.
-   * - ``CST_FID_INSN_BYTES_LO`` / ``CST_FID_INSN_BYTES_HI``
-     - Scalar delta — low / high 8 bytes of the instruction
-       encoding (HI only for x86 / wide encodings).
-   * - ``CST_FID_INSN_OPCODE`` / ``CST_FID_INSN_BRANCH_TYPE`` /
-       ``CST_FID_INSN_FLAGS``
-     - Scalar delta — generic-opcode / branch-type / per-insn
-       flag-byte override vs the template baseline.  The flag byte
-       carries ``BRANCH_COND``, ``HAS_IMM``, ``ATOMIC``, ``VEC``,
-       ``LANE_PARALLEL``, ``HAS_DEP_BLOCK``, and ``SYSTEM``
-       (privileged execution context — set on the kernel instructions
-       of a system-mode trace, always clear in user mode).  Each bit
-       is resolved through the ``insn_flag`` encoding map; the trace
-       assigns the positions, a reader never hard-codes them.
-   * - ``CST_FID_INSN_IMMEDIATE`` / ``CST_FID_INSN_SIZE``
-     - Scalar delta — signed immediate / instruction byte length.
-   * - ``CST_FID_EXTENDED``
-     - Reserved escape; no defined payload.
+   * - Tag
+     - Record
+   * - ``BODY_TAG_ENTRY``
+     - one execution of a block, or of part of it, with its wrong path
+   * - ``BODY_TAG_THREAD_SWITCH``
+     - the entries that follow are another thread's
+   * - ``BODY_TAG_SPACE_SWITCH``
+     - the entries that follow ran in another address space
+   * - ``BODY_TAG_REGFILE``
+     - registers of a thread, all of them or those that changed with no
+       instruction to show it
+   * - ``BODY_TAG_IFRAME``
+     - the entry before it once more, stated in full, for a reader to check its
+       own state by; ``iframe_rate`` says how often
+   * - ``BODY_TAG_DEVIO_START``, ``BODY_TAG_DEVIO_STOP``
+     - a block-device request was issued, or completed; the map has the two
+       names only in a system-mode trace with ``devio=1``
+   * - ``BODY_TAG_END``
+     - the end of the body, with the number of entries
 
-.. _metaflags:
+.. _ref-stats-sidecar:
 
-Canonical integer-flags byte (``CST_METAFLAGS_*``)
---------------------------------------------------
+The statistics sidecar
+----------------------
 
-Different ISAs spell their condition-code bits differently — x86
-``EFLAGS`` carries CF / PF / AF / ZF / SF / OF at scattered bit
-positions, AArch64 packs N / Z / C / V into the top nibble of NZCV,
-RISC-V and MIPS have no integer-flags register at all.  Consumers
-that compute on flag semantics (branch-predictor models, value
-predictors, mis-speculation analyses) need a stable ISA-agnostic
-shape.
+Each trace ``<name>.cst`` has a text file beside it, ``<name>.stats.log``,
+written when the segment closes.  Every line is a name and what it is, separated
+by a space.  A sidecar that could not be written whole is reported on standard
+error.
 
-The tracer emits one canonical byte per flag-writing instruction
-under the side-channel field ID ``CST_FID_METAFLAGS`` (resolve its
-number through the ``field_id`` map, like every field).
-The plugin derives this byte from the architectural flags-register
-snap by applying the per-ISA bit-shuffle mapper at capture time;
-consumers don't need to know the source ISA's flag-bit layout.
+Close reasons
+~~~~~~~~~~~~~
 
-Each bit's position resolves through the trace's ``metaflags``
-map (one entry per ``CST_METAFLAGS_*`` name); a consumer never
-hard-codes a bit number.  The canonical bits:
+The ``close`` line says why the segment ended.  Four of the reasons leave it
+incomplete: ``complete`` then says ``no``, and the run exits with a failure
+status and a message that names the cause.
 
 .. list-table::
    :header-rows: 1
-   :widths: 22 78
+   :widths: 20 14 66
 
-   * - Name
-     - Meaning
-   * - ``CST_METAFLAGS_Z``
-     - Zero / equal (result == 0).
-   * - ``CST_METAFLAGS_N``
-     - Negative / sign (high bit of result).
-   * - ``CST_METAFLAGS_C``
-     - Unsigned carry / borrow.
-   * - ``CST_METAFLAGS_V``
-     - Signed overflow.
-   * - ``CST_METAFLAGS_P``
-     - Parity of the low byte (x86 only; always 0 on other ISAs).
+   * - ``close``
+     - ``complete``
+     - The segment closed because
+   * - ``BUDGET``
+     - yes
+     - the window's instructions are recorded; the last block is whole
+   * - ``END``
+     - yes
+     - an END marker closed the last latched window
+   * - ``EXIT``
+     - yes
+     - the program exited (user mode)
+   * - ``IDLE``
+     - yes
+     - no traced context ran for ``latch_idle_insns`` instructions or
+       ``latch_timeout`` milliseconds
+   * - ``SHUTDOWN``
+     - no
+     - the machine shut down with a window open
+   * - ``RESET``
+     - no
+     - the machine was reset with a window open
+   * - ``CEILING``
+     - no
+     - the traced program's clock stood still for more than
+       ``stall_ceiling_any`` instructions
+   * - ``WRITE_ERROR``
+     - no
+     - bytes of the trace did not reach its file
 
-Any bit without a ``metaflags`` map entry is reserved, written
-as 0; readers mask before comparing.
+``WRITE_ERROR`` replaces any other reason, and the sidecar then has a
+``write_error`` line that says what failed.  The container of such a trace is
+not closed, and ``cst_decode`` refuses it.
 
-Per-ISA EFLAGS → metaflags mapping:
-
-.. list-table::
-   :header-rows: 1
-   :widths: 14 86
-
-   * - ISA
-     - Mapping
-   * - x86_64
-     - ``CF→C`` (bit 0), ``PF→P`` (bit 2), ``ZF→Z`` (bit 6),
-       ``SF→N`` (bit 7), ``OF→V`` (bit 11).  AF and the system
-       bits (IF / DF / TF / IOPL / NT / …) are dropped.
-   * - aarch64
-     - NZCV top nibble of CPSR: ``N→N`` (bit 31), ``Z→Z`` (bit 30),
-       ``C→C`` (bit 29), ``V→V`` (bit 28).  No parity bit.
-   * - riscv64
-     - No architectural integer-flags register; the FID is never
-       emitted.  No insn classification row has
-       ``is_int_flags = true``.
-   * - mipsel
-     - No architectural integer-flags register; the FID is never
-       emitted.  Conditional branches read GPRs directly.
-
-The "canonical byte rides a side-channel field-ID, not a synthetic
-dst-register slot" design lets consumers reason about architectural
-register sets without filtering a phantom slot, and lets
-``writes_int_flags`` be a *static template* property rather than a
-runtime classification — the writer decides at template-build time
-(via the per-ISA ``RegClassification.is_int_flags`` marker on each
-Capstone-decoded dst register) whether to emit the FID.
-
-The encoding map carries the bit-name table under the
-``metaflags`` map (one entry per ``CST_METAFLAGS_*`` bit), so a
-consumer reading the trace can resolve the metaflags byte to, say,
-``Z|C`` without hard-coding the bit positions.  ``REG_FLAGS`` is the
-*architectural* flags-register name (resolve its numeric id through
-the ``reg`` map, never a literal) that a consumer compares against
-to decide whether an insn writes flags; the metaflags byte (its FID
-resolved through the ``field_id`` map, like every field) is the
-canonical-shape value.
-
-.. _mem-access-pattern:
-
-Memory access-pattern classes (``CST_PAT_*``)
----------------------------------------------
-
-Each template-profile per-instruction record carries a 2-bit
-access-pattern class for the correct path and another for the
-wrong path (see :doc:`concepts`, *Run-aggregated profile*, and
-:doc:`format` §6).  Each memop runs through two complementary
-tests on effective addresses and is tagged with the most
-specific class that explains it; tags tally into a per-
-instruction histogram and the reported class is the **argmax**
-bin — the regime the instruction spends most of its lifetime in.
-
-The first test is a **polynomial-convergence chain** in
-absolute-magnitude space.  Walk derivative levels :math:`0 \dots
-K-1` where :math:`K = \texttt{CST\_PAT\_POLY\_DEPTH} = 4`, each
-level being the abs difference of the previous: level 0 holds
-:math:`|\Delta f|`, level 1 holds :math:`|\,|\Delta f|_n -
-|\Delta f|_{n-1}\,|`, and so on.  Convergence at level 0 (the
-new ``|delta|`` matches the prior one) tags the step *regular*;
-convergence at any deeper level tags it *irregular*.  K = 4
-covers polynomial address streams up to degree 4.  Taking abs at
-every level prevents bounded-complexity patterns whose signed
-deltas oscillate (e.g. ``0,1,3,4,6,7`` ⇒ deltas ``1,2,1,2,1`` ⇒
-signed ddeltas ``+1,-1,+1,-1`` but ``|ddelta|=1`` everywhere)
-from being mislabelled.
-
-The second test is a **geometric rescue** that fires only when
-the polynomial chain found no convergence.  At every level the
-walk descends past, the classifier runs an exact-integer cross-
-multiply :math:`|x_n|\,|x_{n-2}| = |x_{n-1}|^2` on the last
-three magnitudes at that level.  A match anywhere overrides
-*random* to *irregular*.  This catches pure exponential patterns
-(``2^n`` and friends) as well as any (polynomial of degree
-:math:`\le K-2`) + (exponential) mixture: the polynomial part
-annihilates after enough differences and the exponential
-survives with a constant ratio at the level where it becomes
-pure.  Convergence and ratio are both structural properties;
-there is no magnitude threshold, and a 1-byte and a 1-MiB
-constant stride both tally as *regular*.
-
-Two trackers contribute to the histogram in parallel: a per-insn
-classifier keyed by issuing PC, and a cross-instruction *spatial*
-classifier keyed by page (every memop in a 4 KiB page feeds the
-same within-page offset stream, so a stencil sweep across a page
-registers as regular even when individual insns look chaotic).
-Each takes its own argmax, and the emitted class is the **lower**
-(more regular) of the two — either tracker may rescue the other.
-The exact heuristic is a writer-side detail, not a wire contract.
-A class is a value resolved through the trace's own
-``mem_access_pattern`` encoding map; the numeric values are the
-writer's assignment and are not pinned by this reference.
+Times
+~~~~~
 
 .. list-table::
    :header-rows: 1
@@ -911,475 +791,378 @@ writer's assignment and are not pinned by this reference.
 
    * - Name
      - Meaning
-   * - ``CST_PAT_NONE``
-     - No memory access observed for this instruction.
-   * - ``CST_PAT_REGULAR``
-     - ``|delta|`` is constant — including stride 0 (same address
-       re-touched), direction reversals of the same magnitude, and
-       the trivial one-sample case.  Level-0 convergence in the
-       polynomial chain.
-   * - ``CST_PAT_IRREGULAR``
-     - One of: the polynomial chain converges at some level
-       :math:`k \in 1\dots K-1` (a degree-2 through degree-K
-       polynomial address stream); OR the geometric rescue fires
-       at some walked level (constant ratio across the last three
-       magnitudes — pure exponential, or any polynomial-plus-
-       exponential mixture up to polynomial degree :math:`K-2`).
-   * - ``CST_PAT_RANDOM``
-     - The polynomial chain found no convergence within :math:`K`
-       levels AND no walked level showed a constant ratio — the
-       pattern needs a degree-:math:`(K+1)` polynomial or higher,
-       or is neither polynomial nor geometric in structure.
+   * - ``run_ns``
+     - host nanoseconds from the segment's opening to its close
+   * - ``close_ns``
+     - host nanoseconds the close took
+   * - ``time_shift_ns``
+     - how long the tracer held the guest's clock still during the segment;
+       0 in user mode and under ``-icount``
 
-A companion *data-is-address* bit (``CST_PROFILE_ADDR_CP`` /
-``CST_PROFILE_ADDR_WP`` in the profile ``pat_flags`` byte) flags
-instructions whose loaded / stored value falls on a 4 KiB page
-some real **correct-path** mem-op also touched — a pointer-chasing
-signal.  The page set is never populated from wrong-path mem-ops
-(WP is speculative and must not define the legitimate address
-space), even for the WP flag.
-
-.. _isa-ids:
-
-ISA identifiers (``TraceISA``)
-------------------------------
-
-``u8`` recorded in the trace header so the consumer knows how to
-interpret the ``insn_bytes`` payload of each template.
-
-ISA coverage in detail
-~~~~~~~~~~~~~~~~~~~~~~
-
-Each ISA's generic vocabulary is QEMU's own: the decode rule names
-its word at the translator, and ``champsim_tracer_vocabulary.cc``
-maps that word to the generic opcode the wire publishes.  Coverage
-is therefore the target's decode surface rather than a decoder
-library's mnemonic list, for that
-ISA.  The practical limits on coverage are:
-
-* Capstone itself doesn't model every architectural extension at
-  the mnemonic level (notably anything that requires runtime
-  state or hard-to-statically-decode operands).
-* Some niche or recent Capstone mnemonics map to ``GEN_OP_UNKNOWN``
-  in the per-row generic-opcode table.  For any specific workload
-  the authoritative answer is the ``GEN_OP_UNKNOWN`` line of the
-  exit-time summary together with the ``.unknown_warnings.log``
-  sidecar file.
+Counters
+~~~~~~~~
 
 .. list-table::
    :header-rows: 1
-   :widths: 14 86
+   :widths: 30 70
 
-   * - ISA
-     - Notes
-   * - x86_64
-     - Capstone's full x86 mnemonic surface in 64-bit mode.
-       ``LOCK`` / ``REP`` prefixes are observed and surface as
-       the ``CST_INSN_FLAG_ATOMIC`` bit.  Vector register snapshots are
-       512-bit-truncated; full ZMM is captured.
-   * - aarch64
-     - Capstone's full AArch64 mnemonic surface.  SVE
-       instructions appear in the mnemonic table; SVE register
-       snapshots are truncated to 512 bits, so VLEN > 512
-       configurations capture only the low 64 bytes per Z register.
-   * - riscv64
-     - Capstone's full RV64 mnemonic surface, including RVV
-       (vector extension) at the mnemonic level.  rv32 isn't
-       currently produced (no ``riscv32-linux-user`` build target
-       wired up).
-   * - mipsel
-     - Capstone's 32-bit little-endian MIPS surface.  MIPS
-       big-endian, mips64, and MIPS16e are not currently
-       supported.
+   * - Name
+     - Counts
+   * - ``access_overflows``
+     - accesses an instruction made past the 512 of one direction that a
+       record carries (:ref:`limits-bounds`); the first in a run is also
+       named on standard error
+   * - ``excluded_handlers``
+     - interrupt handlers left out under ``interrupts=0``, and fault handlers
+       left out under ``faults=0``
+   * - ``returns_without_level``
+     - exception returns made with no recorded exception to return from
+   * - ``entries_held``, ``entries_released``
+     - entries held back while their wrong path ran, and those of them settled
+       since; equal in a trace that lost none
+   * - ``closes_awaited``
+     - budget closes that waited for held entries
+   * - ``unopened_regions``
+     - scheduled regions the run ended before; their names go to standard error
+   * - ``static_skips``
+     - blocks ``static_templates`` did not decode: a fetch would have faulted,
+       or the block has no end within its bound
+   * - ``rerun_sessions``
+     - wrong paths begun again from their start because the emulator had to
+       empty its translation cache; nothing of the abandoned attempt is recorded
+   * - ``templates_wp_bytes``
+     - bytes of memory held at the close by templates first made on a wrong path
+   * - ``templates_wp_freed``
+     - such templates whose content the memory limit freed
+       (``wp_template_limit``)
+   * - ``templates_wp_restored``
+     - freed templates whose block was met again and kept its id
+   * - ``decoded_insns``, ``decoded_insns_freed``
+     - decoded instructions the run holds, and those it has freed
+   * - ``devio_requests``, ``devio_unowned``
+     - block-device requests issued in the segment, and those with no owner
 
-ISA enumeration on the wire
-~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Alerts
+~~~~~~
 
-Unlike the encoding-map-resolved ID spaces above, ``TraceISA`` has
-no encoding map: the header ``isa`` byte is a bare enum a decoder
-interprets directly, so these numeric values are fixed and a
-consumer may rely on them.
+An alert marks a place where the architecture did not tell the guest's threads
+apart.  The tracer goes on.  The first in a segment prints one line to standard
+error, ``champsim_tracer: ALERT:`` and the condition, and the sidecar counts
+them all.  They occur in system mode.
 
 .. list-table::
    :header-rows: 1
-   :widths: 6 18 76
+   :widths: 30 70
 
-   * - ID
-     - Name
-     - Notes
-   * - 0
-     - ``TRACE_ISA_UNKNOWN``
-     - Unrecognized ISA.  Decoders should still be able to read
-       opcodes / branch types / register IDs since those are
-       generic; only Capstone-disassembling the raw insn_bytes
-       requires knowing the ISA.
-   * - 1
-     - ``TRACE_ISA_X86``
-     - x86_64.
-   * - 2
-     - ``TRACE_ISA_AARCH64``
-     - ARMv8 / aarch64.
-   * - 3
-     - ``TRACE_ISA_RISCV``
-     - RISC-V (rv64gc; rv32 not currently produced).
-   * - 4
-     - ``TRACE_ISA_MIPS``
-     - MIPS (32-bit little-endian; mipsel).
+   * - Name
+     - Raised when
+   * - ``resume_without_switch``
+     - a return to user resumes a thread other than the one that entered the
+       kernel, no load of the stack pointer since the entry showed a switch,
+       and the traced program was involved on either side
+   * - ``thread_on_two_vcpus``
+     - a return to user is made at the stack pointer of a thread, or the kernel
+       loads the stack pointer a thread was left at, while another vCPU is
+       still running that thread; the work here stays the thread's it was, or
+       is given another
+
+What executed
+~~~~~~~~~~~~~
+
+The rest of the sidecar counts what the segment recorded, once with the prefix
+``cp_`` for the correct path and once with ``wp_`` for the wrong path:
+
+- ``insns``, ``loads`` and ``stores``: always present;
+- ``branch_``, ``opcode_``, ``src_`` and ``dst_`` followed by a branch type, an
+  opcode or a register id: one line for each that occurred.
+
+With ``histogram=N`` the same table follows a second time with the prefix
+``histogram_`` and one column for each slice of the segment.
+``histogram_interval`` is the width of a slice in correct-path instructions and
+``histogram_slices`` the number of slices.  A wrong path is counted in the slice
+of the entry that carries it.
+
+These lines are from two runs of a small loop, the first with its wrong path and
+the second with ``histogram=2,wp=0``:
+
+.. code-block:: text
+
+   close EXIT
+   complete yes
+   ...
+   cp_insns 29
+   cp_loads 4
+   cp_stores 4
+   cp_branch_BRANCH_DIRECT 4
+   cp_branch_BRANCH_SYSCALL 1
+   cp_opcode_GEN_OP_INT_ADD 8
+   ...
+   wp_insns 75
+   wp_loads 11
+   wp_stores 11
+   ...
+
+.. code-block:: text
+
+   ...
+   histogram_cp_opcode_GEN_OP_MOV 7 3
+   histogram_cp_opcode_GEN_OP_LEA 1 0
+   histogram_cp_opcode_GEN_OP_BRANCH 3 1
+   ...
 
 .. _plugin-args:
 
 Plugin arguments
 ----------------
 
-The complete ``key=value`` argument set ``qemu_plugin_install``
-accepts (an unknown key aborts the install).  Full prose for each is
-in :doc:`quickstart`; this table is the at-a-glance contract.
+Arguments follow the plugin's path, separated by commas, each as ``key=value``.
+A *flag* takes ``0`` or ``1``, or the emulator's own spellings such as ``on`` and
+``off``.  A *count* is a decimal number.  In the modes column "both" means user
+and system mode.
+
+Every refusal is made before the guest runs, prints
+``champsim_tracer: refused:`` and the cause to standard error, and exits with a
+failure status.  An unknown key and a value that is not of its form are refused
+for every argument; the last column names what else is.  The emulator hands a
+bare ``memdata`` to the plugin as ``memdata=on``, so a flag may be given by its
+name alone.
 
 .. list-table::
    :header-rows: 1
-   :widths: 26 16 58
+   :widths: 21 12 14 10 43
 
    * - Argument
+     - Value
      - Default
-     - Meaning
-   * - ``outfile=<basename>``
+     - Modes
+     - Meaning and refusals
+   * - ``outfile``
+     - path
      - ``champsim_tracer_out``
-     - Basename for the ``.cst`` trace, the
-       ``.unknown_warnings.log`` sidecar, and the ``.stats.log``
-       mirror of the exit-time summary.
-   * - ``compress=<shell command>``
-     - unset
-     - Per-member compressor command (``popen``'d once per archive
-       member).  Writes to the command block: a sink that reads
-       slowly delays the tracer, and one that stops reading stops
-       it (see :doc:`quickstart`).
-   * - ``wp=0|1``
-     - ``1``
-     - Enable wrong-path simulation.
-   * - ``wpdepth=<insns>``
-     - ``64``
-     - Wrong-path budget in speculative instructions per branch;
-       must be positive.
-   * - ``wpprune=0|1|2``
-     - ``0``
-     - Cold-branch wrong-path pruning level (see :doc:`quickstart`).
-   * - ``memdata=0|1``
-     - ``0``
-     - Capture load/store *values* on the correct path.  Addresses and
-       sizes are recorded regardless.  A value up to 128 bits comes
-       from QEMU's memory-value API; a wider single access is read
-       back out of guest memory instead, capped at 64 bytes, and
-       carries no value at all if that read fails — see
-       :ref:`memory-value width <limits-mem-value-width>`.
-   * - ``regdata=0|1``
-     - ``0``
-     - Capture destination-register post-execution snapshots.
-   * - ``wp_memdata=0|1``
-     - inherits ``memdata``
-     - WP-side override for memop values (WP addresses are always
-       recorded).
-   * - ``wp_regdata=0|1``
-     - inherits ``regdata``
-     - WP-side override for register snapshots.
-   * - ``histogram=<N>``
-     - ``0``
-     - Per-segment interval histograms (N buckets) in the exit-time
-       summary.
-   * - ``faults=0|1``
-     - ``1``
-     - Synchronous-fault handler tracing (**system mode only**).  When on,
-       a synchronous fault (page fault, coprocessor lazy-enable) detours
-       execution into a handler that is traced as first-class code carrying
-       its exception-nesting depth, and the interrupted basic block emits
-       in pieces: the executed prefix at the fault, the remainder as a
-       continuation entry of the same template after the handler returns,
-       each declaring the executed range it is complete for.  ``faults=0``
-       **excludes** the handler excursion: capture is suspended across the
-       handler exactly as an asynchronous interrupt's is, the interrupted
-       block still emits its ranges with nothing between them, and every
-       entry's fault depth stays ``0``.
-       Independent of ``interrupts``.  Ignored in user mode (no fault
-       stack).
-   * - ``interrupts=0|1``
-     - ``0``
-     - Asynchronous-interrupt handler tracing (**system mode only**).  Off
-       by default: an asynchronous interrupt's whole delivery-to-return
-       excursion is excluded — capture suspends and the interrupted flow
-       seals against its real successor.  When on, the handler is **traced**:
-       its kernel basic blocks appear at exception depth ``>= 1`` between
-       the interrupted context's entries (a captured async window is one
-       level; a synchronous fault taken inside it nests one deeper),
-       attributed to the interrupted address space through the same
-       content-gate rule a synchronous fault
-       uses, and the interrupted block seals against the interrupt's
-       departure PC so no phantom edge runs through the handler entry.  The
-       depth rides the existing block-level fault-depth record — no new
-       wire families.  Independent of ``faults``.  Ignored in user mode
-       (no asynchronous delivery).
-   * - ``devio=0|1``
-     - ``1``
-     - Block-device (disk) I/O records (**system mode only**).  When on,
-       the tracer brackets each disk request in the body stream with a
-       ``BODY_TAG_DEVIO_START`` at issue and a ``BODY_TAG_DEVIO_STOP`` at
-       completion, carrying the direction (read/write/flush), byte
-       length, and disk block number (byte offset / 512).  Each START is
-       attributed to the issuing process/thread: **exact** (owner carried
-       inline) for a ``virtio-blk`` request correlated to the vCPU that
-       rang the device doorbell, or **positional** (owner from the
-       stream context) for non-virtio (IDE/AHCI) or kernel-internal I/O.
-       Exact attribution — required for correct owners on a multi-vCPU /
-       multi-process guest — needs the virtio-blk device run with
-       ``ioeventfd=off`` and **no dedicated iothread** (the canonical
-       configuration; see :doc:`quickstart`), and each CONCURRENTLY
-       traced process pinned to its own vCPU (``taskset``/``isolcpus``)
-       — the doorbell's captured owner rests on the same per-vCPU
-       kernel-mode ownership model kernel code attribution already
-       needs it for.  A no-op without disk traffic (a device-free or
-       user-mode trace carries no such records and is byte-identical),
-       so it is safe to leave on.  ``devio=0`` disables the hook
-       entirely.
-   * - ``physaddr=0|1``
-     - ``0``
-     - Per-memop physical-page capture (**system mode only**).  When on,
-       every load and store carries the physical **page** base of its
-       access via the ``CST_FID_LOAD_PPAGE`` / ``CST_FID_STORE_PPAGE``
-       families, and the header sets ``CST_FLAG_PHYSADDR``.  A consumer
-       rebuilds the full physical address as
-       ``ppage | (vaddr & 0xFFF)`` — the in-page offset already rides the
-       existing virtual-address fields, so no bits are duplicated (see
-       :doc:`format` §5.3.1).  Only *lazily-observed* translations are
-       recorded: a page's mapping records once on first touch and costs
-       zero bytes thereafter, an in-page walk emits nothing, and an OS
-       remap self-corrects on the next access — the wire never encodes the
-       page table.  Forced **off** in user mode (no virtual-to-physical
-       translation exists there), so a user-mode trace is byte-identical
-       regardless of this option.  An access with no observable RAM
-       translation (MMIO, or a garbage-filled wrong-path access to an
-       absent page) emits no page record for that slot.
-   * - ``static_templates=0|1``
-     - ``0``
-     - Never-executed fetch/decode coverage by **opportunistic
-       branch-alternate minting** (both user and system mode).  When on, at
-       every branch the correct path or a wrong-path excursion evaluates, the
-       plugin decodes the branch's UNTAKEN side and mints it as an ordinary
-       never-executed template if not already covered — extending the
-       dictionary to the fall-through and branch-target space a
-       *trace-inferred* wrong-path consumer needs (code fetched and decoded on
-       a mispredicted path — predicted-not-taken fall-throughs, BTB-miss
-       wanders — but never architecturally executed, which executed-only
-       templates cannot resolve).  It fills the two gaps the wrong path alone
-       leaves: branches inside wrong-path blocks (which follow their resolved
-       direction, so their alternates are never walked) and branches whose
-       wrong-path fork never launched (``wpprune``, budget,
-       translation-unavail, ``wp=0``).
+     - both
+     - the trace is ``<outfile>.cst``; a ``.cst`` the value ends in is taken
+       off.  Refused: an empty name; an existing file that is not a regular one
+   * - ``compress``
+     - command
+     - none
+     - both
+     - a shell command that compresses each member of the container from standard
+       input to standard output.  Refused: a program other than ``zstd``,
+       ``xz``, ``gzip``, ``bzip2`` or ``lz4``
+   * - ``memdata``
+     - flag
+     - 0
+     - both
+     - record the value of each correct-path access
+   * - ``regdata``
+     - flag
+     - 0
+     - both
+     - record the value of each correct-path destination register
+   * - ``wp``
+     - flag
+     - 1
+     - both
+     - record wrong paths
+   * - ``wpdepth``
+     - count
+     - 64
+     - both
+     - instructions after which a wrong path begins no further block; the block
+       in flight runs on to its end.  Refused: 0 with ``wp=1``
+   * - ``wpprune``
+     - 0, 1, 2
+     - 0
+     - both
+     - omit wrong paths.  1: of a direct branch not yet seen taken, and of an
+       indirect branch seen going to one target.  2: also of a conditional
+       branch seen going one way.  Refused: a value past 2
+   * - ``wp_memdata``
+     - flag
+     - as ``memdata``
+     - both
+     - record the values of wrong-path accesses
+   * - ``wp_regdata``
+     - flag
+     - as ``regdata``
+     - both
+     - record the values of wrong-path destination registers
+   * - ``wp_template_limit``
+     - count
+     - 268435456
+     - both
+     - bytes of templates first made on a wrong path that a segment may hold;
+       past it their memory is freed when the emulator empties its translation
+       cache.  Nothing in the trace changes.  0: no limit
+   * - ``static_templates``
+     - flag
+     - 0
+     - both
+     - also write templates for blocks a branch could have gone to and that never
+       ran; no entry names one
+   * - ``static_depth``
+     - count
+     - 4
+     - both
+     - how many blocks deep the successors of such a block are followed
+   * - ``faults``
+     - flag
+     - 1
+     - system
+     - record the handler of a fault that runs its instruction again; 0 leaves
+       it out as an interrupt's is
+   * - ``interrupts``
+     - flag
+     - 0
+     - system
+     - record interrupt handlers, one nesting level deeper in the interrupted
+       thread
+   * - ``devio``
+     - flag
+     - 1
+     - system
+     - record block-device requests
+   * - ``physaddr``
+     - flag
+     - 0
+     - system
+     - record the physical page of each access; in user mode no page is recorded
+   * - ``latch_idle_insns``
+     - count
+     - 0
+     - system
+     - close the segment as ``IDLE`` when no traced context has run for more than
+       this many instructions of the whole guest.  0: never
+   * - ``latch_timeout``
+     - count
+     - 0
+     - system
+     - the same by host milliseconds, which makes the trace depend on the host's
+       speed.  0: never
+   * - ``stall_ceiling_any``
+     - count
+     - 2000000000
+     - system
+     - end the run as ``CEILING`` when the traced program's clock has stood still
+       for more than this many instructions of the whole guest.  0: never;
+       refused with ``latch_idle_insns`` and ``latch_timeout`` both 0, since the
+       capture could not end
+   * - ``histogram``
+     - count
+     - 0
+     - both
+     - slices of the sidecar's histogram.  0: none.  Refused: more than 4096
+   * - ``iframe_rate``
+     - count
+     - 100000
+     - both
+     - at each multiple of this many executions of a template, write the entry
+       once more in full, for a reader to check itself by.  0: never
+   * - ``program``
+     - text
+     - empty
+     - both
+     - stamped into the header
+   * - ``comment``
+     - text
+     - empty
+     - both
+     - stamped into the header
+   * - ``trace_window``
+     - ``mode:keys``
+     - the whole run
+     - both
+     - what part of the run is traced (:ref:`ref-window-keys`).  Refused:
+       system mode with no marker window
 
-       Coverage is *convergent, not eager*: it fills in as branches are seen
-       over the run, so a rarely-taken branch's alternate appears once the
-       branch is first evaluated.  It needs no region enumeration, so it is
-       mode-independent — a system trace gets the same coverage as a user one.
-       Guest bytes are read with the same probing read the wrong path uses
-       (mapped page → decode; unmapped → skipped, counted), so enumeration
-       never demand-pages or perturbs the guest.  A per-segment mint budget
-       bounds the decode work; after warm-up the steady-state cost is one hash
-       lookup per evaluated branch.
+.. _ref-window-keys:
 
-       Alternates carry **no** wire flag — an alternate is indistinguishable
-       from any other block that happened not to execute, because that is
-       exactly what it is.  The trace **body** stays byte-identical to a run
-       with the option off: each alternate takes a section-local id assigned
-       above every executed id, so executed blocks number exactly as they
-       would with the option off, and a block that is both minted and later
-       executed is carried by its executed template.  The delta is
-       templates-section-only.  See ``static_depth`` to deepen the coverage
-       and ``static_templates_plan.md`` for the design.
-   * - ``static_depth=<N>``
-     - ``4``
-     - Depth of the alternate-minting successor walk.  From each minted
-       alternate BB, its statically-known successors are followed recursively
-       up to ``N`` levels and minted along the way: the architectural
-       fall-through **always**, plus a direct branch's decoded target (both
-       edges of a direct terminator are statically known).  An **indirect**
-       terminator has no static target, so that edge ends the chain.  ``0``
-       mints only the immediate untaken side of each evaluated branch;
-       higher ``N`` extends coverage from that one block toward the whole
-       reachable never-executed region a mispredict-driven consumer wanders
-       into.  The default ``4`` is the knee of the coverage/size sweep on
-       ``mcf`` and a system churn boot — beyond it, executed-fall-through
-       resolution barely rises while the template count keeps climbing.
-       Dedup (a successor already templated is skipped) and the per-segment
-       mint budget bound the walk; inert unless ``static_templates=1``.
-   * - ``smc_revisions=<N>``
-     - ``1024``
-     - Self-modifying-code per-``(asid_root, start_pc)`` revision cap.  Each
-       time a correct-path slot's executed program text differs from every
-       revision already minted for it, the plugin mints a new template
-       revision for that slot; once a slot has minted more than ``N``
-       distinct revisions, minting stops and the body keeps referencing the
-       last one, and a loud once-per-segment warning fires on stderr.  A
-       **bug detector, not a fidelity budget**: the default is sized far
-       above any real self-modifying-code pattern, so reaching the cap
-       usually signals a decode or attribution bug rather than legitimate
-       code rewriting.  The ``CST_SMC_REVISION_CAP`` environment variable
-       overrides the cap at apply time (used by the validator's
-       cap-overflow test).
-   * - ``iframe_rate=<N>``
-     - ``100000``
-     - Emit a validation IFRAME after every Nth observation of a CP
-       template; ``0`` disables IFRAMEs.
-   * - ``curtask_off=<0xoff|N>``
-     - unset
-     - Per-image byte offset of the guest kernel's current-task pointer
-       within its per-CPU region (Linux/x86-64: percpu symbol
-       ``current_task``, or ``pcpu_hot + 0`` on ``6.2 <= v < 6.14``).
-       Declared to QEMU so the x86-64 target can name the running task
-       at kernel privilege for tasks with no TLS base — kernel threads
-       then split into per-task strands instead of sharing the id
-       minted for 0.  **Build-dependent**: derive it from the running
-       kernel image (the validator's ``derive_curtask`` module, or
-       ``System.map`` / ``nm`` / guest ``/proc/kallsyms`` by hand);
-       never reuse an offset across kernel builds.  Unset keeps the
-       register-only contract byte-for-byte (see
-       :ref:`the kernel-strand contract
-       <limits-kernel-strand>`).  x86-64 system mode only; a
-       malformed value refuses install.
-   * - ``latch_timeout=<ms>``
-     - ``0`` (disabled)
-     - Dead-latch detector for marker *latch* mode (see
-       :doc:`quickstart`).  When non-zero, closes a marked process's
-       window once it has been idle — never scheduled — for this many
-       wall-clock milliseconds, so a process that dies WITHOUT running
-       its end marker does not hold the segment open until the icount
-       budget.  Off by default because the signal cannot distinguish a
-       dead process from a merely long-idle live one.
-   * - ``latch_idle_insns=<arch insns>``
-     - ``0`` (disabled)
-     - The same dead-latch detector as ``latch_timeout``, on the guest's
-       own instruction clock.  Closes a marked process's window once the
-       guest has retired this many architectural instructions, in ANY
-       context, since that process was last scheduled in.  Architectural,
-       so unlike ``latch_timeout`` the close point does not move with
-       host load — prefer this denominator.  The two are independent:
-       either alone or both, and a window closes as soon as either
-       crosses.  Reported as ``idle=<N> insns`` on the ``dead-latch
-       close`` line, close line ``IDLE``, and ``dead-latch closes
-       (idle insns)`` in the statistics.  Covers the shape where the
-       traced process is killed or never scheduled again — the opposite
-       of ``stall_ceiling``, which needs it to be running.  The idle
-       stamp advances only on GATED execution (a context that maps the
-       marker bytes), so a foreign process scheduled into the system
-       cannot refresh a dead window's stamp: it is never gated, and the
-       idle simply accumulates.  The instruction-denominated sweep rides
-       the global retirement clock itself, so it cannot starve while the
-       idle it measures can grow.
-   * - ``stall_ceiling_any=<arch insns>``
-     - ``2000000000``
-     - Termination bound for a system-mode capture whose traced process
-       stops running (killed, blocked, never scheduled).  Counts guest
-       instructions retired in ANY context since the pinned user clock
-       last advanced; on crossing, the segment is closed where the guest
-       stands — unlike the end marker's close this one cannot wait for a
-       block boundary, because no boundary is coming is the very
-       condition it fires on — finalised and truncated, close line
-       ``CEILING``, ``any-context stall closes`` in the statistics.
-       Architectural, so it is load-invariant; see :doc:`quickstart` for
-       what that means in wall-clock.  ``0`` disables it, and a marker or
-       simpoint system capture with it disabled and neither dead latch
-       (``latch_idle_insns``, ``latch_timeout``) given is REFUSED at
-       startup — that configuration cannot terminate.
-       Independent of the two always-armed machine closes: shutdown,
-       which ends a capture when the guest powers off (close line
-       ``SHUTDOWN``), and reset, which ends it when the guest resets
-       without ``-no-reboot`` (close line ``RESET``, ``closed by
-       machine reset`` in the statistics; the rebooted world is a new
-       machine in the same process and is never recorded into the old
-       window — see :doc:`quickstart`).
-   * - ``trace_window=MODE:KEY=VALUE+...``
-     - unset (trace whole run)
-     - Segmentation.  Exactly one mode; each mode accepts only its
-       own keys.  The four forms:
-       ``icount:start=<lo>+stop=<hi>``;
-       ``simpoint:file=<path>+interval=<insns>+warmup=<insns>+simulation=<insns>``;
-       ``symbol:name=<sym>+occurrence=<N>+simulation=<insns>``;
-       ``marker:simulation=<insns>+policy=latch|trace-all`` (guest-driven,
-       system-mode; ``policy`` defaults to ``latch`` — see :doc:`quickstart`).
-       The marker window additionally accepts a SimPoint schedule composed
-       onto it — ``+simpoints=<path>+interval=<insns>+warmup=<insns>`` — which
-       is how a full-system capture uses SimPoints: the marker supplies the
-       anchor (whose clock), the schedule the offsets (which intervals of it).
-       ``icount``, ``symbol`` and a bare ``simpoint`` are user-mode windows and
-       are refused at install under ``*-softmmu``.
-   * - ``program=<string>``
-     - unset
-     - Free-form program identifier stamped into the header.
-   * - ``comment=<string>``
-     - unset
-     - Free-form note stamped into the header.
+Window modes and their keys
+~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+``trace_window`` takes one mode, a colon, and the mode's keys as ``key=value``
+separated by ``+``; ``;`` separates them too, where the shell lets it through.
+Counts are positions on the traced program's instruction clock
+(:doc:`quickstart`).  An unknown mode, a key of another mode and a key given
+twice are refused.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 14 18 18 50
+
+   * - Mode
+     - Key
+     - Default
+     - Meaning and refusals
+   * - ``icount``
+     - ``start``
+     - 0
+     - the position the window opens past.  User mode only, as are ``symbol`` and
+       ``simpoint``
+   * -
+     - ``stop``
+     - none
+     - the position it closes at.  Refused: not past ``start``
+   * - ``symbol``
+     - ``name``
+     - required
+     - the symbol whose entry opens the window
+   * -
+     - ``occurrence``
+     - 1
+     - which entry of it does.  Refused: 0
+   * -
+     - ``simulation``
+     - 0
+     - instructions the window holds; 0: to the end of the run
+   * - ``simpoint``
+     - ``file``
+     - required
+     - the schedule: a line for each region, ``<interval> [<cluster>]``.  Each
+       region is a trace of its own.  Refused: a file that cannot be read, that
+       has a line of another form, names an interval twice, or names none
+   * -
+     - ``interval``
+     - 100000000
+     - instructions in an interval of the schedule.  Refused: 0
+   * -
+     - ``warmup``
+     - 0
+     - instructions recorded ahead of each region
+   * -
+     - ``simulation``
+     - 0
+     - instructions a region holds; 0: one interval
+   * - ``marker``
+     - ``simulation``
+     - 1000000
+     - instructions the window holds after START, or with ``simpoints`` each
+       region holds.  Refused: 0
+   * -
+     - ``policy``
+     - ``latch``
+     - ``latch``: trace what maps a latched marker; ``trace-all``: trace every
+       context from the first START on.  Refused: any other word
+   * -
+     - ``simpoints``
+     - none
+     - a schedule placed on the clock that starts at START.  System mode only;
+       refused with ``policy=trace-all``
+   * -
+     - ``interval``, ``warmup``
+     - 100000000, 0
+     - as for ``simpoint``.  Refused without ``simpoints``
 
 .. _env-knobs:
 
-Environment knobs
------------------
+Environment variables
+---------------------
 
-Environment variables the plugin and its tools consult.  All except
-``CST_SPEC_FLUSH_BUDGET`` and ``CST_DECODE_THREADS`` are
-**diagnostics**: they exist for debugging and A/B isolation, perturb
-either output or performance, and have no place in a production
-trace run.
-
-.. list-table::
-   :header-rows: 1
-   :widths: 30 70
-
-   * - Variable
-     - Meaning
-   * - ``CST_SPEC_FLUSH_BUDGET``
-     - Byte budget of SPEC-class (wrong-path-minted) templates that
-       triggers a proactive ``tb_flush`` + reclaim; default 256 MiB.
-       Also the reclaim live-fire test knob.  See
-       :ref:`template-lifetimes`.
-   * - ``CST_WRITER_NO_THREAD``
-     - *Diagnostic.*  Makes the output writer thread fail to start,
-       so the synchronous write-through path the plugin falls back
-       to when ``pthread_create`` fails can actually be run.  The
-       trace is still complete; the guest's timing is not.
-   * - ``CST_MEMSTATS``
-     - *Diagnostic.*  Template-store footprint breakdowns (per-array
-       byte totals, duplicate-chain histogram) at segment close and
-       on creation-rate thresholds, plus per-flush reclaim counts.
-   * - ``CST_LIFE_AUDIT``
-     - *Diagnostic.*  Debug boundary audits after each template
-       lifetime boundary; aborts with a report if a survivor still
-       references reclaimed memory.  See :ref:`template-lifetimes`.
-   * - ``CST_WP_DIAG``
-     - *Diagnostic.*  Prints each wrong-path first-fetch-unavailable
-       instance with its refusal reason (fetch vs poison).  See
-       :ref:`wp-termination`.
-   * - ``CST_BLKWATCH=<hex pc>``
-     - *Diagnostic.*  One-line report at every exec and seal of the
-       TB starting at the watched PC, with the gate states that
-       could suppress its emission.
-   * - ``CST_FAULT_DIAG``
-     - *Diagnostic.*  PathBuilder fault-machinery event log (split
-       prefix / continuation / return / orphan lines).
-   * - ``CST_JUMP_DIAG``
-     - *Diagnostic.*  Raises the ``syscall_fault_nesting`` step and
-       anchor rules ONLINE, at the emit rather than offline over the
-       finished trace.  A violation prints the depth pipeline's live
-       state (frame ledger, the provenance of each pipeline stage)
-       plus a ring of the preceding 32 emits and 32 seal steps, each
-       tagged with the code path that stamped its depth — so a
-       depth-JUMP names its losing path instead of only a sequence
-       number.
-   * - ``CST_NO_FAULT``
-     - *Diagnostic.*  Marker-mode runs without the fault-excursion
-       feature (no fault-depth stamping) for A/B measurement.
-   * - ``CST_NO_FAULT_WP``
-     - *Diagnostic.*  A fault continuation's emit carries no
-       wrong-path chain.
-   * - ``CST_RING``
-     - *Diagnostic.*  In-memory ring of recent CP BB starts and WP
-       instruction PCs, dumped periodically to ``/tmp``.
-   * - ``CST_DECODE_THREADS``
-     - Decompressor thread count for the offline tools' ``xz``
-       pipeline (``0`` = one per core; ``1`` forces serial for
-       lowest memory; unset = a bounded auto of min(cores, 8)).
+No environment variable changes what the tracer does: neither the plugin nor its
+tools read one (no source file under ``contrib/plugins/champsim_tracer`` calls
+``getenv``), and the validator checks its traces from runs it gives an empty
+environment (``trace()`` in
+``contrib/plugins/champsim_tracer/validator/champsim_tracer_validator/run.py``).  The
+environment is an input of two other things: the compressor command inherits it,
+and under ``qemu-<target>`` the guest program does, whose stack it moves
+(:ref:`limits-reproducibility`).

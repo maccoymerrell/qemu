@@ -41,6 +41,12 @@
  * PLAN 04 §2.1: "the rows a site needs live in two tables per target"
  */
 #include "qemu/error-report.h"
+/*
+ * What the translator states for a plugin's delivery of the instruction.
+ * PLAN 04 §2.2: "the slot on MIPS, and a not-taken branch-likely whose
+ * annulled slot is skipped"
+ */
+#include "exec/plugin-gen.h"
 #define MIPS_FACTS_FILE translate
 #include "insn-facts-mips.c.inc"
 
@@ -1203,8 +1209,9 @@ static const char regnames_LO[][4] = {
  *
  * What is kept of the instruction being decoded, in the collector's scratch,
  * until it is decoded: the sources that only form the address of its memory
- * accesses; that its word is an operation by address; each source that goes
- * into some of its destinations only, with one it goes into; the bytes of an
+ * accesses; that its word is an operation by address, and that it addresses
+ * memory as user mode does (an EVA form); each source that goes into some
+ * of its destinations only, with one it goes into; the bytes of an
  * element of its vector sources and of its vector destinations (0: an
  * operand is one element), the sources of another element and whether it
  * works lane by lane, as its row of the lanes table has them; the vector
@@ -1222,12 +1229,13 @@ typedef struct MipsFacts {
         uint8_t role;
         uint16_t num;
     } addr[4];
-    bool address_only;
+    bool address_only, eva;
     uint8_t n_into;
     struct {
         uint8_t src_role, dst_role;
         uint16_t src, dst;
     } into[8];
+    int64_t addr_imm;       /* the immediate of its address */
     bool lanes, parallel, selects, repeats;
     uint8_t src_el, dst_el;
     struct {
@@ -1298,6 +1306,22 @@ void mips_facts_address(RegRole role, int reg)
     }
 }
 
+/*
+ * The instruction is an EVA form: it addresses memory as user mode does,
+ * whatever mode executes it, and an operation by address of it is stated at
+ * that MMU index.
+ * PLAN 04 §2.2: "Address-only operations fire one callback with `size = 0`
+ * at the synthesized address"
+ */
+void mips_facts_eva(void)
+{
+    MipsFacts *f = mips_facts();
+
+    if (f) {
+        f->eva = true;
+    }
+}
+
 static void mips_facts_address_terms(InsnFactsMask *set)
 {
     MipsFacts *f = mips_facts();
@@ -1307,6 +1331,34 @@ static void mips_facts_address_terms(InsnFactsMask *set)
                                                   f->addr[k].role,
                                                   f->addr[k].num));
     }
+}
+
+/*
+ * The one callback of an operation by address, at the address it names: the
+ * sum of the registers and the immediate its row marks as forming it.  The
+ * ops that compute it are emitted for a plugin only.
+ * PLAN 04 §2.2: "Address-only operations fire one callback with `size = 0`
+ * at the synthesized address"
+ */
+static void mips_facts_address_only(DisasContext *ctx, const MipsFacts *f)
+{
+    TCGv addr, term;
+    TCGv_i64 at;
+
+    if (!ctx->base.plugin_enabled) {
+        return;
+    }
+    addr = tcg_temp_new();
+    term = tcg_temp_new();
+    at = tcg_temp_new_i64();
+    tcg_gen_movi_tl(addr, f->addr_imm);
+    for (int k = 0; k < f->n_addr; k++) {
+        g_assert(f->addr[k].role == REG_ROLE_GPR);
+        gen_load_gpr(term, f->addr[k].num);
+        gen_op_addr_add(ctx, addr, addr, term);
+    }
+    tcg_gen_extu_tl_i64(at, addr);
+    plugin_gen_address_only(at, f->eva ? MIPS_HFLAG_UM : ctx->mem_idx, false);
 }
 
 /*
@@ -1403,6 +1455,9 @@ void mips_facts_imm(DisasContext *ctx, int64_t imm, MipsFactsMark mark)
     InsnFactsCtx *facts = tcg_ctx->insn_facts;
 
     insn_facts_imm(facts, imm, NULL, mark == MIPS_FACTS_ADDR, false);
+    if (mark == MIPS_FACTS_ADDR && mips_facts()) {
+        mips_facts()->addr_imm = imm;
+    }
     if (mark == MIPS_FACTS_DST) {
         insn_facts_imm_feeds_all(facts);
     }
@@ -1710,6 +1765,46 @@ static void mips_facts_exception(DisasContext *ctx, int excp)
 }
 
 /*
+ * The lanes of each operand that take part: those the encoding fixes, and
+ * for an operand whose lanes a general register selects the rule the hook
+ * reads them by when the instruction executes (mips_active_lanes).  An
+ * operand takes part on every one of its @lanes, unless its site stated the
+ * lanes its encoding selects.  Where the instruction's load repeats its
+ * element, the register it fills, operand @filled, stands once more after
+ * the @n stated ones, with its lanes.
+ * PLAN 02 §1.3: "computed from the active-lane state at this execution
+ * (predicate, mask, `vl`); the opcode kind only says where to read them"
+ */
+static void mips_facts_lane_rules(const MipsFacts *f, const uint8_t *lanes,
+                                  unsigned int n_src, unsigned int n,
+                                  unsigned int filled)
+{
+    InsnFactsCtx *facts = tcg_ctx->insn_facts;
+    uint64_t fixed[2 * 255 + 1];
+    uint16_t rule[2 * 255 + 1] = {};
+
+    for (unsigned int i = 0; i < n; i++) {
+        fixed[i] = mips_lanes_rows(lanes[i], lanes[i], 0, lanes[i]);
+    }
+    for (int k = 0; k < f->n_rule; k++) {
+        bool write = f->rule[k].write;
+        unsigned int at = (write ? n_src : 0) +
+                          insn_facts_index(facts, write, REG_ROLE_VEC,
+                                           f->rule[k].reg);
+
+        if (!f->rule[k].whole) {
+            fixed[at] = f->rule[k].lanes;
+            rule[at] = f->rule[k].rule;
+        }
+    }
+    if (f->repeats) {
+        fixed[n] = fixed[filled];
+        rule[n] = rule[filled];
+    }
+    plugin_gen_lanes(fixed, rule, n + f->repeats);
+}
+
+/*
  * State the geometry of the instruction's vector operands, once it is
  * decoded.  An operand has the lanes its extent holds of its element, and a
  * condition code is one element.  The element stated for the instruction is
@@ -1730,7 +1825,7 @@ static void mips_facts_vec(DisasContext *ctx, const MipsFacts *f)
     InsnFactsCtx *facts = tcg_ctx->insn_facts;
     unsigned int n_src = insn_facts_count(facts, false);
     unsigned int n = n_src + insn_facts_count(facts, true);
-    unsigned int elem, of[2] = {}, els[2 * 255] = {};
+    unsigned int elem, of[2] = {}, els[2 * 255] = {}, filled = 0;
     uint8_t lanes[2 * 255 + 1] = {};
     uint16_t pos[2 * 255];
     bool code = false;
@@ -1782,10 +1877,16 @@ static void mips_facts_vec(DisasContext *ctx, const MipsFacts *f)
     }
     if (f->repeats) {
         g_assert(f->n_pos == 1 && f->pos[0].load);
+        filled = pos[0];
         pos[0] = n;
         lanes[n] = 1;
     }
     insn_facts_vec(facts, elem, lanes, pos, f->parallel);
+    /*
+     * PLAN 02 §1.3: "computed from the active-lane state at this execution
+     * (predicate, mask, `vl`); the opcode kind only says where to read them"
+     */
+    mips_facts_lane_rules(f, lanes, n_src, n, filled);
 }
 
 /* Whether the source @src goes into destination @dst (mips_facts_into()). */
@@ -1884,6 +1985,7 @@ static void mips_facts_end(DisasContext *ctx, bool slot)
     }
     if (f && f->address_only) {
         insn_facts_helper_access(facts, ACCESS_LOAD, 0, &address, NULL, 0);
+        mips_facts_address_only(ctx, f);
     }
     insn_facts_rest(facts, &every, &data, false, &address);
     mips_facts_vec(ctx, f);
@@ -2757,6 +2859,43 @@ static target_ulong pc_relative_pc(DisasContext *ctx)
     return pc;
 }
 
+/*
+ * The access of an unaligned load or store (LWL, SWR and the rest) is the
+ * bytes of the word of @size at @addr that lie between @addr and the end
+ * the instruction works toward: below @addr, from the word's start (@down),
+ * or above it, to the word's end.  The emulator moves a whole word, or a
+ * byte at a time in a helper, at the MMU index @mem_idx.  The ops are
+ * emitted for a plugin only.
+ * PLAN 02a §2: "an access the emulator performs in pieces is reported as
+ * the one access the architecture performs"
+ */
+static void mips_facts_part_access(DisasContext *ctx, TCGv addr, int size,
+                                   int mem_idx, bool down, bool store)
+{
+    TCGv low, start;
+    TCGv_i64 at;
+    TCGv_i32 bytes;
+
+    if (!ctx->base.plugin_enabled) {
+        return;
+    }
+    low = tcg_temp_new();
+    start = tcg_temp_new();
+    at = tcg_temp_new_i64();
+    bytes = tcg_temp_new_i32();
+    tcg_gen_andi_tl(low, addr, size - 1);
+    if (down) {
+        tcg_gen_sub_tl(start, addr, low);
+        tcg_gen_addi_tl(low, low, 1);
+    } else {
+        tcg_gen_mov_tl(start, addr);
+        tcg_gen_subfi_tl(low, size, low);
+    }
+    tcg_gen_extu_tl_i64(at, start);
+    tcg_gen_trunc_tl_i32(bytes, low);
+    plugin_gen_access(at, bytes, mem_idx, store, true);
+}
+
 /* LWL or LDL, depending on MemOp. */
 static void gen_lxl(DisasContext *ctx, TCGv reg, TCGv addr,
                      int mem_idx, MemOp mop)
@@ -2785,6 +2924,8 @@ static void gen_lxl(DisasContext *ctx, TCGv reg, TCGv addr,
     tcg_gen_shli_tl(t1, t1, 3);
     tcg_gen_andi_tl(t0, addr, ~sizem1);
     tcg_gen_qemu_ld_tl(t0, t0, mem_idx, mop);
+    mips_facts_part_access(ctx, addr, sizem1 + 1, mem_idx,
+                           !disas_is_bigendian(ctx), false);
     tcg_gen_shl_tl(t0, t0, t1);
     tcg_gen_shl_tl(t1, tcg_constant_tl(-1), t1);
     tcg_gen_andc_tl(t1, reg, t1);
@@ -2820,6 +2961,8 @@ static void gen_lxr(DisasContext *ctx, TCGv reg, TCGv addr,
     tcg_gen_shli_tl(t1, t1, 3);
     tcg_gen_andi_tl(t0, addr, ~sizem1);
     tcg_gen_qemu_ld_tl(t0, t0, mem_idx, mop);
+    mips_facts_part_access(ctx, addr, size, mem_idx, disas_is_bigendian(ctx),
+                           false);
     tcg_gen_shr_tl(t0, t0, t1);
     tcg_gen_xori_tl(t1, t1, size * 8 - 1);
     tcg_gen_shl_tl(t1, tcg_constant_tl(~1), t1);
@@ -3060,6 +3203,8 @@ static void gen_st(DisasContext *ctx, uint32_t opc, int rt,
          */
         mips_facts_helper_access(ctx, REG_ROLE_GPR, rt, false, 4);
         gen_helper_0e2i(swl, t1, t0, mem_idx);
+        mips_facts_part_access(ctx, t0, 4, mem_idx, !disas_is_bigendian(ctx),
+                               true);
         break;
     case OPC_SWRE:
         MIPS_FACTS_ARM();
@@ -3075,10 +3220,36 @@ static void gen_st(DisasContext *ctx, uint32_t opc, int rt,
          */
         mips_facts_helper_access(ctx, REG_ROLE_GPR, rt, false, 4);
         gen_helper_0e2i(swr, t1, t0, mem_idx);
+        mips_facts_part_access(ctx, t0, 4, mem_idx, disas_is_bigendian(ctx),
+                               true);
         break;
     }
 }
 
+
+/*
+ * The store a store-conditional made, of @val at @addr, where @made is set.
+ * The compare-and-swap that carries the instruction out is the emulator's:
+ * its read is no load of the instruction, and where it fails there is no
+ * store.  The ops are emitted for a plugin only.
+ * PLAN 02 §1.5: "A store-exclusive that fails writes its status and performs
+ * no store."
+ */
+static void mips_facts_store_if(DisasContext *ctx, TCGv made, TCGv addr,
+                                TCGv val, MemOpIdx oi)
+{
+    if (ctx->base.plugin_enabled) {
+        TCGv_i64 f = tcg_temp_new_i64();
+        TCGv_i64 a = tcg_temp_new_i64();
+        TCGv_i64 v = tcg_temp_new_i64();
+
+        tcg_gen_extu_tl_i64(f, made);
+        tcg_gen_xori_i64(f, f, 1);
+        tcg_gen_extu_tl_i64(a, addr);
+        tcg_gen_extu_tl_i64(v, val);
+        plugin_gen_store_unless(f, a, v, oi);
+    }
+}
 
 /* Store conditional */
 static void gen_st_cond(DisasContext *ctx, int rt, int base, int offset,
@@ -3129,9 +3300,24 @@ static void gen_st_cond(DisasContext *ctx, int rt, int base, int offset,
                               eva ? MIPS_HFLAG_UM : ctx->mem_idx, tcg_mo);
     insn_facts_own_mem(tcg_ctx->insn_facts, false);
     tcg_gen_setcond_tl(TCG_COND_EQ, t0, t0, cpu_llval);
+    mips_facts_store_if(ctx, t0, addr, val,
+                        make_memop_idx(tcg_mo, eva ? MIPS_HFLAG_UM
+                                                   : ctx->mem_idx));
     gen_store_gpr(t0, rt);
 
     gen_set_label(done);
+    /*
+     * The store-conditional ends the link its load-linked made, whether it
+     * stored or not, as the architecture's SC clears LLbit: another one
+     * with no load-linked between them fails, where the compare-and-swap,
+     * finding the word as the load-linked read it, would store again.  The
+     * link is ended where the load-linked makes it, in env: a copy held for
+     * the global would overwrite the link of a load-linked later in the
+     * block.
+     * PLAN 02 §1.5: "A store-exclusive that fails writes its status and
+     * performs no store."
+     */
+    tcg_gen_st_tl(tcg_constant_tl(-1), tcg_env, offsetof(CPUMIPSState, lladdr));
 }
 
 /* Load and store */
@@ -5257,6 +5443,8 @@ static void gen_loongson_lswc2(DisasContext *ctx, int rt,
             gen_load_fpr32(ctx, fp0, rt);
             tcg_gen_ext_i32_tl(t1, fp0);
             gen_helper_0e2i(swl, t1, t0, ctx->mem_idx);
+            mips_facts_part_access(ctx, t0, 4, ctx->mem_idx,
+                                   !disas_is_bigendian(ctx), true);
             break;
         case OPC_GSSWRC1:
             MIPS_FACTS_ARM();
@@ -5267,6 +5455,8 @@ static void gen_loongson_lswc2(DisasContext *ctx, int rt,
             gen_load_fpr32(ctx, fp0, rt);
             tcg_gen_ext_i32_tl(t1, fp0);
             gen_helper_0e2i(swr, t1, t0, ctx->mem_idx);
+            mips_facts_part_access(ctx, t0, 4, ctx->mem_idx,
+                                   disas_is_bigendian(ctx), true);
             break;
 #if defined(TARGET_MIPS64)
         case OPC_GSSDLC1:
@@ -12848,6 +13038,28 @@ static inline void clear_branch_hflags(DisasContext *ctx)
     }
 }
 
+/*
+ * A branch likely that is not taken annuls its delay slot: execution goes
+ * on at @after_slot.
+ * PLAN 02 §2: "A not-taken branch-likely annuls its slot: the slot is
+ * never recorded."
+ */
+static void gen_blikely_not_taken(DisasContext *ctx, target_ulong after_slot)
+{
+    TCGLabel *l1 = gen_new_label();
+
+    tcg_gen_brcondi_tl(TCG_COND_NE, bcond, 0, l1);
+    tcg_gen_movi_i32(hflags, ctx->hflags & ~MIPS_HFLAG_BMASK);
+    gen_goto_tb(ctx, 1, after_slot);
+    gen_set_label(l1);
+}
+
+/*
+ * The exits to the branch's target are its taken side, said for the
+ * delivery of the instruction that ends the block here.
+ * PLAN 02 §2: "a branch whose target is its own fall-through still has a
+ * direction"
+ */
 static void gen_branch(DisasContext *ctx, int insn_bytes)
 {
     if (ctx->hflags & MIPS_HFLAG_BMASK) {
@@ -12861,6 +13073,7 @@ static void gen_branch(DisasContext *ctx, int insn_bytes)
             break;
         case MIPS_HFLAG_B:
             /* unconditional branch */
+            plugin_gen_taken_side();
             if (proc_hflags & MIPS_HFLAG_BX) {
                 tcg_gen_xori_i32(hflags, hflags, MIPS_HFLAG_M16);
             }
@@ -12868,6 +13081,7 @@ static void gen_branch(DisasContext *ctx, int insn_bytes)
             break;
         case MIPS_HFLAG_BL:
             /* blikely taken case */
+            plugin_gen_taken_side();
             gen_goto_tb(ctx, 0, ctx->btarget);
             break;
         case MIPS_HFLAG_BC:
@@ -12878,11 +13092,13 @@ static void gen_branch(DisasContext *ctx, int insn_bytes)
                 tcg_gen_brcondi_tl(TCG_COND_NE, bcond, 0, l1);
                 gen_goto_tb(ctx, 1, ctx->base.pc_next + insn_bytes);
                 gen_set_label(l1);
+                plugin_gen_taken_side();
                 gen_goto_tb(ctx, 0, ctx->btarget);
             }
             break;
         case MIPS_HFLAG_BR:
             /* unconditional branch to register */
+            plugin_gen_taken_side();
             if (ctx->insn_flags & (ASE_MIPS16 | ASE_MICROMIPS)) {
                 TCGv t0 = tcg_temp_new();
                 TCGv_i32 t1 = tcg_temp_new_i32();
@@ -13178,6 +13394,7 @@ static void gen_compute_compact_branch(DisasContext *ctx, uint32_t opc,
         /* PLAN 04 §2.1: "the kind, flags and, for a DIRECT kind, the target the
          * translator computed for its own block chaining (03 P1)" */
         mips_facts_branch(ctx, true, link, -1);
+        plugin_gen_taken_side();
         gen_goto_tb(ctx, 1, ctx->btarget);
         gen_set_label(fs);
 
@@ -16663,6 +16880,7 @@ static void decode_opc_special3(CPUMIPSState *env, DisasContext *ctx)
             return;
         case OPC_CACHEE:
             MIPS_FACTS_ARM();
+            mips_facts_eva();
             check_eva(ctx);
             check_cp0_enabled(ctx);
             if (ctx->hflags & MIPS_HFLAG_ITC_CACHE) {
@@ -16671,6 +16889,7 @@ static void decode_opc_special3(CPUMIPSState *env, DisasContext *ctx)
             return;
         case OPC_PREFE:
             MIPS_FACTS_ARM();
+            mips_facts_eva();
             check_cp0_enabled(ctx);
             /* Treat as NOP. */
             return;
@@ -17643,14 +17862,17 @@ static void decode_opc(CPUMIPSState *env, DisasContext *ctx)
         return;
     }
 
-    /* Handle blikely not taken case */
-    if ((ctx->hflags & MIPS_HFLAG_BMASK_BASE) == MIPS_HFLAG_BL) {
-        TCGLabel *l1 = gen_new_label();
-
-        tcg_gen_brcondi_tl(TCG_COND_NE, bcond, 0, l1);
-        tcg_gen_movi_i32(hflags, ctx->hflags & ~MIPS_HFLAG_BMASK);
-        gen_goto_tb(ctx, 1, ctx->base.pc_next + 4);
-        gen_set_label(l1);
+    /*
+     * Handle blikely not taken case.  Under a plugin a branch this
+     * translation holds has done so itself (mips_tr_translate_insn()), and
+     * its slot is reached only where it is taken.
+     * PLAN 02 §2: "A not-taken branch-likely annuls its slot: the slot is
+     * never recorded."
+     */
+    if ((ctx->hflags & MIPS_HFLAG_BMASK_BASE) == MIPS_HFLAG_BL &&
+        !(ctx->base.plugin_enabled &&
+          ctx->base.pc_next != ctx->base.pc_first)) {
+        gen_blikely_not_taken(ctx, ctx->base.pc_next + 4);
     }
 
     /* Transition to the auto-generated decoder.  */
@@ -17778,6 +18000,12 @@ static void mips_tr_insn_start(DisasContextBase *dcbase, CPUState *cs)
                        ctx->btarget);
 }
 
+/*
+ * PLAN 04 §2.2: "the instruction whose translation ends the block"
+ * Under a plugin its exit is emitted with it, before the instruction ends.
+ */
+static void mips_tr_tb_stop(DisasContextBase *dcbase, CPUState *cs);
+
 static void mips_tr_translate_insn(DisasContextBase *dcbase, CPUState *cs)
 {
     CPUMIPSState *env = cpu_env(cs);
@@ -17813,6 +18041,17 @@ static void mips_tr_translate_insn(DisasContextBase *dcbase, CPUState *cs)
      * exhibit"
      */
     mips_facts_end(ctx, slot);
+    /*
+     * A branch likely that is not taken leaves from its own translation
+     * where a plugin is told how instructions end: the exit is the
+     * branch's, and the slot it annuls is never begun.
+     * PLAN 04 §2.2: "the slot on MIPS, and a not-taken branch-likely whose
+     * annulled slot is skipped"
+     */
+    if (ctx->base.plugin_enabled && !slot &&
+        (ctx->hflags & MIPS_HFLAG_BMASK_BASE) == MIPS_HFLAG_BL) {
+        gen_blikely_not_taken(ctx, ctx->base.pc_next + insn_bytes + 4);
+    }
 
     if (ctx->hflags & MIPS_HFLAG_BMASK) {
         if (!(ctx->hflags & (MIPS_HFLAG_BDS16 | MIPS_HFLAG_BDS32 |
@@ -17841,6 +18080,18 @@ static void mips_tr_translate_insn(DisasContextBase *dcbase, CPUState *cs)
     ctx->base.pc_next += insn_bytes;
 
     if (ctx->base.is_jmp != DISAS_NEXT) {
+        /*
+         * PLAN 04 §2.2: "the instruction whose translation ends the block"
+         * An instruction that leaves its exit to the end of the translation
+         * (an exception return, a write of machine state the block stops
+         * after) has it emitted here, inside the instruction: the delivery
+         * made at the exit is then this instruction's, with where it went,
+         * and the one at its end finds nothing left to deliver.
+         */
+        if (ctx->base.plugin_enabled && ctx->base.is_jmp != DISAS_NORETURN) {
+            mips_tr_tb_stop(dcbase, cs);
+            ctx->base.is_jmp = DISAS_NORETURN;
+        }
         return;
     }
 

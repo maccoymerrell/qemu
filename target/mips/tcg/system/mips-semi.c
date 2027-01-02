@@ -20,6 +20,12 @@
 #include "qemu/osdep.h"
 #include "cpu.h"
 #include "qemu/log.h"
+/*
+ * PLAN 04 §2.2: "every declared register whose value differs from a snapshot
+ * taken before `do_syscall` (taken only when a plugin `after` is armed)"
+ * The snapshot, for a call served here.
+ */
+#include "qemu/plugin.h"
 #include "gdbstub/syscalls.h"
 #include "gdbstub/helpers.h"
 #include "semihosting/uaccess.h"
@@ -223,6 +229,13 @@ void mips_semihosting(CPUMIPSState *env)
     const UHIOp op = gpr[25];
     char *p;
 
+    /*
+     * PLAN 02 §3.2: "the registers it changed (the return value and whatever
+     * else it wrote) are recorded as the syscall's destinations"
+     * The emulator serves this call itself, as the host serves a system
+     * call: what it writes is the calling instruction's.
+     */
+    plugin_syscall_begins(cs);
     switch (op) {
     case UHI_exit:
         gdb_exit(gpr[4]);

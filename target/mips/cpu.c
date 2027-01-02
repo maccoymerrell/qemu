@@ -548,11 +548,84 @@ static const Property mips_cpu_properties[] = {
 
 #ifdef CONFIG_TCG
 #include "accel/tcg/cpu-ops.h"
+#include "qemu/qemu-plugin.h"
+
+/*
+ * How the instruction in flight left by the exit in exception_index.
+ * PLAN 04 §2.2: "a page fault / TLB refill / alignment / illegal instruction
+ * on the current PC is `REEXEC`; a syscall-type or firing trap is `TRAP`"
+ * A system call, a breakpoint, a trap that fires and a semihosting call are
+ * the instruction's own trap; a halt (wait) has completed; every other
+ * exit, the emulator's own that repeat the attempt among them, leaves the
+ * instruction to execute again.
+ *
+ * An exception taken in a branch's delay slot is taken with the branch's
+ * PC, the instruction's own trap like any other: the branch executes again.
+ * PLAN 02 §2: "fault in a slot re-executes the branch: neither retires, and
+ * the entry's range ends before the branch"
+ * The exits the emulator serves itself are taken by no handler, in a slot
+ * as out of one, and execution goes on after the instruction: a semihosting
+ * call, and in a user-mode build a system call.
+ */
+static int mips_exception_class(CPUState *cs)
+{
+    int excp = cs->exception_index;
+    bool at_branch = cpu_env(cs)->hflags & MIPS_HFLAG_BMASK;
+
+#ifdef CONFIG_USER_ONLY
+    at_branch &= excp != EXCP_SYSCALL;
+#endif
+    switch (excp) {
+    case EXCP_SEMIHOST:
+        return RAISE_TRAP;
+    case EXCP_SYSCALL:
+    case EXCP_BREAK:
+    case EXCP_TRAP:
+    case EXCP_DBp:
+        return at_branch ? RAISE_REEXEC : RAISE_TRAP;
+    case EXCP_HLT:
+        return -1;
+    default:
+        return RAISE_REEXEC;
+    }
+}
+
+
+/*
+ * PLAN 04 §2.2: "`TCGCPUOps::active_lanes`: SVE predicate bits, AVX-512
+ * mask, RVV `vl`"
+ * MSA has none of those.  What it reads as an instruction begins is the
+ * general register whose value selects an operand's lanes (internal.h).
+ * S32ALN has three bits of it, and no result where they are above four.
+ */
+static void mips_active_lanes(CPUState *cs, const uint16_t *rule,
+                              unsigned int n, uint64_t *lanes)
+{
+    CPUMIPSState *env = cpu_env(cs);
+
+    for (unsigned int i = 0; i < n; i++) {
+        unsigned int part = FIELD_EX32(rule[i], MIPS_LANES, PART);
+        unsigned int df = FIELD_EX32(rule[i], MIPS_LANES, DF);
+        unsigned int at = FIELD_EX32(rule[i], MIPS_LANES, GPR);
+
+        at = env->active_tc.gpr[at] % (16 >> df);
+        if (part == MIPS_LANES_INDEXED) {
+            lanes[i] = 1ull << at;
+        } else if (part >= MIPS_LANES_ALIGN_B) {
+            lanes[i] = mips_lanes_align(MIN(at % 8, 4),
+                                        part == MIPS_LANES_ALIGN_C);
+        } else if (part != MIPS_LANES_FIXED) {
+            lanes[i] = mips_lanes_slide(df, at, part == MIPS_LANES_UNDER);
+        }
+    }
+}
 static const TCGCPUOps mips_tcg_ops = {
     .initialize = mips_tcg_init,
     .translate_code = mips_translate_code,
     .synchronize_from_tb = mips_cpu_synchronize_from_tb,
     .restore_state_to_opc = mips_restore_state_to_opc,
+    .exception_class = mips_exception_class,
+    .active_lanes = mips_active_lanes,
 
 #if !defined(CONFIG_USER_ONLY)
     .tlb_fill = mips_cpu_tlb_fill,

@@ -132,6 +132,7 @@ struct VcpuBuild {
     bool system = false;                    // the side of the block execution is in
     uint32_t index = 0;                     // its instructions retired so far
     uint64_t expect = 0;                    // the PC of the next of them
+    const Insn *branch = nullptr;           // the last of them, if a delay slot follows it
     std::vector<const Insn *> ran;          // the instructions `open` holds, in order
     // PLAN 03 §T3: "cuts: thread → (resume_pc → (template, index)) -- cut entries awaiting their
     // continuation"
@@ -172,6 +173,14 @@ enum class SealHow : uint8_t { TERMINATOR, CUT };
 // Tracer's lock.
 // PLAN 03 §T3: "An entry with `last == first` is discarded (nothing executed is not an event)."
 void seal(unsigned int vcpu, SealHow how);
+
+// A branch whose delay slot does not retire executes again, so neither has retired.  The
+// position goes back to the branch, and the branch leaves the open entry; an entry that was
+// the branch alone is no entry.  The slot does not retire where it raises, and where
+// execution leaves the block between the two: a signal or an interrupt taken there returns
+// to the branch.
+// PLAN 02 §2: "fault in a slot re-executes the branch: neither retires, and the entry's range"
+void branch_restarts(VcpuBuild &build);
 
 } // namespace champsim_tracer
 

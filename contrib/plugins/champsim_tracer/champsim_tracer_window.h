@@ -22,8 +22,8 @@
 // PLAN 03 §T7: "Install refusals (02 §8.1, §8.6): unknown option; a window key from another
 // mode"
 //
-// SKELETON: the ceiling and idle sweeps of the tick are named and not written, and the closes
-// a machine's shutdown and reset make wait for P8's hooks.
+// SKELETON: the closes a machine's shutdown and reset make wait for P8's hooks.
+// PLAN 03 §T7: "`SHUTDOWN`, `RESET` hooks: if a window is open → seal every vCPU's `open` as CUT"
 
 #ifndef CHAMPSIM_TRACER_WINDOW_H
 #define CHAMPSIM_TRACER_WINDOW_H
@@ -214,6 +214,10 @@ struct Vcpu {
     std::vector<Access> accesses;           // the access buffer: mem fills it, after empties it
     // PLAN 04 §3.5: "T7 sets the flag on every vCPU at each latch change"
     std::atomic<bool> refresh_owed{false};
+    // How long the traced program's clock had stood still when the gate was last read again
+    // for it, in instructions and in milliseconds (the sweeps).
+    uint64_t read_at = 0;
+    int64_t read_ms = 0;
     // Which of the vCPU's instructions the instrument was last told to deliver (set_level).
     qemu_plugin_after_level level = QEMU_PLUGIN_AFTER_ALL;
     // How many segments had opened when the vCPU last began a block: what it records goes to
@@ -327,6 +331,16 @@ struct Tracer {
     // The least position at which a window is to open or close or a warmup ends: a tick short
     // of it has no window to decide.  It changes under the lock and is read without it.
     std::atomic<uint64_t> due{ NO_STOP };
+    // The sweeps of a system-mode run, from the first START on: the instructions every context
+    // has entered since the process clock last advanced, and since a gated context last
+    // executed; and when that was, in milliseconds of the host's clock, under latch_timeout.
+    // PLAN 03 §T7: "`CEILING`: a sweep at every tick:
+    // `insns_any_context_since_clock_advanced > stall_ceiling_any`"
+    std::atomic<bool> sweeping{ false };
+    std::atomic<uint64_t> stalled{ 0 };
+    std::atomic<uint64_t> idle{ 0 };
+    std::atomic<int64_t> gated_ms{ 0 };
+    std::atomic<int64_t> advanced_ms{ 0 };  // when the clock last advanced, under latch_timeout
     // The open segments: one, except where SimPoint regions overlap.
     // PLAN 03 §T7: "overlapping regions are open at once, each receiving every entry and
     // excursion independently"
@@ -385,11 +399,13 @@ inline bool counts_ahead(const Vcpu &self)
 // position counts it; in user mode `count` has something of the vCPU's own to settle, which is
 // that its thread is not the one its count is kept for yet, that the counts have begun again
 // since its blocks were last credited, or that its slot stands against a position due that is
-// no longer the one; or another vCPU left the vCPU something to find there (a gate to read
-// again, a segment to join).  The vCPU's flag (Tracer.counting) is written from this and from
-// nothing else (set_level), at `tick` as at `count`: what only `count` settles is therefore
-// stated here, so that a `tick` ahead of it takes nothing away.
+// no longer the one; the sweeps count every context's; or another vCPU left the vCPU something
+// to find there (a gate to read again, a segment to join).  The vCPU's flag (Tracer.counting)
+// is written from this and from nothing else (set_level), at `tick` as at `count`: what only
+// `count` settles is therefore stated here, so that a `tick` ahead of it takes nothing away.
 // PLAN 04 §3.5: "at the vCPU's next `tick` when its `refresh_owed` flag is set"
+// PLAN 03 §T7: "`CEILING`: a sweep at every tick:
+// `insns_any_context_since_clock_advanced > stall_ceiling_any`"
 // PLAN 04 §3.7: "an inline add on a per-vCPU scoreboard plus a conditional callback at the
 // next boundary"
 inline bool asked(const Vcpu &self)
@@ -399,7 +415,7 @@ inline bool asked(const Vcpu &self)
                            self.restarts != state.clock.restarts || self.awaited != state.due;
     const bool clock = state.system ? counts(self) : counts(self) && unsettled;
 
-    return clock || self.refresh_owed || self.joined != state.opened;
+    return clock || state.sweeping || self.refresh_owed || self.joined != state.opened;
 }
 
 // The block-entry callbacks of every translation block; `udata` is the block's BlockHead.

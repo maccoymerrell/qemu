@@ -322,6 +322,15 @@ void owe_refresh()
     }
     ask_every_vcpu();
 }
+
+// The host's clock, which the wall-clock dead latch reads and nothing else of the trace does.
+// PLAN 02 §9.5: "the interleaving of parallel vCPUs, and the opt-in wall-clock dead latch (§8.5)"
+int64_t host_ms()
+{
+    using namespace std::chrono;
+
+    return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
+}
 } // namespace
 
 // PLAN 03 §T7: "START's `after` (correct path, `k` is the last instruction of the sequence):
@@ -349,16 +358,23 @@ void marker_start(unsigned int vcpu, const Insn *last)
         return;
     }
     state.latches.vaddrs.insert(vaddr);
-    owe_refresh();
     // PLAN 01 §3.7: "the marker supplying the anchor and the offsets positioning on the pinned
     // process's user-instruction clock"
     if (!state.latches.first) {
         state.latches.first = vaddr;
         restart_clock(0);
+        // The sweeps begin with the clock whose standing still they watch for.
+        // PLAN 02 §8.5: "the stall ceiling `stall_ceiling_any` (the traced program's clock has
+        // not advanced for that many guest instructions in any context)"
+        state.gated_ms = state.advanced_ms = host_ms();
+        state.sweeping = state.system;
         if (!scheduled(*state.options.window)) {
             open_segment(*state.options.window);
         }
     }
+    // Every vCPU is told once all of it stands: the latch, and the sweeps its blocks count for.
+    // PLAN 03 §T7: "mark every vCPU `refresh_owed`; zero the process clock; open the window here"
+    owe_refresh();
     // The segment's page mappings are walked outside the lock (record_mappings).
     // PLAN 03 §4: "guarded by one lock held for the duration of a mutation"
     hold.unlock();
@@ -518,14 +534,27 @@ void end_run(Close reason)
 
 namespace {
 // What the emulator calls once it has stopped every vCPU for what closed the last window: the
-// run's end, and the process's.
+// run's end, and the process's.  The stall ceiling's is an error, and names its cause.
 // PLAN 03 §T7: "if `LatchSet` is empty → segment close `END`, and the run ends."
+// PLAN 02 §8.5: "the segment is finalised by the entry rule (§0), marked incomplete, and the run
+// exits with an error naming the cause"
 void closed_at_end(qemu_plugin_id_t)
 {
-    {
-        std::lock_guard<std::mutex> hold(tracer().lock);
+    Tracer &state = tracer();
 
-        end_run(tracer().reason);
+    {
+        std::lock_guard<std::mutex> hold(state.lock);
+
+        end_run(state.reason);
+    }
+    if (state.reason == Close::CEILING) {
+        std::fprintf(stderr, "champsim_tracer: the trace is incomplete: the traced program's "
+                     "clock stood still while the guest ran more than %llu instructions in any "
+                     "context (stall_ceiling_any=%llu)\n",
+                     static_cast<unsigned long long>(state.options.stall_ceiling_any),
+                     static_cast<unsigned long long>(state.options.stall_ceiling_any));
+        std::fflush(nullptr);
+        _exit(EXIT_FAILURE);
     }
     std::fflush(nullptr);
     _exit(EXIT_SUCCESS);
@@ -758,6 +787,90 @@ void decide_windows(unsigned int vcpu, const BlockHead &head, uint64_t at)
     record_mappings(vcpu);
 }
 
+// The run ends where the guest stands, with no block of its own to wait for: the vCPU records
+// nothing more, and what each has open is cut once the emulator has stopped them all.
+// PLAN 02 §0: "Whatever takes execution away mid-block (a fault, an interrupt, an address-space
+// change, a close with no boundary coming, a wrong-path fetch fault) ends the entry there."
+void end_here(unsigned int vcpu, Close reason)
+{
+    Tracer &state = tracer();
+    std::unique_lock<std::mutex> hold(state.lock);
+
+    if (!state.closing) {
+        state.closing = true;
+        state.reason = reason;
+        close_at_end(hold, vcpu);
+    }
+}
+
+// Whether the standing still of the traced program's clock, `stalled` instructions and `still`
+// milliseconds long, asks for a vCPU's gate to be read again.  A context can stop mapping the
+// marker's bytes with no change of its address space to say so: its program ends, and the kernel
+// goes on in the tables left behind, a traced context for ever to the dead latch.  So where the
+// clock has stood still for the latch's threshold, since it advanced and since the gate was last
+// read for it, a gated vCPU reads its gate at its next block, as after a latch change: the
+// reading confirms the gate or turns it off.  While the program's clock advances no gate is read
+// again, and none where no dead latch is set.
+// PLAN 02 §5.1: "The traced program is whatever maps the marker's bytes at the latched virtual
+// address"
+// PLAN 02 §8.5: "which closes the segment once no traced context has executed for the threshold"
+bool stale(Vcpu &self, const Options &options, uint64_t stalled, int64_t still)
+{
+    self.read_at = std::min(self.read_at, stalled);
+    self.read_ms = std::min(self.read_ms, still);
+    const bool owed =
+        (options.latch_idle_insns != 0 && stalled - self.read_at > options.latch_idle_insns) ||
+        (options.latch_timeout != 0 &&
+         still - self.read_ms > static_cast<int64_t>(options.latch_timeout));
+
+    if (owed) {
+        self.read_at = stalled;
+        self.read_ms = still;
+    }
+    return owed;
+}
+
+// The sweeps of a tick, whatever context it is in: `n` instructions more are entered since the
+// process clock advanced, unless this block `advanced` it, and since a gated context executed,
+// unless this one is.  Between two regions of a schedule they stand guard as inside one.
+// PLAN 03 §T7: "`IDLE`: `latch_idle_insns` (any-context instructions since a gated context last
+// executed) or wall-clock `latch_timeout` → close `IDLE` (not a hard error: it is the configured
+// expectation)."
+// PLAN 02 §8.5: "a dead latch (`latch_idle_insns`, or the opt-in wall-clock `latch_timeout`),
+// which closes the segment once no traced context has executed for the threshold"
+void sweep(unsigned int vcpu, uint64_t n, bool advanced)
+{
+    Tracer &state = tracer();
+    const Options &options = state.options;
+    Vcpu &self = vcpu_of(vcpu);
+    const bool gated = self.ctx.gated;
+    const uint64_t stalled = advanced ? (state.stalled = 0) : (state.stalled += n);
+    const uint64_t idle = gated ? (state.idle = 0) : (state.idle += n);
+    bool dead = options.latch_idle_insns != 0 && idle > options.latch_idle_insns;
+    int64_t still = 0;
+
+    if (options.latch_timeout != 0) {
+        const int64_t now = host_ms();
+
+        if (gated) {
+            state.gated_ms = now;
+        }
+        if (advanced) {
+            state.advanced_ms = now;
+        }
+        still = now - state.advanced_ms;
+        dead = dead || now - state.gated_ms > static_cast<int64_t>(options.latch_timeout);
+    }
+    if (stale(self, options, stalled, still) && gated) {
+        self.refresh_owed = true;
+    }
+    if (dead) {
+        end_here(vcpu, Close::IDLE);
+    } else if (options.stall_ceiling_any != 0 && stalled > options.stall_ceiling_any) {
+        end_here(vcpu, Close::CEILING);
+    }
+}
+
 } // namespace
 
 // The run's schedule: the regions of the user's file, or an `icount` window as the one region it
@@ -860,8 +973,8 @@ void tick(unsigned int vcpu, void *udata)
     }
 }
 
-// In order, as 03 has them: the clock, then the windows.  It follows `tick` where both are
-// made, so the events that precede the block are applied when the clock asks whose it is; a
+// In order, as 04 has them: the clock, the windows, the sweeps.  It follows `tick` where both
+// are made, so the events that precede the block are applied when the clock asks whose it is; a
 // vCPU `tick` is not made for is told here what another vCPU left for it.
 // PLAN 03 §T6: "the position clock does not advance; a marker match on the wrong path is ignored."
 void count(unsigned int vcpu, void *udata)
@@ -896,6 +1009,12 @@ void count(unsigned int vcpu, void *udata)
     }
     if (counted != 0 && at >= state.due) {
         decide_windows(vcpu, head, at);
+    }
+    // The sweeps follow the clock and the window decision, in the order 04 §3.7 gives them.
+    // PLAN 03 §T7: "`CEILING`: a sweep at every tick:
+    // `insns_any_context_since_clock_advanced > stall_ceiling_any`"
+    if (state.sweeping && !state.closing) {
+        sweep(vcpu, head.insns, counted != 0);
     }
     // The slot is set against the position due ahead of the vCPU's flag (settle), which is
     // written from what stands then (asked): a position another vCPU brings nearer after this

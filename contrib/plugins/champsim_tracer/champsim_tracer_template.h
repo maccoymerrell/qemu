@@ -188,6 +188,11 @@ struct Template {
     uint64_t runs = 0;                      // correct-path executions of the terminator
     // PLAN 03 §T2: "where the terminator went on the correct path, in first-seen order"
     Targets targets;
+    // When each of `targets` was first seen, by the tracer's count of first sightings: what puts
+    // in one order the targets of the several templates that end at one branch.
+    // PLAN 02 §6.2: "the target this branch PC has gone to most often on the correct path other
+    // than *t*; a tie goes to the earliest observed"
+    std::vector<uint64_t> met;
     // PLAN 03 §T2: "of insns' bytes; survives when insns are dropped (memory limit)"
     uint64_t hash = 0;
     Origin origin = Origin::CP;
@@ -271,9 +276,9 @@ void decoded_at(const InsnFacts *facts, size_t n);
 // §6.2)"
 void history_update(const Entry &entry);
 
-// The history of one branch instruction, H of 03 T6.
+// The history of one branch instruction in one segment's store, H of 03 T6.
 // PLAN 04 §3.3: "the sum of `targets` over `by_terminator[pc]`"
-Targets history_sum(uint64_t pc);
+Targets history_sum(const TemplateStore &store, uint64_t pc);
 
 } // namespace champsim_tracer
 

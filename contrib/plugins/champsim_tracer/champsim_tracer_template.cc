@@ -488,4 +488,81 @@ void decoded_at(const InsnFacts *facts, size_t n)
     }
 }
 
+namespace {
+// One more visit of `target` among `targets`, a target seen for the first time after the others.
+// PLAN 04 §3.3: "insertion order kept: `targets` is a small vector of `(pc, count)`"
+void visit(Targets &targets, uint64_t target, uint64_t count)
+{
+    auto seen = std::find_if(targets.begin(), targets.end(),
+                             [target](const auto &known) { return known.first == target; });
+
+    if (seen != targets.end()) {
+        seen->second += count;
+    } else {
+        targets.emplace_back(target, count);
+    }
+}
+} // namespace
+
+// PLAN 03 §T5: "At every correct-path terminator seal, on the entry's template: `runs++`;
+// `targets[outcome.target]++` (a not-taken branch went to its fall-through)."
+// The caller holds the Tracer's lock; the entry has its template and its outcome.
+void history_update(const Entry &entry)
+{
+    static uint64_t sightings;
+    Template &tmpl = *entry.tmpl;
+
+    tmpl.runs++;
+    visit(tmpl.targets, entry.outcome->target, 1);
+    if (tmpl.met.size() < tmpl.targets.size()) {
+        tmpl.met.push_back(sightings++);
+    }
+}
+
+// PLAN 03 §T2: "It is per branch instruction, so where several templates end at one terminator
+// (overlapping blocks) the history is the sum over `by_terminator[pc]`."
+// Each segment has a history of its own, and the one summed is `store`'s.
+// PLAN 03 §T7: "overlapping regions are open at once, each receiving every entry and excursion
+// independently (their histories differ, so their wrong paths may differ: each gets its own)"
+// The caller holds the Tracer's lock.  The targets stand in the order the branch was first seen
+// to go to them, whichever of the templates that end at it ran then.
+// PLAN 02 §6.2: "the target this branch PC has gone to most often on the correct path other than
+// *t*; a tie goes to the earliest observed"
+Targets history_sum(const TemplateStore &store, uint64_t pc)
+{
+    struct Seen {
+        uint64_t met, pc, count;
+    };
+    auto ending = store.by_terminator.find(pc);
+    std::vector<Seen> seen;
+    Targets sum;
+
+    if (ending == store.by_terminator.end()) {
+        return sum;
+    }
+    if (ending->second.size() == 1) {
+        return ending->second.front()->targets;
+    }
+    for (const Template *tmpl : ending->second) {
+        for (size_t k = 0; k < tmpl->targets.size(); k++) {
+            const uint64_t target = tmpl->targets[k].first;
+            auto same = std::find_if(seen.begin(), seen.end(),
+                                     [target](const Seen &known) { return known.pc == target; });
+
+            if (same == seen.end()) {
+                seen.push_back({ tmpl->met[k], target, tmpl->targets[k].second });
+            } else {
+                same->met = std::min(same->met, tmpl->met[k]);
+                same->count += tmpl->targets[k].second;
+            }
+        }
+    }
+    std::sort(seen.begin(), seen.end(),
+              [](const Seen &one, const Seen &other) { return one.met < other.met; });
+    for (const Seen &known : seen) {
+        sum.emplace_back(known.pc, known.count);
+    }
+    return sum;
+}
+
 } // namespace champsim_tracer

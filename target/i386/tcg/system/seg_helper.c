@@ -40,6 +40,20 @@ void helper_syscall(CPUX86State *env, int next_eip_addend)
         raise_exception_err_ra(env, EXCP06_ILLOP, 0, GETPC());
     }
     /*
+     * PLAN 04 §2.5: "**Syscall and exception-return instructions**: each
+     * target's helper, under `plugin_spec_mode`, performs nothing and sets
+     * the PC to `TCGCPUOps::syscall_vector(cpu, insn)`"
+     * A SYSCALL of a wrong-path session writes no register and enters no
+     * kernel: its block ends where the entry would have gone.
+     * PLAN 02a §5: "The emulator reports the instruction, redirects to its
+     * evaluated target, performs none of the call's effects (no host
+     * syscall, no kernel entry, no privilege change)"
+     */
+    if (x86_spec_mode(env)) {
+        x86_spec_redirect(env, X86_VECTOR_SYSCALL, GETPC());
+        return;
+    }
+    /*
      * PLAN 04 §2.3: "each target's synchronous exception delivery (x86
      * `do_interrupt_all` for faults/traps,"
      * SYSCALL enters the kernel itself, with no exception: its entry is

@@ -29,6 +29,12 @@
  * direction, and the value moved"
  */
 #include "qemu/plugin.h"
+/*
+ * PLAN 04 §2.5: "**Raises**: `plugin_deliver_raise` under `plugin_spec_mode`
+ * delivers the `after` with `raise` and then **continues at `pc + len`**"
+ * How the exit a raise leaves by is classed is the hook's to say.
+ */
+#include "accel/tcg/cpu-ops.h"
 
 G_NORETURN void helper_raise_interrupt(CPUX86State *env, int intno,
                                           int next_eip_addend)
@@ -87,6 +93,46 @@ static int check_exception(CPUX86State *env, int intno, int *error_code,
 }
 
 /*
+ * PLAN 04 §2.5: "**Raises**: `plugin_deliver_raise` under `plugin_spec_mode`
+ * delivers the `after` with `raise` and then **continues at `pc + len`**"
+ * A raise of a wrong-path session is told and not taken.  No intercept
+ * sends it to a host, no exception raised before it makes it a double fault
+ * and no third one resets the machine: each is the fault it is.
+ * PLAN 04 §2.5: "no signal is queued (`cpu_loop_exit_sigsegv/sigbus` and
+ * `host_sigbus_handler` leave by the session's landing pad), no handler is
+ * entered, no triple fault."
+ * An instruction's own trap (INT n, INT3, INTO, UD2) performs nothing of
+ * its delivery and leaves the PC where the trap would have gone
+ * (x86_spec_redirect()); a gate that refuses it makes it the fault the gate
+ * raises.  The delivery of a software interrupt is its instruction's own
+ * work, and what it reads of the gate is told as on the correct path; any
+ * other delivery is told nothing of.
+ * PLAN 04 §5: "port I/O, `cr8`, APIC MSRs, MTRR/MCE, `SYSCALL/SYSENTER`
+ * redirect, `raise_interrupt2` report"
+ */
+static G_NORETURN void spec_raise(CPUX86State *env, int intno, int is_int,
+                                  int error_code, int next_eip_addend,
+                                  uintptr_t retaddr)
+{
+    CPUState *cs = env_cpu(env);
+
+    cpu_restore_state(cs, retaddr);
+    cs->exception_index = intno;
+    env->error_code = error_code;
+    env->exception_is_int = is_int;
+    env->exception_next_eip = env->eip + next_eip_addend;
+    env->exception_mem = NULL;
+    if (plugin_trap_owed(cs) &&
+        cs->cc->tcg_ops->exception_class(cs) == RAISE_TRAP) {
+        if (!is_int) {
+            qemu_plugin_mem_hold(cs);
+        }
+        x86_spec_redirect(env, is_int ? X86_VECTOR_SOFT | intno : intno, 0);
+    }
+    cpu_loop_exit(cs);
+}
+
+/*
  * Signal an interruption. It is executed in the main CPU loop.
  * is_int is TRUE if coming from the int instruction. next_eip is the
  * env->eip value AFTER the interrupt instruction. It is only relevant if
@@ -100,6 +146,9 @@ void raise_interrupt2(CPUX86State *env, int intno,
 {
     CPUState *cs = env_cpu(env);
 
+    if (x86_spec_mode(env)) {
+        spec_raise(env, intno, is_int, error_code, next_eip_addend, retaddr);
+    }
     if (!is_int) {
         cpu_svm_check_intercept_param(env, SVM_EXIT_EXCP_BASE + intno,
                                       error_code, retaddr);
@@ -181,6 +230,16 @@ G_NORETURN void helper_icebp(CPUX86State *env)
     env->error_code = 0;
     env->exception_is_int = 0;
     env->exception_next_eip = env->eip;
+    /*
+     * PLAN 04 §2.5: "**Syscall and exception-return instructions**: each
+     * target's helper, under `plugin_spec_mode`, performs nothing and sets
+     * the PC to `TCGCPUOps::syscall_vector(cpu, insn)`"
+     * The INT1 of a wrong-path session enters no handler.
+     */
+    if (x86_spec_mode(env)) {
+        x86_spec_redirect(env, EXCP01_DB, 0);
+        cpu_loop_exit(cs);
+    }
     /*
      * Its delivery is the instruction's, as INT n's is (raise_interrupt2()).
      * PLAN 02a §2: "**Each memory access as it happens**: address, size,

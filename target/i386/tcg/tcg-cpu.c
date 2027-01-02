@@ -308,6 +308,11 @@ static const TCGCPUOps x86_tcg_ops = {
      * of either freeze, idempotent"
      */
     .spec_clock_resync = x86_spec_clock_resync,
+    /*
+     * PLAN 04 §2.5: "x86 the IDT gate / `LSTAR` / `SYSENTER_EIP`, Arm
+     * `VBAR_ELx` + the synchronous offset"
+     */
+    .syscall_vector = x86_syscall_vector,
 #endif /* !CONFIG_USER_ONLY */
 };
 

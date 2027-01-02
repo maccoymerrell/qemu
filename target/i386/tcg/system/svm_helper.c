@@ -223,6 +223,16 @@ void helper_vmrun(CPUX86State *env, int aflag, int next_eip_addend)
 
     cpu_svm_check_intercept_param(env, SVM_EXIT_VMRUN, 0, GETPC());
 
+    /*
+     * PLAN 04 §2.5: "**No host stops**: `hlt`/`wfi`/`wait` set no `halted`
+     * and retire; SVM/SMM mode switches raise `TRAP`;"
+     * A VMRUN of a wrong-path session saves no host state, which goes to
+     * memory by no store of the instruction's, and enters no guest.
+     */
+    if (x86_spec_mode(env)) {
+        x86_spec_refused(env, GETPC());
+    }
+
     qemu_log_mask(CPU_LOG_TB_IN_ASM, "vmrun! " TARGET_FMT_lx "\n", addr);
 
     env->vm_vmcb = addr;
@@ -827,10 +837,19 @@ void helper_svm_check_io(CPUX86State *env, uint32_t port, uint32_t param,
         uint16_t mask = (1 << ((param >> 4) & 7)) - 1;
 
         if (x86_lduw_phys(cs, addr + port / 8) & (mask << (port & 7))) {
-            /* next env->eip */
-            x86_stq_phys(cs,
-                     env->vm_vmcb + offsetof(struct vmcb, control.exit_info_2),
-                     env->eip + next_eip_addend);
+            /*
+             * next env->eip
+             * PLAN 02a §5: "No write reaches guest memory, a device,
+             * page-table accessed or dirty bits, a translation or system
+             * register's effect, a TLB, an interrupt line, a timer or the
+             * halt state."
+             * Nothing of an exit a wrong-path session does not make.
+             */
+            if (!x86_spec_mode(env)) {
+                x86_stq_phys(cs, env->vm_vmcb +
+                             offsetof(struct vmcb, control.exit_info_2),
+                             env->eip + next_eip_addend);
+            }
             cpu_vmexit(env, SVM_EXIT_IOIO, param | (port << 16), GETPC());
         }
     }
@@ -858,6 +877,24 @@ void cpu_vmexit(CPUX86State *env, uint64_t exit_code, uint64_t exit_info_1,
      * intercepts has not.
      */
     env->exception_is_trap = exit_code == SVM_EXIT_VMMCALL;
+    /*
+     * PLAN 04 §2.5: "**No host stops**: `hlt`/`wfi`/`wait` set no `halted`
+     * and retire; SVM/SMM mode switches raise `TRAP`;"
+     * A #VMEXIT of a wrong-path session is told and not made: the control
+     * block, which is the host's memory, is not written, and the exit is
+     * left pending for no one.  An instruction the host intercepts has
+     * raised; the VMMCALL has made its call, and its block ends where the
+     * host goes on.
+     * PLAN 04 §2.5: "**Syscall and exception-return instructions**: each
+     * target's helper, under `plugin_spec_mode`, performs nothing and sets
+     * the PC to `TCGCPUOps::syscall_vector(cpu, insn)`"
+     */
+    if (x86_spec_mode(env)) {
+        if (env->exception_is_trap) {
+            x86_spec_redirect(env, X86_VECTOR_VMMCALL, 0);
+        }
+        cpu_loop_exit(cs);
+    }
     x86_stq_phys(cs, env->vm_vmcb + offsetof(struct vmcb, control.exit_code),
              exit_code);
 

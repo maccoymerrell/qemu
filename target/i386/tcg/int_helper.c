@@ -26,6 +26,11 @@
 #include "qapi/error.h"
 #include "qemu/guest-random.h"
 #include "helper-tcg.h"
+/*
+ * PLAN 03 §P5: "a read that would change the machine (device, interrupt
+ * acknowledge, entropy) performs no access, supplies the stated stand-in"
+ */
+#include "qemu/plugin.h"
 
 //#define DEBUG_MULDIV
 
@@ -447,6 +452,21 @@ target_ulong HELPER(rdrand)(CPUX86State *env)
     Error *err = NULL;
     target_ulong ret;
 
+    /*
+     * PLAN 04 §2.5: "**Absent reads**: a load whose translation lands
+     * outside RAM/ROM, an interrupt acknowledge, an entropy read, an
+     * unmapped page: no access, value 0, the load position recorded in
+     * `cpu->plugin_spec_absent` for the instruction;"
+     * A wrong-path session draws nothing from the entropy source: what the
+     * read fed is told absent, and the flags are those of a read that
+     * succeeded.
+     */
+    if (x86_spec_mode(env)) {
+        spec_loaded(env_cpu(env), true);
+        env->cc_src = CC_C;
+        env->cc_op = CC_OP_EFLAGS;
+        return 0;
+    }
     if (qemu_guest_getrandom(&ret, sizeof(ret), &err) < 0) {
         qemu_log_mask(LOG_UNIMP, "rdrand: Crypto failure: %s",
                       error_get_pretty(err));

@@ -212,6 +212,15 @@ void helper_rsm(CPUX86State *env)
      */
     uint64_t root_was = x86_cr3_root(env);
 
+    /*
+     * PLAN 04 §2.5: "**No host stops**: `hlt`/`wfi`/`wait` set no `halted`
+     * and retire; SVM/SMM mode switches raise `TRAP`;"
+     * An RSM of a wrong-path session leaves system management mode for no
+     * other: the state its return would load stays where it is.
+     */
+    if (x86_spec_mode(env)) {
+        x86_spec_refused(env, GETPC());
+    }
     sm_state = env->smbase + 0x8000;
 #ifdef TARGET_X86_64
     cpu_load_efer(env, x86_ldq_phys(cs, sm_state + 0x7ed0));

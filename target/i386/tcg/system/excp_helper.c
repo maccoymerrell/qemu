@@ -193,6 +193,15 @@ static bool ptw_setl_slow(const PTETranslate *in, uint32_t old, uint32_t new)
  */
 static inline bool ptw_setl(const PTETranslate *in, uint32_t old, uint32_t set)
 {
+    /*
+     * PLAN 04 §2.5: "MIPS Count/Compare, VPE control, `Random`; page-table
+     * A/D writeback on all four."
+     * A wrong-path session's walk goes on as if the accessed and dirty bits
+     * had been set, and the entry in memory is left as it was.
+     */
+    if (x86_spec_mode(in->env)) {
+        return true;
+    }
     if ((set & ~old) && in->walk == X86_WALK_ACCESS) {
         uint32_t new = old | set;
         if (likely(in->haddr)) {
@@ -639,9 +648,18 @@ static G_NORETURN void raise_stage2(CPUX86State *env, TranslateFault *err,
         g_assert_not_reached();
     }
 
-    x86_stq_phys(env_cpu(env),
-                 env->vm_vmcb + offsetof(struct vmcb, control.exit_info_2),
-                 err->cr2);
+    /*
+     * PLAN 02a §5: "No write reaches guest memory, a device, page-table
+     * accessed or dirty bits, a translation or system register's effect, a
+     * TLB, an interrupt line, a timer or the halt state."
+     * The control block is the host's memory, and a wrong-path session's
+     * fault leaves there nothing of an exit that is not made (cpu_vmexit()).
+     */
+    if (!x86_spec_mode(env)) {
+        x86_stq_phys(env_cpu(env),
+                     env->vm_vmcb + offsetof(struct vmcb, control.exit_info_2),
+                     err->cr2);
+    }
     cpu_vmexit(env, SVM_EXIT_NPF, exit_info_1, retaddr);
 }
 
@@ -759,6 +777,17 @@ bool x86_cpu_tlb_fill(CPUState *cs, vaddr addr, int size,
         raise_stage2(env, &err, retaddr);
     }
 
+    /*
+     * PLAN 02 §6.3: "A back-end fault is never taken on a squashed path"
+     * The fault of a wrong-path session is told and not delivered: the
+     * register a delivery loads the faulting address into keeps what it
+     * held, nothing of it is held for a delivery to come, and the control
+     * block of a host that intercepts it is not written.
+     */
+    if (x86_spec_mode(env)) {
+        raise_exception_err_ra(env, err.exception_index, err.error_code,
+                               retaddr);
+    }
     if (env->intercept_exceptions & (1 << err.exception_index)) {
         /* cr2 is not modified in case of exceptions */
         x86_stq_phys(cs, env->vm_vmcb +

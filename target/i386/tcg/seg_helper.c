@@ -551,8 +551,18 @@ static int switch_tss_ra(CPUX86State *env, int tss_selector,
     env->tr.limit = tss_limit;
     env->tr.flags = e2 & ~DESC_TSS_BUSY_MASK;
 
+    /*
+     * PLAN 02 §6.3: "Privilege and translation regime stay as they were at
+     * the terminator."
+     * The page tables of the task a wrong-path session switches to go
+     * beside the register, as the session's own write of it does.
+     */
     if ((type & 8) && (env->cr[0] & CR0_PG_MASK)) {
-        cpu_x86_update_cr3(env, new_cr3);
+        if (x86_spec_mode(env)) {
+            x86_spec_write(env, X86_SPEC_CR3, new_cr3);
+        } else {
+            cpu_x86_update_cr3(env, new_cr3);
+        }
     }
 
     /* load all registers without an exception, then reload them with
@@ -1113,6 +1123,307 @@ static void do_interrupt64(CPUX86State *env, int intno, int is_int,
 }
 #endif /* TARGET_X86_64 */
 
+/*
+ * PLAN 04 §2.5: "x86 the IDT gate / `LSTAR` / `SYSENTER_EIP`, Arm `VBAR_ELx`
+ * + the synchronous offset"
+ * What an instruction of a wrong-path session that enters or leaves a
+ * handler is evaluated to, read from the state and the tables as its
+ * performance would read them, with nothing performed: the linear address
+ * it sends control to, or the exception it raises instead with its code.
+ * PLAN 03 §P5: "a `SYSCALL`/`ERET` instruction is reported with
+ * `outcome.target` = its evaluated target, performs nothing, and the block
+ * ends there"
+ */
+typedef struct SpecTarget {
+    target_ulong pc;
+    int fault;
+    int error_code;
+} SpecTarget;
+
+/* The base of the code segment @selector names; false where it names none. */
+static bool spec_code_base(CPUX86State *env, int selector, uintptr_t ra,
+                           target_ulong *base)
+{
+    uint32_t e1, e2;
+
+    if (!(env->cr[0] & CR0_PE_MASK) || (env->eflags & VM_MASK)) {
+        *base = (selector & 0xffff) << 4;
+        return true;
+    }
+    if ((selector & 0xfffc) == 0 ||
+        load_segment_ra(env, &e1, &e2, selector, ra) != 0 ||
+        !(e2 & DESC_S_MASK) || !(e2 & DESC_CS_MASK)) {
+        return false;
+    }
+    *base = (env->hflags & HF_LMA_MASK) && (e2 & DESC_L_MASK) ?
+            0 : get_seg_base(e1, e2);
+    return true;
+}
+
+/*
+ * Where a task begins: the EIP its state segment holds, in the code segment
+ * it holds.  A task gate enters one, and an IRET with NT set returns to one.
+ */
+static bool spec_task(CPUX86State *env, int tss_selector, SpecTarget *t)
+{
+    target_ulong tss, base;
+    uint32_t e1, e2;
+    bool wide;
+
+    t->fault = EXCP0A_TSS;
+    t->error_code = tss_selector & 0xfffc;
+    if ((tss_selector & 4) ||
+        load_segment(env, &e1, &e2, tss_selector) != 0 ||
+        (e2 & DESC_S_MASK)) {
+        return false;
+    }
+    tss = get_seg_base(e1, e2);
+    wide = (e2 >> DESC_TYPE_SHIFT) & 8;
+    if (!spec_code_base(env, cpu_lduw_kernel(env, tss + (wide ? 0x4c : 0x24)),
+                        0, &base)) {
+        return false;
+    }
+    t->pc = base + (wide ? cpu_ldl_kernel(env, tss + 0x20)
+                         : cpu_lduw_kernel(env, tss + 0x0e));
+    return true;
+}
+
+#ifdef CONFIG_USER_ONLY
+/*
+ * PLAN 02a §2: "Nothing an instruction's implementation does beyond the
+ * architecture is reported: no merge reads, no temporaries"
+ * The word of the gate at @ptr that says who may ask for it.  A user-mode
+ * program's table is the emulator's stand-in for one it does not map: the
+ * read is held, as the delivery's own is on the correct path.
+ */
+static uint32_t spec_gate_user(CPUX86State *env, target_ulong ptr)
+{
+    void *held = qemu_plugin_mem_hold(env_cpu(env));
+    uint32_t e2 = cpu_ldl_kernel(env, ptr + 4);
+
+    qemu_plugin_mem_release(env_cpu(env), held);
+    return e2;
+}
+#endif
+
+/*
+ * Where the gate of vector @intno enters its handler.  The checks are the
+ * delivery's own (do_interrupt64(), do_interrupt_protected()): a gate it
+ * refuses is the fault of the instruction that asked for it.  In user mode
+ * the handlers are the host's, and the gate says only who may ask.
+ */
+static bool spec_gate(CPUX86State *env, int intno, bool is_int, SpecTarget *t)
+{
+    int cpl = env->hflags & HF_CPL_MASK;
+    SegmentCache *dt = &env->idt;
+    bool wide = env->hflags & HF_LMA_MASK;
+    target_ulong ptr = dt->base + intno * (wide ? 16 : 8);
+    uint32_t e1, e2, e3 = 0, e4;
+    target_ulong base;
+    int type;
+
+    t->fault = EXCP0D_GPF;
+    t->error_code = intno * 8 + 2;
+#ifdef CONFIG_USER_ONLY
+    e2 = spec_gate_user(env, ptr);
+    return !is_int || ((e2 >> DESC_DPL_SHIFT) & 3) >= cpl;
+#endif
+    if (!(env->cr[0] & CR0_PE_MASK)) {
+        ptr = dt->base + intno * 4;
+        if (intno * 4 + 3 > dt->limit) {
+            return false;
+        }
+        t->pc = (cpu_lduw_kernel(env, ptr + 2) << 4) +
+                cpu_lduw_kernel(env, ptr);
+        return true;
+    }
+    if (intno * (wide ? 16 : 8) + (wide ? 15 : 7) > dt->limit) {
+        return false;
+    }
+    load_descriptor(env, ptr, &e1, &e2, 0);
+    if (wide) {
+        load_descriptor(env, ptr + 8, &e3, &e4, 0);
+    }
+    type = (e2 >> DESC_TYPE_SHIFT) & 0x1f;
+    if (type != 14 && type != 15 &&
+        (wide || (type != 5 && type != 6 && type != 7))) {
+        return false;
+    }
+    if (is_int && ((e2 >> DESC_DPL_SHIFT) & 3) < cpl) {
+        return false;
+    }
+    if (!(e2 & DESC_P_MASK)) {
+        t->fault = EXCP0B_NOSEG;
+        return false;
+    }
+    if (type == 5) {
+        return spec_task(env, e1 >> 16, t);
+    }
+    t->error_code = (e1 >> 16) & 0xfffc;
+    if (!spec_code_base(env, e1 >> 16, 0, &base)) {
+        return false;
+    }
+    t->pc = base + (((target_ulong)e3 << 32) | (e2 & 0xffff0000) |
+                    (e1 & 0x0000ffff));
+    return true;
+}
+
+/*
+ * Where an IRET returns: the instruction pointer and the code segment its
+ * frame holds, loaded from the stack as the return loads them and with the
+ * stack pointer left where it is.
+ * PLAN 04 §2.5: "for an exception return the restored PC) and exits the
+ * block; user mode: `outcome.target = NONE`."
+ */
+static bool spec_iret(CPUX86State *env, int shift, bool real, uintptr_t ra,
+                      SpecTarget *t)
+{
+    StackAccess sa = {
+        .env = env, .ra = ra, .sp = env->regs[R_ESP],
+        .ss_base = env->segs[R_SS].base,
+        .sp_mask = shift == 2 ? -1 : get_sp_mask(env->segs[R_SS].flags),
+        .mmu_index = x86_mmu_index_pl(env, real ? 0 :
+                                           env->hflags & HF_CPL_MASK),
+    };
+    target_ulong eip, base;
+    int cs;
+
+    t->fault = EXCP0D_GPF;
+    if (!real && (env->eflags & NT_MASK)) {
+        if (env->hflags & HF_LMA_MASK) {
+            return false;
+        }
+        return spec_task(env, cpu_lduw_kernel_ra(env, env->tr.base, ra), t);
+    }
+#ifdef TARGET_X86_64
+    if (shift == 2) {
+        eip = popq(&sa);
+        cs = popq(&sa) & 0xffff;
+    } else
+#endif
+    if (shift == 1) {
+        eip = popl(&sa);
+        cs = popl(&sa) & 0xffff;
+        /* The frame's VM flag returns to virtual-8086 mode from the
+         * supervisor's level alone, and not at all in long mode. */
+        if (!real && (popl(&sa) & VM_MASK) &&
+            !(env->hflags & (HF_CPL_MASK | HF_LMA_MASK))) {
+            t->pc = (cs << 4) + (eip & 0xffff);
+            return true;
+        }
+    } else {
+        eip = popw(&sa);
+        cs = popw(&sa);
+    }
+    t->error_code = cs & 0xfffc;
+    if (!spec_code_base(env, cs, ra, &base)) {
+        return false;
+    }
+    t->pc = base + eip;
+    return true;
+}
+
+/*
+ * PLAN 04 §2.5: "x86 the IDT gate / `LSTAR` / `SYSENTER_EIP`, Arm `VBAR_ELx`
+ * + the synchronous offset"
+ * Where the instruction @insn (helper-tcg.h) sends control.  A VMMCALL the
+ * host intercepts goes on in the host, after its VMRUN.
+ */
+static bool spec_target(CPUX86State *env, int insn, uintptr_t ra,
+                        SpecTarget *t)
+{
+    if (insn < X86_VECTOR_SYSCALL) {
+        return spec_gate(env, insn & 0xff, insn & X86_VECTOR_SOFT, t);
+    }
+    switch (insn & ~0xf) {
+    case X86_VECTOR_SYSRET:
+        t->pc = (insn & 0xf) == 2 ? env->regs[R_ECX]
+                                  : (uint32_t)env->regs[R_ECX];
+        return true;
+    case X86_VECTOR_SYSEXIT:
+        t->pc = (insn & 0xf) == 2 ? env->regs[R_EDX]
+                                  : (uint32_t)env->regs[R_EDX];
+        return true;
+    case X86_VECTOR_IRET:
+    case X86_VECTOR_IRET_REAL:
+        return spec_iret(env, insn & 0xf,
+                         (insn & ~0xf) == X86_VECTOR_IRET_REAL, ra, t);
+    default:
+        break;
+    }
+    switch (insn) {
+    case X86_VECTOR_SYSENTER:
+        t->pc = env->sysenter_eip;
+        return true;
+#ifndef CONFIG_USER_ONLY
+    case X86_VECTOR_VMMCALL:
+        t->pc = x86_ldq_phys(env_cpu(env), env->vm_hsave +
+                             offsetof(struct vmcb, save.rip));
+        return true;
+#endif
+    default:
+        break;
+    }
+    /* SYSCALL */
+    t->pc = (uint32_t)env->star;
+#ifdef TARGET_X86_64
+    if (env->hflags & HF_LMA_MASK) {
+        t->pc = env->hflags & HF_CS64_MASK ? env->lstar : env->cstar;
+    }
+#endif
+    return true;
+}
+
+/*
+ * PLAN 04 §2.5: "**Syscall and exception-return instructions**: each
+ * target's helper, under `plugin_spec_mode`, performs nothing and sets the
+ * PC to `TCGCPUOps::syscall_vector(cpu, insn)`"
+ * The hook's evaluation is spec_target(), which the helpers ask with the
+ * return address their loads fault by.  In user mode a call of the
+ * system's goes nowhere a session can follow, and the PC stays; an IRET
+ * there is the program's own return.
+ * PLAN 02 §6.3: "A back-end fault is never taken on a squashed path"
+ */
+void x86_spec_redirect(CPUX86State *env, int insn, uintptr_t retaddr)
+{
+    SpecTarget t = {};
+
+    if (!spec_target(env, insn, retaddr, &t)) {
+        raise_exception_err_ra(env, t.fault, t.error_code, retaddr);
+    }
+#ifdef CONFIG_USER_ONLY
+    if (insn < X86_VECTOR_IRET) {
+        return;
+    }
+#endif
+    env->eip = t.pc - env->segs[R_CS].base;
+}
+
+#ifndef CONFIG_USER_ONLY
+uint64_t x86_syscall_vector(CPUState *cs, int insn)
+{
+    SpecTarget t = {};
+
+    return spec_target(cpu_env(cs), insn, 0, &t) ? t.pc : 0;
+}
+
+/*
+ * PLAN 04 §2.5: "**No host stops**: `hlt`/`wfi`/`wait` set no `halted` and
+ * retire; SVM/SMM mode switches raise `TRAP`;"
+ * A VMRUN or an RSM of a wrong-path session switches no world: it leaves by
+ * the exit a trap leaves by, with nothing performed.
+ */
+G_NORETURN void x86_spec_refused(CPUX86State *env, uintptr_t retaddr)
+{
+    CPUState *cs = env_cpu(env);
+
+    cpu_restore_state(cs, retaddr);
+    cs->exception_index = EXCP_VMEXIT;
+    env->exception_is_trap = true;
+    cpu_loop_exit(cs);
+}
+#endif
+
 void helper_sysret(CPUX86State *env, int dflag)
 {
     int cpl, selector;
@@ -1123,6 +1434,18 @@ void helper_sysret(CPUX86State *env, int dflag)
     cpl = env->hflags & HF_CPL_MASK;
     if (!(env->cr[0] & CR0_PE_MASK) || cpl != 0) {
         raise_exception_err_ra(env, EXCP0D_GPF, 0, GETPC());
+    }
+    /*
+     * PLAN 04 §2.5: "for an exception return the restored PC) and exits the
+     * block; user mode: `outcome.target = NONE`."
+     * A return of a wrong-path session restores nothing: the mode, the
+     * segments and the flags stay as they were.
+     * PLAN 02 §6.3: "Privilege and translation regime stay as they were at
+     * the terminator."
+     */
+    if (x86_spec_mode(env)) {
+        x86_spec_redirect(env, X86_VECTOR_SYSRET + dflag, GETPC());
+        return;
     }
     selector = (env->star >> 48) & 0xffff;
 #ifdef TARGET_X86_64
@@ -2002,6 +2325,14 @@ void helper_iret_real(CPUX86State *env, int shift)
     int eflags_mask;
     StackAccess sa;
 
+    /*
+     * PLAN 04 §2.5: "for an exception return the restored PC) and exits the
+     * block; user mode: `outcome.target = NONE`."
+     */
+    if (x86_spec_mode(env)) {
+        x86_spec_redirect(env, X86_VECTOR_IRET_REAL + shift, GETPC());
+        return;
+    }
     sa.env = env;
     sa.ra = GETPC();
     sa.mmu_index = x86_mmu_index_pl(env, 0);
@@ -2114,7 +2445,16 @@ static inline void helper_ret_protected(CPUX86State *env, int shift,
             new_cs = popl(&sa) & 0xffff;
             if (is_iret) {
                 new_eflags = popl(&sa);
-                if (new_eflags & VM_MASK) {
+                /*
+                 * PLAN 01 §1: "The tracer models **what a real processor
+                 * physically does** on every line it"
+                 * The frame's VM flag returns to virtual-8086 mode from
+                 * the supervisor's level alone, and long mode has none:
+                 * elsewhere the flag is not loaded and the return is
+                 * protected mode's.
+                 */
+                if ((new_eflags & VM_MASK) && cpl == 0 &&
+                    !(env->hflags & HF_LMA_MASK)) {
                     goto return_to_vm86;
                 }
             }
@@ -2297,6 +2637,18 @@ void helper_iret_protected(CPUX86State *env, int shift, int next_eip)
     int tss_selector, type;
     uint32_t e1, e2;
 
+    /*
+     * PLAN 04 §2.5: "for an exception return the restored PC) and exits the
+     * block; user mode: `outcome.target = NONE`."
+     * An IRET of a wrong-path session restores nothing: its block ends at
+     * the PC its frame, or the task it returns to, holds.
+     * PLAN 02 §6.3: "Privilege and translation regime stay as they were at
+     * the terminator."
+     */
+    if (x86_spec_mode(env)) {
+        x86_spec_redirect(env, X86_VECTOR_IRET + shift, GETPC());
+        return;
+    }
     /* specific case for TSS */
     if (env->eflags & NT_MASK) {
 #ifdef TARGET_X86_64
@@ -2337,6 +2689,17 @@ void helper_sysenter(CPUX86State *env)
 {
     if (env->sysenter_cs == 0) {
         raise_exception_err_ra(env, EXCP0D_GPF, 0, GETPC());
+    }
+    /*
+     * PLAN 04 §2.5: "**Syscall and exception-return instructions**: each
+     * target's helper, under `plugin_spec_mode`, performs nothing and sets
+     * the PC to `TCGCPUOps::syscall_vector(cpu, insn)`"
+     * A SYSENTER of a wrong-path session enters no kernel: its block ends
+     * where the entry would have gone.
+     */
+    if (x86_spec_mode(env)) {
+        x86_spec_redirect(env, X86_VECTOR_SYSENTER, GETPC());
+        return;
     }
 #ifndef CONFIG_USER_ONLY
     /*
@@ -2385,6 +2748,14 @@ void helper_sysexit(CPUX86State *env, int dflag)
     cpl = env->hflags & HF_CPL_MASK;
     if (env->sysenter_cs == 0 || cpl != 0) {
         raise_exception_err_ra(env, EXCP0D_GPF, 0, GETPC());
+    }
+    /*
+     * PLAN 04 §2.5: "for an exception return the restored PC) and exits the
+     * block; user mode: `outcome.target = NONE`."
+     */
+    if (x86_spec_mode(env)) {
+        x86_spec_redirect(env, X86_VECTOR_SYSEXIT + dflag, GETPC());
+        return;
     }
 #ifdef TARGET_X86_64
     if (dflag == 2) {

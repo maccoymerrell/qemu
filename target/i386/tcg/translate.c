@@ -1189,6 +1189,37 @@ static void x86_facts_illegal(DisasContext *s)
 }
 
 /*
+ * PLAN 02a §5: "A write to such a register still updates the value younger
+ * session reads see."
+ * Control register @reg, read into @v, in the translation of a wrong-path
+ * session: @v is what the session wrote beside the register, where it wrote
+ * (x86_spec_read()).  The read is the register's own on either path, and no
+ * other translation has these operations.
+ * PLAN 02a §0: "QEMU's own translation is otherwise unchanged"
+ */
+static void gen_spec_cr(DisasContext *s, TCGv v, int reg)
+{
+    static const int8_t which[] = {
+        X86_SPEC_CR0, -1, -1, X86_SPEC_CR3, X86_SPEC_CR4,
+    };
+    TCGv written, beside;
+    TCGv_i64 wide;
+
+    if (!(tb_cflags(s->base.tb) & CF_FORCE_SLOW) || which[reg] < 0) {
+        return;
+    }
+    written = tcg_temp_new();
+    beside = tcg_temp_new();
+    wide = tcg_temp_new_i64();
+    tcg_gen_ld8u_tl(written, tcg_env, offsetof(CPUX86State, spec_written));
+    tcg_gen_andi_tl(written, written, 1 << which[reg]);
+    tcg_gen_ld_i64(wide, tcg_env,
+                   offsetof(CPUX86State, spec_reg[which[reg]]));
+    tcg_gen_trunc_i64_tl(beside, wide);
+    tcg_gen_movcond_tl(TCG_COND_NE, v, written, tcg_constant_tl(0), beside, v);
+}
+
+/*
  * One access of the instruction, of @bytes at the address A0 holds less
  * @back, stated where the emulator has made it: whatever pieces it moved it
  * in, and whether or not its own operations report them, it is delivered
@@ -6135,6 +6166,11 @@ static void gen_multi0F(DisasContext *s, X86DecodedInsn *decode)
             gen_svm_check_intercept(s, SVM_EXIT_READ_CR0);
             tcg_gen_ld_tl(s->T0, tcg_env, offsetof(CPUX86State, cr[0]));
             /*
+             * PLAN 02a §5: "A write to such a register still updates the
+             * value younger session reads see."
+             */
+            gen_spec_cr(s, s->T0, 0);
+            /*
              * In 32-bit mode, the higher 16 bits of the destination
              * register are undefined.  In practice CR0[31:0] is stored
              * just like in 64-bit mode.
@@ -6179,6 +6215,11 @@ static void gen_multi0F(DisasContext *s, X86DecodedInsn *decode)
              * PE cannot be set to zero if already set to one.
              */
             tcg_gen_ld_tl(s->T1, tcg_env, offsetof(CPUX86State, cr[0]));
+            /*
+             * PLAN 02a §5: "A write to such a register still updates the
+             * value younger session reads see."
+             */
+            gen_spec_cr(s, s->T1, 0);
             tcg_gen_andi_tl(s->T0, s->T0, 0xf);
             tcg_gen_andi_tl(s->T1, s->T1, ~0xe);
             tcg_gen_or_tl(s->T0, s->T0, s->T1);
@@ -6541,6 +6582,22 @@ static void x86_read_seg(CPUX86State *env, uint16_t id, uint8_t *buf)
     x86_read_segment(&env->segs[id - X86_SYS_SEG], buf);
 }
 
+/*
+ * PLAN 02a §5: "A write to such a register still updates the value younger
+ * session reads see."
+ * CR0, CR3 or CR4: the register, or what a wrong-path session wrote beside
+ * it, which is the value its instruction left.
+ */
+static void x86_read_cr(CPUX86State *env, uint16_t id, uint8_t *buf)
+{
+    int reg = id - X86_SYS_CR;
+    int which = reg == 0 ? X86_SPEC_CR0 : reg == 3 ? X86_SPEC_CR3
+                                                   : X86_SPEC_CR4;
+
+    stn_le_p(buf, sizeof(target_ulong),
+             x86_spec_read(env, which, env->cr[reg]));
+}
+
 static void x86_read_sys(CPUX86State *env, uint16_t id, uint8_t *buf)
 {
     const SegmentCache *table = id == X86_SYS_GDTR ? &env->gdt : &env->idt;
@@ -6664,6 +6721,14 @@ static void x86_insn_facts_regfile(void)
             insn_facts_regfile_role(offsetof(CPUX86State, cr[i]),
                                     REG_ROLE_SYS, X86_SYS_CR + i,
                                     sizeof(target_ulong));
+        }
+        /*
+         * PLAN 02a §5: "A write to such a register still updates the value
+         * younger session reads see."
+         */
+        if (i == 0 || i == 3 || i == 4) {
+            insn_facts_regfile_reader(REG_ROLE_SYS, X86_SYS_CR + i,
+                                      sizeof(target_ulong), x86_read_cr);
         }
     }
     for (int i = 0; i < 6; i++) {

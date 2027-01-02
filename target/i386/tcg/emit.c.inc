@@ -287,6 +287,11 @@ static void gen_load(DisasContext *s, X86DecodedInsn *decode, int opn, TCGv v)
             gen_helper_read_cr8(v, tcg_env);
         } else {
             tcg_gen_ld_tl(v, tcg_env, offsetof(CPUX86State, cr[op->n]));
+            /*
+             * PLAN 02a §5: "A write to such a register still updates the
+             * value younger session reads see."
+             */
+            gen_spec_cr(s, v, op->n);
         }
         break;
     case X86_OP_DR:
@@ -1628,6 +1633,11 @@ static void gen_BOUND(DisasContext *s, X86DecodedInsn *decode)
      * translator computed for its own block chaining (03 P1)"
      */
     x86_facts_branch(s, KIND_SYSCALL, FLAG_CONDITIONAL);
+    /*
+     * PLAN 04 §2.5: "also supplies `InsnExec.vector` for an unfired
+     * conditional trap (P2)"
+     */
+    insn_facts_trap(tcg_ctx->insn_facts, EXCP05_BOUND);
     /*
      * The two bounds the helper loads.
      * PLAN 04 §2.1: "one load or store position the instruction performs
@@ -3407,6 +3417,12 @@ static void gen_INTO(DisasContext *s, X86DecodedInsn *decode)
      * translator computed for its own block chaining (03 P1)"
      */
     x86_facts_branch(s, KIND_SYSCALL, FLAG_CONDITIONAL);
+    /*
+     * PLAN 04 §2.5: "also supplies `InsnExec.vector` for an unfired
+     * conditional trap (P2)"
+     * The software interrupt its helper raises, as the hook is asked of one.
+     */
+    insn_facts_trap(tcg_ctx->insn_facts, X86_VECTOR_SOFT | EXCP04_INTO);
     x86_facts_interrupt(s, true);
     gen_update_cc_op(s);
     gen_update_eip_cur(s);

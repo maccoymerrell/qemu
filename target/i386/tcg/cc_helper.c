@@ -336,6 +336,18 @@ target_ulong helper_read_eflags(CPUX86State *env)
 
 void helper_clts(CPUX86State *env)
 {
+    /*
+     * PLAN 02a §5: "A write to such a register still updates the value
+     * younger session reads see."
+     * A wrong-path session's CLTS is a write of CR0, which goes beside it
+     * as every such write does (helper_write_crN()).
+     */
+    if (x86_spec_mode(env)) {
+        x86_spec_write(env, X86_SPEC_CR0,
+                       x86_spec_read(env, X86_SPEC_CR0, env->cr[0]) &
+                       ~CR0_TS_MASK);
+        return;
+    }
     env->cr[0] &= ~CR0_TS_MASK;
     env->hflags &= ~HF_TS_MASK;
 }

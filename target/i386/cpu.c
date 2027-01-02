@@ -31,6 +31,12 @@
 #include "sev.h"
 #include "qapi/error.h"
 #include "qemu/error-report.h"
+/*
+ * PLAN 04 §2.5: "mark the clock; set `plugin_spec_mode`),
+ * `qemu_plugin_spec_set_pc`,"
+ * cpu_plugin_spec_mode(), which a build without plugins has too.
+ */
+#include "qemu/plugin.h"
 #include "qapi/qapi-visit-machine.h"
 #include "standard-headers/asm-x86/kvm_para.h"
 #include "hw/qdev-properties.h"
@@ -8628,11 +8634,19 @@ static bool x86_cpu_get_paging_enabled(const CPUState *cs)
 }
 #endif /* !CONFIG_USER_ONLY */
 
+/*
+ * PLAN 02 §6.3: "Privilege and translation regime stay as they were at the
+ * terminator."
+ * A wrong-path session is given the PC x86_cpu_get_pc() gives, the linear
+ * address: its instruction pointer is that above the base of the code
+ * segment, which stays.
+ */
 static void x86_cpu_set_pc(CPUState *cs, vaddr value)
 {
     X86CPU *cpu = X86_CPU(cs);
 
-    cpu->env.eip = value;
+    cpu->env.eip = cpu_plugin_spec_mode(cs) ? value - cpu->env.segs[R_CS].base
+                                            : value;
 }
 
 static vaddr x86_cpu_get_pc(CPUState *cs)

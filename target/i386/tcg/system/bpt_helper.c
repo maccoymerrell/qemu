@@ -281,9 +281,18 @@ void helper_set_dr(CPUX86State *env, int reg, target_ulong t0)
         raise_debug_exception_ra(env, false, GETPC());
     }
 
+    /*
+     * PLAN 04 §2.5: "Each applies the architectural-register half (rolled
+     * back) and skips the device half."
+     * A debug register a wrong-path session writes holds what its reads
+     * find.  The breakpoints and watchpoints the vCPU keeps for the
+     * registers of the correct path are held by pointers a session's state
+     * has copies of, and are not the session's to move.
+     */
     if (reg < 4) {
         if (hw_breakpoint_enabled(env->dr[7], reg)
-            && hw_breakpoint_type(env->dr[7], reg) != DR7_TYPE_IO_RW) {
+            && hw_breakpoint_type(env->dr[7], reg) != DR7_TYPE_IO_RW
+            && !x86_spec_mode(env)) {
             hw_breakpoint_remove(env, reg);
             env->dr[reg] = t0;
             hw_breakpoint_insert(env, reg);
@@ -296,6 +305,8 @@ void helper_set_dr(CPUX86State *env, int reg, target_ulong t0)
         }
         if (reg == 6) {
             env->dr[6] = t0 | DR6_FIXED_1;
+        } else if (x86_spec_mode(env)) {
+            env->dr[7] = (uint32_t)t0 | DR7_FIXED_1;
         } else {
             cpu_x86_update_dr7(env, t0);
         }

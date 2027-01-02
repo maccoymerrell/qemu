@@ -1816,6 +1816,22 @@ typedef struct HVFX86LazyFlags {
     target_ulong auxbits;
 } HVFX86LazyFlags;
 
+/*
+ * PLAN 02 §6.3: "Privilege and translation regime stay as they were at the
+ * terminator."
+ * The registers a wrong-path session's write goes beside (spec_reg[]), and
+ * after them the bit of the one that is written where it is kept.
+ */
+enum {
+    X86_SPEC_CR0,
+    X86_SPEC_CR3,
+    X86_SPEC_CR4,
+    X86_SPEC_EFER,
+    X86_SPEC_PKRS,
+    X86_SPEC_REGS,
+    X86_SPEC_CR8 = X86_SPEC_REGS,
+};
+
 typedef struct CPUArchState {
     /* standard registers */
     target_ulong regs[CPU_NB_REGS];
@@ -1842,6 +1858,20 @@ typedef struct CPUArchState {
     SegmentCache idt; /* only base and limit are used */
 
     target_ulong cr[5]; /* NOTE: cr1 is unused */
+    /*
+     * PLAN 02 §6.3: "Privilege and translation regime stay as they were at
+     * the terminator."
+     * CR0, CR3, CR4, EFER and PKRS as a wrong-path session wrote them, each
+     * where its bit of @spec_written is set: what the session's younger
+     * reads see, while the registers every translation goes by keep what
+     * they held.  The bit of CR8 says the session wrote the task priority,
+     * which the virtual interrupt control then keeps for its reads.  Rolled
+     * back with the session's state, so none is written outside one.
+     * PLAN 02a §5: "A write to such a register still updates the value
+     * younger session reads see."
+     */
+    uint64_t spec_reg[X86_SPEC_REGS];
+    uint8_t spec_written;
 
     bool pdptrs_valid;
     uint64_t pdptrs[4];
@@ -2406,6 +2436,30 @@ void cpu_clear_ignne(void);
 /* mpx_helper.c */
 void cpu_sync_bndcs_hflags(CPUX86State *env);
 
+/*
+ * PLAN 03 §P5: "While a session is open, on that vCPU: every store and
+ * atomic goes to `store_buffer`; a load reads"
+ * x86_spec_mode(): the wrong-path session of @env's vCPU is open (helper.c).
+ * x86_spec_read(): register @which of spec_reg[] as the session's reads see
+ * it: what the session wrote there, or @held, which the register holds.
+ * x86_spec_write(): a session's write of @val to it, which goes beside it.
+ * PLAN 02a §5: "A write to such a register still updates the value younger
+ * session reads see."
+ */
+bool x86_spec_mode(CPUX86State *env);
+
+static inline uint64_t x86_spec_read(CPUX86State *env, int which,
+                                     uint64_t held)
+{
+    return env->spec_written & (1 << which) ? env->spec_reg[which] : held;
+}
+
+static inline void x86_spec_write(CPUX86State *env, int which, uint64_t val)
+{
+    env->spec_reg[which] = val;
+    env->spec_written |= 1 << which;
+}
+
 /* this function must always be used to load data in the segment
    cache: it synchronizes the hflags with the segment cache values */
 static inline void cpu_x86_load_seg_cache(CPUX86State *env,
@@ -2446,6 +2500,16 @@ static inline void cpu_x86_load_seg_cache(CPUX86State *env,
 #if HF_CPL_MASK != 3
 #error HF_CPL_MASK is hardcoded
 #endif
+            /*
+             * PLAN 02 §6.3: "Privilege and translation regime stay as they
+             * were at the terminator."
+             * A wrong-path session's load of SS, as a far transfer to
+             * another level makes it, leaves the privilege level the one
+             * its fetches are judged at.
+             */
+            if (x86_spec_mode(env)) {
+                cpl = env->hflags & HF_CPL_MASK;
+            }
             env->hflags = (env->hflags & ~HF_CPL_MASK) | cpl;
             /* Possibly switch between BNDCFGS and BNDCFGU */
             cpu_sync_bndcs_hflags(env);

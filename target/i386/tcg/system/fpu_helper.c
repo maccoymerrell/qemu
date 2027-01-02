@@ -31,6 +31,15 @@ void x86_register_ferr_irq(qemu_irq irq)
 
 void fpu_check_raise_ferr_irq(CPUX86State *env)
 {
+    /*
+     * PLAN 04 §2.5: "**Device and global gates**, per target at the writers
+     * 02a §5's leak list names: x86 port I/O, `cr8`/APIC, MSRs;"
+     * FERR# is a line of the interrupt controller's: the pending x87 error
+     * of a wrong-path session asserts none.
+     */
+    if (x86_spec_mode(env)) {
+        return;
+    }
     if (ferr_irq && !(env->hflags2 & HF2_IGNNE_MASK)) {
         bql_lock();
         qemu_irq_raise(ferr_irq);

@@ -1777,7 +1777,14 @@ void plugin_raise_writes(CPUState *cpu, void *place, size_t size)
     struct PluginRaiseHeld held = { .place = place, .size = size };
     GArray *all = cpu->plugin_raise_held;
 
-    if (!cpu->plugin_events_on) {
+    /*
+     * PLAN 03 §P5: "a bulk-memory instruction runs one iteration per
+     * `after`; no event is queued; no device request is issued;"
+     * The raise of a wrong-path session is delivered to no handler, so
+     * nothing is held for a delivery: what is held is the correct path's,
+     * for its next one.
+     */
+    if (!cpu->plugin_events_on || cpu->plugin_spec_mode) {
         return;
     }
     for (guint i = 0; all && i < all->len; i++) {

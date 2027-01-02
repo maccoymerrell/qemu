@@ -26,50 +26,131 @@
 #include "exec/cputlb.h"
 #include "tcg/helper-tcg.h"
 #include "hw/i386/apic.h"
+/*
+ * PLAN 04 §2.5: "the load position recorded in `cpu->plugin_spec_absent`
+ * for the instruction;"
+ */
+#include "qemu/plugin.h"
 
+/*
+ * PLAN 04 §2.5: "**Absent reads**: a load whose translation lands outside
+ * RAM/ROM, an interrupt acknowledge, an entropy read, an unmapped page: no
+ * access, value 0, the load position recorded in `cpu->plugin_spec_absent`
+ * for the instruction;"
+ * A read of a device that a wrong-path session's instruction would make by
+ * no load of memory (a port, a register of the interrupt controller): true
+ * where the session is open, and the read is then not made and is told
+ * absent; the caller gives 0 for it.
+ * PLAN 02 §6.3: "if reading it can change the device, then wrong-path
+ * doesn't read it"
+ */
+static bool spec_device_read(CPUX86State *env)
+{
+    if (!x86_spec_mode(env)) {
+        return false;
+    }
+    spec_loaded(env_cpu(env), true);
+    return true;
+}
+
+/*
+ * PLAN 04 §2.5: "**Device and global gates**, per target at the writers 02a
+ * §5's leak list names: x86 port I/O, `cr8`/APIC, MSRs;"
+ * A wrong-path session's OUT reaches no port, and its IN reads none.
+ */
 void helper_outb(CPUX86State *env, uint32_t port, uint32_t data)
 {
+    if (x86_spec_mode(env)) {
+        return;
+    }
     address_space_stb(&address_space_io, port, data,
                       cpu_get_mem_attrs(env), NULL);
 }
 
 target_ulong helper_inb(CPUX86State *env, uint32_t port)
 {
+    if (spec_device_read(env)) {
+        return 0;
+    }
     return address_space_ldub(&address_space_io, port,
                               cpu_get_mem_attrs(env), NULL);
 }
 
 void helper_outw(CPUX86State *env, uint32_t port, uint32_t data)
 {
+    if (x86_spec_mode(env)) {
+        return;
+    }
     address_space_stw(&address_space_io, port, data,
                       cpu_get_mem_attrs(env), NULL);
 }
 
 target_ulong helper_inw(CPUX86State *env, uint32_t port)
 {
+    if (spec_device_read(env)) {
+        return 0;
+    }
     return address_space_lduw(&address_space_io, port,
                               cpu_get_mem_attrs(env), NULL);
 }
 
 void helper_outl(CPUX86State *env, uint32_t port, uint32_t data)
 {
+    if (x86_spec_mode(env)) {
+        return;
+    }
     address_space_stl(&address_space_io, port, data,
                       cpu_get_mem_attrs(env), NULL);
 }
 
 target_ulong helper_inl(CPUX86State *env, uint32_t port)
 {
+    if (spec_device_read(env)) {
+        return 0;
+    }
     return address_space_ldl(&address_space_io, port,
                              cpu_get_mem_attrs(env), NULL);
 }
 
+/*
+ * PLAN 04 §2.5: "Each applies the architectural-register half (rolled back)
+ * and skips the device half."
+ * The task priority is the interrupt controller's, and reading it there can
+ * bring the controller another (the guest's page of it).  A wrong-path
+ * session reads the priority its own write left in the virtual interrupt
+ * control, and makes no read where it wrote none.
+ */
 target_ulong helper_read_cr8(CPUX86State *env)
 {
     if (!(env->hflags2 & HF2_VINTR_MASK)) {
-        return cpu_get_apic_tpr(env_archcpu(env)->apic_state);
-    } else {
-        return env->int_ctl & V_TPR_MASK;
+        if (!x86_spec_mode(env)) {
+            return cpu_get_apic_tpr(env_archcpu(env)->apic_state);
+        } else if (!(env->spec_written & (1 << X86_SPEC_CR8))) {
+            spec_loaded(env_cpu(env), true);
+            return 0;
+        }
     }
+    return env->int_ctl & V_TPR_MASK;
+}
+
+/*
+ * PLAN 02 §6.3: "Privilege and translation regime stay as they were at the
+ * terminator."
+ * A wrong-path session's write of CR0, CR3 or CR4 (@which) changes no
+ * translation and no mode: true where the session is open.  The value goes
+ * beside the register, where the session's younger reads find it; the
+ * register, which every translation and every helper goes by, keeps the
+ * terminator's, and no entry of a TLB is flushed for it.
+ * PLAN 02a §5: "A write to such a register still updates the value younger
+ * session reads see."
+ */
+static bool spec_write_cr(CPUX86State *env, int which, target_ulong t0)
+{
+    if (!x86_spec_mode(env)) {
+        return false;
+    }
+    x86_spec_write(env, which, t0);
+    return true;
 }
 
 void helper_write_crN(CPUX86State *env, int reg, target_ulong t0)
@@ -85,7 +166,9 @@ void helper_write_crN(CPUX86State *env, int reg, target_ulong t0)
             ((env->cr[0] ^ t0) & ~(CR0_TS_MASK | CR0_MP_MASK))) {
             cpu_vmexit(env, SVM_EXIT_CR0_SEL_WRITE, 0, GETPC());
         }
-        cpu_x86_update_cr0(env, t0);
+        if (!spec_write_cr(env, X86_SPEC_CR0, (uint32_t)t0 | CR0_ET_MASK)) {
+            cpu_x86_update_cr0(env, t0);
+        }
         break;
     case 3:
         if ((env->efer & MSR_EFER_LMA) &&
@@ -95,7 +178,9 @@ void helper_write_crN(CPUX86State *env, int reg, target_ulong t0)
         if (!(env->efer & MSR_EFER_LMA)) {
             t0 &= 0xffffffffUL;
         }
-        cpu_x86_update_cr3(env, t0);
+        if (!spec_write_cr(env, X86_SPEC_CR3, t0)) {
+            cpu_x86_update_cr3(env, t0);
+        }
         break;
     case 4:
         if (t0 & cr4_reserved_bits(env)) {
@@ -105,9 +190,23 @@ void helper_write_crN(CPUX86State *env, int reg, target_ulong t0)
             (env->hflags & HF_CS64_MASK)) {
             raise_exception_ra(env, EXCP0D_GPF, GETPC());
         }
-        cpu_x86_update_cr4(env, t0);
+        if (!spec_write_cr(env, X86_SPEC_CR4, (uint32_t)t0)) {
+            cpu_x86_update_cr4(env, t0);
+        }
         break;
     case 8:
+        /*
+         * PLAN 04 §2.5: "Each applies the architectural-register half
+         * (rolled back) and skips the device half."
+         * The priority a wrong-path session wrote is kept where its reads
+         * find it: the interrupt controller's is not the session's to
+         * change, nor the vCPU's interrupt request.
+         */
+        if (x86_spec_mode(env)) {
+            env->int_ctl = (env->int_ctl & ~V_TPR_MASK) | (t0 & V_TPR_MASK);
+            env->spec_written |= 1 << X86_SPEC_CR8;
+            break;
+        }
         if (!(env->hflags2 & HF2_VINTR_MASK)) {
             bql_lock();
             cpu_set_apic_tpr(env_archcpu(env)->apic_state, t0);
@@ -128,6 +227,30 @@ void helper_write_crN(CPUX86State *env, int reg, target_ulong t0)
     }
 }
 
+/*
+ * PLAN 04 §2.5: "Registers past the marker that a wrong path could write are
+ * gated at their writers instead (x86 MTRR and machine-check banks; Arm
+ * PMSA/SAU)."
+ * Whether model-specific register @index is one whose write a wrong-path
+ * session does not make: the memory type ranges and the machine-check
+ * control and banks, which env keeps past what a session saves and puts
+ * back, and the registers of the interrupt controller in its x2APIC mode,
+ * which are a device's.
+ * PLAN 04 §2.5: "**Device and global gates**, per target at the writers 02a
+ * §5's leak list names: x86 port I/O, `cr8`/APIC, MSRs;"
+ */
+static bool spec_msr_unwritten(CPUX86State *env, uint32_t index)
+{
+    return (index >= MSR_MTRRphysBase(0) && index <= MSR_MTRRphysMask(7)) ||
+           index == MSR_MTRRfix64K_00000 ||
+           index == MSR_MTRRfix16K_80000 || index == MSR_MTRRfix16K_A0000 ||
+           (index >= MSR_MTRRfix4K_C0000 && index <= MSR_MTRRfix4K_F8000) ||
+           index == MSR_MTRRdefType || index == MSR_MCG_CTL ||
+           (index >= MSR_MC0_CTL &&
+            index < MSR_MC0_CTL + (4 * env->mcg_cap & 0xff)) ||
+           (index >= MSR_APIC_START && index <= MSR_APIC_END);
+}
+
 void helper_wrmsr(CPUX86State *env)
 {
     uint64_t val;
@@ -137,6 +260,11 @@ void helper_wrmsr(CPUX86State *env)
 
     val = ((uint32_t)env->regs[R_EAX]) |
         ((uint64_t)((uint32_t)env->regs[R_EDX]) << 32);
+
+    if (x86_spec_mode(env) &&
+        spec_msr_unwritten(env, (uint32_t)env->regs[R_ECX])) {
+        return;
+    }
 
     switch ((uint32_t)env->regs[R_ECX]) {
     case MSR_IA32_SYSENTER_CS:
@@ -153,6 +281,14 @@ void helper_wrmsr(CPUX86State *env)
 
         if (val & MSR_IA32_APICBASE_RESERVED) {
             goto error;
+        }
+        /*
+         * PLAN 04 §2.5: "Each applies the architectural-register half
+         * (rolled back) and skips the device half."
+         * The base is the interrupt controller's own register.
+         */
+        if (x86_spec_mode(env)) {
+            break;
         }
 
         ret = cpu_set_apic_base(env_archcpu(env)->apic_state, val);
@@ -184,8 +320,19 @@ void helper_wrmsr(CPUX86State *env)
             if (env->features[FEAT_8000_0001_EDX] & CPUID_EXT2_FFXSR) {
                 update_mask |= MSR_EFER_FFXSR;
             }
-            cpu_load_efer(env, (env->efer & ~update_mask) |
-                          (val & update_mask));
+            /*
+             * PLAN 02 §6.3: "Privilege and translation regime stay as they
+             * were at the terminator."
+             * A wrong-path session's write goes beside the register, which
+             * keeps the mode it holds.
+             */
+            val = (x86_spec_read(env, X86_SPEC_EFER, env->efer) &
+                   ~update_mask) | (val & update_mask);
+            if (x86_spec_mode(env)) {
+                x86_spec_write(env, X86_SPEC_EFER, val);
+            } else {
+                cpu_load_efer(env, val);
+            }
         }
         break;
     case MSR_STAR:
@@ -197,6 +344,14 @@ void helper_wrmsr(CPUX86State *env)
     case MSR_IA32_PKRS:
         if (val & 0xFFFFFFFF00000000ull) {
             goto error;
+        }
+        /*
+         * PLAN 02 §6.3: "Privilege and translation regime stay as they were
+         * at the terminator."
+         */
+        if (x86_spec_mode(env)) {
+            x86_spec_write(env, X86_SPEC_PKRS, val);
+            break;
         }
         env->pkrs = val;
         tlb_flush(cs);
@@ -346,7 +501,11 @@ void helper_rdmsr(CPUX86State *env)
         val = cpu_get_apic_base(env_archcpu(env)->apic_state);
         break;
     case MSR_EFER:
-        val = env->efer;
+        /*
+         * PLAN 02a §5: "A write to such a register still updates the value
+         * younger session reads see."
+         */
+        val = x86_spec_read(env, X86_SPEC_EFER, env->efer);
         break;
     case MSR_STAR:
         val = env->star;
@@ -355,7 +514,7 @@ void helper_rdmsr(CPUX86State *env)
         val = env->pat;
         break;
     case MSR_IA32_PKRS:
-        val = env->pkrs;
+        val = x86_spec_read(env, X86_SPEC_PKRS, env->pkrs);
         break;
     case MSR_VM_HSAVE_PA:
         val = env->vm_hsave;
@@ -475,6 +634,16 @@ void helper_rdmsr(CPUX86State *env)
         int ret;
         int index = (uint32_t)env->regs[R_ECX] - MSR_APIC_START;
 
+        /*
+         * PLAN 04 §2.5: "**Absent reads**: a load whose translation lands
+         * outside RAM/ROM, an interrupt acknowledge, an entropy read, an
+         * unmapped page: no access, value 0"
+         * A register of the interrupt controller is a device's.
+         */
+        if (spec_device_read(env)) {
+            val = 0;
+            break;
+        }
         bql_lock();
         ret = apic_msr_read(index, &val);
         bql_unlock();
@@ -510,7 +679,15 @@ G_NORETURN void helper_hlt(CPUX86State *env)
     CPUState *cs = env_cpu(env);
 
     do_end_instruction(env);
-    cs->halted = 1;
+    /*
+     * PLAN 04 §2.5: "**No host stops**: `hlt`/`wfi`/`wait` set no `halted`
+     * and retire; SVM/SMM mode switches raise `TRAP`;"
+     * A HLT of a wrong-path session, and the MWAIT that ends as one, leaves
+     * the loop as ever and halts no vCPU: the session goes on after it.
+     */
+    if (!x86_spec_mode(env)) {
+        cs->halted = 1;
+    }
     cs->exception_index = EXCP_HLT;
     cpu_loop_exit(cs);
 }

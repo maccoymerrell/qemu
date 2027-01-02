@@ -138,6 +138,41 @@ void handle_even_inj(CPUX86State *env, int intno, int is_int,
                      int error_code, int is_hw, int rm);
 int exception_has_error_code(int intno);
 
+/*
+ * PLAN 04 §2.5: "**Syscall and exception-return instructions**: each
+ * target's helper, under `plugin_spec_mode`, performs nothing and sets the
+ * PC to `TCGCPUOps::syscall_vector(cpu, insn)`"
+ * The instructions the hook is asked about, as their helpers name them: an
+ * exception by its vector, as the trap of the instruction that raised it
+ * (INT1, UD2); a software interrupt (INT n, INT3, INTO) by its vector with
+ * X86_VECTOR_SOFT, whose gate its privilege is checked against; and each of
+ * the others by one of these, a return with the operand size its helper is
+ * given.
+ * x86_spec_redirect(): a wrong-path session's instruction @insn performs
+ * nothing and leaves the PC where it would send control; in user mode a
+ * call of the system's is sent nowhere a session can follow, and the PC
+ * stays.  Where the instruction would fault instead, that fault is raised.
+ * x86_spec_refused(): a wrong-path session's instruction that would switch
+ * the machine to another world (VMRUN, RSM) performs nothing and is told to
+ * have raised.
+ */
+enum {
+    X86_VECTOR_SOFT = 0x100,
+    X86_VECTOR_SYSCALL = 0x200,
+    X86_VECTOR_SYSENTER,
+    X86_VECTOR_VMMCALL,
+    X86_VECTOR_SYSRET = 0x210,      /* + its dflag */
+    X86_VECTOR_SYSEXIT = 0x220,     /* + its dflag */
+    X86_VECTOR_IRET = 0x230,        /* + its shift */
+    X86_VECTOR_IRET_REAL = 0x240,   /* + its shift */
+};
+
+void x86_spec_redirect(CPUX86State *env, int insn, uintptr_t retaddr);
+G_NORETURN void x86_spec_refused(CPUX86State *env, uintptr_t retaddr);
+#ifndef CONFIG_USER_ONLY
+uint64_t x86_syscall_vector(CPUState *cs, int insn);
+#endif
+
 /* smm_helper.c */
 void do_smm_enter(X86CPU *cpu);
 

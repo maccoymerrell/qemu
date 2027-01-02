@@ -33,6 +33,17 @@ void access_prepare_mmu(X86Access *ret, CPUX86State *env,
 
     if (unlikely(size2)) {
         haddr2 = probe_access(env, vaddr + size1, size2, type, mmu_idx, ra);
+        /*
+         * PLAN 04 §2.5: "`probe_access` and `tlb_vaddr_to_host` return `NULL`
+         * under `plugin_spec_mode` so every bulk helper takes its
+         * instrumented slow path."
+         * An access given no pointer to its first page is made whole by the
+         * helpers (access_ptr()): its second page is probed for its fault
+         * alone, and there is no pointer for it to follow on from.
+         */
+        if (!haddr1) {
+            return;
+        }
         if (haddr2 == haddr1 + size1) {
             ret->size1 = size;
         } else {

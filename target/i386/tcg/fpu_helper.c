@@ -2521,7 +2521,14 @@ static void cpu_set_fpus(CPUX86State *env, uint16_t fpus)
     env->fpus = fpus & ~0x3800 & ~FPUS_B;
     env->fpus |= env->fpus & FPUS_SE ? FPUS_B : 0;
 #if !defined(CONFIG_USER_ONLY)
-    if (!(env->fpus & FPUS_SE)) {
+    /*
+     * PLAN 04 §2.5: "Each applies the architectural-register half (rolled
+     * back) and skips the device half."
+     * IGNNE# is the chipset's latch, kept with the machine's first
+     * processor, which is not always the one that loads this status: a
+     * wrong-path session's load of it deasserts nothing.
+     */
+    if (!(env->fpus & FPUS_SE) && !x86_spec_mode(env)) {
         /*
          * Here the processor deasserts FERR#; in response, the chipset deasserts
          * IGNNE#.

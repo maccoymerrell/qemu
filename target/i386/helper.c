@@ -43,6 +43,17 @@
 #include "tcg/helper-tcg.h"
 #endif
 
+/*
+ * PLAN 03 §P5: "While a session is open, on that vCPU: every store and
+ * atomic goes to `store_buffer`; a load reads"
+ * Whether the wrong-path session of @env's vCPU is open: what x86's gates
+ * ask, those in cpu.h among them.
+ */
+bool x86_spec_mode(CPUX86State *env)
+{
+    return cpu_plugin_spec_mode(env_cpu(env));
+}
+
 void cpu_sync_avx_hflag(CPUX86State *env)
 {
     if ((env->cr[4] & CR4_OSXSAVE_MASK)

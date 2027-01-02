@@ -1583,6 +1583,7 @@ typedef enum SpecEnd {
     SPEC_END_TERMINATOR,
     SPEC_END_IFETCH_FAULT,
     SPEC_END_RERUN,
+    SPEC_END_LIMIT,
 } SpecEnd;
 
 typedef struct Result {
@@ -1596,9 +1597,15 @@ Session qemu_plugin_spec_begin(unsigned int vcpu_index);
 QEMU_PLUGIN_API
 void qemu_plugin_spec_set_pc(Session session, uint64_t pc);
 
-/* Runs until the first kind != KIND_NONE instruction retires. */
+/*
+ * Runs until the first kind != KIND_NONE instruction retires, and no further
+ * than @limit instructions: a block that has run them and has not ended ends
+ * there, by SPEC_END_LIMIT.
+ * PLAN 02a §5: "the session's host memory is bounded by the plugin's budget,
+ * not by a guard."
+ */
 QEMU_PLUGIN_API
-Result qemu_plugin_spec_exec_block(Session session);
+Result qemu_plugin_spec_exec_block(Session session, uint64_t limit);
 
 QEMU_PLUGIN_API
 void qemu_plugin_spec_end(Session session);

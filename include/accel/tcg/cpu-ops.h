@@ -313,6 +313,17 @@ struct TCGCPUOps {
                                           unsigned int perms, bool has_ppage,
                                           uint64_t ppage, void *opaque),
                              void *opaque);
+    /**
+     * @syscall_vector: Where the instruction @insn names goes: the handler
+     * the trap of a system call or a trap instruction enters from the state
+     * @cpu is in, or the PC an exception return restores.  @insn is the
+     * target's own number for the instruction, as its helper knows it: the
+     * exception a trap raises, or the target's name for a return.  Nothing
+     * of @cpu is changed.
+     * PLAN 04 §2.5: "performs nothing and sets the PC to
+     * `TCGCPUOps::syscall_vector(cpu, insn)` — the one hook that"
+     */
+    uint64_t (*syscall_vector)(CPUState *cpu, int insn);
 #endif /* !CONFIG_USER_ONLY */
     /**
      * @exception_class: How the instruction in flight left by the exit

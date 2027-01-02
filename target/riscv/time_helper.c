@@ -21,6 +21,11 @@
 #include "cpu_bits.h"
 #include "time_helper.h"
 #include "hw/intc/riscv_aclint.h"
+/*
+ * PLAN 04 §2.5: "**Device and global gates**, per target at the writers 02a
+ * §5's leak list names"
+ */
+#include "qemu/plugin.h"
 
 static void riscv_vstimer_cb(void *opaque)
 {
@@ -47,7 +52,20 @@ void riscv_timer_write_timecmp(CPURISCVState *env, QEMUTimer *timer,
     uint64_t diff, ns_diff, next;
     RISCVAclintMTimerState *mtimer = env->rdtime_fn_arg;
     uint32_t timebase_freq = mtimer->timebase_freq;
-    uint64_t rtc_r = env->rdtime_fn(env->rdtime_fn_arg) + delta;
+    uint64_t rtc_r;
+
+    /*
+     * PLAN 04 §2.5: "RISC-V `riscv_cpu_interrupt`, `timecmp`; MIPS
+     * Count/Compare, VPE control, `Random`; page-table A/D writeback on all
+     * four."
+     * The compare register a session's instruction wrote is its caller's
+     * to keep and goes back with the rest; the timer that follows it, and
+     * the pending bit the timer drives, are not the session's to move.
+     */
+    if (cpu_plugin_spec_mode(env_cpu(env))) {
+        return;
+    }
+    rtc_r = env->rdtime_fn(env->rdtime_fn_arg) + delta;
 
     if (timecmp <= rtc_r) {
         /*

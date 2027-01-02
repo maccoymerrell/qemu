@@ -62,6 +62,19 @@ static inline bool mmuidx_2stage(int mmu_idx)
     return mmu_idx & MMU_2STAGE_BIT;
 }
 
+/*
+ * PLAN 04 §2.5: "RISC-V `stvec`/`mtvec` by delegation, MIPS `EBase +
+ * 0x180`; for an exception return the restored PC)"
+ * The instructions the syscall_vector hook is asked about: a trap by its
+ * cause (the environment call as the translator raises it, from user
+ * level), and each exception return by one of these.
+ */
+enum {
+    RISCV_VECTOR_SRET = -1,
+    RISCV_VECTOR_MRET = -2,
+    RISCV_VECTOR_MNRET = -3,
+};
+
 /* share data between vector helpers and decode code */
 FIELD(VDATA, VM, 0, 1)
 FIELD(VDATA, LMUL, 1, 3)

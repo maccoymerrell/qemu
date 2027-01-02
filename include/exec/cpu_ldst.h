@@ -323,13 +323,14 @@ uint64_t cpu_ldq_code(CPUArchState *env, abi_ptr addr);
  * access, without causing a guest exception, then return it.
  * Otherwise (TLB entry is for an I/O access, guest software
  * TLB fill required, etc) return NULL.
+ *
+ * PLAN 04 §2.5: "`probe_access` and `tlb_vaddr_to_host` return `NULL` under
+ * `plugin_spec_mode` so every bulk helper takes its instrumented slow path."
+ * In user mode too, where it is the host's address of @addr otherwise.
  */
 #ifdef CONFIG_USER_ONLY
-static inline void *tlb_vaddr_to_host(CPUArchState *env, abi_ptr addr,
-                                      MMUAccessType access_type, int mmu_idx)
-{
-    return g2h(env_cpu(env), addr);
-}
+void *tlb_vaddr_to_host(CPUArchState *env, abi_ptr addr,
+                        MMUAccessType access_type, int mmu_idx);
 #else
 void *tlb_vaddr_to_host(CPUArchState *env, vaddr addr,
                         MMUAccessType access_type, int mmu_idx);

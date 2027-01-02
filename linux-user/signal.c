@@ -771,6 +771,16 @@ void cpu_loop_exit_sigsegv(CPUState *cpu, target_ulong addr,
      * Recorded first: a target's hook may leave by itself.
      */
     plugin_attempt(cpu, addr, access_type == MMU_DATA_STORE);
+    /*
+     * PLAN 04 §2.5: "no signal is queued (`cpu_loop_exit_sigsegv/sigbus` and
+     * `host_sigbus_handler` leave by the session's landing pad)"
+     * The fault of a session's access is reported by the attempt above and
+     * taken by no one: nothing of it is recorded with the guest.
+     */
+    if (cpu_plugin_spec_mode(cpu)) {
+        cpu->exception_index = EXCP_INTERRUPT;
+        cpu_loop_exit_restore(cpu, ra);
+    }
     if (tcg_ops->record_sigsegv) {
         tcg_ops->record_sigsegv(cpu, addr, access_type, maperr, ra);
     }
@@ -793,6 +803,14 @@ void cpu_loop_exit_sigbus(CPUState *cpu, target_ulong addr,
      * Recorded first: a target's hook may leave by itself.
      */
     plugin_attempt(cpu, addr, access_type == MMU_DATA_STORE);
+    /*
+     * PLAN 04 §2.5: "no signal is queued (`cpu_loop_exit_sigsegv/sigbus` and
+     * `host_sigbus_handler` leave by the session's landing pad)"
+     */
+    if (cpu_plugin_spec_mode(cpu)) {
+        cpu->exception_index = EXCP_INTERRUPT;
+        cpu_loop_exit_restore(cpu, ra);
+    }
     if (tcg_ops->record_sigbus) {
         tcg_ops->record_sigbus(cpu, addr, access_type, ra);
     }
@@ -1044,7 +1062,13 @@ static uintptr_t host_sigbus_handler(CPUState *cpu, siginfo_t *info,
         die_from_signal(info);
     }
 
-    if (info->si_code == BUS_ADRALN) {
+    /*
+     * PLAN 04 §2.5: "no signal is queued (`cpu_loop_exit_sigsegv/sigbus` and
+     * `host_sigbus_handler` leave by the session's landing pad)"
+     * Whatever the host's reason, a session's access that it refuses
+     * leaves from here: returning would queue the signal for the guest.
+     */
+    if (info->si_code == BUS_ADRALN || cpu_plugin_spec_mode(cpu)) {
         uintptr_t host_addr = (uintptr_t)info->si_addr;
         abi_ptr guest_addr = h2g_nocheck(host_addr);
 

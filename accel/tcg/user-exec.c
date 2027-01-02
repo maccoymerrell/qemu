@@ -786,6 +786,17 @@ int page_unprotect(tb_page_addr_t address, uintptr_t pc)
     return current_tb_invalidated ? 2 : 1;
 }
 
+/*
+ * PLAN 03 §P5: "While a session is open, on that vCPU: every store and
+ * atomic goes to `store_buffer`; a load reads"
+ * A fetch is no load of the session's: it reads memory as it is.
+ * PLAN 02 §6.3: "Instruction fetch never sees a wrong-path store."
+ */
+static bool spec_data(CPUState *cpu, MMUAccessType access_type)
+{
+    return cpu_plugin_spec_mode(cpu) && access_type != MMU_INST_FETCH;
+}
+
 static int probe_access_internal(CPUArchState *env, vaddr addr,
                                  int fault_size, MMUAccessType access_type,
                                  bool nonfault, uintptr_t ra)
@@ -810,8 +821,15 @@ static int probe_access_internal(CPUArchState *env, vaddr addr,
     if (guest_addr_valid_untagged(addr)) {
         int page_flags = page_get_flags(addr);
         if (page_flags & acc_flag) {
+            /*
+             * PLAN 04 §2.5: "`probe_access` and `tlb_vaddr_to_host` return
+             * `NULL` under `plugin_spec_mode` so every bulk helper takes its
+             * instrumented slow path."
+             * A session's data access is sent the way a watched one is.
+             */
             if (access_type != MMU_INST_FETCH
-                && cpu_plugin_mem_cbs_enabled(env_cpu(env))) {
+                && (cpu_plugin_mem_cbs_enabled(env_cpu(env))
+                    || spec_data(env_cpu(env), access_type))) {
                 return TLB_MMIO;
             }
             return 0; /* success */
@@ -837,6 +855,14 @@ int probe_access_flags(CPUArchState *env, vaddr addr, int size,
     g_assert(-(addr | TARGET_PAGE_MASK) >= size);
     flags = probe_access_internal(env, addr, size, access_type, nonfault, ra);
     *phost = (flags & TLB_INVALID_MASK) ? NULL : g2h(env_cpu(env), addr);
+    /*
+     * PLAN 04 §2.5: "`probe_access` and `tlb_vaddr_to_host` return `NULL`
+     * under `plugin_spec_mode` so every bulk helper takes its instrumented
+     * slow path."
+     */
+    if (spec_data(env_cpu(env), access_type)) {
+        *phost = NULL;
+    }
     return flags;
 }
 
@@ -848,8 +874,25 @@ void *probe_access(CPUArchState *env, vaddr addr, int size,
     g_assert(-(addr | TARGET_PAGE_MASK) >= size);
     flags = probe_access_internal(env, addr, size, access_type, false, ra);
     g_assert((flags & ~TLB_MMIO) == 0);
+    /*
+     * PLAN 04 §2.5: "`probe_access` and `tlb_vaddr_to_host` return `NULL`
+     * under `plugin_spec_mode` so every bulk helper takes its instrumented
+     * slow path."
+     */
+    if (spec_data(env_cpu(env), access_type)) {
+        return NULL;
+    }
 
     return size ? g2h(env_cpu(env), addr) : NULL;
+}
+
+void *tlb_vaddr_to_host(CPUArchState *env, abi_ptr addr,
+                        MMUAccessType access_type, int mmu_idx)
+{
+    if (spec_data(env_cpu(env), access_type)) {
+        return NULL;
+    }
+    return g2h(env_cpu(env), addr);
 }
 
 tb_page_addr_t get_page_addr_code_hostp(CPUArchState *env, vaddr addr,
@@ -886,6 +929,23 @@ bool plugin_fetch_page(CPUState *cpu, vaddr addr, unsigned int priv,
         *page = addr;
     }
     return true;
+}
+
+/*
+ * PLAN 04 §2.2: "else a read-back of the bytes just transferred"
+ * In a session the bytes are in its lines, which are found by the host
+ * memory behind them: that of @addr where the guest's map lets the access
+ * the session just made reach it, and NULL where it does not.
+ */
+void *plugin_spec_host(CPUState *cpu, vaddr addr, int mmu_idx, bool is_store)
+{
+    vaddr at = cpu_untagged_addr(cpu, addr);
+    int need = is_store ? PAGE_WRITE_ORG : PAGE_READ;
+
+    if (!guest_addr_valid_untagged(at) || !(page_get_flags(at) & need)) {
+        return NULL;
+    }
+    return g2h_untagged(at);
 }
 
 /*
@@ -1114,6 +1174,108 @@ out:
 
 #include "ldst_atomicity.c.inc"
 
+/*
+ * A session's access reaches no host page, whose protection would have
+ * said what the guest's map allows: the map is asked, for each page of
+ * the @size bytes at @addr, and the access the map refuses raises as the
+ * host's fault would have.
+ * PLAN 04 §2.5: "no signal is queued (`cpu_loop_exit_sigsegv/sigbus` and
+ * `host_sigbus_handler` leave by the session's landing pad)"
+ */
+static void spec_access(CPUState *cpu, vaddr addr, int size,
+                        MMUAccessType access_type, uintptr_t ra)
+{
+    vaddr first = cpu_untagged_addr(cpu, addr);
+    vaddr last = first + size - 1;
+
+    probe_access_internal(cpu_env(cpu), first, size, access_type, false, ra);
+    if ((first ^ last) & TARGET_PAGE_MASK) {
+        probe_access_internal(cpu_env(cpu), last & TARGET_PAGE_MASK, size,
+                              access_type, false, ra);
+    }
+}
+
+/*
+ * PLAN 04 §2.5: "`spec_load(cpu, addr, n, out)` fills from valid line bytes
+ * and then memory."
+ * The value of a session's load as @mop has it, of the bytes at @haddr,
+ * which is the guest's @addr.
+ */
+static void spec_ld_bytes(CPUState *cpu, vaddr addr, void *haddr, int size,
+                          uintptr_t ra, uint8_t *buf)
+{
+    spec_access(cpu, addr, size, MMU_DATA_LOAD, ra);
+    spec_load(cpu, haddr, size, buf);
+    spec_loaded(cpu, false);
+    clear_helper_retaddr();
+}
+
+static uint64_t spec_ld(CPUState *cpu, vaddr addr, void *haddr, MemOp mop,
+                        uintptr_t ra)
+{
+    int size = memop_size(mop);
+    uint8_t buf[8];
+
+    spec_ld_bytes(cpu, addr, haddr, size, ra, buf);
+    return (mop & MO_BSWAP) == MO_BE ? ldn_be_p(buf, size)
+                                     : ldn_le_p(buf, size);
+}
+
+static Int128 spec_ld16(CPUState *cpu, vaddr addr, void *haddr, MemOp mop,
+                        uintptr_t ra)
+{
+    uint8_t buf[16];
+
+    spec_ld_bytes(cpu, addr, haddr, 16, ra, buf);
+    if ((mop & MO_BSWAP) == MO_BE) {
+        return int128_make128(ldq_be_p(buf + 8), ldq_be_p(buf));
+    }
+    return int128_make128(ldq_le_p(buf), ldq_le_p(buf + 8));
+}
+
+/*
+ * PLAN 04 §2.5: "the softmmu and user-mode `do_st*` helpers call
+ * `spec_store` and return;"
+ * The bytes of a session's store of @val as @mop has it go to the
+ * session's lines, by the host memory @haddr the guest's @addr names.
+ */
+static void spec_st_bytes(CPUState *cpu, vaddr addr, void *haddr, int size,
+                          uintptr_t ra, const uint8_t *buf)
+{
+    spec_access(cpu, addr, size, MMU_DATA_STORE, ra);
+    spec_store(cpu, haddr, buf, size);
+    clear_helper_retaddr();
+}
+
+static void spec_st(CPUState *cpu, vaddr addr, void *haddr, MemOp mop,
+                    uintptr_t ra, uint64_t val)
+{
+    int size = memop_size(mop);
+    uint8_t buf[8];
+
+    if ((mop & MO_BSWAP) == MO_BE) {
+        stn_be_p(buf, size, val);
+    } else {
+        stn_le_p(buf, size, val);
+    }
+    spec_st_bytes(cpu, addr, haddr, size, ra, buf);
+}
+
+static void spec_st16(CPUState *cpu, vaddr addr, void *haddr, MemOp mop,
+                      uintptr_t ra, Int128 val)
+{
+    uint8_t buf[16];
+
+    if ((mop & MO_BSWAP) == MO_BE) {
+        stq_be_p(buf, int128_gethi(val));
+        stq_be_p(buf + 8, int128_getlo(val));
+    } else {
+        stq_le_p(buf, int128_getlo(val));
+        stq_le_p(buf + 8, int128_gethi(val));
+    }
+    spec_st_bytes(cpu, addr, haddr, 16, ra, buf);
+}
+
 static uint8_t do_ld1_mmu(CPUState *cpu, vaddr addr, MemOpIdx oi,
                           uintptr_t ra, MMUAccessType access_type)
 {
@@ -1122,6 +1284,13 @@ static uint8_t do_ld1_mmu(CPUState *cpu, vaddr addr, MemOpIdx oi,
 
     cpu_req_mo(TCG_MO_LD_LD | TCG_MO_ST_LD);
     haddr = cpu_mmu_lookup(cpu, addr, get_memop(oi), ra, access_type);
+    /*
+     * PLAN 04 §2.5: "`do_ld*` call `spec_load`; `atomic_mmu_lookup`
+     * returns"
+     */
+    if (unlikely(spec_data(cpu, access_type))) {
+        return spec_ld(cpu, addr, haddr, get_memop(oi), ra);
+    }
     ret = ldub_p(haddr);
     clear_helper_retaddr();
     return ret;
@@ -1136,6 +1305,13 @@ static uint16_t do_ld2_mmu(CPUState *cpu, vaddr addr, MemOpIdx oi,
 
     cpu_req_mo(TCG_MO_LD_LD | TCG_MO_ST_LD);
     haddr = cpu_mmu_lookup(cpu, addr, mop, ra, access_type);
+    /*
+     * PLAN 04 §2.5: "`do_ld*` call `spec_load`; `atomic_mmu_lookup`
+     * returns"
+     */
+    if (unlikely(spec_data(cpu, access_type))) {
+        return spec_ld(cpu, addr, haddr, mop, ra);
+    }
     ret = load_atom_2(cpu, ra, haddr, mop);
     clear_helper_retaddr();
 
@@ -1154,6 +1330,13 @@ static uint32_t do_ld4_mmu(CPUState *cpu, vaddr addr, MemOpIdx oi,
 
     cpu_req_mo(TCG_MO_LD_LD | TCG_MO_ST_LD);
     haddr = cpu_mmu_lookup(cpu, addr, mop, ra, access_type);
+    /*
+     * PLAN 04 §2.5: "`do_ld*` call `spec_load`; `atomic_mmu_lookup`
+     * returns"
+     */
+    if (unlikely(spec_data(cpu, access_type))) {
+        return spec_ld(cpu, addr, haddr, mop, ra);
+    }
     ret = load_atom_4(cpu, ra, haddr, mop);
     clear_helper_retaddr();
 
@@ -1172,6 +1355,13 @@ static uint64_t do_ld8_mmu(CPUState *cpu, vaddr addr, MemOpIdx oi,
 
     cpu_req_mo(TCG_MO_LD_LD | TCG_MO_ST_LD);
     haddr = cpu_mmu_lookup(cpu, addr, mop, ra, access_type);
+    /*
+     * PLAN 04 §2.5: "`do_ld*` call `spec_load`; `atomic_mmu_lookup`
+     * returns"
+     */
+    if (unlikely(spec_data(cpu, access_type))) {
+        return spec_ld(cpu, addr, haddr, mop, ra);
+    }
     ret = load_atom_8(cpu, ra, haddr, mop);
     clear_helper_retaddr();
 
@@ -1191,6 +1381,13 @@ static Int128 do_ld16_mmu(CPUState *cpu, abi_ptr addr,
     tcg_debug_assert((mop & MO_SIZE) == MO_128);
     cpu_req_mo(TCG_MO_LD_LD | TCG_MO_ST_LD);
     haddr = cpu_mmu_lookup(cpu, addr, mop, ra, MMU_DATA_LOAD);
+    /*
+     * PLAN 04 §2.5: "`do_ld*` call `spec_load`; `atomic_mmu_lookup`
+     * returns"
+     */
+    if (unlikely(cpu_plugin_spec_mode(cpu))) {
+        return spec_ld16(cpu, addr, haddr, mop, ra);
+    }
     ret = load_atom_16(cpu, ra, haddr, mop);
     clear_helper_retaddr();
 
@@ -1207,6 +1404,14 @@ static void do_st1_mmu(CPUState *cpu, vaddr addr, uint8_t val,
 
     cpu_req_mo(TCG_MO_LD_ST | TCG_MO_ST_ST);
     haddr = cpu_mmu_lookup(cpu, addr, get_memop(oi), ra, MMU_DATA_STORE);
+    /*
+     * PLAN 04 §2.5: "the softmmu and user-mode `do_st*` helpers call
+     * `spec_store` and return;"
+     */
+    if (unlikely(cpu_plugin_spec_mode(cpu))) {
+        spec_st(cpu, addr, haddr, get_memop(oi), ra, val);
+        return;
+    }
     stb_p(haddr, val);
     clear_helper_retaddr();
 }
@@ -1219,6 +1424,14 @@ static void do_st2_mmu(CPUState *cpu, vaddr addr, uint16_t val,
 
     cpu_req_mo(TCG_MO_LD_ST | TCG_MO_ST_ST);
     haddr = cpu_mmu_lookup(cpu, addr, mop, ra, MMU_DATA_STORE);
+    /*
+     * PLAN 04 §2.5: "the softmmu and user-mode `do_st*` helpers call
+     * `spec_store` and return;"
+     */
+    if (unlikely(cpu_plugin_spec_mode(cpu))) {
+        spec_st(cpu, addr, haddr, mop, ra, val);
+        return;
+    }
 
     if (mop & MO_BSWAP) {
         val = bswap16(val);
@@ -1235,6 +1448,14 @@ static void do_st4_mmu(CPUState *cpu, vaddr addr, uint32_t val,
 
     cpu_req_mo(TCG_MO_LD_ST | TCG_MO_ST_ST);
     haddr = cpu_mmu_lookup(cpu, addr, mop, ra, MMU_DATA_STORE);
+    /*
+     * PLAN 04 §2.5: "the softmmu and user-mode `do_st*` helpers call
+     * `spec_store` and return;"
+     */
+    if (unlikely(cpu_plugin_spec_mode(cpu))) {
+        spec_st(cpu, addr, haddr, mop, ra, val);
+        return;
+    }
 
     if (mop & MO_BSWAP) {
         val = bswap32(val);
@@ -1251,6 +1472,14 @@ static void do_st8_mmu(CPUState *cpu, vaddr addr, uint64_t val,
 
     cpu_req_mo(TCG_MO_LD_ST | TCG_MO_ST_ST);
     haddr = cpu_mmu_lookup(cpu, addr, mop, ra, MMU_DATA_STORE);
+    /*
+     * PLAN 04 §2.5: "the softmmu and user-mode `do_st*` helpers call
+     * `spec_store` and return;"
+     */
+    if (unlikely(cpu_plugin_spec_mode(cpu))) {
+        spec_st(cpu, addr, haddr, mop, ra, val);
+        return;
+    }
 
     if (mop & MO_BSWAP) {
         val = bswap64(val);
@@ -1267,6 +1496,14 @@ static void do_st16_mmu(CPUState *cpu, vaddr addr, Int128 val,
 
     cpu_req_mo(TCG_MO_LD_ST | TCG_MO_ST_ST);
     haddr = cpu_mmu_lookup(cpu, addr, mop, ra, MMU_DATA_STORE);
+    /*
+     * PLAN 04 §2.5: "the softmmu and user-mode `do_st*` helpers call
+     * `spec_store` and return;"
+     */
+    if (unlikely(cpu_plugin_spec_mode(cpu))) {
+        spec_st16(cpu, addr, haddr, mop, ra, val);
+        return;
+    }
 
     if (mop & MO_BSWAP) {
         val = bswap128(val);
@@ -1396,6 +1633,17 @@ static void *atomic_mmu_lookup(CPUState *cpu, vaddr addr, MemOpIdx oi,
 
     ret = g2h(cpu, addr);
     set_helper_retaddr(retaddr);
+    /*
+     * PLAN 04 §2.5: "`atomic_mmu_lookup` returns a pointer into a line
+     * pre-filled from memory (aligned so host atomics work)."
+     * The operation reads and writes, and the guest's map is asked for
+     * both, as for any access of a session's.
+     */
+    if (unlikely(cpu_plugin_spec_mode(cpu))) {
+        spec_access(cpu, addr, size, MMU_DATA_LOAD, retaddr);
+        spec_access(cpu, addr, size, MMU_DATA_STORE, retaddr);
+        ret = spec_atomic(cpu, ret, size);
+    }
     return ret;
 }
 

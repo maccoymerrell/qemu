@@ -181,6 +181,11 @@ struct qemu_plugin_after {
     uint8_t kind;           /* Kind */
     bool chooses;           /* it goes one of two ways */
     /*
+     * PLAN 04 §2.5: "also supplies `InsnExec.vector` for an unfired
+     * conditional trap (P2)"
+     */
+    int trap;               /* a conditional trap's (insn_facts_trap()) */
+    /*
      * PLAN 04 §2.2: "the slot on MIPS, and a not-taken branch-likely whose
      * annulled slot is skipped"
      */
@@ -195,6 +200,23 @@ struct qemu_plugin_after {
     uint16_t n_lane;        /* operands with lanes stated; 0: none */
     const uint64_t *lane;   /* the lanes the encoding fixes for each */
     const uint16_t *rule;   /* where each one's are read; NULL: nowhere */
+    /*
+     * PLAN 04 §2.5: "= every `dst[d]` whose `dep.dst_dep[d]` names that
+     * position."
+     * The load positions each destination's value is made of: @load_limbs
+     * 64-bit limbs for each of the @n_dst, bit p of them load position p of
+     * the @n_loads; kept after the lane arrays.
+     */
+    uint16_t n_loads;
+    /*
+     * PLAN 02a §1: "their number stated by the rule as the most the
+     * instruction may perform"
+     * The store positions: with @n_loads, the directions the instruction
+     * states a position in.
+     */
+    uint16_t n_stores;
+    uint8_t load_limbs;
+    const uint64_t *dst_loads;
     struct qemu_plugin_after_dst dst[];
 };
 
@@ -407,7 +429,8 @@ void cpu_plugin_vclock_block_leave(CPUState *cpu);
  * `clone_lock`), strictly increasing, advancing on every read"
  * cpu_plugin_user_det_ticks(): what a cycle or time read of a user-mode
  * guest returns while a plugin is loaded, in place of the host's
- * oscillator.
+ * oscillator.  A read made inside @cpu's session returns the counter as it
+ * stands and moves nothing.
  */
 uint64_t cpu_plugin_user_det_ticks(CPUState *cpu);
 
@@ -591,6 +614,83 @@ void plugin_exc_return(CPUState *cpu, uint64_t target_pc);
 void plugin_as_change(CPUState *cpu);
 void plugin_os_transfer(CPUState *cpu, EventType type, uint64_t target_pc,
                         GByteArray *before);
+
+/*
+ * P5 -- the session (03 P5, 04 §2.5)
+ *
+ * PLAN 03 §P5: "While a session is open, on that vCPU: every store and
+ * atomic goes to `store_buffer`; a load reads"
+ * cpu_plugin_spec_mode(): @cpu's session is open.  Every gate asks this.
+ */
+static inline bool cpu_plugin_spec_mode(const CPUState *cpu)
+{
+    return cpu->plugin_spec_mode;
+}
+
+/*
+ * The store buffer (accel/tcg/plugin-spec.c).  An address is the host's,
+ * of the guest memory the access reaches: one line serves every guest
+ * address that names the same memory.
+ * PLAN 04 §2.5: "`spec_store(cpu, addr, bytes, n)` writes lines;
+ * `spec_load(cpu, addr, n, out)` fills"
+ * spec_atomic(): the line's own @n bytes at @addr, each filled from memory
+ * unless a store of the session wrote it, for a host atomic operation to
+ * work on; with no memory behind the access (@addr NULL) @n bytes of zero
+ * that nothing keeps.
+ * spec_loaded(): the instruction in flight has made its next load, and
+ * (@absent) the session did not read it.
+ * spec_load_absent(): the load it made last is one its session did not read.
+ * spec_discard(): the session ends, and its lines go.
+ * plugin_spec_host(): the host memory behind @addr as the session's access
+ * to it just found it, NULL where there is none (accel/tcg/cputlb.c,
+ * user-exec.c).
+ */
+void spec_store(CPUState *cpu, void *addr, const void *bytes, size_t n);
+void spec_load(CPUState *cpu, void *addr, size_t n, void *out);
+void *spec_atomic(CPUState *cpu, void *addr, size_t n);
+void spec_loaded(CPUState *cpu, bool absent);
+bool spec_load_absent(const CPUState *cpu);
+void spec_discard(CPUState *cpu);
+void *plugin_spec_host(CPUState *cpu, vaddr addr, int mmu_idx, bool is_store);
+
+/*
+ * PLAN 04 §2.5: "`Cause.IP7..2` during a session are logged outside the
+ * snapshot and re-applied over the restore;"
+ * cpu_plugin_spec_defer_line(): a change of one of @cpu's interrupt lines
+ * that something other than @cpu's own execution makes, called with the
+ * big lock held as the change is about to be made.  True while @cpu's
+ * session is open: the change is set aside and the caller makes none of
+ * it; @replay(@cpu, @a, @b) makes it when the session has ended.
+ * spec_lines_replay(): makes them, in the order they came.
+ */
+typedef void PluginSpecLineFn(CPUState *cpu, uint64_t a, uint64_t b);
+bool cpu_plugin_spec_defer_line(CPUState *cpu, PluginSpecLineFn *replay,
+                                uint64_t a, uint64_t b);
+void spec_lines_replay(CPUState *cpu);
+
+/*
+ * The session itself (accel/tcg/cpu-exec.c).
+ * PLAN 04 §2.5: "`cpu_plugin_state_save(cpu)` / `_restore` copy
+ * `CPUArchState` up to"
+ * cpu_plugin_spec_begin(): NULL where a session is open already.
+ * plugin_spec_overflow(): the translation of a session's block found the
+ * code buffer full; leaves by the session's landing pad.
+ * tlb_plugin_spec_open(): the session's own TLB tables stand in @cpu's,
+ * empty (accel/tcg/cputlb.c).
+ * tlb_plugin_spec_invalidate(): the TLB entries the session installed are
+ * invalid again, and the correct path's tables stand in @cpu's as the
+ * session found them.
+ */
+void cpu_plugin_state_save(CPUState *cpu);
+void cpu_plugin_state_restore(CPUState *cpu);
+Session cpu_plugin_spec_begin(CPUState *cpu);
+bool cpu_plugin_spec_from(CPUState *cpu);
+void cpu_plugin_spec_set_pc(Session session, uint64_t pc);
+Result cpu_plugin_spec_exec_block(Session session, uint64_t limit);
+void cpu_plugin_spec_end(Session session);
+G_NORETURN void plugin_spec_overflow(CPUState *cpu);
+void tlb_plugin_spec_open(CPUState *cpu);
+void tlb_plugin_spec_invalidate(CPUState *cpu);
 
 #else /* !CONFIG_PLUGIN */
 
@@ -783,6 +883,43 @@ static inline void plugin_exc_return(CPUState *cpu, uint64_t target_pc)
 static inline void plugin_as_change(CPUState *cpu)
 { }
 
+/*
+ * PLAN 03 §P5: "While a session is open, on that vCPU: every store and
+ * atomic goes to `store_buffer`; a load reads"
+ * Without plugins no session opens, and no gate closes.
+ */
+static inline bool cpu_plugin_spec_mode(const CPUState *cpu)
+{
+    return false;
+}
+
+static inline void spec_store(CPUState *cpu, void *addr, const void *bytes,
+                              size_t n)
+{ }
+
+static inline void spec_load(CPUState *cpu, void *addr, size_t n, void *out)
+{ }
+
+static inline void *spec_atomic(CPUState *cpu, void *addr, size_t n)
+{
+    return NULL;
+}
+
+static inline void spec_loaded(CPUState *cpu, bool absent)
+{ }
+
+static inline G_NORETURN void plugin_spec_overflow(CPUState *cpu)
+{
+    g_assert_not_reached();
+}
+
+typedef void PluginSpecLineFn(CPUState *cpu, uint64_t a, uint64_t b);
+static inline bool cpu_plugin_spec_defer_line(CPUState *cpu,
+                                              PluginSpecLineFn *replay,
+                                              uint64_t a, uint64_t b)
+{
+    return false;
+}
 
 #endif /* !CONFIG_PLUGIN */
 

@@ -302,6 +302,17 @@ struct CPUArchState {
     uint64_t vsie;
 
     target_ulong satp;   /* since: priv-1.10.0 */
+    /*
+     * PLAN 02 §6.3: "Privilege and translation regime stay as they were at
+     * the terminator."
+     * satp, vsatp and hgatp as a wrong-path session wrote them, each where
+     * its bit of @spec_xatp_written is set: what the session's younger
+     * reads see, while the registers translation goes by keep what they
+     * held.  Rolled back with the session's state, so none is written
+     * outside one.
+     */
+    target_ulong spec_xatp[3];
+    uint8_t spec_xatp_written;
     target_ulong stval;
     target_ulong medeleg;
 
@@ -441,8 +452,6 @@ struct CPUArchState {
     target_ulong tdata2[RV_MAX_TRIGGERS];
     target_ulong tdata3[RV_MAX_TRIGGERS];
     target_ulong mcontext;
-    struct CPUBreakpoint *cpu_breakpoint[RV_MAX_TRIGGERS];
-    struct CPUWatchpoint *cpu_watchpoint[RV_MAX_TRIGGERS];
     /*
      * PLAN lessons §2: "RISC-V instruction-count trigger arms a past deadline
      * and miscounts privilege"
@@ -451,6 +460,54 @@ struct CPUArchState {
      */
     uint32_t itrigger_fetched;
     bool itrigger_enabled;
+
+    /* True if in debugger mode.  */
+    bool debugger;
+
+    uint64_t mstateen[SMSTATEEN_MAX_COUNT];
+    uint64_t hstateen[SMSTATEEN_MAX_COUNT];
+    uint64_t sstateen[SMSTATEEN_MAX_COUNT];
+    uint64_t henvcfg;
+#endif
+
+    /* RNMI CSRs */
+    target_ulong mnscratch;
+    target_ulong mnepc;
+    target_ulong mncause; /* mncause without bit XLEN-1 set to 1 */
+    target_ulong mnstatus;
+
+    /*
+     * PLAN 04 §2.5: "(RISC-V gains one, placed after its architectural
+     * registers and CSRs and before its timers and pointers)"
+     * What stands before the marker is what a wrong-path session saves as
+     * it opens and puts back as it ends.  The timers and the line the
+     * virtual supervisor's drives, the callbacks of the machine, the
+     * breakpoints and watchpoints the triggers hold, the boot addresses and
+     * the lines of the non-maskable interrupt stand after it.
+     */
+    struct {} end_reset_fields;
+
+    /* Fields from here on are preserved across CPU reset. */
+    QEMUTimer *stimer; /* Internal timer for S-mode interrupt */
+    QEMUTimer *vstimer; /* Internal timer for VS-mode interrupt */
+    bool vstime_irq;
+
+    hwaddr kernel_addr;
+    hwaddr fdt_addr;
+
+#ifdef CONFIG_KVM
+    /* kvm timer */
+    bool kvm_timer_dirty;
+    uint64_t kvm_timer_time;
+    uint64_t kvm_timer_compare;
+    uint64_t kvm_timer_state;
+    uint64_t kvm_timer_frequency;
+#endif /* CONFIG_KVM */
+
+#ifndef CONFIG_USER_ONLY
+    /* trigger module: what the triggers hold */
+    struct CPUBreakpoint *cpu_breakpoint[RV_MAX_TRIGGERS];
+    struct CPUWatchpoint *cpu_watchpoint[RV_MAX_TRIGGERS];
 
     /* machine specific rdtime callback */
     uint64_t (*rdtime_fn)(void *);
@@ -471,38 +528,9 @@ struct CPUArchState {
     int (*aia_ireg_rmw_fn[4])(void *arg, target_ulong reg,
         target_ulong *val, target_ulong new_val, target_ulong write_mask);
     void *aia_ireg_rmw_fn_arg[4];
-
-    /* True if in debugger mode.  */
-    bool debugger;
-
-    uint64_t mstateen[SMSTATEEN_MAX_COUNT];
-    uint64_t hstateen[SMSTATEEN_MAX_COUNT];
-    uint64_t sstateen[SMSTATEEN_MAX_COUNT];
-    uint64_t henvcfg;
 #endif
 
-    /* Fields from here on are preserved across CPU reset. */
-    QEMUTimer *stimer; /* Internal timer for S-mode interrupt */
-    QEMUTimer *vstimer; /* Internal timer for VS-mode interrupt */
-    bool vstime_irq;
-
-    hwaddr kernel_addr;
-    hwaddr fdt_addr;
-
-#ifdef CONFIG_KVM
-    /* kvm timer */
-    bool kvm_timer_dirty;
-    uint64_t kvm_timer_time;
-    uint64_t kvm_timer_compare;
-    uint64_t kvm_timer_state;
-    uint64_t kvm_timer_frequency;
-#endif /* CONFIG_KVM */
-
-    /* RNMI */
-    target_ulong mnscratch;
-    target_ulong mnepc;
-    target_ulong mncause; /* mncause without bit XLEN-1 set to 1 */
-    target_ulong mnstatus;
+    /* RNMI lines and vectors */
     target_ulong rnmip;
     uint64_t rnmi_irqvec;
     uint64_t rnmi_excpvec;

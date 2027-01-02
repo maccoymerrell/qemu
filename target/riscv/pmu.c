@@ -24,6 +24,11 @@
 #include "pmu.h"
 #include "system/cpu-timers.h"
 #include "system/device_tree.h"
+/*
+ * PLAN 04 §2.5: "**Device and global gates**, per target at the writers 02a
+ * §5's leak list names"
+ */
+#include "qemu/plugin.h"
 
 #define RISCV_TIMEBASE_FREQ 1000000000 /* 1Ghz */
 
@@ -398,6 +403,18 @@ int riscv_pmu_update_event_map(CPURISCVState *env, uint64_t value,
     }
 
     /*
+     * PLAN 04 §2.5: "Each applies the architectural-register half (rolled
+     * back) and skips the device half."
+     * The map of events to counters is the CPU's, outside what a wrong-path
+     * session saves and puts back.  The event register a session's
+     * instruction wrote goes back with the rest; the map stays what the
+     * registers of the correct path made it.
+     */
+    if (cpu_plugin_spec_mode(env_cpu(env))) {
+        return 0;
+    }
+
+    /*
      * Expected mhpmevent value is zero for reset case. Remove the current
      * mapping.
      */
@@ -551,6 +568,20 @@ int riscv_pmu_setup_timer(CPURISCVState *env, uint64_t value, uint32_t ctr_idx)
     if (!riscv_pmu_counter_valid(cpu, ctr_idx) || !cpu->cfg.ext_sscofpmf ||
         pmu_hpmevent_is_of_set(env, ctr_idx)) {
         return -1;
+    }
+
+    /*
+     * PLAN 02a §5: "No write reaches guest memory, a device, page-table
+     * accessed or dirty bits, a translation or system register's effect, a
+     * TLB, an interrupt line, a timer or the halt state."
+     * The counter a wrong-path session's instruction wrote is the session's
+     * and goes back with the rest; the timer that waits for the counter the
+     * correct path wrote to overflow is not the session's to move.  The
+     * timer's own callback, which comes here too, is none of the session's
+     * execution and arms it as ever.
+     */
+    if (cpu_plugin_spec_mode(env_cpu(env)) && current_cpu == env_cpu(env)) {
+        return 0;
     }
 
     if (value) {

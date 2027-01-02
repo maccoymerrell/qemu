@@ -81,6 +81,11 @@ struct TranslationBlock {
 #define CF_PCREL         0x00020000 /* Opcodes in TB are PC-relative */
 #define CF_BP_PAGE       0x00040000 /* Breakpoint present in code page */
 /*
+ * PLAN 04 §2.5: "session translations carry `CF_FORCE_SLOW`, honoured in the
+ * host backend's address preparation"
+ */
+#define CF_FORCE_SLOW    0x00080000 /* Every guest access by its helper */
+/*
  * PLAN 02 §7.2: "shifts guest-visible time as little as possible, and the
  * remaining shift is"
  * A block has two forms while a plugin is told of instructions.  The quiet

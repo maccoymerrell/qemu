@@ -47,6 +47,26 @@ G_NORETURN void riscv_raise_exception(CPURISCVState *env,
 
 void helper_raise_exception(CPURISCVState *env, uint32_t exception)
 {
+#ifndef CONFIG_USER_ONLY
+    CPUState *cs = env_cpu(env);
+    const TCGCPUOps *ops = cs->cc->tcg_ops;
+
+    /*
+     * PLAN 04 §2.5: "each target's helper, under `plugin_spec_mode`,
+     * performs nothing and sets the PC to `TCGCPUOps::syscall_vector(cpu,
+     * insn)`"
+     * An environment call or a breakpoint of a session enters no handler:
+     * the PC is put where the trap would have gone, and the exit that
+     * follows ends the block there.  In user mode the trap goes nowhere a
+     * session can follow, and the PC stays.
+     */
+    if (cpu_plugin_spec_mode(cs)) {
+        cs->exception_index = exception;
+        if (ops->exception_class(cs) == RAISE_TRAP) {
+            env->pc = ops->syscall_vector(cs, exception);
+        }
+    }
+#endif
     riscv_raise_exception(env, exception, 0);
 }
 
@@ -296,6 +316,20 @@ target_ulong helper_sret(CPURISCVState *env)
         riscv_raise_exception(env, RISCV_EXCP_VIRT_INSTRUCTION_FAULT, GETPC());
     }
 
+    /*
+     * PLAN 04 §2.5: "for an exception return the restored PC) and exits the
+     * block; user mode: `outcome.target = NONE`."
+     * A return of a session restores nothing: the mode and the status stay
+     * as they were, and the block ends at the PC the return would restore.
+     * PLAN 02 §6.3: "Privilege and translation regime stay as they were at
+     * the terminator."
+     */
+    if (cpu_plugin_spec_mode(env_cpu(env))) {
+        CPUState *cs = env_cpu(env);
+
+        return cs->cc->tcg_ops->syscall_vector(cs, RISCV_VECTOR_SRET);
+    }
+
     mstatus = env->mstatus;
     prev_priv = get_field(mstatus, MSTATUS_SPP);
     mstatus = set_field(mstatus, MSTATUS_SIE,
@@ -407,6 +441,16 @@ target_ulong helper_mret(CPURISCVState *env)
 
     check_ret_from_m_mode(env, retpc, prev_priv, ra);
 
+    /*
+     * PLAN 04 §2.5: "for an exception return the restored PC) and exits the
+     * block; user mode: `outcome.target = NONE`."
+     */
+    if (cpu_plugin_spec_mode(env_cpu(env))) {
+        CPUState *cs = env_cpu(env);
+
+        return cs->cc->tcg_ops->syscall_vector(cs, RISCV_VECTOR_MRET);
+    }
+
     target_ulong prev_virt = get_field(env->mstatus, MSTATUS_MPV) &&
                              (prev_priv != PRV_M);
     mstatus = set_field(mstatus, MSTATUS_MIE,
@@ -462,6 +506,16 @@ target_ulong helper_mnret(CPURISCVState *env)
     uintptr_t ra = GETPC();
 
     check_ret_from_m_mode(env, retpc, prev_priv, ra);
+
+    /*
+     * PLAN 04 §2.5: "for an exception return the restored PC) and exits the
+     * block; user mode: `outcome.target = NONE`."
+     */
+    if (cpu_plugin_spec_mode(env_cpu(env))) {
+        CPUState *cs = env_cpu(env);
+
+        return cs->cc->tcg_ops->syscall_vector(cs, RISCV_VECTOR_MNRET);
+    }
 
     prev_virt = get_field(env->mnstatus, MNSTATUS_MNPV) &&
                 (prev_priv != PRV_M);
@@ -557,6 +611,13 @@ void helper_wfi(CPURISCVState *env)
     } else if (env->virt_enabled &&
                (prv_u || (prv_s && get_field(env->hstatus, HSTATUS_VTW)))) {
         riscv_raise_exception(env, RISCV_EXCP_VIRT_INSTRUCTION_FAULT, GETPC());
+    } else if (cpu_plugin_spec_mode(cs)) {
+        /*
+         * PLAN 04 §2.5: "**No host stops**: `hlt`/`wfi`/`wait` set no
+         * `halted` and retire;"
+         * A wfi of a session goes on to the instruction after it as any
+         * instruction does, and its block's end is where it retires.
+         */
     } else {
         /*
          * PLAN lessons §2: "RISC-V instruction-count trigger arms a past

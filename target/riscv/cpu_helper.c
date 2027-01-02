@@ -864,6 +864,17 @@ void riscv_cpu_interrupt(CPURISCVState *env)
     uint64_t gein, vsgein = 0, vstip = 0, irqf = 0;
     CPUState *cs = env_cpu(env);
 
+    /*
+     * PLAN 04 §2.5: "Each applies the architectural-register half (rolled
+     * back) and skips the device half."
+     * The pending-interrupt registers a session's instruction wrote are
+     * its own and go back with the rest; the vCPU's interrupt request is
+     * not the session's to raise or to lower.
+     */
+    if (cpu_plugin_spec_mode(cs)) {
+        return;
+    }
+
     BQL_LOCK_GUARD();
 
     if (env->virt_enabled) {
@@ -883,6 +894,18 @@ void riscv_cpu_interrupt(CPURISCVState *env)
     }
 }
 
+/*
+ * PLAN 04 §2.5: "externally caused changes to Arm `irq_line_state`, RISC-V
+ * `mip`, MIPS `Cause.IP7..2` during a session are logged outside the
+ * snapshot and re-applied over the restore; the guest's own writes roll
+ * back."
+ * The change set aside, made once the session has ended.
+ */
+static void riscv_spec_replay_mip(CPUState *cs, uint64_t mask, uint64_t value)
+{
+    riscv_cpu_update_mip(cpu_env(cs), mask, value);
+}
+
 uint64_t riscv_cpu_update_mip(CPURISCVState *env, uint64_t mask, uint64_t value)
 {
     uint64_t old = env->mip;
@@ -891,6 +914,16 @@ uint64_t riscv_cpu_update_mip(CPURISCVState *env, uint64_t mask, uint64_t value)
     mask = ((mask == MIP_VSTIP) && env->vstime_irq) ? 0 : mask;
 
     BQL_LOCK_GUARD();
+
+    /*
+     * PLAN 04 §2.5: "externally caused changes to Arm `irq_line_state`,
+     * RISC-V `mip`, MIPS `Cause.IP7..2` during a session are logged outside
+     * the snapshot and re-applied over the restore"
+     */
+    if (cpu_plugin_spec_defer_line(env_cpu(env), riscv_spec_replay_mip,
+                                   mask, value)) {
+        return old;
+    }
 
     env->mip = (env->mip & ~mask) | (value & mask);
 
@@ -1747,7 +1780,16 @@ static int get_physical_address(CPURISCVState *env, hwaddr *physical,
         hwaddr l = sxlen_bytes, addr1;
         mr = address_space_translate(cs->as, pte_addr, &addr1, &l,
                                      false, MEMTXATTRS_UNSPECIFIED);
-        if (memory_region_is_ram(mr)) {
+        /*
+         * PLAN 04 §2.5: "page-table A/D writeback on all four. Each applies
+         * the architectural-register half (rolled back) and skips the
+         * device half."
+         * A session's walk goes on as if the bits had been set, and the
+         * entry in memory is left as it was.
+         */
+        if (cpu_plugin_spec_mode(cs)) {
+            pte = updated_pte;
+        } else if (memory_region_is_ram(mr)) {
             target_ulong *pte_pa = qemu_map_ram_ptr(mr->ram_block, addr1);
             target_ulong old_pte;
             if (riscv_cpu_sxl(env) == MXL_RV32) {

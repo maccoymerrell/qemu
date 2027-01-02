@@ -211,6 +211,7 @@ typedef struct IFStatement {
     bool undefined;
     uint8_t kind, flags;
     bool has_static, delay_slot, slot_follows;
+    int trap;                               /* insn_facts_trap() */
     uint64_t static_target;
     bool has_imm, imm_has_dst, imm_address, imm_store_data;
     int64_t imm;
@@ -329,6 +330,7 @@ typedef struct IFSlot {
     IFGapKind gap;
     RegRef gap_reg;
     const char *site;                       /* the decode site, for a refusal */
+    int trap;                               /* insn_facts_trap() */
 } IFSlot;
 
 struct InsnFactsCtx {
@@ -389,6 +391,7 @@ static void reset_statements(InsnFactsCtx *ctx)
     st->kind = KIND_NONE;
     st->flags = 0;
     st->has_static = st->delay_slot = st->slot_follows = false;
+    st->trap = 0;
     st->static_target = 0;
     st->has_imm = st->imm_has_dst = false;
     st->imm_address = st->imm_store_data = false;
@@ -742,6 +745,26 @@ void insn_facts_slot_follows(InsnFactsCtx *ctx)
     if (live(ctx)) {
         ctx->st.slot_follows = true;
     }
+}
+
+/*
+ * PLAN 04 §2.5: "also supplies `InsnExec.vector` for an unfired conditional
+ * trap (P2)"
+ * The number is the emulator's and stays beside the facts, which are the
+ * architecture's.
+ * PLAN 03 §0: "No interface mentions a translation block, a TLB, a cflag or a
+ * host address; it answers in the architecture's terms."
+ */
+void insn_facts_trap(InsnFactsCtx *ctx, int number)
+{
+    if (live(ctx)) {
+        ctx->st.trap = number;
+    }
+}
+
+int insn_facts_trap_of(const InsnFacts *facts)
+{
+    return container_of(facts, IFSlot, facts)->trap;
 }
 
 /*
@@ -2471,6 +2494,7 @@ static void fill_facts(InsnFactsCtx *ctx, IFSlot *s)
     s->facts.flags = st->flags;
     s->facts.delay_slot = st->delay_slot;
     s->facts.slot_follows = st->slot_follows;
+    s->trap = st->trap;
     s->facts.has_static_target = st->has_static;
     s->facts.static_target = st->static_target;
     s->facts.has_imm = st->has_imm;

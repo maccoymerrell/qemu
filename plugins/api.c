@@ -437,6 +437,17 @@ uint32_t qemu_plugin_mem_size(qemu_plugin_meminfo_t info)
  */
 int qemu_plugin_mem_get_bytes(qemu_plugin_meminfo_t info, uint8_t *buf)
 {
+    /*
+     * PLAN 04 §2.5: "an unmapped page: no access, value 0, the load position
+     * recorded in `cpu->plugin_spec_absent` for the instruction;"
+     * A load a wrong-path session did not make has no value: the stand-in
+     * the instruction went on with is none of memory's.
+     * PLAN 02a §10: "Report a value it did not observe as if it had (01
+     * §4.7): an absent value is reported absent."
+     */
+    if (!qemu_plugin_mem_is_store(info) && spec_load_absent(current_cpu)) {
+        return 0;
+    }
     if (!(info & QEMU_PLUGIN_MEMINFO_AREA)) {
         return -1;
     }
@@ -644,7 +655,11 @@ static void plugin_event_queue(CPUState *cpu, Event event, GArray *queue)
 {
     const char *no_root;
 
-    if (!cpu->plugin_events_on) {
+    /*
+     * PLAN 04 §2.3: "never drops; a push inside a session (P5) is not
+     * made."
+     */
+    if (!cpu->plugin_events_on || cpu->plugin_spec_mode) {
         g_free((void *)event.changed);
         g_free((void *)event.changed_values);
         g_free((void *)event.regs);
@@ -703,6 +718,16 @@ void plugin_events_release(CPUState *cpu)
 {
     GArray *held = cpu->plugin_events_held;
 
+    /*
+     * PLAN 02a §5: "**Events are not produced by the session**: no path
+     * event, no address-space event, no thread-pointer event, no device
+     * request, no marker."
+     * What is held is of the instruction the session runs within, whose
+     * own delivery releases it once the session has ended.
+     */
+    if (cpu->plugin_spec_mode) {
+        return;
+    }
     if (held && held->len) {
         g_array_append_vals(cpu->plugin_events, held->data, held->len);
         g_array_set_size(held, 0);
@@ -909,5 +934,61 @@ uint64_t qemu_plugin_u64_sum(qemu_plugin_u64 entry)
         total += qemu_plugin_u64_get(entry, i);
     }
     return total;
+}
+
+/*
+ * P5 -- the session's entry points (03 P5, 04 §2.5).  The session is the
+ * asking vCPU's, and each call is made by that vCPU's thread, from a
+ * callback of its own.
+ * PLAN 04 §2.5: "`qemu_plugin_spec_begin(vcpu)` (refuse if `!paging`; save;
+ * mark the clock; set `plugin_spec_mode`)"
+ * PLAN 02a §5: "it refuses to start while address translation is off (02
+ * §6.4)."
+ */
+/*
+ * PLAN 02 §6.3: "Privilege and translation regime stay as they were at the
+ * terminator."
+ * Where the session runs from the state its instruction began in
+ * (cpu_plugin_spec_from()), translation is judged in that state: the
+ * session is opened, asked, and ended where translation is off there.
+ */
+Session qemu_plugin_spec_begin(unsigned int vcpu_index)
+{
+    CPUState *cpu = plugin_asking_cpu(vcpu_index);
+    bool from = cpu_plugin_spec_from(cpu);
+    Session s;
+
+    if (!from && !qemu_plugin_paging_enabled(vcpu_index)) {
+        return NULL;
+    }
+    s = cpu_plugin_spec_begin(cpu);
+    if (s && from && !qemu_plugin_paging_enabled(vcpu_index)) {
+        cpu_plugin_spec_end(s);
+        return NULL;
+    }
+    return s;
+}
+
+void qemu_plugin_spec_set_pc(Session session, uint64_t pc)
+{
+    cpu_plugin_spec_set_pc(session, pc);
+}
+
+/*
+ * PLAN 04 §2.5: "until `TERMINATOR`, `IFETCH_FAULT` or `RERUN`;
+ * `insns_executed` = delivered `after`s"
+ */
+Result qemu_plugin_spec_exec_block(Session session, uint64_t limit)
+{
+    return cpu_plugin_spec_exec_block(session, limit);
+}
+
+/*
+ * PLAN 04 §2.5: "`qemu_plugin_spec_end` (restore; invalidate the logged TLB
+ * entries; discard the buffer;"
+ */
+void qemu_plugin_spec_end(Session session)
+{
+    cpu_plugin_spec_end(session);
 }
 

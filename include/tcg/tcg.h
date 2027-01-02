@@ -642,6 +642,11 @@ void tcg_pool_reset(TCGContext *s);
 TranslationBlock *tcg_tb_alloc(TCGContext *s);
 
 void tcg_region_reset_all(void);
+/*
+ * PLAN 04 §2.5: "(`tcg_region_open_spec_reserve`), records the owed flush,
+ * and `spec_exec_block` returns `RERUN`;"
+ */
+bool tcg_region_open_spec_reserve(TCGContext *s);
 
 size_t tcg_code_size(void);
 size_t tcg_code_capacity(void);

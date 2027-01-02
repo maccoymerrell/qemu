@@ -475,6 +475,50 @@ static void riscv_spec_clock_resync(CPUState *cs)
 {
     cpu_ticks_follow_clock();
 }
+
+/*
+ * PLAN 04 §2.5: "RISC-V `stvec`/`mtvec` by delegation, MIPS `EBase +
+ * 0x180`; for an exception return the restored PC)"
+ * Where the instruction @insn sends control, read and not performed.  A
+ * trap goes to the machine's vector, or from below M to the supervisor's
+ * where medeleg delegates its cause; in a guest the supervisor's is the
+ * guest's own where hedeleg delegates it too, and the hypervisor's, set
+ * aside while the guest runs, where it does not.  The environment call
+ * comes as the translator raises it and takes its cause from the mode.  A
+ * semihosting call is served by the emulator and goes on after itself.
+ */
+static uint64_t riscv_syscall_vector(CPUState *cs, int insn)
+{
+    CPURISCVState *env = cpu_env(cs);
+    unsigned int cause = insn;
+    target_ulong tvec;
+
+    switch (insn) {
+    case RISCV_VECTOR_SRET:
+        return env->sepc;
+    case RISCV_VECTOR_MRET:
+        return env->mepc;
+    case RISCV_VECTOR_MNRET:
+        return env->mnepc;
+    case RISCV_EXCP_SEMIHOST:
+        return env->pc + 4;
+    case RISCV_EXCP_U_ECALL:
+        cause = env->priv == PRV_M ? RISCV_EXCP_M_ECALL :
+                env->priv == PRV_U ? RISCV_EXCP_U_ECALL :
+                env->virt_enabled ? RISCV_EXCP_VS_ECALL : RISCV_EXCP_S_ECALL;
+        break;
+    default:
+        break;
+    }
+    if (env->priv == PRV_M || cause >= 64 || !((env->medeleg >> cause) & 1)) {
+        tvec = env->mtvec;
+    } else if (env->virt_enabled && !((env->hedeleg >> cause) & 1)) {
+        tvec = env->stvec_hs;
+    } else {
+        tvec = env->stvec;
+    }
+    return tvec >> 2 << 2;
+}
 #endif
 
 static const TCGCPUOps riscv_tcg_ops = {
@@ -507,6 +551,11 @@ static const TCGCPUOps riscv_tcg_ops = {
      * of either freeze, idempotent"
      */
     .spec_clock_resync = riscv_spec_clock_resync,
+    /*
+     * PLAN 04 §2.5: "RISC-V `stvec`/`mtvec` by delegation, MIPS `EBase +
+     * 0x180`; for an exception return the restored PC)"
+     */
+    .syscall_vector = riscv_syscall_vector,
     .cpu_exec_interrupt = riscv_cpu_exec_interrupt,
     .cpu_exec_halt = riscv_cpu_has_work,
     .do_interrupt = riscv_cpu_do_interrupt,

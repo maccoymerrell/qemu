@@ -66,6 +66,11 @@
 #include "internal-target.h"
 #include "tcg/perf.h"
 #include "tcg/insn-start-words.h"
+/*
+ * PLAN 04 §2.5: "a code-buffer overflow during a session opens the region's
+ * reserve"
+ */
+#include "qemu/plugin.h"
 
 TBContext tb_ctx;
 
@@ -348,6 +353,17 @@ TranslationBlock *tb_gen_code(CPUState *cpu,
  buffer_overflow:
     assert_no_pages_locked();
     tb = tcg_tb_alloc(tcg_ctx);
+    /*
+     * PLAN 04 §2.5: "a code-buffer overflow during a session opens the
+     * region's reserve (`tcg_region_open_spec_reserve`), records the owed
+     * flush, and `spec_exec_block` returns `RERUN`;"
+     * A flush here would take the block the session runs within from under
+     * its execution.
+     */
+    if (unlikely(!tb) && cpu_plugin_spec_mode(cpu)) {
+        mmap_unlock();
+        plugin_spec_overflow(cpu);
+    }
     if (unlikely(!tb)) {
         /* flush must be done */
         tb_flush(cpu);

@@ -55,6 +55,7 @@ DEF_HELPER_5(plugin_mem_regs, void, env, ptr, ptr, i32, i64)
 DEF_HELPER_FLAGS_3(plugin_exec, TCG_CALL_NO_RWG, void, env, ptr, ptr)
 DEF_HELPER_3(plugin_exec_regs, void, env, ptr, ptr)
 DEF_HELPER_FLAGS_2(plugin_arm_lanes, TCG_CALL_NO_WG, void, env, ptr)
+DEF_HELPER_FLAGS_2(plugin_spec_keep, TCG_CALL_NO_WG, void, env, ptr)
 /*
  * PLAN 04 §2.6: "the instrumentation's wall time never reaches the guest
  * clock"

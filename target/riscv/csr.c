@@ -1966,6 +1966,40 @@ static target_ulong legalize_xatp(CPURISCVState *env, target_ulong old_xatp,
     return old_xatp;
 }
 
+/*
+ * PLAN 02 §6.3: "Privilege and translation regime stay as they were at the
+ * terminator."
+ * A wrong-path session's write of satp, vsatp or hgatp (@which) changes no
+ * translation.  The value it would leave goes beside the register, where
+ * the session's younger reads find it; the register, which every
+ * translation goes by, keeps the terminator's, and no entry of a TLB is
+ * flushed for it.
+ * PLAN 02a §5: "A write to such a register still updates the value younger
+ * session reads see."
+ */
+enum { SPEC_SATP, SPEC_VSATP, SPEC_HGATP };
+
+static target_ulong read_xatp(CPURISCVState *env, int which,
+                              target_ulong xatp)
+{
+    return env->spec_xatp_written & (1 << which) ? env->spec_xatp[which]
+                                                 : xatp;
+}
+
+static void write_xatp(CPURISCVState *env, int which, target_ulong *xatp,
+                       target_ulong val)
+{
+    bool rv32 = riscv_cpu_mxl(env) == MXL_RV32;
+
+    if (!cpu_plugin_spec_mode(env_cpu(env))) {
+        *xatp = legalize_xatp(env, *xatp, val);
+    } else if (validate_vm(env, get_field(val, rv32 ? SATP32_MODE
+                                                    : SATP64_MODE))) {
+        env->spec_xatp[which] = val;
+        env->spec_xatp_written |= 1 << which;
+    }
+}
+
 static target_ulong legalize_mpp(CPURISCVState *env, target_ulong old_mpp,
                                  target_ulong val)
 {
@@ -2634,6 +2668,32 @@ static int rmw_ctrdata(CPURISCVState *env, int isel, target_ulong *val,
     return 0;
 }
 
+/*
+ * PLAN 04 §2.5: "an interrupt acknowledge, an entropy read, an unmapped
+ * page: no access, value 0, the load position recorded in
+ * `cpu->plugin_spec_absent` for the instruction;"
+ * An interrupt file is the machine's device, reached through these
+ * registers and not through memory, and the write of its top interrupt is
+ * the claim of it.  A session makes no access to the file: nothing is
+ * written there, and what a read would have returned is told absent.
+ */
+static int aia_ireg_rmw(CPURISCVState *env, target_ulong priv,
+                        target_ulong reg, target_ulong *val,
+                        target_ulong new_val, target_ulong wr_mask)
+{
+    CPUState *cs = env_cpu(env);
+
+    if (cpu_plugin_spec_mode(cs)) {
+        if (val) {
+            *val = 0;
+            spec_loaded(cs, true);
+        }
+        return 0;
+    }
+    return env->aia_ireg_rmw_fn[priv](env->aia_ireg_rmw_fn_arg[priv], reg,
+                                      val, new_val, wr_mask);
+}
+
 static RISCVException rmw_xireg_aia(CPURISCVState *env, int csrno,
                          target_ulong isel, target_ulong *val,
                          target_ulong new_val, target_ulong wr_mask)
@@ -2691,11 +2751,16 @@ static RISCVException rmw_xireg_aia(CPURISCVState *env, int csrno,
             if (virt && (!vgein || env->geilen < vgein)) {
                 goto done;
             }
-            /* Call machine specific IMSIC register emulation */
-            ret = env->aia_ireg_rmw_fn[priv](env->aia_ireg_rmw_fn_arg[priv],
-                                    AIA_MAKE_IREG(isel, priv, virt, vgein,
-                                                  riscv_cpu_mxl_bits(env)),
-                                    val, new_val, wr_mask);
+            /*
+             * Call machine specific IMSIC register emulation
+             * PLAN 04 §2.5: "a load whose translation lands outside RAM/ROM,
+             * an interrupt acknowledge, an entropy read, an unmapped page:
+             * no access, value 0"
+             */
+            ret = aia_ireg_rmw(env, priv,
+                               AIA_MAKE_IREG(isel, priv, virt, vgein,
+                                             riscv_cpu_mxl_bits(env)),
+                               val, new_val, wr_mask);
         }
     } else {
         isel_reserved = true;
@@ -2964,11 +3029,16 @@ static RISCVException rmw_xtopei(CPURISCVState *env, int csrno,
         goto done;
     }
 
-    /* Call machine specific IMSIC register emulation for TOPEI */
-    ret = env->aia_ireg_rmw_fn[priv](env->aia_ireg_rmw_fn_arg[priv],
-                    AIA_MAKE_IREG(ISELECT_IMSIC_TOPEI, priv, virt, vgein,
-                                  riscv_cpu_mxl_bits(env)),
-                    val, new_val, wr_mask);
+    /*
+     * Call machine specific IMSIC register emulation for TOPEI
+     * PLAN 04 §2.5: "a load whose translation lands outside RAM/ROM, an
+     * interrupt acknowledge, an entropy read, an unmapped page: no access,
+     * value 0"
+     */
+    ret = aia_ireg_rmw(env, priv,
+                       AIA_MAKE_IREG(ISELECT_IMSIC_TOPEI, priv, virt, vgein,
+                                     riscv_cpu_mxl_bits(env)),
+                       val, new_val, wr_mask);
 
 done:
     if (ret) {
@@ -4296,7 +4366,11 @@ static RISCVException read_satp(CPURISCVState *env, int csrno,
         *val = 0;
         return RISCV_EXCP_NONE;
     }
-    *val = env->satp;
+    /*
+     * PLAN 02a §5: "A write to such a register still updates the value
+     * younger session reads see."
+     */
+    *val = read_xatp(env, SPEC_SATP, env->satp);
     return RISCV_EXCP_NONE;
 }
 
@@ -4311,7 +4385,13 @@ static RISCVException write_satp(CPURISCVState *env, int csrno,
         return RISCV_EXCP_NONE;
     }
 
-    env->satp = legalize_xatp(env, env->satp, val);
+    /*
+     * PLAN 02 §6.3: "Privilege and translation regime stay as they were at
+     * the terminator."
+     * A session's write leaves the register as it was, so the root that
+     * governs is the one that governed and no change is told of it.
+     */
+    write_xatp(env, SPEC_SATP, &env->satp, val);
     riscv_root_governs(env);
     return RISCV_EXCP_NONE;
 }
@@ -4914,14 +4994,22 @@ static RISCVException read_hgeip(CPURISCVState *env, int csrno,
 static RISCVException read_hgatp(CPURISCVState *env, int csrno,
                                  target_ulong *val)
 {
-    *val = env->hgatp;
+    /*
+     * PLAN 02a §5: "A write to such a register still updates the value
+     * younger session reads see."
+     */
+    *val = read_xatp(env, SPEC_HGATP, env->hgatp);
     return RISCV_EXCP_NONE;
 }
 
 static RISCVException write_hgatp(CPURISCVState *env, int csrno,
                                   target_ulong val)
 {
-    env->hgatp = legalize_xatp(env, env->hgatp, val);
+    /*
+     * PLAN 02 §6.3: "Privilege and translation regime stay as they were at
+     * the terminator."
+     */
+    write_xatp(env, SPEC_HGATP, &env->hgatp, val);
     return RISCV_EXCP_NONE;
 }
 
@@ -5203,14 +5291,22 @@ static RISCVException write_vstval(CPURISCVState *env, int csrno,
 static RISCVException read_vsatp(CPURISCVState *env, int csrno,
                                  target_ulong *val)
 {
-    *val = env->vsatp;
+    /*
+     * PLAN 02a §5: "A write to such a register still updates the value
+     * younger session reads see."
+     */
+    *val = read_xatp(env, SPEC_VSATP, env->vsatp);
     return RISCV_EXCP_NONE;
 }
 
 static RISCVException write_vsatp(CPURISCVState *env, int csrno,
                                   target_ulong val)
 {
-    env->vsatp = legalize_xatp(env, env->vsatp, val);
+    /*
+     * PLAN 02 §6.3: "Privilege and translation regime stay as they were at
+     * the terminator."
+     */
+    write_xatp(env, SPEC_VSATP, &env->vsatp, val);
     return RISCV_EXCP_NONE;
 }
 
@@ -5462,7 +5558,19 @@ static RISCVException rmw_seed(CPURISCVState *env, int csrno,
 {
     target_ulong rval;
 
-    rval = riscv_new_csr_seed(new_value, write_mask);
+    /*
+     * PLAN 04 §2.5: "an interrupt acknowledge, an entropy read, an unmapped
+     * page: no access, value 0, the load position recorded in
+     * `cpu->plugin_spec_absent` for the instruction;"
+     * A session draws nothing from the entropy source: what the read fed
+     * is told absent.
+     */
+    if (cpu_plugin_spec_mode(env_cpu(env))) {
+        spec_loaded(env_cpu(env), true);
+        rval = 0;
+    } else {
+        rval = riscv_new_csr_seed(new_value, write_mask);
+    }
 
     if (ret_value) {
         *ret_value = rval;

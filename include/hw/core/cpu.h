@@ -679,6 +679,33 @@ struct CPUState {
      * which every thread of a user-mode process shares.
      */
     GPtrArray *plugin_decoded;
+    /*
+     * PLAN 04 §1.2: "the per-vCPU plugin fields: pending `after`, event
+     * queue, session, store buffer, TLB log, deferred lines,
+     * `plugin_spec_mode`"
+     * @plugin_spec_mode is true while the vCPU's session is open, written
+     * by its thread with the big lock held; @plugin_spec is the session,
+     * kept from one opening to the next.  @plugin_spec_store holds the
+     * session's lines by the host address each begins at;
+     * @plugin_spec_tlb_log the TLB entries it installed, and
+     * @plugin_spec_tlb the tables it installs them in: a session's own
+     * while none is open, the correct path's while one is;
+     * @plugin_spec_lines the interrupt-line changes set aside until it
+     * ends.  @plugin_spec_loads counts the loads the instruction in flight
+     * has made and @plugin_spec_absent has a bit for each of them that was
+     * not made, its last bit for every load past the others.
+     * @plugin_spec_flush_owed says a flush of the translations waits for
+     * the block the session ran within to end.
+     */
+    bool plugin_spec_mode;
+    struct SpecSession *plugin_spec;
+    GHashTable *plugin_spec_store;
+    GArray *plugin_spec_tlb_log;
+    struct SpecTlb *plugin_spec_tlb;
+    GArray *plugin_spec_lines;
+    uint16_t plugin_spec_loads;
+    uint64_t plugin_spec_absent[4];
+    bool plugin_spec_flush_owed;
 #endif
 
     /* TODO Move common fields from CPUArchState here. */

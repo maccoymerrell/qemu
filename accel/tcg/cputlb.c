@@ -46,6 +46,11 @@
 #ifdef CONFIG_PLUGIN
 #include "qemu/plugin-memory.h"
 #endif
+/*
+ * PLAN 04 §2.5: "the softmmu and user-mode `do_st*` helpers call
+ * `spec_store` and return; `do_ld*` call `spec_load`;"
+ */
+#include "qemu/plugin.h"
 #include "tcg/tcg-ldst.h"
 
 /* DEBUG defines, enable DEBUG_TLB_LOG to log to the CPU_LOG_MMU target */
@@ -143,12 +148,25 @@ static void tlb_window_reset(CPUTLBDesc *desc, int64_t ns,
     desc->window_max_entries = max_entries;
 }
 
+/*
+ * PLAN 02 §6.3: "Turning the wrong path on, or changing `wpdepth`, changes
+ * nothing on the correct path."
+ * The blocks a vCPU reaches by their address alone are the correct path's.
+ * A session finds none there and leaves none (cpu_plugin_exec_tb()), and a
+ * flush its wrong path asks for clears none: the correct path reaches after
+ * the session what it reached before, by the same way.
+ */
+static bool tlb_spec_keeps_jmp_cache(CPUState *cpu)
+{
+    return cpu_plugin_spec_mode(cpu);
+}
+
 static void tb_jmp_cache_clear_page(CPUState *cpu, vaddr page_addr)
 {
     CPUJumpCache *jc = cpu->tb_jmp_cache;
     int i, i0;
 
-    if (unlikely(!jc)) {
+    if (unlikely(!jc) || tlb_spec_keeps_jmp_cache(cpu)) {
         return;
     }
 
@@ -315,6 +333,79 @@ static inline void tlb_n_used_entries_dec(CPUState *cpu, uintptr_t mmu_idx)
     cpu->neg.tlb.d[mmu_idx].n_used_entries--;
 }
 
+#ifdef CONFIG_PLUGIN
+/*
+ * PLAN 02 §6.3: "After the excursion every architectural register, every
+ * byte of memory, every device, interrupt line, timer, TLB entry, monitor
+ * and counter is what it would be had it not run"
+ * A wrong-path session installs its entries in tables of its own.  They
+ * stand in the vCPU's place for as long as the session is open, and the
+ * correct path's wait in theirs (@plugin_spec_tlb) with all that is kept
+ * by MMU index beside a table: the victim entries, the large-page region,
+ * the counts the table is resized by.  So no entry of the correct path is
+ * put out, flushed or moved by what a wrong path touches, and the entry
+ * the correct path meets after the session is the one it would have met.
+ * The session's tables are empty as it opens (tlb_plugin_spec_invalidate()):
+ * what a session translates, it translates by the page tables as they are.
+ */
+struct SpecTlb {
+    CPUTLBDesc d[NB_MMU_MODES];
+    CPUTLBDescFast f[NB_MMU_MODES];
+    uint16_t dirty;
+};
+
+/* Called with tlb_c.lock held: the two sets of tables change places. */
+static void tlb_plugin_spec_exchange_locked(CPUState *cpu)
+{
+    struct SpecTlb *other = cpu->plugin_spec_tlb;
+    CPUTLB *tlb = &cpu->neg.tlb;
+    uint16_t dirty = tlb->c.dirty;
+
+    for (int i = 0; i < NB_MMU_MODES; i++) {
+        CPUTLBDescFast fast = tlb->f[i];
+        CPUTLBDesc desc = tlb->d[i];
+
+        tlb->f[i] = other->f[i];
+        tlb->d[i] = other->d[i];
+        other->f[i] = fast;
+        other->d[i] = desc;
+    }
+    tlb->c.dirty = other->dirty;
+    other->dirty = dirty;
+}
+
+void tlb_plugin_spec_open(CPUState *cpu)
+{
+    struct SpecTlb *own = cpu->plugin_spec_tlb;
+
+    assert_cpu_is_self(cpu);
+    if (!own) {
+        int64_t now = get_clock_realtime();
+
+        own = g_new0(struct SpecTlb, 1);
+        for (int i = 0; i < NB_MMU_MODES; i++) {
+            tlb_mmu_init(&own->d[i], &own->f[i], now);
+        }
+    }
+    qemu_spin_lock(&cpu->neg.tlb.c.lock);
+    cpu->plugin_spec_tlb = own;
+    tlb_plugin_spec_exchange_locked(cpu);
+    qemu_spin_unlock(&cpu->neg.tlb.c.lock);
+}
+
+static void tlb_plugin_spec_destroy(CPUState *cpu)
+{
+    struct SpecTlb *own = cpu->plugin_spec_tlb;
+
+    for (int i = 0; own && i < NB_MMU_MODES; i++) {
+        g_free(own->f[i].table);
+        g_free(own->d[i].fulltlb);
+    }
+    g_free(own);
+    cpu->plugin_spec_tlb = NULL;
+}
+#endif
+
 void tlb_init(CPUState *cpu)
 {
     int64_t now = get_clock_realtime();
@@ -342,6 +433,14 @@ void tlb_destroy(CPUState *cpu)
         g_free(fast->table);
         g_free(desc->fulltlb);
     }
+#ifdef CONFIG_PLUGIN
+    /*
+     * PLAN 04 §1.2: "the per-vCPU plugin fields: pending `after`, event
+     * queue, session, store buffer, TLB log, deferred lines,
+     * `plugin_spec_mode`"
+     */
+    tlb_plugin_spec_destroy(cpu);
+#endif
 }
 
 /* flush_all_helper: run fn across all cpus
@@ -387,7 +486,13 @@ static void tlb_flush_by_mmuidx_async_work(CPUState *cpu, run_on_cpu_data data)
 
     qemu_spin_unlock(&cpu->neg.tlb.c.lock);
 
-    tcg_flush_jmp_cache(cpu);
+    /*
+     * PLAN 02 §6.3: "Turning the wrong path on, or changing `wpdepth`,
+     * changes nothing on the correct path."
+     */
+    if (!tlb_spec_keeps_jmp_cache(cpu)) {
+        tcg_flush_jmp_cache(cpu);
+    }
 
     if (to_clean == ALL_MMUIDX_BITS) {
         qatomic_set(&cpu->neg.tlb.c.full_flush_count,
@@ -422,6 +527,19 @@ void tlb_flush_by_mmuidx_all_cpus_synced(CPUState *src_cpu, uint16_t idxmap)
     const run_on_cpu_func fn = tlb_flush_by_mmuidx_async_work;
 
     tlb_debug("mmu_idx: 0x%"PRIx16"\n", idxmap);
+
+    /*
+     * PLAN 02a §5: "No write reaches guest memory, a device, page-table
+     * accessed or dirty bits, a translation or system register's effect, a
+     * TLB, an interrupt line, a timer or the halt state."
+     * A flush a wrong-path session asks for every vCPU is of the session's
+     * own tables, now: no other vCPU hears of it, and nothing of it waits
+     * for the correct path.
+     */
+    if (cpu_plugin_spec_mode(src_cpu)) {
+        fn(src_cpu, RUN_ON_CPU_HOST_INT(idxmap));
+        return;
+    }
 
     flush_all_helper(src_cpu, fn, RUN_ON_CPU_HOST_INT(idxmap));
     async_safe_run_on_cpu(src_cpu, fn, RUN_ON_CPU_HOST_INT(idxmap));
@@ -514,6 +632,77 @@ static void tlb_flush_page_locked(CPUState *cpu, int midx, vaddr page)
         tlb_flush_vtlb_page_locked(cpu, midx, page);
     }
 }
+
+/*
+ * PLAN 04 §2.5: "in system mode every TLB entry a session installs carries
+ * `TLB_FORCE_SLOW` and is logged"
+ * An entry is logged as it is installed: the page it is of and the MMU
+ * index it serves.  Its data comparators carry the flag, so nothing reaches
+ * its page except by a helper.
+ */
+typedef struct SpecTlbEntry {
+    int mmu_idx;
+    vaddr page;
+} SpecTlbEntry;
+
+static void tlb_plugin_spec_install(CPUState *cpu, int mmu_idx, vaddr page,
+                                    unsigned int *read_flags,
+                                    unsigned int *write_flags)
+{
+#ifdef CONFIG_PLUGIN
+    SpecTlbEntry entry = { .mmu_idx = mmu_idx, .page = page };
+
+    if (!cpu->plugin_spec_mode) {
+        return;
+    }
+    if (!cpu->plugin_spec_tlb_log) {
+        cpu->plugin_spec_tlb_log = g_array_new(false, false, sizeof(entry));
+    }
+    g_array_append_val(cpu->plugin_spec_tlb_log, entry);
+    *read_flags |= TLB_FORCE_SLOW;
+    *write_flags |= TLB_FORCE_SLOW;
+#endif
+}
+
+#ifdef CONFIG_PLUGIN
+/*
+ * PLAN 04 §2.5: "(`cpu->plugin_spec_tlb_log`) for invalidation at
+ * `spec_end`."
+ * Each logged entry goes: the entry of its page where the table still
+ * holds it, and the victim table's.  The session installed it from state
+ * that has been rolled back (a page-table bit it did not write), and the
+ * page tables are another session's to walk as they are then.  With the
+ * last of them the session's tables are as empty as they were, nothing is
+ * counted in them and no large page is known to them; and the correct
+ * path's tables take their place again.
+ */
+void tlb_plugin_spec_invalidate(CPUState *cpu)
+{
+    GArray *log = cpu->plugin_spec_tlb_log;
+
+    assert_cpu_is_self(cpu);
+    qemu_spin_lock(&cpu->neg.tlb.c.lock);
+    for (guint i = 0; log && i < log->len; i++) {
+        SpecTlbEntry *entry = &g_array_index(log, SpecTlbEntry, i);
+        CPUTLBDesc *desc = &cpu->neg.tlb.d[entry->mmu_idx];
+
+        tlb_flush_entry_locked(tlb_entry(cpu, entry->mmu_idx, entry->page),
+                               entry->page);
+        for (int k = 0; k < CPU_VTLB_SIZE; k++) {
+            tlb_flush_entry_locked(&desc->vtable[k], entry->page);
+        }
+        desc->n_used_entries = 0;
+        desc->large_page_addr = -1;
+        desc->large_page_mask = -1;
+    }
+    cpu->neg.tlb.c.dirty = 0;
+    tlb_plugin_spec_exchange_locked(cpu);
+    qemu_spin_unlock(&cpu->neg.tlb.c.lock);
+    if (log) {
+        g_array_set_size(log, 0);
+    }
+}
+#endif
 
 /**
  * tlb_flush_page_by_mmuidx_async_0:
@@ -737,7 +926,13 @@ static void tlb_flush_range_by_mmuidx_async_0(CPUState *cpu,
      * longer to clear each entry individually than it will to clear it all.
      */
     if (d.len >= (TARGET_PAGE_SIZE * TB_JMP_CACHE_SIZE)) {
-        tcg_flush_jmp_cache(cpu);
+        /*
+         * PLAN 02 §6.3: "Turning the wrong path on, or changing `wpdepth`,
+         * changes nothing on the correct path."
+         */
+        if (!tlb_spec_keeps_jmp_cache(cpu)) {
+            tcg_flush_jmp_cache(cpu);
+        }
         return;
     }
 
@@ -907,6 +1102,37 @@ static inline void copy_tlb_helper_locked(CPUTLBEntry *d, const CPUTLBEntry *s)
     *d = *s;
 }
 
+#ifdef CONFIG_PLUGIN
+/*
+ * PLAN 02a §5: "interrupt lines, timers and deadlines, TLB contents,
+ * monitors, counters, random-number state."
+ * The tables that wait while a session is open are the correct path's
+ * still, and what the machine does to its entries meanwhile is done to
+ * them where they wait: a page that takes its first translation, a
+ * session's too, is no longer written through an entry of theirs.
+ * Called with tlb_c.lock held.
+ */
+static void tlb_plugin_spec_reset_dirty_locked(CPUState *cpu,
+                                               ram_addr_t start,
+                                               ram_addr_t length)
+{
+    struct SpecTlb *other = cpu->plugin_spec_tlb;
+
+    for (int mmu_idx = 0; other && mmu_idx < NB_MMU_MODES; mmu_idx++) {
+        unsigned int n = tlb_n_entries(&other->f[mmu_idx]);
+
+        for (unsigned int i = 0; i < n; i++) {
+            tlb_reset_dirty_range_locked(&other->f[mmu_idx].table[i],
+                                         start, length);
+        }
+        for (unsigned int i = 0; i < CPU_VTLB_SIZE; i++) {
+            tlb_reset_dirty_range_locked(&other->d[mmu_idx].vtable[i],
+                                         start, length);
+        }
+    }
+}
+#endif
+
 /* This is a cross vCPU call (i.e. another vCPU resetting the flags of
  * the target vCPU).
  * We must take tlb_c.lock to avoid racing with another vCPU update. The only
@@ -917,6 +1143,9 @@ void tlb_reset_dirty(CPUState *cpu, ram_addr_t start1, ram_addr_t length)
     int mmu_idx;
 
     qemu_spin_lock(&cpu->neg.tlb.c.lock);
+#ifdef CONFIG_PLUGIN
+    tlb_plugin_spec_reset_dirty_locked(cpu, start1, length);
+#endif
     for (mmu_idx = 0; mmu_idx < NB_MMU_MODES; mmu_idx++) {
         unsigned int i;
         unsigned int n = tlb_n_entries(&cpu->neg.tlb.f[mmu_idx]);
@@ -1158,6 +1387,13 @@ void tlb_set_page_full(CPUState *cpu, int mmu_idx,
     tlb_set_compare(full, &tn, addr_page, read_flags,
                     MMU_INST_FETCH, prot & PAGE_EXEC);
 
+    /*
+     * PLAN 04 §2.5: "in system mode every TLB entry a session installs
+     * carries `TLB_FORCE_SLOW` and is logged"
+     */
+    tlb_plugin_spec_install(cpu, mmu_idx, addr_page, &read_flags,
+                            &write_flags);
+
     if (wp_flags & BP_MEM_READ) {
         read_flags |= TLB_WATCHPOINT;
     }
@@ -1363,7 +1599,16 @@ static int probe_access_internal(CPUState *cpu, vaddr addr,
     uint64_t tlb_addr = tlb_read_idx(entry, access_type);
     vaddr page_addr = addr & TARGET_PAGE_MASK;
     int flags = TLB_FLAGS_MASK & ~TLB_FORCE_SLOW;
-    bool force_mmio = check_mem_cbs && cpu_plugin_mem_cbs_enabled(cpu);
+    /*
+     * PLAN 04 §2.5: "`probe_access` and `tlb_vaddr_to_host` return `NULL`
+     * under `plugin_spec_mode` so every bulk helper takes its instrumented
+     * slow path."
+     * A session's data access is given no host pointer by a probe that
+     * would give a watched access none; a question asked of the mapping
+     * alone has the mapping's answer.
+     */
+    bool force_mmio = check_mem_cbs && (cpu_plugin_mem_cbs_enabled(cpu) ||
+                                        cpu_plugin_spec_mode(cpu));
     CPUTLBEntryFull *full;
 
     if (!tlb_hit_page(tlb_addr, page_addr)) {
@@ -1518,6 +1763,15 @@ void *tlb_vaddr_to_host(CPUArchState *env, vaddr addr,
     flags = probe_access_internal(env_cpu(env), addr, 0, access_type,
                                   mmu_idx, true, &host, &full, 0, false);
 
+    /*
+     * PLAN 04 §2.5: "`probe_access` and `tlb_vaddr_to_host` return `NULL`
+     * under `plugin_spec_mode` so every bulk helper takes its instrumented
+     * slow path."
+     */
+    if (cpu_plugin_spec_mode(env_cpu(env)) && access_type != MMU_INST_FETCH) {
+        return NULL;
+    }
+
     /* No combination of flags are expected by the caller. */
     return flags ? NULL : host;
 }
@@ -1598,6 +1852,31 @@ bool tlb_plugin_lookup(CPUState *cpu, vaddr addr, int mmu_idx,
         data->mr = NULL;
     }
     return true;
+}
+
+/*
+ * PLAN 04 §2.2: "else a read-back of the bytes just transferred"
+ * In a session the bytes are in its lines, which are found by the host
+ * memory behind them: that of @addr as the access just made found it, the
+ * entry still there, and NULL where there is none behind it.
+ */
+void *plugin_spec_host(CPUState *cpu, vaddr addr, int mmu_idx, bool is_store)
+{
+    CPUTLBEntry *tlbe = tlb_entry(cpu, mmu_idx, addr);
+    uintptr_t index = tlb_index(cpu, mmu_idx, addr);
+    MMUAccessType access_type = is_store ? MMU_DATA_STORE : MMU_DATA_LOAD;
+    uint64_t tlb_addr = tlb_read_idx(tlbe, access_type);
+    int flags;
+
+    if (!tlb_hit(tlb_addr, addr)) {
+        return NULL;
+    }
+    flags = (tlb_addr & TLB_MMIO) |
+            cpu->neg.tlb.d[mmu_idx].fulltlb[index].slow_flags[access_type];
+    if (flags & (TLB_MMIO | TLB_DISCARD_WRITE)) {
+        return NULL;
+    }
+    return (void *)((uintptr_t)addr + tlbe->addend);
 }
 #endif
 
@@ -1706,6 +1985,22 @@ static void mmu_watch_or_dirty(CPUState *cpu, MMULookupPageData *data,
     vaddr addr = data->addr;
     int flags = data->flags;
     int size = data->size;
+
+    /*
+     * PLAN 02a §5: "No write reaches guest memory, a device, page-table
+     * accessed or dirty bits"
+     * A session's store dirties no page and invalidates no translation.
+     * PLAN 02a §5: "No guest signal is queued; no handler is entered; no
+     * triple fault."
+     * And its access trips no watchpoint: a hit is kept with the vCPU,
+     * outside what the session puts back, for the debug exception that
+     * follows the instruction, and a session's instruction is followed by
+     * none.
+     */
+    if (cpu_plugin_spec_mode(cpu)) {
+        data->flags = flags & ~(TLB_WATCHPOINT | TLB_NOTDIRTY);
+        return;
+    }
 
     /* On watchpoint hit, this will longjmp out.  */
     if (flags & TLB_WATCHPOINT) {
@@ -1867,6 +2162,21 @@ static void *atomic_mmu_lookup(CPUState *cpu, vaddr addr, MemOpIdx oi,
 
     /* Collect tlb flags for read. */
     tlb_addr |= tlbe->addr_read;
+
+    /*
+     * PLAN 04 §2.5: "`atomic_mmu_lookup` returns a pointer into a line
+     * pre-filled from memory (aligned so host atomics work)."
+     * The operation works on the session's line and nothing else hears of
+     * it: no page is dirtied, no translation invalidated, no watchpoint
+     * tripped.  With no memory behind the access there is no line, and the
+     * read is not made.
+     */
+    if (unlikely(cpu_plugin_spec_mode(cpu))) {
+        bool ram = !(tlb_addr & (TLB_MMIO | TLB_DISCARD_WRITE));
+
+        hostaddr = (void *)((uintptr_t)addr + tlbe->addend);
+        return spec_atomic(cpu, ram ? hostaddr : NULL, size);
+    }
 
     /* Notice an IO access or a needs-MMU-lookup access */
     if (unlikely(tlb_addr & (TLB_MMIO | TLB_DISCARD_WRITE))) {
@@ -2315,6 +2625,131 @@ static uint64_t do_ld_8(CPUState *cpu, MMULookupPageData *p, int mmu_idx,
     return ret;
 }
 
+/*
+ * PLAN 03 §P5: "While a session is open, on that vCPU: every store and
+ * atomic goes to `store_buffer`; a load reads"
+ * Whether the access @l found the pages of is a session's load.  A fetch
+ * is none: it reads memory as it is.
+ * PLAN 02 §6.3: "Instruction fetch never sees a wrong-path store."
+ * And a session's fetch reads no device: the block ends at the fetch that
+ * would, as at one that faults.
+ * PLAN 02 §6.4: "a device region stops it, since reading a device can change
+ * it"
+ */
+static bool spec_data(CPUState *cpu, MMULookupLocals *l,
+                      MMUAccessType access_type)
+{
+    int flags = l->page[0].flags | (l->page[1].size ? l->page[1].flags : 0);
+
+    if (!cpu_plugin_spec_mode(cpu)) {
+        return false;
+    }
+    if (access_type == MMU_INST_FETCH && (flags & TLB_MMIO)) {
+        cpu->exception_index = EXCP_INTERRUPT;
+        cpu_loop_exit(cpu);
+    }
+    return access_type != MMU_INST_FETCH;
+}
+
+/*
+ * PLAN 04 §2.5: "`spec_load(cpu, addr, n, out)` fills from valid line bytes
+ * and then memory."
+ * The bytes of the load @l found the pages of, in memory order: how many.
+ * A page with no memory behind it is not read.
+ * PLAN 04 §2.5: "a load whose translation lands outside RAM/ROM, an
+ * interrupt acknowledge, an entropy read, an unmapped page: no access,
+ * value 0"
+ */
+static int spec_ld_bytes(CPUState *cpu, MMULookupLocals *l, uint8_t *buf)
+{
+    bool absent = false;
+    int done = 0;
+
+    for (int i = 0; i < 2 && l->page[i].size; i++) {
+        MMULookupPageData *p = &l->page[i];
+
+        if (p->flags & TLB_MMIO) {
+            memset(buf + done, 0, p->size);
+            absent = true;
+        } else {
+            spec_load(cpu, p->haddr, p->size, buf + done);
+        }
+        done += p->size;
+    }
+    spec_loaded(cpu, absent);
+    return done;
+}
+
+static uint64_t spec_ld(CPUState *cpu, MMULookupLocals *l)
+{
+    uint8_t buf[8];
+    int size = spec_ld_bytes(cpu, l, buf);
+
+    return (l->memop & MO_BSWAP) == MO_BE ? ldn_be_p(buf, size)
+                                          : ldn_le_p(buf, size);
+}
+
+static Int128 spec_ld16(CPUState *cpu, MMULookupLocals *l)
+{
+    uint8_t buf[16];
+
+    spec_ld_bytes(cpu, l, buf);
+    if ((l->memop & MO_BSWAP) == MO_BE) {
+        return int128_make128(ldq_be_p(buf + 8), ldq_be_p(buf));
+    }
+    return int128_make128(ldq_le_p(buf), ldq_le_p(buf + 8));
+}
+
+/*
+ * PLAN 04 §2.5: "the softmmu and user-mode `do_st*` helpers call
+ * `spec_store` and return;"
+ * The bytes of the store @l found the pages of go to the session's lines.
+ * A page with no memory behind it, or whose memory takes no write, is
+ * written nothing: no device hears of the store.
+ * PLAN 03 §P5: "no event is queued; no device request is issued;"
+ */
+static void spec_st_bytes(CPUState *cpu, MMULookupLocals *l,
+                          const uint8_t *buf)
+{
+    int done = 0;
+
+    for (int i = 0; i < 2 && l->page[i].size; i++) {
+        MMULookupPageData *p = &l->page[i];
+
+        if (!(p->flags & (TLB_MMIO | TLB_DISCARD_WRITE))) {
+            spec_store(cpu, p->haddr, buf + done, p->size);
+        }
+        done += p->size;
+    }
+}
+
+static void spec_st(CPUState *cpu, MMULookupLocals *l, uint64_t val)
+{
+    int size = memop_size(l->memop);
+    uint8_t buf[8];
+
+    if ((l->memop & MO_BSWAP) == MO_BE) {
+        stn_be_p(buf, size, val);
+    } else {
+        stn_le_p(buf, size, val);
+    }
+    spec_st_bytes(cpu, l, buf);
+}
+
+static void spec_st16(CPUState *cpu, MMULookupLocals *l, Int128 val)
+{
+    uint8_t buf[16];
+
+    if ((l->memop & MO_BSWAP) == MO_BE) {
+        stq_be_p(buf, int128_gethi(val));
+        stq_be_p(buf + 8, int128_getlo(val));
+    } else {
+        stq_le_p(buf, int128_getlo(val));
+        stq_le_p(buf + 8, int128_gethi(val));
+    }
+    spec_st_bytes(cpu, l, buf);
+}
+
 static uint8_t do_ld1_mmu(CPUState *cpu, vaddr addr, MemOpIdx oi,
                           uintptr_t ra, MMUAccessType access_type)
 {
@@ -2324,6 +2759,13 @@ static uint8_t do_ld1_mmu(CPUState *cpu, vaddr addr, MemOpIdx oi,
     cpu_req_mo(TCG_MO_LD_LD | TCG_MO_ST_LD);
     crosspage = mmu_lookup(cpu, addr, oi, ra, access_type, &l);
     tcg_debug_assert(!crosspage);
+    /*
+     * PLAN 04 §2.5: "`do_ld*` call `spec_load`; `atomic_mmu_lookup`
+     * returns"
+     */
+    if (unlikely(spec_data(cpu, &l, access_type))) {
+        return spec_ld(cpu, &l);
+    }
 
     return do_ld_1(cpu, &l.page[0], l.mmu_idx, access_type, ra);
 }
@@ -2338,6 +2780,13 @@ static uint16_t do_ld2_mmu(CPUState *cpu, vaddr addr, MemOpIdx oi,
 
     cpu_req_mo(TCG_MO_LD_LD | TCG_MO_ST_LD);
     crosspage = mmu_lookup(cpu, addr, oi, ra, access_type, &l);
+    /*
+     * PLAN 04 §2.5: "`do_ld*` call `spec_load`; `atomic_mmu_lookup`
+     * returns"
+     */
+    if (unlikely(spec_data(cpu, &l, access_type))) {
+        return spec_ld(cpu, &l);
+    }
     if (likely(!crosspage)) {
         return do_ld_2(cpu, &l.page[0], l.mmu_idx, access_type, l.memop, ra);
     }
@@ -2362,6 +2811,13 @@ static uint32_t do_ld4_mmu(CPUState *cpu, vaddr addr, MemOpIdx oi,
 
     cpu_req_mo(TCG_MO_LD_LD | TCG_MO_ST_LD);
     crosspage = mmu_lookup(cpu, addr, oi, ra, access_type, &l);
+    /*
+     * PLAN 04 §2.5: "`do_ld*` call `spec_load`; `atomic_mmu_lookup`
+     * returns"
+     */
+    if (unlikely(spec_data(cpu, &l, access_type))) {
+        return spec_ld(cpu, &l);
+    }
     if (likely(!crosspage)) {
         return do_ld_4(cpu, &l.page[0], l.mmu_idx, access_type, l.memop, ra);
     }
@@ -2383,6 +2839,13 @@ static uint64_t do_ld8_mmu(CPUState *cpu, vaddr addr, MemOpIdx oi,
 
     cpu_req_mo(TCG_MO_LD_LD | TCG_MO_ST_LD);
     crosspage = mmu_lookup(cpu, addr, oi, ra, access_type, &l);
+    /*
+     * PLAN 04 §2.5: "`do_ld*` call `spec_load`; `atomic_mmu_lookup`
+     * returns"
+     */
+    if (unlikely(spec_data(cpu, &l, access_type))) {
+        return spec_ld(cpu, &l);
+    }
     if (likely(!crosspage)) {
         return do_ld_8(cpu, &l.page[0], l.mmu_idx, access_type, l.memop, ra);
     }
@@ -2406,6 +2869,13 @@ static Int128 do_ld16_mmu(CPUState *cpu, vaddr addr,
 
     cpu_req_mo(TCG_MO_LD_LD | TCG_MO_ST_LD);
     crosspage = mmu_lookup(cpu, addr, oi, ra, MMU_DATA_LOAD, &l);
+    /*
+     * PLAN 04 §2.5: "`do_ld*` call `spec_load`; `atomic_mmu_lookup`
+     * returns"
+     */
+    if (unlikely(cpu_plugin_spec_mode(cpu))) {
+        return spec_ld16(cpu, &l);
+    }
     if (likely(!crosspage)) {
         if (unlikely(l.page[0].flags & TLB_MMIO)) {
             ret = do_ld16_mmio_beN(cpu, l.page[0].full, 0, addr, 16,
@@ -2735,6 +3205,14 @@ static void do_st1_mmu(CPUState *cpu, vaddr addr, uint8_t val,
     cpu_req_mo(TCG_MO_LD_ST | TCG_MO_ST_ST);
     crosspage = mmu_lookup(cpu, addr, oi, ra, MMU_DATA_STORE, &l);
     tcg_debug_assert(!crosspage);
+    /*
+     * PLAN 04 §2.5: "the softmmu and user-mode `do_st*` helpers call
+     * `spec_store` and return;"
+     */
+    if (unlikely(cpu_plugin_spec_mode(cpu))) {
+        spec_st(cpu, &l, val);
+        return;
+    }
 
     do_st_1(cpu, &l.page[0], val, l.mmu_idx, ra);
 }
@@ -2748,6 +3226,14 @@ static void do_st2_mmu(CPUState *cpu, vaddr addr, uint16_t val,
 
     cpu_req_mo(TCG_MO_LD_ST | TCG_MO_ST_ST);
     crosspage = mmu_lookup(cpu, addr, oi, ra, MMU_DATA_STORE, &l);
+    /*
+     * PLAN 04 §2.5: "the softmmu and user-mode `do_st*` helpers call
+     * `spec_store` and return;"
+     */
+    if (unlikely(cpu_plugin_spec_mode(cpu))) {
+        spec_st(cpu, &l, val);
+        return;
+    }
     if (likely(!crosspage)) {
         do_st_2(cpu, &l.page[0], val, l.mmu_idx, l.memop, ra);
         return;
@@ -2770,6 +3256,14 @@ static void do_st4_mmu(CPUState *cpu, vaddr addr, uint32_t val,
 
     cpu_req_mo(TCG_MO_LD_ST | TCG_MO_ST_ST);
     crosspage = mmu_lookup(cpu, addr, oi, ra, MMU_DATA_STORE, &l);
+    /*
+     * PLAN 04 §2.5: "the softmmu and user-mode `do_st*` helpers call
+     * `spec_store` and return;"
+     */
+    if (unlikely(cpu_plugin_spec_mode(cpu))) {
+        spec_st(cpu, &l, val);
+        return;
+    }
     if (likely(!crosspage)) {
         do_st_4(cpu, &l.page[0], val, l.mmu_idx, l.memop, ra);
         return;
@@ -2791,6 +3285,14 @@ static void do_st8_mmu(CPUState *cpu, vaddr addr, uint64_t val,
 
     cpu_req_mo(TCG_MO_LD_ST | TCG_MO_ST_ST);
     crosspage = mmu_lookup(cpu, addr, oi, ra, MMU_DATA_STORE, &l);
+    /*
+     * PLAN 04 §2.5: "the softmmu and user-mode `do_st*` helpers call
+     * `spec_store` and return;"
+     */
+    if (unlikely(cpu_plugin_spec_mode(cpu))) {
+        spec_st(cpu, &l, val);
+        return;
+    }
     if (likely(!crosspage)) {
         do_st_8(cpu, &l.page[0], val, l.mmu_idx, l.memop, ra);
         return;
@@ -2814,6 +3316,14 @@ static void do_st16_mmu(CPUState *cpu, vaddr addr, Int128 val,
 
     cpu_req_mo(TCG_MO_LD_ST | TCG_MO_ST_ST);
     crosspage = mmu_lookup(cpu, addr, oi, ra, MMU_DATA_STORE, &l);
+    /*
+     * PLAN 04 §2.5: "the softmmu and user-mode `do_st*` helpers call
+     * `spec_store` and return;"
+     */
+    if (unlikely(cpu_plugin_spec_mode(cpu))) {
+        spec_st16(cpu, &l, val);
+        return;
+    }
     if (likely(!crosspage)) {
         if (unlikely(l.page[0].flags & TLB_MMIO)) {
             if ((l.memop & MO_BSWAP) != MO_LE) {

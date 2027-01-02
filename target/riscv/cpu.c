@@ -38,6 +38,11 @@
 #include "kvm/kvm_riscv.h"
 #include "tcg/tcg-cpu.h"
 #include "tcg/tcg.h"
+/*
+ * PLAN 04 §2.5: "**Interrupt-line replay**: externally caused changes to
+ * Arm `irq_line_state`, RISC-V `mip`, MIPS `Cause.IP7..2`"
+ */
+#include "qemu/plugin.h"
 
 /* RISC-V CPU definitions */
 static const char riscv_single_letter_exts[] = "IEMAFDQCBPVH";
@@ -1360,10 +1365,37 @@ void riscv_add_satp_mode_properties(Object *obj)
     }
 }
 
+static void riscv_cpu_set_irq(void *opaque, int irq, int level);
+
+/*
+ * PLAN 04 §2.5: "externally caused changes to Arm `irq_line_state`, RISC-V
+ * `mip`, MIPS `Cause.IP7..2` during a session are logged outside the
+ * snapshot and re-applied over the restore; the guest's own writes roll
+ * back."
+ * The change of a line set aside, made once the session has ended.
+ */
+static void riscv_spec_replay_irq(CPUState *cs, uint64_t irq, uint64_t level)
+{
+    riscv_cpu_set_irq(cs, irq, level);
+}
+
 static void riscv_cpu_set_irq(void *opaque, int irq, int level)
 {
     RISCVCPU *cpu = RISCV_CPU(opaque);
     CPURISCVState *env = &cpu->env;
+
+    /*
+     * PLAN 04 §2.5: "externally caused changes to Arm `irq_line_state`,
+     * RISC-V `mip`, MIPS `Cause.IP7..2` during a session are logged outside
+     * the snapshot and re-applied over the restore"
+     * A line keeps more than its bit of mip (the external source of SEIP,
+     * the guest external lines of HGEIP), all of it within the snapshot:
+     * the change of the line is set aside whole.
+     */
+    if (cpu_plugin_spec_defer_line(CPU(cpu), riscv_spec_replay_irq,
+                                   irq, level)) {
+        return;
+    }
 
     if (irq < IRQ_LOCAL_MAX) {
         switch (irq) {

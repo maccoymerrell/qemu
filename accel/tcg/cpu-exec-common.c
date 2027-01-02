@@ -52,6 +52,10 @@ void tcg_cflags_set_pcrel(CPUState *cpu)
  * `clone_lock`), strictly increasing, advancing on every read"
  * The counter is the emulator process's one object: a thread shares it
  * from its creation, and a read moves it on by one stride and returns it.
+ * PLAN 02a §5: "the guest-visible clocks and counters stand
+ * still, no deadline is evaluated or delivered inside it"
+ * A session's read returns the counter where it stands, so that the
+ * excursion leaves it as it found it.
  */
 #define PLUGIN_USER_TICK_STRIDE 1000
 
@@ -59,6 +63,9 @@ uint64_t cpu_plugin_user_det_ticks(CPUState *cpu)
 {
     static uint64_t ticks;
 
+    if (cpu->plugin_spec_mode) {
+        return qatomic_read(&ticks);
+    }
     return qatomic_add_fetch(&ticks, PLUGIN_USER_TICK_STRIDE);
 }
 #endif

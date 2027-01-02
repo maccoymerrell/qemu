@@ -19,6 +19,9 @@ tcg_specific_ss.add(when: 'CONFIG_USER_ONLY', if_true: files('user-exec.c'))
 tcg_specific_ss.add(when: 'CONFIG_SYSTEM_ONLY', if_false: files('user-exec-stub.c'))
 if get_option('plugins')
   tcg_specific_ss.add(files('plugin-gen.c'))
+  # PLAN 04 §2.5: "**Store buffer** (`accel/tcg/plugin-spec.c`, new): per
+  # vCPU, a hash of 64-byte lines"
+  tcg_specific_ss.add(files('plugin-spec.c'))
 endif
 specific_ss.add_all(when: 'CONFIG_TCG', if_true: tcg_specific_ss)
 

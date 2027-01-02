@@ -246,6 +246,18 @@ void insn_facts_delay_slot(InsnFactsCtx *ctx);
 void insn_facts_slot_follows(InsnFactsCtx *ctx);
 
 /*
+ * The trap a conditional trap raises where it fires, by the target's own
+ * number for it, as the target's syscall_vector hook is asked: an execution
+ * that does not fire names the handler it would have entered by this.
+ * insn_facts_trap_of() is the number stated of the instruction @facts are
+ * of, 0 where none was.
+ * PLAN 04 §2.5: "also supplies `InsnExec.vector` for an unfired conditional
+ * trap (P2)"
+ */
+void insn_facts_trap(InsnFactsCtx *ctx, int number);
+int insn_facts_trap_of(const InsnFacts *facts);
+
+/*
  * The transforms of an address term, the @ea_ext flags of
  * insn_facts_helper_access().
  *

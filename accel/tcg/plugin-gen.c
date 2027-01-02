@@ -286,6 +286,33 @@ static void gen_disable_mem_helper(void)
 }
 
 /*
+ * PLAN 04 §2.5: "= every `dst[d]` whose `dep.dst_dep[d]` names that
+ * position."
+ * The load positions each destination's value is made of, out of the
+ * dependency map, where they follow the sources: @out is zeroed, and
+ * load_limbs limbs for each destination.
+ */
+static void after_dst_loads(struct qemu_plugin_after *rec, const InsnFacts *f,
+                            uint64_t *out)
+{
+    rec->n_loads = f->n_loads;
+    rec->n_stores = f->n_stores;
+    rec->load_limbs = DIV_ROUND_UP(f->n_loads, 64);
+    rec->dst_loads = out;
+    for (unsigned int d = 0; d < f->n_dst; d++) {
+        const uint64_t *dep = f->dep.dst_dep + d * f->dep.limbs;
+
+        for (unsigned int p = 0; p < f->n_loads; p++) {
+            unsigned int bit = f->n_src + p;
+
+            if (dep[bit / 64] >> (bit % 64) & 1) {
+                out[d * rec->load_limbs + p / 64] |= 1ull << (p % 64);
+            }
+        }
+    }
+}
+
+/*
  * PLAN 03 §P2: "fired after every instruction including a block's last"
  * The request is made in the translation callback, where the instruction's
  * facts are served; the record is kept with the translation's other
@@ -301,9 +328,11 @@ void qemu_plugin_register_after_insn_cb(struct qemu_plugin_insn *insn,
     const InsnFacts *f = qemu_plugin_insn_facts(insn);
     unsigned int n_lane = insn->lanes ? insn->lanes->len : 0;
     unsigned int n_rule = n_lane ? insn->lane_rules->len : 0;
+    unsigned int n_load = f->n_dst * DIV_ROUND_UP(f->n_loads, 64);
     size_t dsts = f->n_dst * sizeof(struct qemu_plugin_after_dst);
     size_t size = sizeof(struct qemu_plugin_after) + dsts +
-                  n_lane * sizeof(uint64_t) + n_rule * sizeof(uint16_t);
+                  (n_lane + n_load) * sizeof(uint64_t) +
+                  n_rule * sizeof(uint16_t);
     GArray *keep = g_array_sized_new(false, true, 1, size);
     struct qemu_plugin_after *rec;
     uint64_t *lane;
@@ -317,6 +346,11 @@ void qemu_plugin_register_after_insn_cb(struct qemu_plugin_insn *insn,
     rec->next_pc = f->pc + f->len;
     rec->kind = f->kind;
     rec->chooses = (f->flags & FLAG_CONDITIONAL) || f->kind == KIND_SELFLOOP;
+    /*
+     * PLAN 04 §2.2: "`vector` for a `SYSCALL|CONDITIONAL` that did not fire =
+     * the target's trap vector"
+     */
+    rec->trap = insn_facts_trap_of(f);
     rec->slot = f->delay_slot;
     rec->slot_follows = f->slot_follows;
     rec->n_dst = f->n_dst;
@@ -347,8 +381,14 @@ void qemu_plugin_register_after_insn_cb(struct qemu_plugin_insn *insn,
     }
     rec->n_lane = n_lane;
     rec->lane = lane;
+    /*
+     * PLAN 04 §2.5: "the load position recorded in `cpu->plugin_spec_absent`
+     * for the instruction; `helper_plugin_after` turns it into `exec.absent`"
+     * The masks it is turned by are kept between the lanes and the rules.
+     */
+    after_dst_loads(rec, f, lane + n_lane);
     if (n_rule) {
-        rec->rule = memcpy(lane + n_lane, insn->lane_rules->data,
+        rec->rule = memcpy(lane + n_lane + n_load, insn->lane_rules->data,
                            n_rule * sizeof(uint16_t));
     }
     qemu_plugin_add_dyn_cb_arr(keep);
@@ -372,11 +412,22 @@ void qemu_plugin_after_insn_mark(struct qemu_plugin_insn *insn,
  * PLAN 04 §2.2: "whichever runs first disarms it so it delivers once"
  * Arming is one store of the instruction's record; an instruction with
  * lanes to read at its execution is armed by the call that reads them.
+ * PLAN 02 §6.3: "Privilege and translation regime stay as they were at the
+ * terminator."
+ * PLAN 02 §6.1: "Past a syscall or an exception-return instruction, fetch
+ * therefore continues sequentially"
+ * A system call or an exception return is delivered once its transfer is
+ * made, and in user mode once the host has answered the call; the fetch that
+ * went on past it met neither.  The machine's state is kept as such an
+ * instruction begins: a session opened at its delivery runs from there.
  */
 static void gen_arm_after(const struct qemu_plugin_after *rec)
 {
     TCGv_ptr ptr = tcg_constant_ptr((intptr_t)rec);
 
+    if (rec->kind == KIND_SYSCALL || rec->kind == KIND_ERET) {
+        gen_helper_plugin_spec_keep(tcg_env, ptr);
+    }
     if (rec->rule) {
         gen_helper_plugin_arm_lanes(tcg_env, ptr);
     } else {

@@ -14716,6 +14716,21 @@ abi_long do_syscall(CPUArchState *cpu_env, int num, abi_long arg1,
     CPUState *cpu = env_cpu(cpu_env);
     abi_long ret;
 
+    /*
+     * PLAN 04 §2.5: "`do_syscall` carries a barrier that refuses a call
+     * reached under `plugin_spec_mode` and counts it (must read 0)."
+     * A session's instruction performs no call: one that arrives here left
+     * its session by a way no gate closed, and each is told with the count
+     * of them so far, which a run with every gate closed never prints.
+     */
+    if (unlikely(cpu_plugin_spec_mode(cpu))) {
+        static unsigned int refused;
+
+        error_report("system call %d reached in a wrong-path session and "
+                     "refused: %u so far", num, qatomic_inc_fetch(&refused));
+        return -TARGET_ENOSYS;
+    }
+
 #ifdef DEBUG_ERESTARTSYS
     /* Debug-only code for exercising the syscall-restart code paths
      * in the per-architecture cpu main loops: restart every syscall

@@ -44,6 +44,13 @@
  * The declared register file, for the walk of it.
  */
 #include "exec/insn-facts.h"
+/*
+ * PLAN 04 §2.5: "the flush runs at `cpu_exec_loop`'s next safe point after
+ * `spec_end`."
+ */
+#include "exec/tb-flush.h"
+#include "qemu/error-report.h"
+#include "qemu/plugin.h"
 #include "tb-jmp-cache.h"
 #include "tb-hash.h"
 #include "tb-context.h"
@@ -963,6 +970,168 @@ static void plugin_after_deliver(CPUState *cpu, InsnExec *exec)
 }
 
 /*
+ * P5 -- the session (03 P5, 04 §2.5)
+ *
+ * PLAN 03 §P5: "saved_state -- architectural state at begin"
+ * The lines of the store buffer, the TLB entries installed and the
+ * interrupt-line changes set aside are kept with the vCPU (hw/core/cpu.h);
+ * the session is kept from one opening to the next, so that opening one
+ * allocates nothing.
+ */
+struct SpecSession {
+    CPUState *cpu;
+    void *saved_state;      /* CPUArchState up to end_reset_fields */
+    /*
+     * PLAN 03 §P5: "clock_mark -- virtual clock and icount position at
+     * begin"
+     * The virtual clock is the instruction count's under -icount, where
+     * the position alone is the mark.
+     */
+    struct {
+        int64_t virtual_ns;
+        int64_t icount_budget, icount_extra;
+        uint16_t icount_low;
+    } clock_mark;
+    /*
+     * PLAN 02 §6.3: "Turning the wrong path on, or changing `wpdepth`,
+     * changes nothing on the correct path."
+     * What the execution the session runs within keeps beside the
+     * architectural state, as it was at begin: the session opens in a
+     * callback of that execution, which goes on from there.
+     */
+    struct {
+        int32_t exception_index;
+        uint32_t cflags_next_tb;
+        bool can_do_io, takes_event, attempted, attempt_store;
+        uint64_t attempt_addr;
+        GArray *mem_cbs, *lanes;
+        uint64_t mem_value_low, mem_value_high;
+        uint64_t loop_next, iteration;
+    } outer;
+    GArray *lanes;          /* the lanes of the session's own instructions */
+    /* The block being run. */
+    sigjmp_buf jmp_env;     /* the landing pad of that execution */
+    bool fetching;          /* the step is at its block's lookup */
+    bool serial;            /* the next step is of an atomic step given up */
+    bool ended;
+    uint8_t ended_by;       /* SpecEnd */
+    uint64_t insns;         /* delivered `after`s */
+    uint64_t limit;         /* the `after`s the block may deliver */
+    /*
+     * PLAN 02 §6.3: "Privilege and translation regime stay as they were at
+     * the terminator."
+     * The state a system call or an exception return began in, and the
+     * instruction it is of: none but while that one is delivered.
+     */
+    void *from_state;       /* CPUArchState up to end_reset_fields */
+    const struct qemu_plugin_after *from_of;
+};
+
+/* The vCPU's session, which is made where it is first asked for. */
+static SpecSession *spec_session(CPUState *cpu)
+{
+    SpecSession *s = cpu->plugin_spec;
+
+    if (!s) {
+        size_t size = offsetof(CPUArchState, end_reset_fields);
+
+        s = cpu->plugin_spec = g_new0(SpecSession, 1);
+        s->cpu = cpu;
+        s->saved_state = g_malloc(size);
+        s->from_state = g_malloc(size);
+    }
+    return s;
+}
+
+/*
+ * The state kept is of one execution of one instruction, and it is that
+ * instruction's delivery a session may open from it in: a delivery of any
+ * other lets it go, and so does its own as it ends (@rec NULL).  What a
+ * session delivers is within the delivery it was opened in.
+ */
+static void spec_from_only(CPUState *cpu, const struct qemu_plugin_after *rec)
+{
+    SpecSession *s = cpu->plugin_spec;
+
+    if (s && !cpu->plugin_spec_mode && s->from_of != rec) {
+        s->from_of = NULL;
+    }
+}
+
+/*
+ * PLAN 04 §2.5: "value 0, the load position recorded in
+ * `cpu->plugin_spec_absent` for the instruction;"
+ * The record begins again with each instruction.
+ */
+static void spec_loads_reset(CPUState *cpu)
+{
+    cpu->plugin_spec_loads = 0;
+    memset(cpu->plugin_spec_absent, 0, sizeof(cpu->plugin_spec_absent));
+}
+
+/*
+ * PLAN 04 §2.5: "`helper_plugin_after` turns it into `exec.absent` = every
+ * `dst[d]` whose `dep.dst_dep[d]` names that position."
+ * A load is known by its count among those the instruction made, as its
+ * positions are counted; one counted past the last position is that
+ * position's, where a helper makes many loads at the one it has.  A read
+ * the session did not make of an instruction with no load position (an
+ * entropy read) fed every destination the instruction has.  The set is the
+ * caller's to free, and NULL where no destination is absent.
+ */
+static uint64_t *spec_absent(CPUState *cpu,
+                             const struct qemu_plugin_after *rec)
+{
+    const uint64_t *made = cpu->plugin_spec_absent;
+    unsigned int limit = sizeof(cpu->plugin_spec_absent) * 8;
+    uint64_t *set = NULL;
+
+    if (!cpu->plugin_spec_mode || !(made[0] | made[1] | made[2] | made[3])) {
+        return NULL;
+    }
+    for (unsigned int load = 0; load < limit; load++) {
+        unsigned int p = rec->n_loads ? MIN(load, rec->n_loads - 1) : 0;
+
+        if (!(made[load / 64] >> (load % 64) & 1)) {
+            continue;
+        }
+        for (unsigned int d = 0; d < rec->n_dst; d++) {
+            const uint64_t *feeds = rec->dst_loads + d * rec->load_limbs;
+
+            if (rec->n_loads && !(feeds[p / 64] >> (p % 64) & 1)) {
+                continue;
+            }
+            if (!set) {
+                set = g_new0(uint64_t, DIV_ROUND_UP(rec->n_dst, 64));
+            }
+            set[d / 64] |= 1ull << (d % 64);
+        }
+    }
+    return set;
+}
+
+/*
+ * PLAN 04 §2.5: "until `TERMINATOR`, `IFETCH_FAULT` or `RERUN`;
+ * `insns_executed` = delivered `after`s"
+ * An instruction of a session has been delivered: it is counted, and one
+ * that says where control went ends the block.
+ */
+static void spec_delivered(CPUState *cpu, const InsnExec *exec)
+{
+    SpecSession *s = cpu->plugin_spec;
+
+    if (!cpu->plugin_spec_mode) {
+        return;
+    }
+    s->insns++;
+    if (exec->has_outcome && !s->ended) {
+        s->ended = true;
+        s->ended_by = SPEC_END_TERMINATOR;
+    }
+    spec_loads_reset(cpu);
+}
+
+/*
  * The delivery of the pending `after`: the destinations' values as the
  * emulator's state holds them now, then the plugin's callback.  The
  * record is cleared first, so nothing delivers the instruction twice.
@@ -988,7 +1157,13 @@ static void plugin_after_make(CPUState *cpu, InsnExec *exec)
     uint8_t (*call_values)[QEMU_PLUGIN_VALUE_MAX];
     RegRef *call_changed;
     uint8_t *lens = few_len;
+    /*
+     * PLAN 04 §2.2: "`absent` = the session's absent bitset for this
+     * instruction (P5), empty outside a session."
+     */
+    g_autofree uint64_t *absent = spec_absent(cpu, rec);
 
+    exec->absent = absent;
     cpu_plugin_vclock_pause(cpu);
     if (rec->n_dst > ARRAY_SIZE(few)) {
         values = g_malloc(rec->n_dst * sizeof(*values));
@@ -1032,8 +1207,15 @@ static void plugin_after_make(CPUState *cpu, InsnExec *exec)
     }
     plugin_call_changed(cpu, rec, exec, &call_changed, &call_values);
     cpu->plugin_after = NULL;
+    spec_from_only(cpu, rec);
     rec->cb(cpu->cpu_index, exec, rec->udata);
+    spec_from_only(cpu, NULL);
     plugin_after_delivered(cpu, rec, exec);
+    /*
+     * PLAN 04 §2.5: "until `TERMINATOR`, `IFETCH_FAULT` or `RERUN`;
+     * `insns_executed` = delivered `after`s"
+     */
+    spec_delivered(cpu, exec);
     /*
      * PLAN 03 §P3: "drains at the start of every `after` callback, so each
      * event is applied before the facts of the"
@@ -1046,6 +1228,31 @@ static void plugin_after_make(CPUState *cpu, InsnExec *exec)
     g_free(call_changed);
     g_free(call_values);
     cpu_plugin_vclock_resume(cpu);
+}
+
+/*
+ * PLAN 04 §2.2: "`vector` for a `SYSCALL|CONDITIONAL` that did not fire = the
+ * target's trap vector"
+ * A conditional trap that went on names the handler it would have entered
+ * from the state the processor is in now, by the number its decode stated
+ * (insn_facts_trap()).  User mode has no handler to name: the system is
+ * outside.
+ * PLAN 04 §2.5: "also supplies `InsnExec.vector` for an unfired conditional
+ * trap (P2)"
+ */
+static void plugin_after_unfired(CPUState *cpu,
+                                 const struct qemu_plugin_after *rec,
+                                 InsnExec *exec)
+{
+#ifndef CONFIG_USER_ONLY
+    const TCGCPUOps *ops = cpu->cc->tcg_ops;
+
+    if (rec->kind == KIND_SYSCALL && rec->chooses && !exec->taken &&
+        ops->syscall_vector) {
+        exec->has_vector = true;
+        exec->vector = ops->syscall_vector(cpu, rec->trap);
+    }
+#endif
 }
 
 /*
@@ -1070,6 +1277,7 @@ void HELPER(plugin_after)(CPUArchState *env)
     if (rec->kind != KIND_NONE && rec->chooses && !rec->slot_follows) {
         exec.has_outcome = exec.has_target = true;
         exec.target = rec->next_pc;
+        plugin_after_unfired(cpu, rec, &exec);
     }
     plugin_after_deliver(cpu, &exec);
 }
@@ -1162,6 +1370,32 @@ void HELPER(plugin_arm_lanes)(CPUArchState *env, void *ptr)
 }
 
 /*
+ * PLAN 02 §6.3: "Privilege and translation regime stay as they were at the
+ * terminator."
+ * A system call or an exception return leaves the machine at another
+ * privilege, and its delivery comes after; in user mode the delivery comes
+ * after the host's answer, with the registers the host changed.  The state
+ * is kept as the instruction begins.  The translator has written what it
+ * keeps of the state in its own hands by then, the lazy flags among it.
+ * PLAN 04 §2.2: "the translator emits `gen_update_cc_op` at every instruction
+ * boundary while a plugin is loaded"
+ * A session's own instructions keep none: the session's privilege is the
+ * one it was opened at.
+ */
+void HELPER(plugin_spec_keep)(CPUArchState *env, void *ptr)
+{
+    CPUState *cpu = env_cpu(env);
+    SpecSession *s;
+
+    if (cpu->plugin_spec_mode) {
+        return;
+    }
+    s = spec_session(cpu);
+    memcpy(s->from_state, env, offsetof(CPUArchState, end_reset_fields));
+    s->from_of = ptr;
+}
+
+/*
  * The exit an instruction takes is where control goes after it.  Only an
  * instruction that goes one of two ways has a direction to find: where the
  * translator stated the exit on the taken side of its branch it is taken
@@ -1209,6 +1443,7 @@ static void plugin_after_at_exit(CPUState *cpu, uint64_t target,
         exec.has_outcome = exec.has_target = true;
         exec.target = target;
         exec.taken = !rec->chooses || taken_side || target != rec->next_pc;
+        plugin_after_unfired(cpu, rec, &exec);
     }
     /*
      * PLAN 04 §2.2: "`iteration` for `SELFLOOP` = the count register's own
@@ -1267,6 +1502,20 @@ unsigned int plugin_mem_read_back(CPUState *cpu, bool store, uint8_t *buf)
         void *host;
 
         n = MIN(size - done, -(at | TARGET_PAGE_MASK));
+        /*
+         * PLAN 03 §P5: "While a session is open, on that vCPU: every store
+         * and atomic goes to `store_buffer`; a load reads"
+         * The bytes a session just transferred are read back as its loads
+         * read them.
+         */
+        if (cpu->plugin_spec_mode) {
+            host = plugin_spec_host(cpu, at, mmu_idx, store);
+            if (!host) {
+                return 0;
+            }
+            spec_load(cpu, host, n, buf + done);
+            continue;
+        }
         if (probe_access_flags(cpu_env(cpu), at, n, type, mmu_idx, true,
                                &host, 0) || !host) {
             return 0;
@@ -1281,6 +1530,121 @@ void plugin_attempt(CPUState *cpu, uint64_t addr, bool store)
     cpu->plugin_attempt.valid = true;
     cpu->plugin_attempt.store = store;
     cpu->plugin_attempt.addr = addr;
+}
+
+/*
+ * PLAN 02a §2: "An instruction that raises reports the attempt it made (the
+ * faulting access) and that it did not retire"
+ * The direction of the access an instruction attempted: the fault's, unless
+ * the instruction states no position that way and one the other.  The
+ * emulator faults as for a write where the architecture's access is not one:
+ * an operation by address states its one position as a load and is probed
+ * for the write made of it (a store of tags, a block's).
+ */
+static int attempt_dir(const struct qemu_plugin_after *rec, bool store)
+{
+    if (!(store ? rec->n_stores : rec->n_loads) &&
+        (store ? rec->n_loads : rec->n_stores)) {
+        store = !store;
+    }
+    return store ? ACCESS_STORE : ACCESS_LOAD;
+}
+
+/*
+ * PLAN 04 §2.5: "**Raises**: `plugin_deliver_raise` under `plugin_spec_mode`
+ * delivers the `after` with `raise` and then **continues at `pc + len`**"
+ * How the instruction in flight of a session left by the exit that landed
+ * on the session's pad: a RaiseKind, or -1 where it completed and left by
+ * one of the emulator's own exits.  A faulting load is one the session did
+ * not make.
+ * PLAN 02a §5: "A load from an unmapped or unreadable page likewise reports
+ * absent."
+ * A trap is an instruction of syscall kind's alone, as on the correct path.
+ */
+static int spec_raise_kind(CPUState *cpu, const struct qemu_plugin_after *rec,
+                           InsnExec *exec)
+{
+    const TCGCPUOps *ops = cpu->cc->tcg_ops;
+    int kind = RAISE_REEXEC;
+
+    if (cpu->plugin_attempt.valid) {
+        exec->has_attempt = true;
+        exec->attempt.dir = attempt_dir(rec, cpu->plugin_attempt.store);
+        exec->attempt.addr = cpu->plugin_attempt.addr;
+        if (exec->attempt.dir == ACCESS_LOAD) {
+            exec->attempt.absent = true;
+            spec_loaded(cpu, true);
+        }
+    } else if (ops->exception_class) {
+        kind = ops->exception_class(cpu);
+    }
+    if (kind == RAISE_TRAP && rec->kind != KIND_SYSCALL) {
+        kind = RAISE_REEXEC;
+    }
+    return kind;
+}
+
+/*
+ * PLAN 04 §2.5: "(the PC is written and `spec_exec_block`'s loop resumes); no
+ * signal is queued"
+ * The exit landed on the session's pad.  A raise is reported and not taken:
+ * nothing of it is left pending, and the loop goes on at the instruction
+ * after the one that raised.  An exit at the block's lookup, or of its
+ * translation, is the fetch's.
+ * PLAN 04 §2.5: "An `IFETCH` raise ends the block with `IFETCH_FAULT`."
+ * An exit that raised nothing is the emulator's: it gave the attempt up to
+ * make it again, and the loop makes it again, an atomic operation it could
+ * not make among other vCPUs as a step of the session's own that runs as if
+ * alone, which it is: what it writes is the session's.
+ * PLAN 02a §5: "it never stops for a host reason (02 §6.4)"
+ * An instruction of syscall kind that left by its trap performed nothing
+ * and is delivered here, where control went with it: in system mode to the
+ * PC its helper wrote, in user mode nowhere the session can follow.
+ * PLAN 04 §2.5: "and exits the block; user mode: `outcome.target = NONE`."
+ */
+static void spec_deliver_raise(CPUState *cpu)
+{
+    const struct qemu_plugin_after *rec = cpu->plugin_after;
+    int32_t left_by = cpu->exception_index;
+    SpecSession *s = cpu->plugin_spec;
+    bool fetching = s->fetching;
+    InsnExec exec = {};
+    int kind = RAISE_REEXEC;
+
+    if (rec && !fetching && left_by >= 0 && left_by != EXCP_ATOMIC) {
+        kind = spec_raise_kind(cpu, rec, &exec);
+    }
+    cpu->plugin_takes_event = false;
+    cpu->plugin_attempt.valid = false;
+    cpu->exception_index = -1;
+    s->fetching = false;
+    s->serial = !fetching && left_by == EXCP_ATOMIC;
+    if ((fetching || kind == RAISE_IFETCH) && !s->ended) {
+        s->ended = true;
+        s->ended_by = SPEC_END_IFETCH_FAULT;
+    }
+    if (!rec || fetching || left_by < 0 || left_by == EXCP_ATOMIC) {
+        return;
+    }
+    if (kind == RAISE_TRAP) {
+        exec.has_outcome = true;
+        exec.taken = rec->chooses;
+#ifndef CONFIG_USER_ONLY
+        exec.has_target = true;
+        exec.target = cpu->cc->get_pc(cpu);
+        exec.taken |= exec.target != rec->next_pc;
+#endif
+        plugin_after_deliver(cpu, &exec);
+    } else {
+        uint64_t next = rec->next_pc;
+
+        exec.raised = kind >= 0;
+        exec.raise_kind = MAX(kind, 0);
+        plugin_after_deliver(cpu, &exec);
+        if (kind >= 0) {
+            cpu_set_pc(cpu, next);
+        }
+    }
 }
 
 /*
@@ -1314,6 +1678,15 @@ void plugin_deliver_raise(CPUState *cpu)
     InsnExec exec = {};
     int kind = RAISE_REEXEC;
 
+    /*
+     * PLAN 04 §2.5: "no signal is queued (`cpu_loop_exit_sigsegv/sigbus` and
+     * `host_sigbus_handler` leave by the session's landing pad), no handler
+     * is entered, no triple fault."
+     */
+    if (cpu->plugin_spec_mode) {
+        spec_deliver_raise(cpu);
+        return;
+    }
     cpu->plugin_takes_event = false;
     cpu->plugin_attempt.valid = false;
     /*
@@ -1335,8 +1708,7 @@ void plugin_deliver_raise(CPUState *cpu)
     }
     if (attempted) {
         exec.has_attempt = true;
-        exec.attempt.dir = cpu->plugin_attempt.store ? ACCESS_STORE
-                                                     : ACCESS_LOAD;
+        exec.attempt.dir = attempt_dir(rec, cpu->plugin_attempt.store);
         exec.attempt.addr = cpu->plugin_attempt.addr;
     } else if (ops->exception_class) {
         kind = ops->exception_class(cpu);
@@ -1641,6 +2013,398 @@ void plugin_trap_entered(CPUState *cpu)
     }
 }
 #endif
+
+/*
+ * PLAN 04 §2.5: "`cpu_plugin_state_save(cpu)` / `_restore` copy
+ * `CPUArchState` up to the `end_reset_fields` marker each target already
+ * has"
+ */
+void cpu_plugin_state_save(CPUState *cpu)
+{
+    memcpy(cpu->plugin_spec->saved_state, cpu_env(cpu),
+           offsetof(CPUArchState, end_reset_fields));
+}
+
+void cpu_plugin_state_restore(CPUState *cpu)
+{
+    memcpy(cpu_env(cpu), cpu->plugin_spec->saved_state,
+           offsetof(CPUArchState, end_reset_fields));
+}
+
+/*
+ * PLAN 02 §6.3: "Turning the wrong path on, or changing `wpdepth`, changes
+ * nothing on the correct path."
+ * The execution the session runs within is put aside as the session opens
+ * and taken up again as it ends.  The lanes of the instruction whose
+ * callback opened the session are that callback's to read still, so the
+ * session's instructions have lanes of their own.
+ */
+static void spec_outer_save(CPUState *cpu, SpecSession *s)
+{
+    s->outer.exception_index = cpu->exception_index;
+    s->outer.cflags_next_tb = cpu->cflags_next_tb;
+    s->outer.can_do_io = cpu->neg.can_do_io;
+    s->outer.takes_event = cpu->plugin_takes_event;
+    s->outer.attempted = cpu->plugin_attempt.valid;
+    s->outer.attempt_store = cpu->plugin_attempt.store;
+    s->outer.attempt_addr = cpu->plugin_attempt.addr;
+    s->outer.mem_cbs = cpu->neg.plugin_mem_cbs;
+    s->outer.mem_value_low = cpu->neg.plugin_mem_value_low;
+    s->outer.mem_value_high = cpu->neg.plugin_mem_value_high;
+    s->outer.loop_next = cpu->plugin_loop_next;
+    s->outer.iteration = cpu->plugin_iteration;
+    s->outer.lanes = cpu->plugin_lanes;
+    cpu->plugin_lanes = s->lanes;
+    cpu->exception_index = -1;
+    cpu->plugin_attempt.valid = false;
+    cpu->plugin_takes_event = false;
+}
+
+static void spec_outer_restore(CPUState *cpu, SpecSession *s)
+{
+    cpu->exception_index = s->outer.exception_index;
+    cpu->cflags_next_tb = s->outer.cflags_next_tb;
+    cpu->neg.can_do_io = s->outer.can_do_io;
+    cpu->plugin_takes_event = s->outer.takes_event;
+    cpu->plugin_attempt.valid = s->outer.attempted;
+    cpu->plugin_attempt.store = s->outer.attempt_store;
+    cpu->plugin_attempt.addr = s->outer.attempt_addr;
+    cpu->neg.plugin_mem_cbs = s->outer.mem_cbs;
+    cpu->neg.plugin_mem_value_low = s->outer.mem_value_low;
+    cpu->neg.plugin_mem_value_high = s->outer.mem_value_high;
+    cpu->plugin_loop_next = s->outer.loop_next;
+    cpu->plugin_iteration = s->outer.iteration;
+    s->lanes = cpu->plugin_lanes;
+    cpu->plugin_lanes = s->outer.lanes;
+    cpu->plugin_after = NULL;
+}
+
+/*
+ * PLAN 04 §2.5: "during a session are logged outside the snapshot and
+ * re-applied over the restore; the guest's own writes roll back."
+ * The snapshot is taken and the mode set with the big lock held, and the
+ * snapshot put back and the mode cleared with it held: a change of an
+ * interrupt line from outside is made under that lock, so it is in the
+ * snapshot or set aside, and none is in neither.
+ * PLAN 02a §5: "interrupt lines, timers and deadlines, TLB contents,
+ * monitors, counters, random-number state."
+ * And the session's TLB entries are its own tables': the correct path's
+ * tables wait until the session ends (tlb_plugin_spec_open()).
+ */
+static void spec_open(CPUState *cpu)
+{
+    SpecSession *s = cpu->plugin_spec;
+    BQL_LOCK_GUARD();
+
+#ifndef CONFIG_USER_ONLY
+    /*
+     * PLAN 04 §2.6: "while a session is open the virtual clock is also not
+     * *evaluated*"
+     * Taken under the big lock, which a pass over the machine's timers
+     * holds: the pass before is over, and the next finds the stall.  Under
+     * `-icount` the vCPU's count is settled first, so that a read of the
+     * clock inside the session, where nothing is counted, moves none of it.
+     * PLAN 02a §5: "the guest-visible clocks and counters stand still, no
+     * deadline is evaluated or delivered inside it"
+     */
+    qemu_clock_plugin_stall_set(true);
+    if (icount_enabled()) {
+        icount_update(cpu);
+        cpu->neg.can_do_io = true;
+    }
+    /*
+     * PLAN 03 §P5: "virtual clock and icount position at begin"
+     * Marked with the clock held and the count settled, so that the end
+     * finds both as they are marked.  The clock marked is a machine's.  A
+     * user-mode emulator has none: the time a process reads is its own
+     * count, and no clock is linked into a tree of user-mode targets alone.
+     */
+    s->clock_mark.virtual_ns = icount_enabled() ? 0 :
+                               qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+#endif
+    s->clock_mark.icount_budget = cpu->icount_budget;
+    s->clock_mark.icount_extra = cpu->icount_extra;
+    s->clock_mark.icount_low = cpu->neg.icount_decr.u16.low;
+    cpu_plugin_state_save(cpu);
+    /*
+     * PLAN 02 §6.3: "Privilege and translation regime stay as they were at
+     * the terminator."
+     * Behind a system call or an exception return the session runs from
+     * the state that instruction began in.  The state it has left the
+     * machine in is the one saved, and the one put back.
+     */
+    if (s->from_of) {
+        memcpy(cpu_env(cpu), s->from_state,
+               offsetof(CPUArchState, end_reset_fields));
+    }
+#ifndef CONFIG_USER_ONLY
+    tlb_plugin_spec_open(cpu);
+#endif
+    cpu->plugin_spec_mode = true;
+}
+
+/*
+ * PLAN 04 §2.5: "`qemu_plugin_spec_end` (restore; invalidate the logged TLB
+ * entries; discard the buffer; thaw and resync the clock (P6); replay
+ * deferred interrupt-line changes; clear the mode)."
+ * The clock goes on where no dispatch the session was opened within holds
+ * it still (cpu_plugin_vclock_resume()).  A line change set aside is made
+ * again by the writer it was taken from, whose device half the mode holds
+ * back; so within the one hold of the lock the mode is cleared as the last
+ * thing before them, and no change from outside falls between the two.
+ */
+static void spec_close(CPUState *cpu)
+{
+    SpecSession *s = cpu->plugin_spec;
+    BQL_LOCK_GUARD();
+
+    cpu_plugin_state_restore(cpu);
+#ifndef CONFIG_USER_ONLY
+    tlb_plugin_spec_invalidate(cpu);
+#endif
+    spec_discard(cpu);
+    /*
+     * PLAN 02a §5: "**Time does not move in the session** (02 §7): the
+     * guest-visible clocks and counters stand still"
+     * The clock was held and no step counted an instruction, so there is no
+     * time to put back: the clock and the count are the mark's.
+     */
+    g_assert(cpu->icount_budget == s->clock_mark.icount_budget &&
+             cpu->icount_extra == s->clock_mark.icount_extra &&
+             cpu->neg.icount_decr.u16.low == s->clock_mark.icount_low);
+#ifndef CONFIG_USER_ONLY
+    g_assert(icount_enabled() || qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) ==
+                                 s->clock_mark.virtual_ns);
+#endif
+    cpu_plugin_vclock_resume(cpu);
+    cpu->plugin_spec_mode = false;
+    spec_lines_replay(cpu);
+#ifndef CONFIG_USER_ONLY
+    /*
+     * PLAN 02a §5: "a deadline that came due is delivered then, once."
+     * The stall goes last, with the state back and the lines made.  Where a
+     * deadline was asked for while it stood, the vCPUs that evaluate the
+     * clock were told there was none: this one ends its slice, and reads the
+     * deadline afresh before its next block runs (vclock_agency_slice()).
+     * PLAN 02a §6: "Exactly one agent evaluates the guest's virtual-time
+     * deadlines, at instruction boundaries the vCPU owns"
+     */
+    if (qemu_clock_plugin_stall_set(false) && qemu_clock_vcpus_took_virtual()) {
+        cpu->neg.icount_decr.u16.low = 0;
+    }
+#endif
+}
+
+/*
+ * PLAN 04 §2.5: "`qemu_plugin_spec_begin(vcpu)` (refuse if `!paging`; save;
+ * mark the clock; set `plugin_spec_mode`)"
+ * A vCPU has one session, opened by its own thread in a callback of its
+ * own execution; while it is open there is no other.  The clock stands
+ * still from the mark to the session's end.
+ * PLAN 04 §2.6: "the virtual clock's *value* stands still around every plugin
+ * callback dispatch (translation, `after`, memory, event drain) and across a
+ * session"
+ */
+Session cpu_plugin_spec_begin(CPUState *cpu)
+{
+    SpecSession *s;
+
+    g_assert(cpu == current_cpu);
+    if (cpu->plugin_spec_mode) {
+        return NULL;
+    }
+    s = spec_session(cpu);
+    spec_outer_save(cpu, s);
+    spec_loads_reset(cpu);
+    cpu_plugin_vclock_pause(cpu);
+    s->serial = false;
+    spec_open(cpu);
+    return s;
+}
+
+/* Whether a session begun now would run from a state kept, not the vCPU's. */
+bool cpu_plugin_spec_from(CPUState *cpu)
+{
+    SpecSession *s = cpu->plugin_spec;
+
+    return s && s->from_of && !cpu->plugin_spec_mode;
+}
+
+void cpu_plugin_spec_set_pc(Session s, uint64_t pc)
+{
+    g_assert(s->cpu == current_cpu && s->cpu->plugin_spec_mode);
+    cpu_set_pc(s->cpu, pc);
+}
+
+/*
+ * PLAN 04 §2.5: "one translation block per step with `CF_FORCE_SLOW |
+ * CF_NO_GOTO_TB` and a one-instruction budget shape"
+ * A step's block chains to none, so the loop has every block; and it does
+ * not leave for a request from outside the vCPU, which waits for the block
+ * the session runs within.  A step that makes again an atomic operation
+ * the emulator gave up is translated as for a vCPU alone (@serial).
+ * PLAN 02a §5: "it never stops for a host reason (02 §6.4)"
+ * And a step counts no instruction: under `-icount` the count is the clock.
+ * PLAN 02a §5: "**Time does not move in the session** (02 §7): the
+ * guest-visible clocks and counters stand still"
+ * A step's instruction is delivered, so its block is of the loud form.
+ */
+static uint32_t spec_cflags(CPUState *cpu, bool serial)
+{
+    uint32_t cflags = curr_cflags(cpu) &
+                      ~(CF_COUNT_MASK | CF_USE_ICOUNT | CF_PLUGIN_QUIET);
+
+    if (serial) {
+        cflags &= ~CF_PARALLEL;
+    }
+    return cflags | CF_FORCE_SLOW | CF_NO_GOTO_TB | CF_NO_GOTO_PTR |
+           CF_NOIRQ | 1;
+}
+
+/*
+ * PLAN 04 §2.5: "(loop `cpu_plugin_exec_tb` — one translation block per
+ * step with `CF_FORCE_SLOW | CF_NO_GOTO_TB` and a one-instruction budget
+ * shape —"
+ * One step: the block at the PC is found or translated, and run.  A fault
+ * of the lookup or of the translation is the fetch's.
+ * PLAN 02 §6.4: "is a fact of the mappings, never of an emulator cache."
+ * The block is found by the page the PC translates to now, never by the
+ * PC alone: the vCPU's memory of the blocks it reached by their address is
+ * the correct path's, which a session neither reads nor writes.
+ */
+static void cpu_plugin_exec_tb(CPUState *cpu)
+{
+    SpecSession *s = cpu->plugin_spec;
+    uint32_t cflags = spec_cflags(cpu, s->serial);
+    TranslationBlock *tb;
+    uint64_t cs_base;
+    uint32_t flags;
+    int tb_exit;
+    vaddr pc;
+
+    s->serial = false;
+    spec_loads_reset(cpu);
+    cpu_get_tb_cpu_state(cpu_env(cpu), &pc, &cs_base, &flags);
+    s->fetching = true;
+    tb = tb_htable_lookup(cpu, pc, cs_base, flags, cflags);
+    if (tb == NULL) {
+        mmap_lock();
+        tb = tb_gen_code(cpu, pc, cs_base, flags, cflags);
+        mmap_unlock();
+    }
+    s->fetching = false;
+    cpu_tb_exec(cpu, tb, &tb_exit);
+}
+
+/*
+ * PLAN 04 §2.5: "(the PC is written and `spec_exec_block`'s loop resumes)"
+ * The session's landing pad: every exit by longjmp of a step lands here,
+ * is delivered (plugin_deliver_raise()), and the loop goes on.
+ * PLAN 02a §5: "as a squashed path would run, and to stop where the plugin
+ * says."
+ * The loop goes on for as many instructions as the plugin said the block
+ * may run: the bytes a block is fetched from need hold no terminator, and
+ * every step is a translation.
+ */
+static void __attribute__((noinline))
+spec_exec_loop(CPUState *cpu, SpecSession *s)
+{
+    if (unlikely(sigsetjmp(cpu->jmp_env, 0) != 0)) {
+        cpu_exec_longjmp_cleanup(cpu);
+    }
+    while (!s->ended && s->insns < s->limit) {
+        cpu_plugin_exec_tb(cpu);
+    }
+}
+
+/*
+ * PLAN 03 §P5: "runs until the first kind != NONE instruction retires,"
+ * The pad is the session's while its block runs, and the pad of the
+ * execution it runs within before and after.  A session opened where no
+ * block is being executed (in user mode, once the host has completed a
+ * system call) is an execution of its own for as long as its block runs.
+ * PLAN 02a §5: "the session's host memory is bounded by the plugin's budget,
+ * not by a guard."
+ * A block that nothing else has ended when it has run @limit instructions
+ * ends there, by LIMIT.
+ */
+Result cpu_plugin_spec_exec_block(Session s, uint64_t limit)
+{
+    CPUState *cpu = s->cpu;
+    bool own = !cpu->running;
+
+    g_assert(cpu == current_cpu && cpu->plugin_spec_mode);
+    s->ended = false;
+    s->ended_by = SPEC_END_LIMIT;
+    s->insns = 0;
+    s->limit = limit;
+    memcpy(&s->jmp_env, &cpu->jmp_env, sizeof(s->jmp_env));
+    if (own) {
+        cpu_exec_start(cpu);
+        rcu_read_lock();
+        cpu_exec_enter(cpu);
+    }
+    spec_exec_loop(cpu, s);
+    if (own) {
+        cpu_exec_exit(cpu);
+        rcu_read_unlock();
+        cpu_exec_end(cpu);
+    }
+    memcpy(&cpu->jmp_env, &s->jmp_env, sizeof(s->jmp_env));
+    return (Result) { .ended_by = s->ended_by, .insns_executed = s->insns };
+}
+
+void cpu_plugin_spec_end(Session s)
+{
+    CPUState *cpu = s->cpu;
+
+    g_assert(cpu == current_cpu && cpu->plugin_spec_mode);
+    spec_close(cpu);
+    spec_outer_restore(cpu, s);
+}
+
+/*
+ * PLAN 04 §2.5: "a code-buffer overflow during a session opens the region's
+ * reserve (`tcg_region_open_spec_reserve`), records the owed flush, and
+ * `spec_exec_block` returns `RERUN`;"
+ * The session is run again from its saved state, and what it translates
+ * then goes to the reserve.  The flush is owed to the loop, which is asked
+ * to take the vCPU back at the next block's start.  A reserve that cannot
+ * hold what one session translates is a code buffer too small for the
+ * sessions asked of it, which no flush mends: the run ends saying so.
+ */
+G_NORETURN void plugin_spec_overflow(CPUState *cpu)
+{
+    SpecSession *s = cpu->plugin_spec;
+
+    if (!tcg_region_open_spec_reserve(tcg_ctx)) {
+        error_report("the code buffer's reserve cannot hold the translations "
+                     "of one wrong-path session: a larger tb-size is needed");
+        exit(1);
+    }
+    cpu->plugin_spec_flush_owed = true;
+    qatomic_set(&cpu->neg.icount_decr.u16.high, -1);
+    s->ended = true;
+    s->ended_by = SPEC_END_RERUN;
+    cpu_loop_exit(cpu);
+}
+
+/*
+ * PLAN 04 §2.5: "the flush runs at `cpu_exec_loop`'s next safe point after
+ * `spec_end`."
+ * No block is being executed here, so none is taken from under its
+ * execution.  The flush is made as the one a full buffer asks for is.
+ */
+static void plugin_spec_owed_flush(CPUState *cpu)
+{
+    if (likely(!cpu->plugin_spec_flush_owed)) {
+        return;
+    }
+    cpu->plugin_spec_flush_owed = false;
+    tb_flush(cpu);
+    cpu->exception_index = EXCP_INTERRUPT;
+    cpu_loop_exit(cpu);
+}
 #endif /* CONFIG_PLUGIN */
 
 void cpu_exec_step_atomic(CPUState *cpu)
@@ -2162,6 +2926,13 @@ cpu_exec_loop(CPUState *cpu, SyncClocks *sc)
             uint64_t cs_base;
             uint32_t flags, cflags;
 
+#ifdef CONFIG_PLUGIN
+            /*
+             * PLAN 04 §2.5: "the flush runs at `cpu_exec_loop`'s next safe
+             * point after `spec_end`."
+             */
+            plugin_spec_owed_flush(cpu);
+#endif
             cpu_get_tb_cpu_state(cpu_env(cpu), &pc, &cs_base, &flags);
 
             /*

@@ -345,6 +345,23 @@ static void tcg_region_bounds(size_t curr_region, void **pstart, void **pend)
     *pend = end;
 }
 
+/*
+ * PLAN 04 §2.5: "`TRAP`; a code-buffer overflow during a session opens the
+ * region's reserve"
+ * The reserve is the last quarter of a region, which translation leaves
+ * alone until a session's translation finds the buffer full: the session's
+ * blocks are translated there while the flush it owes waits for the block
+ * the session runs within to end.  A build with no plugin keeps none.
+ */
+static size_t tcg_region_spec_reserve(size_t size)
+{
+#ifdef CONFIG_PLUGIN
+    return size / 4;
+#else
+    return 0;
+#endif
+}
+
 static void tcg_region_assign(TCGContext *s, size_t curr_region)
 {
     void *start, *end;
@@ -354,7 +371,26 @@ static void tcg_region_assign(TCGContext *s, size_t curr_region)
     s->code_gen_buffer = start;
     s->code_gen_ptr = start;
     s->code_gen_buffer_size = end - start;
-    s->code_gen_highwater = end - TCG_HIGHWATER;
+    s->code_gen_highwater = end - TCG_HIGHWATER -
+                            tcg_region_spec_reserve(end - start);
+}
+
+/*
+ * PLAN 04 §2.5: "(`tcg_region_open_spec_reserve`), records the owed flush,
+ * and `spec_exec_block` returns `RERUN`;"
+ * The region @s translates into is its to the end from here to the flush,
+ * which closes the reserve again.  False where it was open already, and
+ * nothing is left to open.
+ */
+bool tcg_region_open_spec_reserve(TCGContext *s)
+{
+    void *open = s->code_gen_buffer + s->code_gen_buffer_size - TCG_HIGHWATER;
+
+    if (s->code_gen_highwater == open) {
+        return false;
+    }
+    s->code_gen_highwater = open;
+    return true;
 }
 
 static bool tcg_region_alloc__locked(TCGContext *s)

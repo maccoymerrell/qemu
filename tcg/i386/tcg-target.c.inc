@@ -2138,6 +2138,25 @@ static TCGLabelQemuLdst *prepare_host_addr(TCGContext *s, HostAddress *h,
     h->aa = atom_and_align_for_opc(s, opc, MO_ATOM_IFALIGN, s_bits == MO_128);
     a_mask = (1 << h->aa.align) - 1;
 
+    /*
+     * PLAN 04 §2.5: "address preparation (`tcg/i386/tcg-target.c.inc`: an
+     * unconditional branch to the slow path), and"
+     * The fast path that follows the branch is never reached: its helper
+     * makes the access, alignment check and all.
+     */
+    if (tb_cflags(s->gen_tb) & CF_FORCE_SLOW) {
+        ldst = new_ldst_label(s);
+        ldst->is_ld = is_ld;
+        ldst->oi = oi;
+        ldst->addr_reg = addr;
+
+        /* jmp slow_path */
+        tcg_out_opc(s, OPC_JMP_long, 0, 0, 0);
+        ldst->label_ptr[0] = s->code_ptr;
+        s->code_ptr += 4;
+        return ldst;
+    }
+
     if (tcg_use_softmmu) {
         int cmp_ofs = is_ld ? offsetof(CPUTLBEntry, addr_read)
                             : offsetof(CPUTLBEntry, addr_write);

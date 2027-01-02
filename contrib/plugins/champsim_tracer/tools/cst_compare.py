@@ -35,7 +35,9 @@
 # and the one memory address its line gives.  Of an x86-64 program the lines are micro-ops, and
 # the result of a micro-op that sets flags is one of gem5's flag registers: what an instruction
 # wrote is read from the register lines gem5 prints beside the trace, and each pass of the
-# micro-ops of a repeated string instruction is an execution of its own.
+# micro-ops of a repeated string instruction is an execution of its own.  Of an AArch64 or a
+# MIPS program, too, what an instruction wrote is read from the register lines; of a MIPS
+# program, control goes where a branch or jump sent it after the delay slot that follows it.
 # PLAN validation §1: "correct path on all four; **the only arbiter of wrong-path content**"
 # A trace that holds instructions of the kernel is of a whole system, and what is compared of
 # it is its program: the instructions each of the program's threads ran in user mode, in
@@ -93,12 +95,22 @@ Dictionary = collections.namedtuple('Dictionary', 'isa insns blocks')
 # the value in part, its loads as (address, size), size None where the source gives none and
 # the address a Part where the source gives the line it is in, its
 # stores as (address, size, value), the PC control went to after it and whether it was taken
-# (each None where the source does not say).  The registers written, the loads or the stores
-# are None as a whole where the source does not state them for the instruction, which is not
-# the empty list of an instruction it states to have none.
+# (each None where the source does not say), and the PC its block falls through to, past the
+# delay slot where one follows (the trace's: a reference's steps have none).  The registers
+# written, the loads or the stores are None as a whole where the source does not state them
+# for the instruction, which is not the empty list of an instruction it states to have none.
+# `traps` is how many times the kernel returned to the program between the instruction and the
+# one before it in its thread, once for a system call and once for each fault the instruction
+# raised before it ran: of a whole system's program, and None of a thread's first instruction
+# there and of every instruction of another source.
 # PLAN validation §3: "aligns the two streams instruction by instruction (by PC and order
 # within a thread)"
-Step = collections.namedtuple('Step', 'pc word size opcode kind writes loads stores went taken')
+# PLAN 03 §1: "of a template is the PC after the terminator, after the delay slot where
+# there is one"
+# PLAN 02 §3.1: "The instruction does not retire. The handler runs on behalf of the faulting
+# thread"
+Step = collections.namedtuple('Step', 'pc word size opcode kind writes loads stores went taken '
+                              'fall traps', defaults=(None, None))
 
 # A value a source carries in part: `known` has the bits it states.
 Part = collections.namedtuple('Part', 'value known')
@@ -200,17 +212,18 @@ def names(column):
 
 # PLAN 04 §4.2: "objdump-style text and a machine-readable `--format=tsv` for the validator"
 def read_dictionary(rows):
-    """(the dictionary of cst_decode's tsv rows, each instruction by (template, index), the
-    body's first entry row where the rows reach one): the rows are read up to that entry and
-    no further."""
+    """(the dictionary of cst_decode's tsv rows, each instruction and the fall-through of its
+    template by (template, index), the body's first entry row where the rows reach one): the
+    rows are read up to that entry and no further."""
     isa, held, masks = None, collections.OrderedDict(), collections.defaultdict(dict)
-    blocks, first = collections.defaultdict(set), []
+    blocks, falls, first = collections.defaultdict(set), {}, []
     for row in rows:
         c = row.split('\t')
         if c[:2] == ['header', 'isa']:
             isa = TRACE_ISAS.get(int(c[2]))
         elif c[0] == 'template':
             blocks[int(c[2], 16)].add(Block(int(c[2], 16), int(c[3]), int(c[4], 16)))
+            falls[c[1]] = int(c[4], 16)
         elif c[0] == 'insn':
             held[(c[1], c[2])] = c
         elif c[0] == 'dep':
@@ -231,7 +244,7 @@ def read_dictionary(rows):
                     imm=int(c[12]) if c[12] else None,
                     deps=dependencies(srcs, dsts, loads, stores, masks[where], carried))
         insns.setdefault((insn.pc, insn.raw), insn)
-        placed[where] = insn
+        placed[where] = (insn, falls[where[0]])
     return Dictionary(isa, insns, blocks), placed, first
 
 
@@ -287,10 +300,11 @@ def program_steps(steps, program):
 # PLAN 03 §T9: "`DST_REG_WIDTH{k}` (the wire carries the static width per entry)"
 # PLAN 02 §0: "A fact the tracer could not see is recorded as absent or unresolved, never
 # guessed and never a placeholder"
-def trace_step(insn, cells):
-    """One executed instruction of the trace, from its dictionary row and its cells
-    {(family, slot): value}.  A destination whose width reads 0 has no value in the entry,
-    and none is read for it: the zero in its value cell is the decoder's."""
+def trace_step(insn, cells, fall):
+    """One executed instruction of the trace, from its dictionary row, its cells
+    {(family, slot): value} and the fall-through of its template.  A destination whose width
+    reads 0 has no value in the entry, and none is read for it: the zero in its value cell is
+    the decoder's."""
     def accesses(side):
         return [(cells.get((side + '_ADDR', k)), cells.get((side + '_SIZE', k)),
                  cells.get((side + '_DATA', k)))
@@ -305,7 +319,7 @@ def trace_step(insn, cells):
                 loads=[(address, size) for address, size, _ in accesses('LOAD')],
                 stores=accesses('STORE'),
                 went=None if went is None else (insn.pc + went) & MASK,
-                taken=None if taken is None else bool(taken))
+                taken=None if taken is None else bool(taken), fall=fall)
 
 
 # PLAN format §4.2a: "The instruction count an entry contributes to the trace is
@@ -318,7 +332,8 @@ def entry_steps(entry, cells, placed):
         if (template, str(index)) not in placed:
             raise Failure('entry %d runs instruction %d of template %s, which the '
                           'dictionary does not hold' % (seq, index, template))
-        yield thread, trace_step(placed[(template, str(index))], cells[index])
+        insn, fall = placed[(template, str(index))]
+        yield thread, trace_step(insn, cells[index], fall)
 
 
 def trace_steps(rows, placed, body):
@@ -1564,24 +1579,74 @@ def gem5_a64_fold(step, texts, written):
     return {'stores'} if 'IsAtomic' in flags and texts[0].startswith('cas') else set()
 
 
+# MIPS's general registers in the trace's names, by number.
+# PLAN 04 §3.2: "`GPR n → REG_GPR{n}` (RISC-V `x0`, MIPS `$zero`, AArch64 `xzr` → `REG_ZERO`;
+# the architected `SP`, `LR`, frame pointer → their singletons)"
+MIPS_GPR = {0: 'REG_ZERO', 29: 'REG_SP', 30: 'REG_FP_REG', 31: 'REG_LR'}
+# gem5 numbers the accumulators after the 32 general registers, LO before HI; the first is
+# MIPS32's own HI and LO.
+# PLAN 04 §3.2: "MIPS `HI/LO n → REG_ACCHI{n}/REG_ACC{n}`, `DSPControl → REG_DSPCTRL`"
+GEM5_MIPS_HILO = {32: 'REG_ACC0', 33: 'REG_ACCHI0'}
+# The loads and stores of the bytes from an address to the edge of its word.
+GEM5_MIPS_PARTIAL = ('lwl', 'lwr', 'swl', 'swr')
+
+
+# What a MIPS line states is read by its flags and by the register lines of its tick.  A
+# load's line gives its address, and a store's its address and its datum, the bytes stored.
+# Of a load or a store of the bytes from its address to the edge of its word (LWL, LWR, SWL,
+# SWR) the line gives the aligned word, its address and of a store the word as the store left
+# it: what it accessed is not told from them, and is left unstated.  A store-conditional has
+# its line whether it stored or not, and the status it wrote, the one register of its tick,
+# says which.  A register line is of a general register or of HI or LO, whole as the
+# instruction left it; gem5 logs no write of $zero.
+# PLAN validation §1: "the referee's workaround table for a Capstone or LLVM defect, in the
+# validator's cell for a PIN, Spike or gem5 normalisation"
+def gem5_mips_fold(step, texts, written):
+    """One line's facts into the step of its instruction: `texts` are its fields behind the
+    PC (the disassembly, the class, the results) and `written` the registers logged at its
+    tick, as (class, name, number, value).  The fields it leaves unstated."""
+    flags, result, address = gem5_stated(step.pc, texts[-1])
+    for kind, _, number, value in written:
+        name = None
+        if kind == 'integer':
+            name = (MIPS_GPR.get(number, 'REG_GPR%d' % number) if number < 32
+                    else GEM5_MIPS_HILO.get(number))
+        if name:
+            step.writes.append((name, value))
+    if texts[0].partition(' ')[0] in GEM5_MIPS_PARTIAL:
+        return {'loads' if 'IsLoad' in flags else 'stores'}
+    if 'IsStoreConditional' in flags:
+        step.stores.extend([(address, None, None)] if [v for _, v in step.writes] == [1]
+                           else [])
+    elif 'IsStore' in flags:
+        step.stores.append((address, None, result))
+    elif 'IsLoad' in flags:
+        step.loads.append((address, None))
+    return set()
+
+
 # gem5's trace of one ISA: how a line's facts are folded into the step of its instruction;
-# the instructions whose micro-ops loop, each pass an execution of its own (None: none); and
-# whether what an instruction wrote is read from the register lines.  The loader sets
-# registers at the tick of the first instruction, whose own are then not told from its.
+# the instructions whose micro-ops loop, each pass an execution of its own (None: none);
+# whether what an instruction wrote is read from the register lines; and whether a delay slot
+# follows every control instruction.  The loader sets registers at the tick of the first
+# instruction, whose own are then not told from its.
 # PLAN validation §3: "PIN, Spike and gem5 need their own setup (a reader per source's trace
 # format, the same binary and inputs, the pins of 01 §3.9)"
-Dialect = collections.namedtuple('Dialect', 'fold repeated logged')
-GEM5_OF_RISCV = Dialect(gem5_riscv_fold, None, False)
-GEM5_OF_X86 = Dialect(gem5_x86_fold, GEM5_X86_REPEATED, True)
-GEM5_OF_A64 = Dialect(gem5_a64_fold, None, True)
+Dialect = collections.namedtuple('Dialect', 'fold repeated logged slotted')
+GEM5_OF_RISCV = Dialect(gem5_riscv_fold, None, False, False)
+GEM5_OF_X86 = Dialect(gem5_x86_fold, GEM5_X86_REPEATED, True, False)
+GEM5_OF_A64 = Dialect(gem5_a64_fold, None, True, False)
+GEM5_OF_MIPS = Dialect(gem5_mips_fold, None, True, True)
 
 
 # PLAN 02 §1.4: "One body entry per iteration, everywhere: correct path and wrong path alike"
-def read_gem5(dialect, lines):
-    """The one stream of gem5's execution trace: an instruction for every line that is not of
-    a micro-op, with what its line and the lines of its micro-ops state, and one more for
-    every further pass of the micro-ops of an instruction that repeats."""
-    steps, unstated, threads, written, last = [], [], set(), [], -1
+def gem5_begun(dialect, lines):
+    """(step, the fields its lines leave unstated, whether a delay slot follows it) of gem5's
+    execution trace of one thread, each as the instruction after it begins and the last at
+    the text's end: an instruction for every line that is not of a micro-op, with what its
+    line and the lines of its micro-ops state, and one more for every further pass of the
+    micro-ops of an instruction that repeats."""
+    held, threads, written, last = None, set(), [], -1
     for line in lines:
         found = GEM5_SET.match(line)
         if found and dialect.logged:
@@ -1597,26 +1662,50 @@ def read_gem5(dialect, lines):
         index = int(where.rpartition('.')[2]) if micro and dialect.repeated else -1
         again = micro and dialect.repeated and index <= last and dialect.repeated.match(texts[0])
         if not micro or again:
-            steps.append(Step(pc=pc, word=None, size=None, opcode=None, kind=None, writes=[],
-                              loads=[], stores=[], went=None, taken=None))
-            unstated.append(set())
-        elif not steps or steps[-1].pc != pc:
+            if held:
+                yield held
+            # what a register log leaves unstated of the first instruction: its writes
+            held = (Step(pc=pc, word=None, size=None, opcode=None, kind=None, writes=[],
+                         loads=[], stores=[], went=None, taken=None),
+                    {'writes'} if dialect.logged and not held else set(),
+                    dialect.slotted and 'IsControl' in gem5_stated(pc, texts[-1])[0])
+        elif not held or held[0].pc != pc:
             raise Failure('gem5\'s trace has a micro-op at 0x%x and no instruction before it'
                           % pc)
         last = index
         if len(texts) > 2:
             # a register set at another tick is no micro-op's: a system call's result
             mine = [w[1:] for w in written if w[0] == found.group(1)]
-            unstated[-1] |= dialect.fold(steps[-1], texts, mine)
+            held[1].update(dialect.fold(held[0], texts, mine))
             written = []
     if len(threads) != 1:
         raise Failure('the text holds the execution trace of %d threads: is this gem5 '
                       '--debug-flags=ExecAll output of one thread?' % len(threads))
-    unstated[0] |= {'writes'} if dialect.logged else set()
-    # where control went after an instruction is the PC of the next one
-    after = [following.pc for following in steps[1:]] + [None]
-    return Content(None, {0: [step._replace(went=went, **dict.fromkeys(silent))
-                              for step, went, silent in zip(steps, after, unstated)]})
+    yield held
+
+
+# Where control went after an instruction is the PC of the next one, and after one its delay
+# slot follows, of the one after the slot: gem5 annuls no slot, for it runs no branch-likely
+# that is not taken (its MIPS Branch format sends one back to itself).  So a step is given
+# when the instruction it went to has begun, and no more than three are held.
+# PLAN 02 §2: "The slot is part of the branch's block, recorded in the order [branch,"
+def gem5_steps(dialect, lines):
+    """(0, Step) of gem5's execution trace of one thread, each with where control went."""
+    def given(went):
+        step, silent, _ = window.popleft()
+        return 0, step._replace(went=went, **dict.fromkeys(silent))
+    window = collections.deque()
+    for begun in gem5_begun(dialect, lines):
+        window.append(begun)
+        while len(window) > 1 + window[0][2]:
+            yield given(window[1 + window[0][2]][0].pc)
+    while window:
+        yield given(window[1 + window[0][2]][0].pc if len(window) > 1 + window[0][2] else None)
+
+
+def read_gem5(dialect, lines):
+    """The one stream of gem5's execution trace of a program it ran alone."""
+    return Content(None, gem5_steps(dialect, lines))
 
 
 # The recorded differences from gem5's execution trace of a RISC-V program.
@@ -1677,6 +1766,289 @@ GEM5_A64 = [
         'the register lines read are of gem5\'s integer and flag classes, and a vector '
         'register is of neither'),
 ]
+
+# The recorded differences from gem5's execution trace of a MIPS program.
+# PLAN validation §3: "A difference not on this list is a defect in the tracer until shown
+# otherwise and recorded here."
+GEM5_MIPS = [
+    Row('silent', 'stream', 'GEN_OP_SYSCALL', 'present', NOTHING,
+        'gem5\'s execution trace has no line for a SYSCALL of a program whose system calls it '
+        'emulates; the trace records it as the instruction that retired (02 §3.2)'),
+    Row('choice', 'writes', ANY, 'REG_ZERO=0x0', NOTHING,
+        'the zero register is a real register: a write of it is recorded (02 §1.1)'),
+    Row('defect', 'loads', 'GEN_OP_PREFETCH', r'\d+:0x[0-9a-f]+', NOTHING,
+        'a software prefetch carries a synthesized effective address (02 §1.2); gem5 has PREF '
+        'unimplemented for MIPS and runs nothing for it'),
+    Row('defect', 'loads', 'GEN_OP_CACHE_FLUSH', r'\d+:0x[0-9a-f]+', NOTHING,
+        'a cache operation by address carries a synthesized effective address (02 §1.2); gem5 '
+        'has SYNCI unimplemented and runs nothing for it'),
+]
+
+# --- gem5's execution trace of a whole system ----------------------------------------------------
+
+# A trap as gem5 prints it beside the trace (--debug-flags=ExecAll,Faults), of a RISC-V
+# machine and of an AArch64 one: its name and the PC it was taken at.
+# PLAN validation §3: "PIN, Spike and gem5 need their own setup (a reader per source's trace
+# format, the same binary and inputs, the pins of 01 §3.9)"
+GEM5_TRAP_RISCV = re.compile(r'\s*\d+: \S+: Fault \((.+), \d+\) at PC: \(0x([0-9a-f]+)=>')
+GEM5_TRAP_A64 = re.compile(r'\s*\d+: ([^:]+): Invoking Fault \(AArch64 target EL\):.* '
+                           r'PC:0x([0-9a-f]+) ')
+
+# gem5's trace of a whole system of one ISA under Linux: how gem5 prints a trap; how a line's
+# facts are folded into the step of its instruction; whether a PC is in the kernel's half of
+# the address space; the first instruction the kernel runs, once entered from a program,
+# whose result is the task it was entered from; the instruction the firmware returns by;
+# gem5's names of a system call and of an interrupt; and the instructions that write the
+# register the address space is rooted in.  Linux on RISC-V keeps the pointer to the running
+# task in sscratch while the program runs, and exchanges it with tp where the kernel is
+# entered; on AArch64 it loads the pointer into SP_EL0, which was the program's stack pointer.
+# The tracer names a thread by none of it, and the reference by nothing else.
+# PLAN 02 §5.2: "the per-thread pointer register an OS reloads when
+# it switches threads inside the kernel"
+Whole = collections.namedtuple('Whole', 'trap fold kernel entry leaves call interrupt root')
+
+
+def upper_half(pc):
+    """Whether an address is in the half of a 64-bit address space Linux keeps to itself."""
+    return pc >> 63 == 1
+
+
+GEM5_WHOLE_RISCV = Whole(GEM5_TRAP_RISCV, gem5_riscv_fold, upper_half,
+                         re.compile(r'csrrw tp, sscratch, tp$'), 'mret', 'System call',
+                         'interrupt', re.compile(r'csrr[wsc]i? \w+, satp, (?!zero$)'))
+GEM5_WHOLE_A64 = Whole(GEM5_TRAP_A64, gem5_a64_fold, upper_half,
+                       re.compile(r'msr\s+sp_el0, \w+$'), 'eret', 'Supervisor Call', 'IRQ',
+                       re.compile(r'msr\s+ttbr0_el1, '))
+
+
+def gem5_task(pc, texts):
+    """The task the kernel was entered from, by the result of the line that tells of it."""
+    result = gem5_stated(pc, texts[-1])[1] if len(texts) > 2 else None
+    if result is None:
+        raise Failure('gem5\'s trace has no result of the kernel\'s `%s` at 0x%x: a task is '
+                      'read from it' % (texts[0], pc))
+    return result
+
+
+def gem5_told(whole, entered):
+    """Fails where the program runs or is trapped from and the trap before (`entered`: its
+    name, its PC) is one the kernel told no task of."""
+    if entered:
+        raise Failure('the kernel was entered from the program by `%s` at 0x%x and ran no '
+                      '`%s` before the program ran again: a task is read from its result'
+                      % (entered[0], entered[1], whole.entry.pattern))
+
+
+# A program runs on for as long as it makes no call and takes no trap, and its stretch is as
+# long: what is in hand of one is its last instruction and no more.
+# PLAN 01 §3.12: "Real traces reach hundreds of GiB. Size, decode cost and decode memory are
+# judged the same way."
+class Stretch:
+    """The instructions a program ran between two entries of the kernel, in order, each a
+    (Step, the fields its lines leave unstated): the last in hand, for the lines of its
+    micro-ops are yet to come and a trap may take it back, and those before it in a file."""
+
+    def __init__(self):
+        self.file, self.before, self.last = tempfile.TemporaryFile(), 0, None
+
+    def __bool__(self):
+        return self.last is not None or self.before > 0
+
+    def append(self, item):
+        if self.last is not None:
+            pickle.dump(self.last, self.file, pickle.HIGHEST_PROTOCOL)
+            self.before += 1
+        self.last = item
+
+    def steps(self):
+        """The (Step, unstated) of the stretch, from its first."""
+        self.file.seek(0)
+        for _ in range(self.before):
+            yield pickle.load(self.file)
+        if self.last is not None:
+            yield self.last
+
+    def clear(self):
+        self.file.seek(0)
+        self.file.truncate()
+        self.before, self.last = 0, None
+
+
+def gem5_line(stretch, fold, pc, texts, written):
+    """One line of the program into the stretch it is of: an instruction of its own, or a
+    micro-op of the instruction before it.  `written` has the registers logged at its tick.
+    Whether the instruction has micro-ops yet to run."""
+    stated = len(texts) > 2
+    micro = stated and 'IsMicroop' in texts[-1]
+    if not micro:
+        stretch.append((Step(pc=pc, word=None, size=None, opcode=None, kind=None, writes=[],
+                             loads=[], stores=[], went=None, taken=None), set()))
+    elif stretch.last is None or stretch.last[0].pc != pc:
+        raise Failure('gem5\'s trace has a micro-op at 0x%x and no instruction before it' % pc)
+    if stated:
+        stretch.last[1].update(fold(stretch.last[0], texts, written))
+    return not stated or micro and 'IsLastMicroop' not in texts[-1]
+
+
+# PLAN validation §3: "PIN, Spike and gem5 need their own setup (a reader per source's trace
+# format, the same binary and inputs, the pins of 01 §3.9)"
+def gem5_lines(whole, lines):
+    """What gem5's text of a whole system holds, in order: (its name, its PC, None, None) for
+    a trap, and (None, pc, texts, written) for a line of the trace, with its fields behind the
+    PC and the registers logged at its tick."""
+    written = []
+    for line in lines:
+        found = whole.trap.match(line)
+        if found:
+            yield found.group(1), int(found.group(2), 16), None, None
+            continue
+        found = GEM5_SET.match(line)
+        if found:
+            tick, kind, register, number, value = found.groups()
+            written.append((tick, kind, register, int(number), int(value, 16)))
+            continue
+        found = GEM5_LINE.match(line)
+        if found:
+            texts = re.split(r'\s+:\s+', found.group(4))[1:]
+            mine = [w[1:] for w in written if w[0] == found.group(1)]
+            # the line that heads an instruction's micro-ops is at the tick of the first
+            written = [] if len(texts) > 2 else written
+            yield None, int(found.group(3), 16), texts, mine
+
+
+# A trap's handler runs from the line after it.  A trap the firmware handles is the firmware's
+# from there to the instruction it returns by, with every trap taken inside it, and is no
+# business of the program or of the kernel: it comes between any two lines, a trap and its
+# handler's first line too, and that handler begins when the firmware has returned.  The
+# kernel tells of the task it was entered from before the program runs again.  An instruction
+# a trap cut off between two of its micro-ops did not run: it runs whole if the kernel returns
+# to it, and the micro-ops before the trap are no instruction of the stretch.
+# PLAN 02 §4: "The handler and everything it runs are excluded, from
+# delivery to the return to the interrupted PC"
+def gem5_stretches(whole, lines):
+    """(stretch, name, pc, task, span) for every trap by which the kernel is entered from user
+    mode: the Stretch of the instructions run there since the one before, gem5's name of the
+    trap, the PC it was taken at, the task it was taken from, and how many times the address
+    space's root had been written by then.  The stretch is the taker's until it asks for the
+    next.  The kernel's lines and the firmware's are passed over."""
+    stretch, awaiting, due, firmware, span, entered, cut = Stretch(), [], False, 0, 0, None, False
+    for trap, pc, texts, written in gem5_lines(whole, lines):
+        if trap:
+            if cut:
+                stretch.last = None
+            awaiting.append((trap, pc))
+            due, cut = True, False
+            continue
+        if due:
+            (name, at), due = awaiting.pop(), False
+            if firmware or not whole.kernel(pc):
+                firmware += 1
+            elif not whole.kernel(at):
+                gem5_told(whole, entered)
+                entered = name, at, span
+        if firmware:
+            if texts[0] == whole.leaves:
+                firmware, due = firmware - 1, bool(awaiting)
+        elif not whole.kernel(pc):
+            gem5_told(whole, entered)
+            cut = gem5_line(stretch, whole.fold, pc, texts, written)
+        elif entered and whole.entry.match(texts[0]):
+            yield stretch, entered[0], entered[1], gem5_task(pc, texts), entered[2]
+            stretch.clear()
+            entered = None
+        span += bool(whole.root.match(texts[0]))
+    if stretch or awaiting or entered:
+        raise Failure('gem5\'s trace ends in the program, at a trap, or in the kernel before '
+                      'it told of the task it was entered from, and the instructions since '
+                      'the entry before are no task\'s: it is to run on to that line')
+
+
+# PLAN 02 §3.2: "The instruction retires and the handler runs one level deeper; control
+# returns after the instruction."
+def gem5_stretch(stretch, at, call):
+    """The steps of one stretch of the program, which a trap taken at `at` ends, as the
+    stretch gives them: each went where the next is, and the last to `at`.  A system call
+    (`call`) is itself the last of them: an instruction gem5 has a trap for and no line, and
+    states nothing of but its PC."""
+    def given(went):
+        return before[0]._replace(went=went, traps=0, **dict.fromkeys(before[1]))
+    before = None
+    for step, silent in stretch.steps():
+        if before is not None:
+            yield given(step.pc)
+        before = step, silent
+    if before is not None:
+        yield given(at)
+    if call:
+        yield Step(pc=at, word=None, size=None, opcode=None, kind=None, writes=None,
+                   loads=None, stores=None, went=None, taken=None, traps=0)
+
+
+# The text holds the user-mode instructions of every program the kernel ran, and no marker
+# to tell the traced one by.  It begins in the traced program; a task runs in one address
+# space; and the address space changes only where its root is written.  So a task is the
+# program's where it ran before the first such write, or between two of them with a task of
+# the program's.
+# PLAN 02 §5.1: "At every committed change of the address space governing execution"
+def gem5_program(ran):
+    """The tasks of the program, of the spans each task ran in: a span is the text between
+    two writes of the address space's root, and span 0 is the program's."""
+    spans, mine = {0}, set()
+    while True:
+        more = {task for task, where in ran.items() if where & spans} - mine
+        if not more:
+            return mine
+        mine |= more
+        spans.update(*(ran[task] for task in more))
+
+
+# A stretch is its task's from the trap that ends it, and the tasks are numbered in the order
+# each first runs an instruction of the program.  An interrupt is no trap of the program's:
+# the trace compared has none of its handler.
+# PLAN 02 §5.2: "Program order is strict within a
+# thread; no order across threads is claimed"
+def gem5_system_steps(whole, lines, ran, begun):
+    """(task, Step) of the instructions every task ran in user mode, a stretch at a time, each
+    but a task's first with its `traps`.  Into `ran` go the spans each task ran in, and into
+    `begun` the tasks in the order each first ran an instruction."""
+    trapped = collections.Counter()
+    for stretch, name, at, task, span in gem5_stretches(whole, lines):
+        ran.setdefault(task, set()).add(span)
+        first = True
+        for step in gem5_stretch(stretch, at, name == whole.call):
+            if first:
+                step = step._replace(traps=trapped[task] if task in begun else None)
+                begun.setdefault(task)
+                trapped[task], first = 0, False
+            yield task, step
+        trapped[task] += name != whole.interrupt
+    if not begun:
+        raise Failure('the text holds no instruction of a program before a trap into the '
+                      'kernel: is this gem5 --debug-flags=ExecAll,Faults output of a whole '
+                      'system?')
+
+
+def read_gem5_system(whole, lines):
+    """The streams of gem5's execution trace of a whole system: the instructions each task of
+    the program ran in user mode, in order.  Which tasks are the program's is known when the
+    text has been read: its steps come under their tasks, and `threads` numbers the
+    program's in the order each first ran, and has None for every other task."""
+    ran, begun = {}, {}
+
+    def threads():
+        mine = gem5_program(ran)
+        numbered = {task: thread for thread, task in
+                    enumerate(task for task in begun if task in mine)}
+        return {task: numbered.get(task) for task in begun}
+    return Content(None, gem5_system_steps(whole, lines, ran, begun), threads)
+
+
+# The recorded differences from gem5's execution trace of a system's program: those of a
+# program it runs alone, but for the system call, which is a step of the reference here.
+# PLAN validation §3: "A difference not on this list is a defect in the tracer until shown
+# otherwise and recorded here."
+GEM5_SYSTEM_RISCV = [row for row in GEM5_RISCV if row.field != 'stream']
+GEM5_SYSTEM_A64 = [row for row in GEM5_A64 if row.field != 'stream']
 
 # --- the PIN tool's lines ------------------------------------------------------------------------
 
@@ -1817,16 +2189,22 @@ GATHERED = ('REG_FCSR', 'REG_VCSR', 'REG_SYS')
 # PLAN validation §3: "each such difference is written down once (the adjudication list below)
 # and then expected"
 Reading = collections.namedtuple('Reading', 'read rows by_name')
-Source = collections.namedtuple('Source', 'text body isas')
+Source = collections.namedtuple('Source', 'text body isas systems')
 SOURCES = {
     'golden': Source(golden_text, False, {isa: Reading(read_golden, rows, ())
-                                          for isa, rows in GOLDEN_ROWS.items()}),
-    'spike': Source(plain_text, True, {'riscv64': Reading(read_spike, SPIKE_RISCV, BY_NAME)}),
+                                          for isa, rows in GOLDEN_ROWS.items()}, {}),
+    'spike': Source(plain_text, True, {'riscv64': Reading(read_spike, SPIKE_RISCV, BY_NAME)},
+                    {}),
     'gem5': Source(plain_text, True, {
         'riscv64': Reading(lambda text: read_gem5(GEM5_OF_RISCV, text), GEM5_RISCV, BY_NAME),
         'x86_64': Reading(lambda text: read_gem5(GEM5_OF_X86, text), GEM5_X86, BY_NAME),
-        'aarch64': Reading(lambda text: read_gem5(GEM5_OF_A64, text), GEM5_A64, GATHERED)}),
-    'pin': Source(plain_text, True, {'x86_64': Reading(read_pin, PIN_X86, ())}),
+        'aarch64': Reading(lambda text: read_gem5(GEM5_OF_A64, text), GEM5_A64, GATHERED),
+        'mipsel': Reading(lambda text: read_gem5(GEM5_OF_MIPS, text), GEM5_MIPS, BY_NAME)}, {
+        'riscv64': Reading(lambda text: read_gem5_system(GEM5_WHOLE_RISCV, text),
+                           GEM5_SYSTEM_RISCV, BY_NAME),
+        'aarch64': Reading(lambda text: read_gem5_system(GEM5_WHOLE_A64, text),
+                           GEM5_SYSTEM_A64, GATHERED)}),
+    'pin': Source(plain_text, True, {'x86_64': Reading(read_pin, PIN_X86, ())}, {}),
 }
 
 
@@ -1942,9 +2320,8 @@ def compare_steps(ours, theirs, by_name):
             out += differ(field, ours.opcode, *held(mine, other))
     if ours.went is not None and theirs.went is not None:
         out += differ('went', ours.opcode, [hex(ours.went)], [hex(theirs.went)])
-        if ours.taken is not None and ours.went != ours.pc + ours.size:
-            out += differ('taken', ours.opcode, [ours.taken],
-                          [theirs.went != ours.pc + ours.size])
+        if ours.taken is not None and ours.went != ours.fall:
+            out += differ('taken', ours.opcode, [ours.taken], [theirs.went != ours.fall])
     return out
 
 
@@ -2160,10 +2537,11 @@ def read_both(args, source):
                            source.body)
     else:
         raise Failure('give TRACE.cst with --cst-decode, or --tsv FILE')
-    reading = source.isas.get(trace.dictionary.isa)
+    whole = source.body and whole_system(trace.dictionary)
+    reading = (source.systems if whole else source.isas).get(trace.dictionary.isa)
     if reading is None:
-        raise Failure('the trace is of %s, of which the harness has no reader of this source'
-                      % trace.dictionary.isa)
+        raise Failure('the trace is of %s%s, of which the harness has no reader of this source'
+                      % (trace.dictionary.isa, ' and of a whole system' if whole else ''))
     if args.reference_text:
         reference = reading.read(lines_in(args.reference_text))
     elif args.reference:
@@ -2178,9 +2556,12 @@ def main():
     parser.add_argument('trace', nargs='?', help='TRACE.cst (needs --cst-decode)')
     parser.add_argument('reference', nargs='?', help='the source\'s trace of the same program: '
                         'the golden tracer\'s .cst, Spike\'s log (spike -l --log-commits), '
-                        'gem5\'s execution trace (--debug-flags=ExecAll; of an x86-64 '
-                        'program, ExecAll,IntRegs,CCRegs), or the lines tools/cst_pin.cc '
-                        'wrote under PIN')
+                        'gem5\'s execution trace (--debug-flags=ExecAll; of an x86-64 or '
+                        'AArch64 program, ExecAll,IntRegs,CCRegs; of a MIPS program, '
+                        'ExecAll,IntRegs; of a whole system, the ISA\'s flags and Faults, '
+                        'from the first instruction the trace holds on to where the kernel, '
+                        'entered after the last, has told of its task), or the lines '
+                        'tools/cst_pin.cc wrote under PIN')
     parser.add_argument('--against', required=True, choices=sorted(SOURCES))
     parser.add_argument('--cst-decode', help='the cst_decode of the build under test')
     parser.add_argument('--reference-decode', help='the source\'s own decoder (golden)')

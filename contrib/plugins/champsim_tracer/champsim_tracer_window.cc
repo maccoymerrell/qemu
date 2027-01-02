@@ -11,12 +11,15 @@
 
 // The life of a segment: it is opened with its own store, encoder and writer, it is closed for
 // one reason, and its close finalizes it.  The callers hold the Tracer's lock, except at
-// install, before any vCPU runs.
+// install, before any vCPU runs; the markers and the tick, which are callbacks, take it.
 // PLAN 02 §0: "A **segment** is one stand-alone trace: one window, or one SimPoint region."
 
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <iterator>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -163,6 +166,195 @@ void close_segment(Close reason)
     state.segments = std::move(open);
     if (!error.empty()) {
         fail_run(error);
+    }
+}
+
+// The START sequence is registered first, so that its pattern is index 0 as in `markers`.  The
+// two sequences of a target are one shape around two magics, and so are of one length.
+// PLAN 03 §P7: "called by T7 at install with the START and END sequences"
+void register_markers()
+{
+    Tracer &state = tracer();
+    const uint32_t magics[2] = { CST_MARKER_MAGIC, CST_MARKER_END_MAGIC };
+    uint8_t patterns[2 * CST_MARKER_MAX_BYTES];
+
+    for (int which = 0; which < 2; which++) {
+        CstMarkerSeq &seq = state.markers[which];
+        if (!cst_marker_seq(state.target_name.c_str(), magics[which], &seq)) {
+            refuse("trace_window=marker: %s has no marker sequence", state.target_name.c_str());
+        }
+        std::memcpy(patterns + which * seq.len, seq.bytes, seq.len);
+    }
+    qemu_plugin_register_nosplit_sequences(patterns, 2, state.markers[0].len);
+}
+
+namespace {
+// A latch change makes every vCPU's gate stale; each refreshes its own at its next tick.  A
+// vCPU whose record is not made yet refreshes as it starts.
+// PLAN 03 §T4: "T7 marks every vCPU `refresh_owed`; the read runs on the owning vCPU through
+// its own context"
+void owe_refresh()
+{
+    for (int vcpu = 0; vcpu < qemu_plugin_num_vcpus(); vcpu++) {
+        Vcpu *record = vcpu_record(vcpu);
+        if (record != nullptr) {
+            record->refresh_owed = true;
+        }
+    }
+}
+} // namespace
+
+// PLAN 03 §T7: "START's `after` (correct path, `k` is the last instruction of the sequence):
+// `LatchSet.add(v)` where `v` is the sequence's vaddr; mark every vCPU `refresh_owed`; zero the
+// process clock; open the window here"
+// Under LATCH a later START, by another process, only latches: the window it would open is
+// open, and its clock is counting.
+void marker_start(unsigned int vcpu, const Insn *last)
+{
+    Tracer &state = tracer();
+    const char *reason = nullptr;
+    uint64_t root = 0;
+
+    // PLAN 03 §T7: "A refusal: the core reports no programmed root → refuse before the window
+    // opens (02 §5.4)."
+    if (state.system && !qemu_plugin_addr_space_root(vcpu, &root, &reason)) {
+        refuse("a START marker ran while the core's address-space root is not programmed (%s); "
+               "a record's address space is its page-table root, so START must run with "
+               "translation on", reason != nullptr ? reason : "the guest has not set it");
+    }
+    std::unique_lock<std::mutex> hold(state.lock);
+    state.latches.vaddrs.insert(last->next_pc() - state.markers[0].len);
+    owe_refresh();
+    if (state.segments.empty()) {
+        state.clock = PositionClock();
+        open_segment(*state.options.window);
+    }
+    // The segment's page mappings are walked outside the lock (record_mappings).
+    // PLAN 03 §4: "guarded by one lock held for the duration of a mutation"
+    hold.unlock();
+    record_mappings(vcpu);
+}
+
+// The gate is read with the lock let go, as refresh reads it.
+// PLAN 03 §T7: "END's `after` (correct path, `gated`): close the window at the end of the
+// block END fired in"
+// PLAN 03 §T7: "An END with nothing latched: hard failure (02 §8.4). END in an ungated context:
+// ignored."
+void marker_end(unsigned int vcpu, const Insn *)
+{
+    Tracer &state = tracer();
+    Vcpu &self = vcpu_of(vcpu);
+    std::unique_lock<std::mutex> hold(state.lock);
+
+    if (state.closing) {
+        return;
+    }
+    if (state.latches.vaddrs.empty()) {
+        fail_run("an END marker ran with no START latched");
+    }
+    hold.unlock();
+    if (self.refresh_owed ? !content_gate() : !self.ctx.gated) {
+        return;
+    }
+    hold.lock();
+    state.ends_owed[self.ctx.thread] = self.build.start_pc;
+}
+
+// The read that decides each address is the vCPU's whose block ends, through the context END ran
+// in: the block's terminator runs in it.  The reads are made with the lock let go, as refresh
+// makes them, on a copy of what is latched; what they find mapped is unlatched once the lock is
+// held again.
+// PLAN 02 §8.4: "The segment closes when every latched window is closed."
+// PLAN 03 §4: "guarded by one lock held for the duration of a mutation, never across a session"
+bool end_closes(std::unique_lock<std::mutex> &hold, unsigned int vcpu)
+{
+    Tracer &state = tracer();
+    const Vcpu &self = vcpu_of(vcpu);
+    std::vector<uint64_t> mapped;
+
+    if (!hold.owns_lock()) {
+        hold.lock();
+    }
+    auto owed = state.ends_owed.find(self.ctx.thread);
+
+    if (owed == state.ends_owed.end() || owed->second != self.build.start_pc) {
+        return false;
+    }
+    state.ends_owed.erase(owed);
+    std::vector<uint64_t> latched(state.latches.vaddrs.begin(), state.latches.vaddrs.end());
+
+    hold.unlock();
+    std::copy_if(latched.begin(), latched.end(), std::back_inserter(mapped), maps_start);
+    hold.lock();
+    if (state.closing || (mapped.empty() && state.latches.policy == Policy::TRACE_ALL)) {
+        return false;
+    }
+    if (mapped.empty()) {
+        fail_run("an END marker closed no window: no latched START is mapped where it ran");
+    }
+    for (uint64_t v : mapped) {
+        state.latches.vaddrs.erase(v);
+    }
+    state.closing = state.latches.vaddrs.empty();
+    if (!state.closing) {
+        owe_refresh();
+    }
+    return state.closing;
+}
+
+// PLAN 03 §T7: "every thread still live ends here (`thread_end` on its final entry)"
+void end_run(Close reason)
+{
+    for (int vcpu = 0; vcpu < qemu_plugin_num_vcpus(); vcpu++) {
+        if (vcpu_record(vcpu) != nullptr) {
+            end_work(vcpu);
+        }
+    }
+    close_segment(reason);
+}
+
+namespace {
+// What the emulator calls once it has stopped every vCPU for the END that closed the last
+// window: the run's end, and the process's.
+// PLAN 03 §T7: "if `LatchSet` is empty → segment close `END`, and the run ends."
+void closed_at_end(qemu_plugin_id_t)
+{
+    {
+        std::lock_guard<std::mutex> hold(tracer().lock);
+
+        end_run(Close::END);
+    }
+    std::fflush(nullptr);
+    _exit(EXIT_SUCCESS);
+}
+} // namespace
+
+// The emulator's reset of a plugin is the stop asked for: its callback runs with every other
+// vCPU outside the code it executes, and this one out of it at the end of the translation block
+// it is in.  The emulator's own lock is not taken under the Tracer's.
+// PLAN 02 §8.4: "**END kills the tracer**, regardless of SimPoints, just as a"
+// PLAN 02 §8.4: "program ending in user mode would `[ruling 2026-08-02]`; the block END fired in"
+void close_at_end(std::unique_lock<std::mutex> &hold, unsigned int vcpu)
+{
+    vcpu_of(vcpu).ended = true;
+    hold.unlock();
+    qemu_plugin_reset(tracer().id, closed_at_end);
+    hold.lock();
+}
+
+// The clock, the window decision and the sweeps are written with the windows that use them.
+void tick(unsigned int vcpu, void *udata)
+{
+    Vcpu &self = vcpu_of(vcpu);
+    const BlockHead &head = *static_cast<const BlockHead *>(udata);
+
+    // A window begins with a whole block, and this translation block may go on one that began
+    // before the latch changed: the refresh owed is made at the first that begins a block.
+    // PLAN 02 §0: "A window opens at the block entry at which the position (§8.2) crosses its
+    // start, so a window's first entry is a whole block (§8.5)."
+    if (self.refresh_owed && begins_block(self, head.pc)) {
+        self.refresh_owed = false;
+        refresh(vcpu);
     }
 }
 

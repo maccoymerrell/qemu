@@ -31,6 +31,11 @@ Entry = collections.namedtuple('Entry', 'seq template thread start stop flags si
 # load and store positions its template states.
 Executed = collections.namedtuple('Executed', 'pc raw dsts fields entry branch stated')
 
+# One register-file record: its thread and {register: value}.
+# PLAN 02 §9.4: "each thread's full register file at its first appearance in a segment and
+# wherever its registers change with no instruction to show it"
+Registers = collections.namedtuple('Registers', 'thread values')
+
 
 def rows(path):
     """The rows of a decoded container, one at a time."""
@@ -107,11 +112,23 @@ class Trace:
     # ``bb_stop - bb_start``, not ``num_insns``."
     def executed(self):
         """The instructions of the body, in its order."""
-        entry, cells = None, {}
+        return (x for x in self.moments() if isinstance(x, Executed))
+
+    # A register-file record lies between two entries, and what it states is so there.
+    # PLAN 03 §T4: "the changed registers go to T9 as a register-file update"
+    def moments(self):
+        """The instructions of the body and the register-file records among them, in order."""
+        entry, cells, held = None, {}, None
         for row in rows(self.path):
-            if row[0] == 'entry':
+            first = row[0] == 'regfile' and row[2] == '0'
+            if first or row[0] in ('entry', 'end'):
                 yield from self.stream(entry, cells)
-                entry, cells = self.entry(row), {}
+                if held:
+                    yield held
+                entry, cells = self.entry(row) if row[0] == 'entry' else None, {}
+                held = Registers(int(row[1]), {}) if first else None
+            if row[0] == 'regfile':
+                held.values[row[3]] = int(row[5], 16)
             elif row[0] == 'cell' and row[2] == '-1':
                 cells.setdefault(int(row[3]), {})[(row[5], int(row[6]))] = int(row[7], 16)
         yield from self.stream(entry, cells)

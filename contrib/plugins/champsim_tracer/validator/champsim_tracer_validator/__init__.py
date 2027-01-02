@@ -17,6 +17,7 @@
 # machine.py   the model machine: registers, memory, threads, the steps a thread retires
 # riscv64.py   an ISA: its instructions as assembly text with what each does on the model
 # program.py   the seeded program, region by region, and its model run
+# signals.py   the signals a program takes: its handlers, and what raises each
 # build.py     linking a program; its symbols and its loadable image
 # run.py       tracing under the build's qemu; cst_decode, cst_audit, a container's members
 # trace.py     a decoded trace as per-thread instruction streams

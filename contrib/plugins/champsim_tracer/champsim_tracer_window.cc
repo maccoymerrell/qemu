@@ -69,9 +69,10 @@ void finalize(Segment &segment)
     Tracer &state = tracer();
     std::vector<Template *> unwritten;
 
-    // No entry reaches the encoder before the emitter does, so the body ends at none.
+    // The records that still wait on the rest of a block are written first, as they stand.
     // PLAN 03 §T9: "segment finalize | `END` with the entry count"
-    segment.encoder->end(0);
+    emit::flush(segment);
+    segment.encoder->end(segment.emit.entries);
     for (const auto &held : segment.store.by_id) {
         if (!held.second->written) {
             unwritten.push_back(held.second.get());

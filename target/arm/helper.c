@@ -8,6 +8,11 @@
 
 #include "qemu/osdep.h"
 #include "qemu/log.h"
+/*
+ * PLAN 04 §2.3: "each target's synchronous exception delivery (x86
+ * `do_interrupt_all` for faults/traps, Arm `arm_cpu_do_interrupt`"
+ */
+#include "qemu/plugin.h"
 #include "trace.h"
 #include "cpu.h"
 #include "internals.h"
@@ -4297,6 +4302,54 @@ static void vmsa_tcr_el12_write(CPUARMState *env, const ARMCPRegInfo *ri,
     raw_write(env, ri, value);
 }
 
+#ifndef CONFIG_USER_ONLY
+/*
+ * PLAN 04 §2.4: "Arm current EL, `TTBR0_EL1` (the root of the regime in
+ * force), programmed, `SCTLR_EL1.M`;"
+ */
+uint64_t arm_plugin_root(CPUARMState *env)
+{
+    unsigned int priv;
+    uint64_t root;
+    bool programmed, paging;
+
+    arm_plugin_state(env_cpu(env), &priv, &root, &programmed, &paging);
+    return root;
+}
+
+/*
+ * PLAN 02a §3: "A transient write that does not change what governs
+ * execution is not an event."
+ */
+void arm_plugin_root_was(CPUARMState *env, uint64_t was)
+{
+    if (arm_plugin_root(env) != was) {
+        plugin_as_change(env_cpu(env));
+    }
+}
+#endif
+
+/*
+ * PLAN 04 §2.3: "Arm `TTBR0_EL1` write (`vmsa_ttbr_write`) and
+ * `TTBCR`/`TCR` where the root in force changes; RISC-V `satp` write"
+ * The root is the base of TTBR0 of the regime in force (P4): a write of the
+ * ASID field or of CnP, or of TTBR1, changes no root.  A write of another
+ * regime's TTBR0, a hypervisor's of its guest's, puts nothing in force: the
+ * return to that regime does.
+ */
+static void ttbr_raw_write(CPUARMState *env, const ARMCPRegInfo *ri,
+                           uint64_t value)
+{
+#ifndef CONFIG_USER_ONLY
+    uint64_t root = arm_plugin_root(env);
+#endif
+
+    raw_write(env, ri, value);
+#ifndef CONFIG_USER_ONLY
+    arm_plugin_root_was(env, root);
+#endif
+}
+
 static void vmsa_ttbr_write(CPUARMState *env, const ARMCPRegInfo *ri,
                             uint64_t value)
 {
@@ -4306,7 +4359,7 @@ static void vmsa_ttbr_write(CPUARMState *env, const ARMCPRegInfo *ri,
         ARMCPU *cpu = env_archcpu(env);
         tlb_flush(CPU(cpu));
     }
-    raw_write(env, ri, value);
+    ttbr_raw_write(env, ri, value);
 }
 
 static void vmsa_tcr_ttbr_el2_write(CPUARMState *env, const ARMCPRegInfo *ri,
@@ -4325,7 +4378,11 @@ static void vmsa_tcr_ttbr_el2_write(CPUARMState *env, const ARMCPRegInfo *ri,
                         ARMMMUIdxBit_E20_0;
         tlb_flush_by_mmuidx(env_cpu(env), mask);
     }
-    raw_write(env, ri, value);
+    /*
+     * PLAN 04 §2.3: "Arm `TTBR0_EL1` write (`vmsa_ttbr_write`) and
+     * `TTBCR`/`TCR` where the root in force changes; RISC-V `satp` write"
+     */
+    ttbr_raw_write(env, ri, value);
 }
 
 static void vttbr_write(CPUARMState *env, const ARMCPRegInfo *ri,
@@ -5982,9 +6039,14 @@ static const ARMCPRegInfo el3_cp_reginfo[] = {
       .access = PL1_RW, .accessfn = access_trap_aa32s_el1,
       .writefn = vbar_write, .resetvalue = 0,
       .fieldoffset = offsetof(CPUARMState, cp15.mvbar) },
+    /*
+     * PLAN 04 §2.3: "Arm `TTBR0_EL1` write (`vmsa_ttbr_write`) and
+     * `TTBCR`/`TCR` where the root in force changes; RISC-V `satp` write"
+     */
     { .name = "TTBR0_EL3", .state = ARM_CP_STATE_AA64,
       .opc0 = 3, .opc1 = 6, .crn = 2, .crm = 0, .opc2 = 0,
       .access = PL3_RW, .resetvalue = 0,
+      .writefn = ttbr_raw_write, .raw_writefn = raw_write,
       .fieldoffset = offsetof(CPUARMState, cp15.ttbr0_el[3]) },
     { .name = "TCR_EL3", .state = ARM_CP_STATE_AA64,
       .opc0 = 3, .opc1 = 6, .crn = 2, .crm = 0, .opc2 = 2,
@@ -10940,11 +11002,35 @@ static void tcg_handle_semihosting(CPUState *cs)
  *       and KVM to re-inject guest debug exceptions, and to
  *       inject a Synchronous-External-Abort.
  */
+/*
+ * PLAN 04 §2.3: "the same delivery functions for asynchronous classes; the
+ * vCPU records `{departure_pc, root, thread pointer}`"
+ * The asynchronous classes are the interrupts, physical and virtual, and the
+ * virtual SError.
+ */
+static bool arm_excp_is_async(int excp)
+{
+    switch (excp) {
+    case EXCP_IRQ:
+    case EXCP_FIQ:
+    case EXCP_VIRQ:
+    case EXCP_VFIQ:
+    case EXCP_VSERR:
+    case EXCP_NMI:
+    case EXCP_VINMI:
+    case EXCP_VFNMI:
+        return true;
+    default:
+        return false;
+    }
+}
+
 void arm_cpu_do_interrupt(CPUState *cs)
 {
     ARMCPU *cpu = ARM_CPU(cs);
     CPUARMState *env = &cpu->env;
     unsigned int new_el = env->exception.target_el;
+    uint64_t root;
 
     assert(!arm_feature(env, ARM_FEATURE_M));
 
@@ -10983,6 +11069,14 @@ void arm_cpu_do_interrupt(CPUState *cs)
      */
     g_assert(bql_locked());
 
+    /*
+     * PLAN 04 §2.3: "each target's synchronous exception delivery (x86
+     * `do_interrupt_all` for faults/traps, Arm `arm_cpu_do_interrupt`"
+     * A PSCI call or a semihosting call the emulator serves itself enters
+     * no handler: neither is a delivery.
+     */
+    plugin_exc_departs(cs);
+    root = arm_plugin_root(env);
     arm_call_pre_el_change_hook(cpu);
 
     assert(!excp_is_internal(cs->exception_index));
@@ -10993,6 +11087,15 @@ void arm_cpu_do_interrupt(CPUState *cs)
     }
 
     arm_call_el_change_hook(cpu);
+    /*
+     * PLAN 02 §5.2: "A thread is named by its user stack pointer at the true
+     * endpoints of its kernel excursions, in its address space."
+     * The entry is made from the address space departed, so it is queued
+     * first; then the handler's, where its level is of another regime
+     * (EL2's, EL3's), governs.
+     */
+    plugin_exc_entered(cs, arm_excp_is_async(cs->exception_index));
+    arm_plugin_root_was(env, root);
 
     if (!kvm_enabled()) {
         cs->interrupt_request |= CPU_INTERRUPT_EXITTB;

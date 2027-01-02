@@ -42,8 +42,10 @@ void alert(Counters &counters, Alert which)
 
 namespace {
 
+// The names the sidecar gives the closes, in the order of Close.
+// PLAN 03 §T9: "a write error is reported and closes the segment with that error as its reason"
 const char *const CLOSE_NAMES[CLOSE_COUNT] = {
-    "BUDGET", "END", "EXIT", "SHUTDOWN", "RESET", "CEILING", "IDLE",
+    "BUDGET", "END", "EXIT", "SHUTDOWN", "RESET", "CEILING", "IDLE", "WRITE_ERROR",
 };
 
 const char *const ALERT_NAMES[ALERT_COUNT] = {
@@ -62,7 +64,8 @@ std::string stats_text(const Counters &counters, Close close, const std::string 
     };
 
     line("close", CLOSE_NAMES[static_cast<unsigned int>(close)]);
-    line("complete", close_incomplete(close) || !write_error.empty() ? "no" : "yes");
+    // PLAN 02 §8.6: "a trace that lost bytes never presents as complete"
+    line("complete", close_incomplete(close) ? "no" : "yes");
     if (!write_error.empty()) {
         line("write_error", write_error);
     }

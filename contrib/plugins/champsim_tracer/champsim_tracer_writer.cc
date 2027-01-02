@@ -40,6 +40,7 @@
 // content from memory and keeps only its id, so the member must already hold it."
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <condition_variable>
 #include <csignal>
@@ -243,6 +244,9 @@ struct Writer::Impl {
     std::deque<Item> queue;
     Buffer gathered[MEMBER_COUNT];  // each member's bytes not queued yet: the run in the making
     std::string first_error;
+    // Whether there is a first error: asked by the producer at every push, so not under the lock.
+    // PLAN 03 §T9: "a write error is reported and closes the segment with that error as its reason"
+    std::atomic<bool> lost{ false };
     bool finished = false;
     std::thread thread;
 
@@ -265,9 +269,7 @@ struct Writer::Impl {
 
 bool Writer::Impl::failed()
 {
-    std::lock_guard<std::mutex> guard(lock);
-
-    return !first_error.empty();
+    return lost;
 }
 
 // PLAN 02 §8.6: "a write that fails (a full filesystem, a compressor that exits) is reported"
@@ -277,6 +279,7 @@ void Writer::Impl::fail(const std::string &what)
 
     if (first_error.empty()) {
         first_error = path + ": " + what;
+        lost = true;
         std::fprintf(stderr, "champsim_tracer: write error: %s\n", first_error.c_str());
     }
 }
@@ -643,6 +646,11 @@ bool Writer::write(Member member, Buffer buf)
     }
     run.insert(run.end(), buf.begin(), buf.end());
     return run.size() < RUN_BYTES || impl_->queue_run(guard, member);
+}
+
+bool Writer::failed() const
+{
+    return impl_->failed();
 }
 
 std::string Writer::error() const

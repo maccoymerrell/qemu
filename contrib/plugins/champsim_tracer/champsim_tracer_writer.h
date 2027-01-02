@@ -69,9 +69,14 @@ public:
     // Take `buf` as the next bytes of `member`.  A member's bytes are gathered and queued for
     // the writer thread a run at a time; a call that completes a run blocks while the queue is
     // full.  The producers are serialised by the emitter's lock, so the queue has one producer
-    // at a time.  False once a write has failed: the bytes are dropped, and the caller closes
-    // the segment.
+    // at a time.  False once a write has failed: the bytes are dropped.
     bool write(Member member, Buffer buf);
+
+    // Whether a write has failed.  The failure is the writer thread's to find, behind the
+    // producer; the producer asks here, without the writer's lock, and closes the segment.
+    // PLAN 04 §3.11: "a non-zero status or a short write closes the segment with the write
+    // error as its reason and the run exits non-zero"
+    bool failed() const;
 
     // The first write error, empty while there has been none.
     // PLAN 03 §T9: "a write error is reported and closes the segment with that error as its

@@ -245,7 +245,12 @@ void finalize(Segment &segment)
     }
     segment.encoder->header(segment, state.options, state.command);
     segment.encoder->finish();
-    segment.writer->finish();
+    // Whatever ended the segment, bytes that did not reach its container are why it is closed.
+    // PLAN 04 §3.11: "the command's exit status is checked at `finish`; a non-zero status or a
+    // short write closes the segment with the write error as its reason"
+    if (!segment.writer->finish().empty()) {
+        segment.close = Close::WRITE_ERROR;
+    }
 
     // PLAN 04 §3.12: "written to `<name>.stats.log` at finalize with the segment's `close`, run
     // time and close time reported separately (01 §3.12)."
@@ -1067,6 +1072,7 @@ void waiting(qemu_plugin_id_t, unsigned int vcpu)
 // written, by wrong-path callbacks"
 void tick(unsigned int vcpu, void *udata)
 {
+    Tracer &state = tracer();
     Vcpu &self = vcpu_of(vcpu);
     const BlockHead &head = *static_cast<const BlockHead *>(udata);
 
@@ -1074,7 +1080,15 @@ void tick(unsigned int vcpu, void *udata)
         return;
     }
     arrive(vcpu, head.pc);
-    if (self.build.session == nullptr) {
+    if (self.build.session != nullptr) {
+        return;
+    }
+    // A segment lost bytes: the run ends where the guest stands, as it does at the ceiling, and
+    // records nothing more.
+    // PLAN 03 §T9: "a write error is reported and closes the segment with that error as its reason"
+    if (state.failing && !state.closing) {
+        end_here(vcpu, Close::WRITE_ERROR);
+    } else {
         settle(vcpu, head);
     }
 }

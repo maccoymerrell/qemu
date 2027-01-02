@@ -326,6 +326,11 @@ struct Tracer {
     // PLAN 02 §8.4: "**END kills the tracer**, regardless of SimPoints, just as a"
     std::atomic<bool> closing{ false };
     Close reason = Close::EXIT;
+    // Whether a segment's writer has failed (emit::push): the run ends at the next block a vCPU
+    // that records comes to, as it does where no block boundary is coming.
+    // PLAN 04 §3.11: "a non-zero status or a short write closes the segment with the write error
+    // as its reason and the run exits non-zero"
+    std::atomic<bool> failing{ false };
     PositionClock clock;
     Schedule schedule;                      // the regions a count window opens
     // How many more times the block of a `symbol` window's symbol is to be entered.

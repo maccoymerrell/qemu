@@ -36,15 +36,19 @@ namespace champsim_tracer {
 
 // Why a segment closed (03 T7 `Segment.close`).
 // PLAN 02 §8.5: "A segment closes by exactly one of: its budget; END; program exit (user mode);"
-enum class Close : uint8_t { BUDGET, END, EXIT, SHUTDOWN, RESET, CEILING, IDLE };
-constexpr unsigned int CLOSE_COUNT = 7;
+// A segment whose bytes did not all reach its container closed by that, whatever else ended it.
+// PLAN 03 §T9: "a write error is reported and closes the segment with that error as its reason"
+enum class Close : uint8_t { BUDGET, END, EXIT, SHUTDOWN, RESET, CEILING, IDLE, WRITE_ERROR };
+constexpr unsigned int CLOSE_COUNT = 8;
 
 // A close that stopped a thread where no block boundary was coming leaves the segment
-// incomplete, and the sidecar says so.
+// incomplete, and so does one that lost bytes; the sidecar says so.
 // PLAN 03 §T7: "SHUTDOWN, RESET, CEILING with a window open are the incomplete closes"
+// PLAN 02 §8.6: "a trace that lost bytes never presents as complete"
 inline bool close_incomplete(Close close)
 {
-    return close == Close::SHUTDOWN || close == Close::RESET || close == Close::CEILING;
+    return close == Close::SHUTDOWN || close == Close::RESET || close == Close::CEILING ||
+           close == Close::WRITE_ERROR;
 }
 
 // The conditions under which the architecture cannot tell threads apart (03 T4 "Alerts").

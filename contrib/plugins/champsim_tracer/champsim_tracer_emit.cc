@@ -167,6 +167,12 @@ void push(Segment &segment, const Entry &entry)
         write_entry(segment, entry);
     }
     drain(segment, false);
+    // The writer thread finds a failed write behind the producer; the run is told here, and
+    // ends at the next block a vCPU comes to (tick).
+    // PLAN 03 §T9: "a write error is reported and closes the segment with that error as its reason"
+    if (segment.writer->failed()) {
+        tracer().failing = true;
+    }
 }
 
 // PLAN 04 §3.9: "`regfile(thread, regs)`, `devio_start(req, owner?)`, `devio_stop(id)`: straight

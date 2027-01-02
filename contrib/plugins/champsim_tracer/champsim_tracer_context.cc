@@ -544,7 +544,8 @@ void returned_at(const Vcpu &self, Thread &t, uint64_t sp)
 // a frame that stood on its stack before the work came there (`stood_before`) takes up what
 // the kernel kept there for a thread: either way the load showed a switch (`made`).  Where the
 // thread that goes on is not the vCPU's (`resumed`) and no load showed it, nothing inside the
-// kernel did: the alert's.  The thread the vCPU's work was rests where a load left it while
+// kernel did: the alert's, where the context was the traced program's as the first entered or
+// is as the other goes on.  The thread the vCPU's work was rests where a load left it while
 // another goes on, on the stack that is its own; it rests nowhere where it goes on itself, in
 // user, or the stack it was left on is every thread's.
 // PLAN 02 §5.2: "Kernel work entered from user belongs to the entering thread; the kernel
@@ -557,6 +558,7 @@ void returned_at(const Vcpu &self, Thread &t, uint64_t sp)
 void return_to_user(unsigned int vcpu, const Event *e, std::optional<uint64_t> frame)
 {
     Vcpu &self = vcpu_of(vcpu);
+    const bool traced = std::exchange(self.ctx.entered_gated, false) || self.ctx.gated;
     const bool loaded = std::exchange(self.ctx.came, std::nullopt) == e->user_sp;
     const bool made = loaded || stood_before(self.ctx, frame);
     Thread &was = *self.ctx.thread;
@@ -566,7 +568,7 @@ void return_to_user(unsigned int vcpu, const Event *e, std::optional<uint64_t> f
         rests_no_more(was);
     }
     if (other) {
-        if (!made) {
+        if (traced && !made) {
             raise_alert(Alert::RESUME_WITHOUT_SWITCH);
         }
         state_whole(self, change_thread(vcpu, *other), event_file(e));
@@ -628,6 +630,7 @@ void enter(unsigned int vcpu, const Event *e)
     if (e->has_user_sp) {
         const Place place{ e->pc, e->user_sp };
 
+        self.ctx.entered_gated = self.ctx.gated;
         t.space = self.ctx.space;
         t.entry_sp = e->user_sp;
         tracer().threads.by_entry[EntryKey{ t.space, e->user_sp }] = &t;

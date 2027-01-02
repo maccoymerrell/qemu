@@ -316,6 +316,8 @@ struct Context {
     // last.  The alert of a return to user that goes on in another thread is a trace's: it is
     // raised where the work of one of the two threads is in the trace, and threads of the
     // guest's other programs, which the trace holds nothing of, raise none.
+    // PLAN 03 §T4: "an ungated context's `after` callbacks apply events and return."
+    bool entered_gated = false;
 };
 
 // there; an entry that was cut has none in any.

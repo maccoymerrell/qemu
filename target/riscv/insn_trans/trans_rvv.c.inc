@@ -182,7 +182,31 @@ static bool require_noover(const int8_t dst, const int8_t dst_lmul,
     return !is_overlapped(dst, dst_size, src, src_size);
 }
 
-static bool do_vsetvl(DisasContext *s, int rd, int rs1, TCGv s2)
+/*
+ * vl and rd are of both operands of a vsetvl or a vsetvli, the length it is
+ * asked for and the vtype; the helper makes them, so nothing but this says
+ * it.  The vtype it leaves is its second operand alone, x[@rs2] or the
+ * immediate where @rs2 is negative.
+ * PLAN 01 §3.4: "a false dependency edge costs a consumer as much as a
+ * missing one"
+ */
+static void facts_vsetvl(int rs2)
+{
+    InsnFactsCtx *ctx = tcg_ctx->insn_facts;
+    unsigned int vtype = insn_facts_index(ctx, true, REG_ROLE_VECCTRL,
+                                          INSN_FACTS_REG_vtype);
+    InsnFactsMask from = {};
+
+    facts_vstate_scalars(insn_facts_count(ctx, true));
+    if (rs2 >= 0) {
+        facts_src(&from, REG_ROLE_GPR, rs2);
+    } else {
+        insn_facts_imm_feeds_all(ctx);
+    }
+    insn_facts_only(ctx, vtype, &from, NULL);
+}
+
+static bool do_vsetvl(DisasContext *s, int rd, int rs1, int rs2, TCGv s2)
 {
     TCGv s1, dst;
 
@@ -191,6 +215,9 @@ static bool do_vsetvl(DisasContext *s, int rd, int rs1, TCGv s2)
     }
 
     dst = dest_gpr(s, rd);
+    /* rs1 is read as the encoding names it, x0 with no accessor */
+    /* PLAN 04 §2.1: "every register the instruction may read and may write" */
+    facts_gpr_read(s, rs1);
 
     if (rd == 0 && rs1 == 0) {
         s1 = tcg_temp_new();
@@ -204,6 +231,9 @@ static bool do_vsetvl(DisasContext *s, int rd, int rs1, TCGv s2)
 
     gen_helper_vsetvl(dst, tcg_env, s1, s2);
     gen_set_gpr(s, rd, dst);
+    /* PLAN 04 §2.1: "every register the instruction may read and may write" */
+    facts_vnone();
+    facts_vsetvl(rs2);
     finalize_rvv_inst(s);
 
     gen_update_pc(s, s->cur_insn_len);
@@ -224,6 +254,8 @@ static bool do_vsetivli(DisasContext *s, int rd, TCGv s1, TCGv s2)
 
     gen_helper_vsetvl(dst, tcg_env, s1, s2);
     gen_set_gpr(s, rd, dst);
+    /* PLAN 04 §2.1: "every register the instruction may read and may write" */
+    facts_vnone();
     finalize_rvv_inst(s);
     gen_update_pc(s, s->cur_insn_len);
     lookup_and_goto_ptr(s);
@@ -235,19 +267,25 @@ static bool do_vsetivli(DisasContext *s, int rd, TCGv s1, TCGv s2)
 static bool trans_vsetvl(DisasContext *s, arg_vsetvl *a)
 {
     TCGv s2 = get_gpr(s, a->rs2, EXT_ZERO);
-    return do_vsetvl(s, a->rd, a->rs1, s2);
+    return do_vsetvl(s, a->rd, a->rs1, a->rs2, s2);
 }
 
 static bool trans_vsetvli(DisasContext *s, arg_vsetvli *a)
 {
     TCGv s2 = tcg_constant_tl(a->zimm);
-    return do_vsetvl(s, a->rd, a->rs1, s2);
+
+    /* PLAN 03 §P1: "bits index src[], then load positions, then imm" */
+    facts_imm(a->zimm, -1, false);
+    return do_vsetvl(s, a->rd, a->rs1, -1, s2);
 }
 
 static bool trans_vsetivli(DisasContext *s, arg_vsetivli *a)
 {
     TCGv s1 = tcg_constant_tl(a->rs1);
     TCGv s2 = tcg_constant_tl(a->zimm);
+
+    /* PLAN 03 §P1: "bits index src[], then load positions, then imm" */
+    facts_imm(a->zimm, -1, false);
     return do_vsetivli(s, a->rd, s1, s2);
 }
 
@@ -771,6 +809,9 @@ static bool ld_us_op(DisasContext *s, arg_r2nfvm *a, uint8_t eew)
 
 static bool ld_us_check(DisasContext *s, arg_r2nfvm* a, uint8_t eew)
 {
+    /* PLAN 04 §2.1: "every register the instruction may read and may write" */
+    facts_vop(a->rd, FACTS_V_EEW, 0, eew, a->nf, true);
+    facts_vmem(!a->vm, a->rs1, -1);
     return require_rvv(s) &&
            vext_check_isa_ill(s) &&
            vext_check_load(s, a->rd, a->nf, a->vm, eew);
@@ -808,6 +849,9 @@ static bool st_us_op(DisasContext *s, arg_r2nfvm *a, uint8_t eew)
 
 static bool st_us_check(DisasContext *s, arg_r2nfvm* a, uint8_t eew)
 {
+    /* PLAN 04 §2.1: "every register the instruction may read and may write" */
+    facts_vop(a->rd, FACTS_V_EEW, 0, eew, a->nf, false);
+    facts_vmem(!a->vm, a->rs1, -1);
     return require_rvv(s) &&
            vext_check_isa_ill(s) &&
            vext_check_store(s, a->rd, a->nf, eew);
@@ -838,6 +882,9 @@ static bool ld_us_mask_op(DisasContext *s, arg_vlm_v *a, uint8_t eew)
 
 static bool ld_us_mask_check(DisasContext *s, arg_vlm_v *a, uint8_t eew)
 {
+    /* PLAN 04 §2.1: "every register the instruction may read and may write" */
+    facts_vmask(a->rd, true);
+    facts_vmem(false, a->rs1, -1);
     /* EMUL = 1, NFIELDS = 1 */
     return require_rvv(s) && vext_check_isa_ill(s);
 }
@@ -856,6 +903,9 @@ static bool st_us_mask_op(DisasContext *s, arg_vsm_v *a, uint8_t eew)
 
 static bool st_us_mask_check(DisasContext *s, arg_vsm_v *a, uint8_t eew)
 {
+    /* PLAN 04 §2.1: "every register the instruction may read and may write" */
+    facts_vmask(a->rd, false);
+    facts_vmem(false, a->rs1, -1);
     /* EMUL = 1, NFIELDS = 1 */
     return require_rvv(s) && vext_check_isa_ill(s);
 }
@@ -920,6 +970,9 @@ static bool ld_stride_op(DisasContext *s, arg_rnfvm *a, uint8_t eew)
 
 static bool ld_stride_check(DisasContext *s, arg_rnfvm* a, uint8_t eew)
 {
+    /* PLAN 04 §2.1: "every register the instruction may read and may write" */
+    facts_vop(a->rd, FACTS_V_EEW, 0, eew, a->nf, true);
+    facts_vmem(!a->vm, a->rs1, a->rs2);
     return require_rvv(s) &&
            vext_check_isa_ill(s) &&
            vext_check_load(s, a->rd, a->nf, a->vm, eew);
@@ -954,6 +1007,9 @@ static bool st_stride_op(DisasContext *s, arg_rnfvm *a, uint8_t eew)
 
 static bool st_stride_check(DisasContext *s, arg_rnfvm* a, uint8_t eew)
 {
+    /* PLAN 04 §2.1: "every register the instruction may read and may write" */
+    facts_vop(a->rd, FACTS_V_EEW, 0, eew, a->nf, false);
+    facts_vmem(!a->vm, a->rs1, a->rs2);
     return require_rvv(s) &&
            vext_check_isa_ill(s) &&
            vext_check_store(s, a->rd, a->nf, eew);
@@ -1041,6 +1097,10 @@ static bool ld_index_op(DisasContext *s, arg_rnfvm *a, uint8_t eew)
 
 static bool ld_index_check(DisasContext *s, arg_rnfvm* a, uint8_t eew)
 {
+    /* PLAN 04 §2.1: "every register the instruction may read and may write" */
+    facts_vop(a->rd, FACTS_V_GROUP, 0, 0, a->nf, true);
+    facts_vop(a->rs2, FACTS_V_EEW, 0, eew, 1, false);
+    facts_vmem(!a->vm, a->rs1, -1);
     return require_rvv(s) &&
            vext_check_isa_ill(s) &&
            vext_check_ld_index(s, a->rd, a->rs2, a->nf, a->vm, eew) &&
@@ -1094,9 +1154,21 @@ static bool st_index_op(DisasContext *s, arg_rnfvm *a, uint8_t eew)
 
 static bool st_index_check(DisasContext *s, arg_rnfvm* a, uint8_t eew)
 {
+    /* PLAN 04 §2.1: "every register the instruction may read and may write" */
+    facts_vop(a->rd, FACTS_V_GROUP, 0, 0, a->nf, false);
+    facts_vop(a->rs2, FACTS_V_EEW, 0, eew, 1, false);
+    facts_vmem(!a->vm, a->rs1, -1);
+    /*
+     * PLAN 02a §1: "Static facts list what MAY occur (registers, dependencies)"
+     * The index group may be the registers of no field whose elements are of
+     * another width, the first or a later one. (Section 5.2)
+     */
     return require_rvv(s) &&
            vext_check_isa_ill(s) &&
            vext_check_st_index(s, a->rd, a->rs2, a->nf, eew) &&
+           (eew == s->sew ||
+            !is_overlapped(a->rd, a->nf << MAX(s->lmul, 0), a->rs2,
+                           1 << MAX(eew - s->sew + s->lmul, 0))) &&
            vext_check_input_eew(s, a->rd, s->sew, a->rs2, eew, a->vm);
 }
 
@@ -1192,9 +1264,12 @@ static bool ldst_whole_trans(uint32_t vd, uint32_t rs1, uint32_t nf,
  * load and store whole register instructions ignore vtype and vl setting.
  * Thus, we don't need to check vill bit. (Section 7.9)
  */
-#define GEN_LDST_WHOLE_TRANS(NAME, ARG_NF)                                \
+/* PLAN 04 §2.1: "every register the instruction may read and may write" */
+#define GEN_LDST_WHOLE_TRANS(NAME, ARG_NF, EEW, IS_STORE)                 \
 static bool trans_##NAME(DisasContext *s, arg_##NAME * a)                 \
 {                                                                         \
+    facts_vop(a->rd, FACTS_V_WHOLE, 0, EEW, ARG_NF, !(IS_STORE));         \
+    facts_vmem(false, a->rs1, -1);                                        \
     if (require_rvv(s) &&                                                 \
         QEMU_IS_ALIGNED(a->rd, ARG_NF)) {                                 \
         return ldst_whole_trans(a->rd, a->rs1, ARG_NF,                    \
@@ -1203,31 +1278,31 @@ static bool trans_##NAME(DisasContext *s, arg_##NAME * a)                 \
     return false;                                                         \
 }
 
-GEN_LDST_WHOLE_TRANS(vl1re8_v,  1)
-GEN_LDST_WHOLE_TRANS(vl1re16_v, 1)
-GEN_LDST_WHOLE_TRANS(vl1re32_v, 1)
-GEN_LDST_WHOLE_TRANS(vl1re64_v, 1)
-GEN_LDST_WHOLE_TRANS(vl2re8_v,  2)
-GEN_LDST_WHOLE_TRANS(vl2re16_v, 2)
-GEN_LDST_WHOLE_TRANS(vl2re32_v, 2)
-GEN_LDST_WHOLE_TRANS(vl2re64_v, 2)
-GEN_LDST_WHOLE_TRANS(vl4re8_v,  4)
-GEN_LDST_WHOLE_TRANS(vl4re16_v, 4)
-GEN_LDST_WHOLE_TRANS(vl4re32_v, 4)
-GEN_LDST_WHOLE_TRANS(vl4re64_v, 4)
-GEN_LDST_WHOLE_TRANS(vl8re8_v,  8)
-GEN_LDST_WHOLE_TRANS(vl8re16_v, 8)
-GEN_LDST_WHOLE_TRANS(vl8re32_v, 8)
-GEN_LDST_WHOLE_TRANS(vl8re64_v, 8)
+GEN_LDST_WHOLE_TRANS(vl1re8_v,  1, MO_8, false)
+GEN_LDST_WHOLE_TRANS(vl1re16_v, 1, MO_16, false)
+GEN_LDST_WHOLE_TRANS(vl1re32_v, 1, MO_32, false)
+GEN_LDST_WHOLE_TRANS(vl1re64_v, 1, MO_64, false)
+GEN_LDST_WHOLE_TRANS(vl2re8_v,  2, MO_8, false)
+GEN_LDST_WHOLE_TRANS(vl2re16_v, 2, MO_16, false)
+GEN_LDST_WHOLE_TRANS(vl2re32_v, 2, MO_32, false)
+GEN_LDST_WHOLE_TRANS(vl2re64_v, 2, MO_64, false)
+GEN_LDST_WHOLE_TRANS(vl4re8_v,  4, MO_8, false)
+GEN_LDST_WHOLE_TRANS(vl4re16_v, 4, MO_16, false)
+GEN_LDST_WHOLE_TRANS(vl4re32_v, 4, MO_32, false)
+GEN_LDST_WHOLE_TRANS(vl4re64_v, 4, MO_64, false)
+GEN_LDST_WHOLE_TRANS(vl8re8_v,  8, MO_8, false)
+GEN_LDST_WHOLE_TRANS(vl8re16_v, 8, MO_16, false)
+GEN_LDST_WHOLE_TRANS(vl8re32_v, 8, MO_32, false)
+GEN_LDST_WHOLE_TRANS(vl8re64_v, 8, MO_64, false)
 
 /*
  * The vector whole register store instructions are encoded similar to
  * unmasked unit-stride store of elements with EEW=8.
  */
-GEN_LDST_WHOLE_TRANS(vs1r_v, 1)
-GEN_LDST_WHOLE_TRANS(vs2r_v, 2)
-GEN_LDST_WHOLE_TRANS(vs4r_v, 4)
-GEN_LDST_WHOLE_TRANS(vs8r_v, 8)
+GEN_LDST_WHOLE_TRANS(vs1r_v, 1, MO_8, true)
+GEN_LDST_WHOLE_TRANS(vs2r_v, 2, MO_8, true)
+GEN_LDST_WHOLE_TRANS(vs4r_v, 4, MO_8, true)
+GEN_LDST_WHOLE_TRANS(vs8r_v, 8, MO_8, true)
 
 /*
  *** Vector Integer Arithmetic Instructions
@@ -1246,6 +1321,8 @@ static inline uint32_t MAXSZ(DisasContext *s)
 
 static bool opivv_check(DisasContext *s, arg_rmrr *a)
 {
+    /* PLAN 04 §2.1: "every register the instruction may read and may write" */
+    facts_vshape("sss", a->rd, a->rs2, a->rs1);
     return require_rvv(s) &&
            vext_check_isa_ill(s) &&
            vext_check_sss(s, a->rd, a->rs1, a->rs2, a->vm);
@@ -1331,6 +1408,8 @@ static bool opivx_trans(uint32_t vd, uint32_t rs1, uint32_t vs2, uint32_t vm,
 
 static bool opivx_check(DisasContext *s, arg_rmrr *a)
 {
+    /* PLAN 04 §2.1: "every register the instruction may read and may write" */
+    facts_vshape("ss", a->rd, a->rs2, -1);
     return require_rvv(s) &&
            vext_check_isa_ill(s) &&
            vext_check_ss(s, a->rd, a->rs2, a->vm);
@@ -1455,6 +1534,17 @@ static int64_t extract_imm(DisasContext *s, uint32_t imm, imm_mode_t imm_mode)
     }
 }
 
+/*
+ * The immediate as the encoding holds it, which is what is stated of the
+ * instruction: a shift truncates it to the element width of the vector type
+ * in force, and the instruction executes at one PC under more than one.
+ * PLAN 02a §1: "the facts that do not change between executions"
+ */
+static int64_t encoded_imm(uint32_t imm, imm_mode_t imm_mode)
+{
+    return imm_mode == IMM_SX ? sextract64(imm, 0, 5) : imm;
+}
+
 static bool opivi_trans(uint32_t vd, uint32_t imm, uint32_t vs2, uint32_t vm,
                         gen_helper_opivx *fn, DisasContext *s,
                         imm_mode_t imm_mode)
@@ -1468,6 +1558,8 @@ static bool opivi_trans(uint32_t vd, uint32_t imm, uint32_t vs2, uint32_t vm,
     mask = tcg_temp_new_ptr();
     src2 = tcg_temp_new_ptr();
     src1 = tcg_constant_tl(extract_imm(s, imm, imm_mode));
+    /* PLAN 03 §P1: "bits index src[], then load positions, then imm" */
+    facts_vimm(encoded_imm(imm, imm_mode));
 
     data = FIELD_DP32(data, VDATA, VM, vm);
     data = FIELD_DP32(data, VDATA, LMUL, s->lmul);
@@ -1497,6 +1589,8 @@ do_opivi_gvec(DisasContext *s, arg_rmrr *a, GVecGen2iFn *gvec_fn,
     if (a->vm && s->vl_eq_vlmax && !(s->vta && s->lmul < 0)) {
         gvec_fn(s->sew, vreg_ofs(s, a->rd), vreg_ofs(s, a->rs2),
                 extract_imm(s, a->rs1, imm_mode), MAXSZ(s), MAXSZ(s));
+        /* PLAN 03 §P1: "bits index src[], then load positions, then imm" */
+        facts_vimm(encoded_imm(a->rs1, imm_mode));
         finalize_rvv_inst(s);
         return true;
     }
@@ -1534,6 +1628,8 @@ GEN_OPIVI_GVEC_TRANS(vrsub_vi, IMM_SX, vrsub_vx, rsubi)
 /* OPIVV with WIDEN */
 static bool opivv_widen_check(DisasContext *s, arg_rmrr *a)
 {
+    /* PLAN 04 §2.1: "every register the instruction may read and may write" */
+    facts_vshape("dss", a->rd, a->rs2, a->rs1);
     return require_rvv(s) &&
            vext_check_isa_ill(s) &&
            vext_check_dss(s, a->rd, a->rs1, a->rs2, a->vm);
@@ -1542,6 +1638,9 @@ static bool opivv_widen_check(DisasContext *s, arg_rmrr *a)
 /* OPIVV with overwrite and WIDEN */
 static bool opivv_overwrite_widen_check(DisasContext *s, arg_rmrr *a)
 {
+    /* PLAN 04 §2.1: "every register the instruction may read and may write" */
+    facts_vshape("dss", a->rd, a->rs2, a->rs1);
+    facts_vdst_read();
     return require_rvv(s) &&
            vext_check_isa_ill(s) &&
            vext_check_dss(s, a->rd, a->rs1, a->rs2, a->vm) &&
@@ -1591,6 +1690,8 @@ GEN_OPIVV_WIDEN_TRANS(vwsub_vv, opivv_widen_check)
 /* OPIVX with WIDEN */
 static bool opivx_widen_check(DisasContext *s, arg_rmrr *a)
 {
+    /* PLAN 04 §2.1: "every register the instruction may read and may write" */
+    facts_vshape("ds", a->rd, a->rs2, -1);
     return require_rvv(s) &&
            vext_check_isa_ill(s) &&
            vext_check_ds(s, a->rd, a->rs2, a->vm);
@@ -1598,6 +1699,9 @@ static bool opivx_widen_check(DisasContext *s, arg_rmrr *a)
 
 static bool opivx_overwrite_widen_check(DisasContext *s, arg_rmrr *a)
 {
+    /* PLAN 04 §2.1: "every register the instruction may read and may write" */
+    facts_vshape("ds", a->rd, a->rs2, -1);
+    facts_vdst_read();
     return require_rvv(s) &&
            vext_check_isa_ill(s) &&
            vext_check_ds(s, a->rd, a->rs2, a->vm) &&
@@ -1626,6 +1730,8 @@ GEN_OPIVX_WIDEN_TRANS(vwsub_vx, opivx_widen_check)
 /* WIDEN OPIVV with WIDEN */
 static bool opiwv_widen_check(DisasContext *s, arg_rmrr *a)
 {
+    /* PLAN 04 §2.1: "every register the instruction may read and may write" */
+    facts_vshape("dds", a->rd, a->rs2, a->rs1);
     return require_rvv(s) &&
            vext_check_isa_ill(s) &&
            vext_check_dds(s, a->rd, a->rs1, a->rs2, a->vm);
@@ -1671,6 +1777,8 @@ GEN_OPIWV_WIDEN_TRANS(vwsub_wv)
 /* WIDEN OPIVX with WIDEN */
 static bool opiwx_widen_check(DisasContext *s, arg_rmrr *a)
 {
+    /* PLAN 04 §2.1: "every register the instruction may read and may write" */
+    facts_vshape("dd", a->rd, a->rs2, -1);
     return require_rvv(s) &&
            vext_check_isa_ill(s) &&
            vext_check_dd(s, a->rd, a->rs2, a->vm);
@@ -1739,6 +1847,9 @@ static bool trans_##NAME(DisasContext *s, arg_rmrr *a)                   \
  */
 static bool opivv_vadc_check(DisasContext *s, arg_rmrr *a)
 {
+    /* PLAN 04 §2.1: "every register the instruction may read and may write" */
+    facts_vshape("sss", a->rd, a->rs2, a->rs1);
+    facts_vselect();
     return require_rvv(s) &&
            vext_check_isa_ill(s) &&
            (a->rd != 0) &&
@@ -1754,6 +1865,9 @@ GEN_OPIVV_TRANS(vsbc_vvm, opivv_vadc_check)
  */
 static bool opivv_vmadc_check(DisasContext *s, arg_rmrr *a)
 {
+    /* PLAN 04 §2.1: "every register the instruction may read and may write" */
+    facts_vshape("mss", a->rd, a->rs2, a->rs1);
+    facts_vselect();
     return require_rvv(s) &&
            vext_check_isa_ill(s) &&
            vext_check_mss(s, a->rd, a->rs1, a->rs2);
@@ -1764,6 +1878,9 @@ GEN_OPIVV_TRANS(vmsbc_vvm, opivv_vmadc_check)
 
 static bool opivx_vadc_check(DisasContext *s, arg_rmrr *a)
 {
+    /* PLAN 04 §2.1: "every register the instruction may read and may write" */
+    facts_vshape("ss", a->rd, a->rs2, -1);
+    facts_vselect();
     return require_rvv(s) &&
            vext_check_isa_ill(s) &&
            (a->rd != 0) &&
@@ -1790,6 +1907,9 @@ GEN_OPIVX_TRANS(vsbc_vxm, opivx_vadc_check)
 
 static bool opivx_vmadc_check(DisasContext *s, arg_rmrr *a)
 {
+    /* PLAN 04 §2.1: "every register the instruction may read and may write" */
+    facts_vshape("ms", a->rd, a->rs2, -1);
+    facts_vselect();
     return require_rvv(s) &&
            vext_check_isa_ill(s) &&
            vext_check_ms(s, a->rd, a->rs2);
@@ -1877,6 +1997,8 @@ GEN_OPIVI_GVEC_TRANS(vsra_vi, IMM_TRUNC_SEW, vsra_vx, sari)
 /* Vector Narrowing Integer Right Shift Instructions */
 static bool opiwv_narrow_check(DisasContext *s, arg_rmrr *a)
 {
+    /* PLAN 04 §2.1: "every register the instruction may read and may write" */
+    facts_vshape("sds", a->rd, a->rs2, a->rs1);
     return require_rvv(s) &&
            vext_check_isa_ill(s) &&
            vext_check_sds(s, a->rd, a->rs1, a->rs2, a->vm);
@@ -1914,6 +2036,8 @@ GEN_OPIWV_NARROW_TRANS(vnsrl_wv)
 
 static bool opiwx_narrow_check(DisasContext *s, arg_rmrr *a)
 {
+    /* PLAN 04 §2.1: "every register the instruction may read and may write" */
+    facts_vshape("sd", a->rd, a->rs2, -1);
     return require_rvv(s) &&
            vext_check_isa_ill(s) &&
            vext_check_sd(s, a->rd, a->rs2, a->vm);
@@ -1964,6 +2088,8 @@ GEN_OPIWI_NARROW_TRANS(vnsrl_wi, IMM_ZX, vnsrl_wx)
  */
 static bool opivv_cmp_check(DisasContext *s, arg_rmrr *a)
 {
+    /* PLAN 04 §2.1: "every register the instruction may read and may write" */
+    facts_vshape("mss", a->rd, a->rs2, a->rs1);
     return require_rvv(s) &&
            vext_check_isa_ill(s) &&
            vext_check_mss(s, a->rd, a->rs1, a->rs2);
@@ -1978,6 +2104,8 @@ GEN_OPIVV_TRANS(vmsle_vv, opivv_cmp_check)
 
 static bool opivx_cmp_check(DisasContext *s, arg_rmrr *a)
 {
+    /* PLAN 04 §2.1: "every register the instruction may read and may write" */
+    facts_vshape("ms", a->rd, a->rs2, -1);
     return require_rvv(s) &&
            vext_check_isa_ill(s) &&
            vext_check_ms(s, a->rd, a->rs2);
@@ -2064,15 +2192,33 @@ GEN_OPIVX_WIDEN_TRANS(vwmul_vx, opivx_widen_check)
 GEN_OPIVX_WIDEN_TRANS(vwmulu_vx, opivx_widen_check)
 GEN_OPIVX_WIDEN_TRANS(vwmulsu_vx, opivx_widen_check)
 
+/*
+ * The destination of a multiply-add is an operand as well: the addend, or
+ * the multiplicand, of each element.
+ * PLAN 02 §1.1: "every register it may read and every register it may write,
+ * whether or not this execution used it"
+ */
+static bool opivv_overwrite_check(DisasContext *s, arg_rmrr *a)
+{
+    facts_vdst_read();
+    return opivv_check(s, a);
+}
+
+static bool opivx_overwrite_check(DisasContext *s, arg_rmrr *a)
+{
+    facts_vdst_read();
+    return opivx_check(s, a);
+}
+
 /* Vector Single-Width Integer Multiply-Add Instructions */
-GEN_OPIVV_TRANS(vmacc_vv, opivv_check)
-GEN_OPIVV_TRANS(vnmsac_vv, opivv_check)
-GEN_OPIVV_TRANS(vmadd_vv, opivv_check)
-GEN_OPIVV_TRANS(vnmsub_vv, opivv_check)
-GEN_OPIVX_TRANS(vmacc_vx, opivx_check)
-GEN_OPIVX_TRANS(vnmsac_vx, opivx_check)
-GEN_OPIVX_TRANS(vmadd_vx, opivx_check)
-GEN_OPIVX_TRANS(vnmsub_vx, opivx_check)
+GEN_OPIVV_TRANS(vmacc_vv, opivv_overwrite_check)
+GEN_OPIVV_TRANS(vnmsac_vv, opivv_overwrite_check)
+GEN_OPIVV_TRANS(vmadd_vv, opivv_overwrite_check)
+GEN_OPIVV_TRANS(vnmsub_vv, opivv_overwrite_check)
+GEN_OPIVX_TRANS(vmacc_vx, opivx_overwrite_check)
+GEN_OPIVX_TRANS(vnmsac_vx, opivx_overwrite_check)
+GEN_OPIVX_TRANS(vmadd_vx, opivx_overwrite_check)
+GEN_OPIVX_TRANS(vnmsub_vx, opivx_overwrite_check)
 
 /* Vector Widening Integer Multiply-Add Instructions */
 GEN_OPIVV_WIDEN_TRANS(vwmaccu_vv, opivv_overwrite_widen_check)
@@ -2086,6 +2232,8 @@ GEN_OPIVX_WIDEN_TRANS(vwmaccus_vx, opivx_overwrite_widen_check)
 /* Vector Integer Merge and Move Instructions */
 static bool trans_vmv_v_v(DisasContext *s, arg_vmv_v_v *a)
 {
+    /* PLAN 04 §2.1: "every register the instruction may read and may write" */
+    facts_vshape("ss", a->rd, a->rs1, -1);
     if (require_rvv(s) &&
         vext_check_isa_ill(s) &&
         /* vmv.v.v has rs2 = 0 and vm = 1 */
@@ -2116,6 +2264,8 @@ static bool trans_vmv_v_v(DisasContext *s, arg_vmv_v_v *a)
 typedef void gen_helper_vmv_vx(TCGv_ptr, TCGv_i64, TCGv_env, TCGv_i32);
 static bool trans_vmv_v_x(DisasContext *s, arg_vmv_v_x *a)
 {
+    /* PLAN 04 §2.1: "every register the instruction may read and may write" */
+    facts_vgroup(a->rd, 0, true);
     if (require_rvv(s) &&
         vext_check_isa_ill(s) &&
         /* vmv.v.x has rs2 = 0 and vm = 1 */
@@ -2160,11 +2310,16 @@ static bool trans_vmv_v_x(DisasContext *s, arg_vmv_v_x *a)
 
 static bool trans_vmv_v_i(DisasContext *s, arg_vmv_v_i *a)
 {
+    /* PLAN 04 §2.1: "every register the instruction may read and may write" */
+    facts_vgroup(a->rd, 0, true);
     if (require_rvv(s) &&
         vext_check_isa_ill(s) &&
         /* vmv.v.i has rs2 = 0 and vm = 1 */
         vext_check_ss(s, a->rd, 0, 1)) {
         int64_t simm = sextract64(a->rs1, 0, 5);
+
+        /* PLAN 03 §P1: "bits index src[], then load positions, then imm" */
+        facts_vimm(simm);
         if (s->vl_eq_vlmax && !(s->vta && s->lmul < 0)) {
             tcg_gen_gvec_dup_imm(s->sew, vreg_ofs(s, a->rd),
                                  MAXSZ(s), MAXSZ(s), simm);
@@ -2192,9 +2347,26 @@ static bool trans_vmv_v_i(DisasContext *s, arg_vmv_v_i *a)
     return false;
 }
 
-GEN_OPIVV_TRANS(vmerge_vvm, opivv_vadc_check)
-GEN_OPIVX_TRANS(vmerge_vxm, opivx_vadc_check)
-GEN_OPIVI_TRANS(vmerge_vim, IMM_SX, vmerge_vxm, opivx_vadc_check)
+/*
+ * PLAN 02 §1.3: "computed from the active-lane state at this execution
+ * (predicate, mask, `vl`); the opcode kind only says where to read them"
+ * The v0 a merge names chooses between its operands, element by element.
+ */
+static bool opivv_vmerge_check(DisasContext *s, arg_rmrr *a)
+{
+    facts_vmerge();
+    return opivv_vadc_check(s, a);
+}
+
+static bool opivx_vmerge_check(DisasContext *s, arg_rmrr *a)
+{
+    facts_vmerge();
+    return opivx_vadc_check(s, a);
+}
+
+GEN_OPIVV_TRANS(vmerge_vvm, opivv_vmerge_check)
+GEN_OPIVX_TRANS(vmerge_vxm, opivx_vmerge_check)
+GEN_OPIVI_TRANS(vmerge_vim, IMM_SX, vmerge_vxm, opivx_vmerge_check)
 
 /*
  *** Vector Fixed-Point Arithmetic Instructions
@@ -2303,6 +2475,8 @@ static void do_nanbox(DisasContext *s, TCGv_i64 out, TCGv_i64 in)
  */
 static bool opfvv_check(DisasContext *s, arg_rmrr *a)
 {
+    /* PLAN 04 §2.1: "every register the instruction may read and may write" */
+    facts_vshape("sss", a->rd, a->rs2, a->rs1);
     return require_rvv(s) &&
            require_rvf(s) &&
            vext_check_isa_ill(s) &&
@@ -2362,6 +2536,9 @@ static bool opfvf_trans(uint32_t vd, uint32_t rs1, uint32_t vs2,
     tcg_gen_addi_ptr(src2, tcg_env, vreg_ofs(s, vs2));
     tcg_gen_addi_ptr(mask, tcg_env, vreg_ofs(s, 0));
 
+    /* f[rs1] is read through its global, with no accessor */
+    /* PLAN 04 §2.1: "every register the instruction may read and may write" */
+    facts_fpr(s, rs1, false, false);
     /* NaN-box f[rs1] */
     t1 = tcg_temp_new_i64();
     do_nanbox(s, t1, cpu_fpr[rs1]);
@@ -2378,6 +2555,8 @@ static bool opfvf_trans(uint32_t vd, uint32_t rs1, uint32_t vs2,
  */
 static bool opfvf_check(DisasContext *s, arg_rmrr *a)
 {
+    /* PLAN 04 §2.1: "every register the instruction may read and may write" */
+    facts_vshape("ss", a->rd, a->rs2, -1);
     return require_rvv(s) &&
            require_rvf(s) &&
            vext_check_isa_ill(s) &&
@@ -2415,6 +2594,8 @@ GEN_OPFVF_TRANS(vfrsub_vf,  opfvf_check)
 /* Vector Widening Floating-Point Add/Subtract Instructions */
 static bool opfvv_widen_check(DisasContext *s, arg_rmrr *a)
 {
+    /* PLAN 04 §2.1: "every register the instruction may read and may write" */
+    facts_vshape("dss", a->rd, a->rs2, a->rs1);
     return require_rvv(s) &&
            require_rvf(s) &&
            require_scale_rvf(s) &&
@@ -2424,6 +2605,9 @@ static bool opfvv_widen_check(DisasContext *s, arg_rmrr *a)
 
 static bool opfvv_overwrite_widen_check(DisasContext *s, arg_rmrr *a)
 {
+    /* PLAN 04 §2.1: "every register the instruction may read and may write" */
+    facts_vshape("dss", a->rd, a->rs2, a->rs1);
+    facts_vdst_read();
     return require_rvv(s) &&
            require_rvf(s) &&
            require_scale_rvf(s) &&
@@ -2465,6 +2649,8 @@ GEN_OPFVV_WIDEN_TRANS(vfwsub_vv, opfvv_widen_check)
 
 static bool opfvf_widen_check(DisasContext *s, arg_rmrr *a)
 {
+    /* PLAN 04 §2.1: "every register the instruction may read and may write" */
+    facts_vshape("ds", a->rd, a->rs2, -1);
     return require_rvv(s) &&
            require_rvf(s) &&
            require_scale_rvf(s) &&
@@ -2474,6 +2660,9 @@ static bool opfvf_widen_check(DisasContext *s, arg_rmrr *a)
 
 static bool opfvf_overwrite_widen_check(DisasContext *s, arg_rmrr *a)
 {
+    /* PLAN 04 §2.1: "every register the instruction may read and may write" */
+    facts_vshape("ds", a->rd, a->rs2, -1);
+    facts_vdst_read();
     return require_rvv(s) &&
            require_rvf(s) &&
            require_scale_rvf(s) &&
@@ -2507,6 +2696,8 @@ GEN_OPFVF_WIDEN_TRANS(vfwsub_vf, opfvf_widen_check)
 
 static bool opfwv_widen_check(DisasContext *s, arg_rmrr *a)
 {
+    /* PLAN 04 §2.1: "every register the instruction may read and may write" */
+    facts_vshape("dds", a->rd, a->rs2, a->rs1);
     return require_rvv(s) &&
            require_rvf(s) &&
            require_scale_rvf(s) &&
@@ -2546,6 +2737,8 @@ GEN_OPFWV_WIDEN_TRANS(vfwsub_wv)
 
 static bool opfwf_widen_check(DisasContext *s, arg_rmrr *a)
 {
+    /* PLAN 04 §2.1: "every register the instruction may read and may write" */
+    facts_vshape("dd", a->rd, a->rs2, -1);
     return require_rvv(s) &&
            require_rvf(s) &&
            require_scale_rvf(s) &&
@@ -2587,23 +2780,40 @@ GEN_OPFVF_TRANS(vfrdiv_vf,  opfvf_check)
 GEN_OPFVV_WIDEN_TRANS(vfwmul_vv, opfvv_widen_check)
 GEN_OPFVF_WIDEN_TRANS(vfwmul_vf, opfvf_widen_check)
 
+/*
+ * The destination of a fused multiply-add is an operand as well.
+ * PLAN 02 §1.1: "every register it may read and every register it may write,
+ * whether or not this execution used it"
+ */
+static bool opfvv_overwrite_check(DisasContext *s, arg_rmrr *a)
+{
+    facts_vdst_read();
+    return opfvv_check(s, a);
+}
+
+static bool opfvf_overwrite_check(DisasContext *s, arg_rmrr *a)
+{
+    facts_vdst_read();
+    return opfvf_check(s, a);
+}
+
 /* Vector Single-Width Floating-Point Fused Multiply-Add Instructions */
-GEN_OPFVV_TRANS(vfmacc_vv, opfvv_check)
-GEN_OPFVV_TRANS(vfnmacc_vv, opfvv_check)
-GEN_OPFVV_TRANS(vfmsac_vv, opfvv_check)
-GEN_OPFVV_TRANS(vfnmsac_vv, opfvv_check)
-GEN_OPFVV_TRANS(vfmadd_vv, opfvv_check)
-GEN_OPFVV_TRANS(vfnmadd_vv, opfvv_check)
-GEN_OPFVV_TRANS(vfmsub_vv, opfvv_check)
-GEN_OPFVV_TRANS(vfnmsub_vv, opfvv_check)
-GEN_OPFVF_TRANS(vfmacc_vf, opfvf_check)
-GEN_OPFVF_TRANS(vfnmacc_vf, opfvf_check)
-GEN_OPFVF_TRANS(vfmsac_vf, opfvf_check)
-GEN_OPFVF_TRANS(vfnmsac_vf, opfvf_check)
-GEN_OPFVF_TRANS(vfmadd_vf, opfvf_check)
-GEN_OPFVF_TRANS(vfnmadd_vf, opfvf_check)
-GEN_OPFVF_TRANS(vfmsub_vf, opfvf_check)
-GEN_OPFVF_TRANS(vfnmsub_vf, opfvf_check)
+GEN_OPFVV_TRANS(vfmacc_vv, opfvv_overwrite_check)
+GEN_OPFVV_TRANS(vfnmacc_vv, opfvv_overwrite_check)
+GEN_OPFVV_TRANS(vfmsac_vv, opfvv_overwrite_check)
+GEN_OPFVV_TRANS(vfnmsac_vv, opfvv_overwrite_check)
+GEN_OPFVV_TRANS(vfmadd_vv, opfvv_overwrite_check)
+GEN_OPFVV_TRANS(vfnmadd_vv, opfvv_overwrite_check)
+GEN_OPFVV_TRANS(vfmsub_vv, opfvv_overwrite_check)
+GEN_OPFVV_TRANS(vfnmsub_vv, opfvv_overwrite_check)
+GEN_OPFVF_TRANS(vfmacc_vf, opfvf_overwrite_check)
+GEN_OPFVF_TRANS(vfnmacc_vf, opfvf_overwrite_check)
+GEN_OPFVF_TRANS(vfmsac_vf, opfvf_overwrite_check)
+GEN_OPFVF_TRANS(vfnmsac_vf, opfvf_overwrite_check)
+GEN_OPFVF_TRANS(vfmadd_vf, opfvf_overwrite_check)
+GEN_OPFVF_TRANS(vfnmadd_vf, opfvf_overwrite_check)
+GEN_OPFVF_TRANS(vfmsub_vf, opfvf_overwrite_check)
+GEN_OPFVF_TRANS(vfnmsub_vf, opfvf_overwrite_check)
 
 /* Vector Widening Floating-Point Fused Multiply-Add Instructions */
 GEN_OPFVV_WIDEN_TRANS(vfwmacc_vv, opfvv_overwrite_widen_check)
@@ -2623,6 +2833,8 @@ GEN_OPFVF_WIDEN_TRANS(vfwnmsac_vf, opfvf_overwrite_widen_check)
  */
 static bool opfv_check(DisasContext *s, arg_rmr *a)
 {
+    /* PLAN 04 §2.1: "every register the instruction may read and may write" */
+    facts_vshape("ss", a->rd, a->rs2, -1);
     return require_rvv(s) &&
            require_rvf(s) &&
            vext_check_isa_ill(s) &&
@@ -2685,6 +2897,8 @@ GEN_OPFVF_TRANS(vfsgnjx_vf, opfvf_check)
 /* Vector Floating-Point Compare Instructions */
 static bool opfvv_cmp_check(DisasContext *s, arg_rmrr *a)
 {
+    /* PLAN 04 §2.1: "every register the instruction may read and may write" */
+    facts_vshape("mss", a->rd, a->rs2, a->rs1);
     return require_rvv(s) &&
            require_rvf(s) &&
            vext_check_isa_ill(s) &&
@@ -2698,6 +2912,8 @@ GEN_OPFVV_TRANS(vmfle_vv, opfvv_cmp_check)
 
 static bool opfvf_cmp_check(DisasContext *s, arg_rmrr *a)
 {
+    /* PLAN 04 §2.1: "every register the instruction may read and may write" */
+    facts_vshape("ms", a->rd, a->rs2, -1);
     return require_rvv(s) &&
            require_rvf(s) &&
            vext_check_isa_ill(s) &&
@@ -2715,10 +2931,24 @@ GEN_OPFVF_TRANS(vmfge_vf, opfvf_cmp_check)
 GEN_OPFV_TRANS(vfclass_v, opfv_check, RISCV_FRM_DYN)
 
 /* Vector Floating-Point Merge Instruction */
-GEN_OPFVF_TRANS(vfmerge_vfm,  opfvf_check)
+/*
+ * PLAN 02 §1.3: "computed from the active-lane state at this execution
+ * (predicate, mask, `vl`); the opcode kind only says where to read them"
+ * The v0 a merge names chooses between its operands, element by element.
+ */
+static bool opfvf_merge_check(DisasContext *s, arg_rmrr *a)
+{
+    facts_vmerge();
+    return opfvf_check(s, a);
+}
+
+GEN_OPFVF_TRANS(vfmerge_vfm,  opfvf_merge_check)
 
 static bool trans_vfmv_v_f(DisasContext *s, arg_vfmv_v_f *a)
 {
+    /* PLAN 04 §2.1: "every register the instruction may read and may write" */
+    facts_vgroup(a->rd, 0, true);
+    facts_fpr(s, a->rs1, false, false);
     if (require_rvv(s) &&
         require_rvf(s) &&
         vext_check_isa_ill(s) &&
@@ -2791,6 +3021,8 @@ GEN_OPFV_CVT_TRANS(vfcvt_rtz_x_f_v, vfcvt_x_f_v, RISCV_FRM_RTZ)
  */
 static bool opfv_widen_check(DisasContext *s, arg_rmr *a)
 {
+    /* PLAN 04 §2.1: "every register the instruction may read and may write" */
+    facts_vshape("ds", a->rd, a->rs2, -1);
     return require_rvv(s) &&
            vext_check_isa_ill(s) &&
            vext_check_ds(s, a->rd, a->rs2, a->vm);
@@ -2849,6 +3081,8 @@ GEN_OPFV_WIDEN_TRANS(vfwcvt_rtz_x_f_v, opxfv_widen_check, vfwcvt_x_f_v,
 
 static bool opfxv_widen_check(DisasContext *s, arg_rmr *a)
 {
+    /* PLAN 04 §2.1: "every register the instruction may read and may write" */
+    facts_vshape("ds", a->rd, a->rs2, -1);
     return require_rvv(s) &&
            require_scale_rvf(s) &&
            vext_check_isa_ill(s) &&
@@ -2894,6 +3128,8 @@ GEN_OPFXV_WIDEN_TRANS(vfwcvt_f_x_v)
  */
 static bool opfv_narrow_check(DisasContext *s, arg_rmr *a)
 {
+    /* PLAN 04 §2.1: "every register the instruction may read and may write" */
+    facts_vshape("sd", a->rd, a->rs2, -1);
     return require_rvv(s) &&
            vext_check_isa_ill(s) &&
            /* OPFV narrowing instructions ignore vs1 check */
@@ -2959,6 +3195,8 @@ GEN_OPFV_NARROW_TRANS(vfncvt_rod_f_f_w, opffv_rod_narrow_check, vfncvt_f_f_w,
 
 static bool opxfv_narrow_check(DisasContext *s, arg_rmr *a)
 {
+    /* PLAN 04 §2.1: "every register the instruction may read and may write" */
+    facts_vshape("sd", a->rd, a->rs2, -1);
     return require_rvv(s) &&
            require_scale_rvf(s) &&
            vext_check_isa_ill(s) &&
@@ -3003,11 +3241,21 @@ GEN_OPXFV_NARROW_TRANS(vfncvt_rtz_x_f_w, vfncvt_x_f_w, RISCV_FRM_RTZ)
  *** Vector Reduction Operations
  */
 /* Vector Single-Width Integer Reduction Instructions */
-static bool reduction_check(DisasContext *s, arg_rmrr *a)
+static bool reduction_to_check(DisasContext *s, arg_rmrr *a, int rel)
 {
+    /* PLAN 04 §2.1: "every register the instruction may read and may write" */
+    facts_velem(a->rd, rel, true);
+    facts_velem(a->rs1, rel, false);
+    facts_vgroup(a->rs2, 0, false);
     return require_rvv(s) &&
            vext_check_isa_ill(s) &&
            vext_check_reduction(s, a->rs2);
+}
+
+static bool reduction_check(DisasContext *s, arg_rmrr *a)
+{
+    /* PLAN 04 §2.1: "every register the instruction may read and may write" */
+    return reduction_to_check(s, a, 0);
 }
 
 GEN_OPIVV_TRANS(vredsum_vs, reduction_check)
@@ -3022,8 +3270,14 @@ GEN_OPIVV_TRANS(vredxor_vs, reduction_check)
 /* Vector Widening Integer Reduction Instructions */
 static bool reduction_widen_check(DisasContext *s, arg_rmrr *a)
 {
-    return reduction_check(s, a) && (s->sew < MO_64) &&
-           ((s->sew + 1) <= (s->cfg_ptr->elen >> 4));
+    /*
+     * PLAN 04 §2.1: "every register the instruction may read and may write"
+     * The scalar is twice as wide as the elements of vs2, so it may not be
+     * one of its registers. (Section 5.2)
+     */
+    return reduction_to_check(s, a, 1) && (s->sew < MO_64) &&
+           ((s->sew + 1) <= (s->cfg_ptr->elen >> 4)) &&
+           !is_overlapped(a->rs2, 1 << MAX(s->lmul, 0), a->rs1, 1);
 }
 
 GEN_OPIVV_WIDEN_TRANS(vwredsum_vs, reduction_widen_check)
@@ -3057,9 +3311,13 @@ GEN_OPFVV_WIDEN_TRANS(vfwredosum_vs, freduction_widen_check)
  */
 
 /* Vector Mask-Register Logical Instructions */
+/* PLAN 04 §2.1: "every register the instruction may read and may write" */
 #define GEN_MM_TRANS(NAME)                                         \
 static bool trans_##NAME(DisasContext *s, arg_r *a)                \
 {                                                                  \
+    facts_vmask(a->rd, true);                                      \
+    facts_vmask(a->rs2, false);                                    \
+    facts_vmask(a->rs1, false);                                    \
     if (require_rvv(s) &&                                          \
         vext_check_isa_ill(s)) {                                   \
         uint32_t data = 0;                                         \
@@ -3091,6 +3349,8 @@ GEN_MM_TRANS(vmxnor_mm)
 /* Vector count population in mask vcpop */
 static bool trans_vcpop_m(DisasContext *s, arg_rmr *a)
 {
+    /* PLAN 04 §2.1: "every register the instruction may read and may write" */
+    facts_vmask(a->rs2, false);
     if (require_rvv(s) &&
         vext_check_isa_ill(s) &&
         s->vstart_eq_zero) {
@@ -3112,6 +3372,7 @@ static bool trans_vcpop_m(DisasContext *s, arg_rmr *a)
 
         gen_helper_vcpop_m(dst, mask, src2, tcg_env, desc);
         gen_set_gpr(s, a->rd, dst);
+        facts_vstate(s);
         return true;
     }
     return false;
@@ -3120,6 +3381,8 @@ static bool trans_vcpop_m(DisasContext *s, arg_rmr *a)
 /* vmfirst find-first-set mask bit */
 static bool trans_vfirst_m(DisasContext *s, arg_rmr *a)
 {
+    /* PLAN 04 §2.1: "every register the instruction may read and may write" */
+    facts_vmask(a->rs2, false);
     if (require_rvv(s) &&
         vext_check_isa_ill(s) &&
         s->vstart_eq_zero) {
@@ -3141,6 +3404,7 @@ static bool trans_vfirst_m(DisasContext *s, arg_rmr *a)
 
         gen_helper_vfirst_m(dst, mask, src2, tcg_env, desc);
         gen_set_gpr(s, a->rd, dst);
+        facts_vstate(s);
         return true;
     }
     return false;
@@ -3151,9 +3415,13 @@ static bool trans_vfirst_m(DisasContext *s, arg_rmr *a)
  * vmsif.m set-including-first mask bit
  * vmsof.m set-only-first mask bit
  */
+/* PLAN 04 §2.1: "every register the instruction may read and may write" */
 #define GEN_M_TRANS(NAME)                                          \
 static bool trans_##NAME(DisasContext *s, arg_rmr *a)              \
 {                                                                  \
+    facts_vmask(a->rd, true);                                      \
+    facts_vmask(a->rs2, false);                                    \
+    facts_vacross();                                               \
     if (require_rvv(s) &&                                          \
         vext_check_isa_ill(s) &&                                   \
         require_vm(a->vm, a->rd) &&                                \
@@ -3191,6 +3459,9 @@ GEN_M_TRANS(vmsof_m)
  */
 static bool trans_viota_m(DisasContext *s, arg_viota_m *a)
 {
+    /* PLAN 04 §2.1: "every register the instruction may read and may write" */
+    facts_vgroup(a->rd, 0, true);
+    facts_vmask(a->rs2, false);
     if (require_rvv(s) &&
         vext_check_isa_ill(s) &&
         !is_overlapped(a->rd, 1 << MAX(s->lmul, 0), a->rs2, 1) &&
@@ -3220,6 +3491,8 @@ static bool trans_viota_m(DisasContext *s, arg_viota_m *a)
 /* Vector Element Index Instruction */
 static bool trans_vid_v(DisasContext *s, arg_vid_v *a)
 {
+    /* PLAN 04 §2.1: "every register the instruction may read and may write" */
+    facts_vgroup(a->rd, 0, true);
     if (require_rvv(s) &&
         vext_check_isa_ill(s) &&
         require_align(a->rd, s->lmul) &&
@@ -3378,6 +3651,8 @@ static void vec_element_storei(DisasContext *s, int vreg,
 /* vmv.x.s rd, vs2 # x[rd] = vs2[0] */
 static bool trans_vmv_x_s(DisasContext *s, arg_vmv_x_s *a)
 {
+    /* PLAN 04 §2.1: "every register the instruction may read and may write" */
+    facts_velem_always(a->rs2);
     if (require_rvv(s) &&
         vext_check_isa_ill(s)) {
         TCGv_i64 t1;
@@ -3402,6 +3677,8 @@ static bool trans_vmv_x_s(DisasContext *s, arg_vmv_x_s *a)
 /* vmv.s.x vd, rs1 # vd[0] = rs1 */
 static bool trans_vmv_s_x(DisasContext *s, arg_vmv_s_x *a)
 {
+    /* PLAN 04 §2.1: "every register the instruction may read and may write" */
+    facts_velem(a->rd, 0, true);
     if (require_rvv(s) &&
         vext_check_isa_ill(s)) {
         /* This instruction ignores LMUL and vector register groups */
@@ -3431,6 +3708,9 @@ static bool trans_vmv_s_x(DisasContext *s, arg_vmv_s_x *a)
 /* Floating-Point Scalar Move Instructions */
 static bool trans_vfmv_f_s(DisasContext *s, arg_vfmv_f_s *a)
 {
+    /* PLAN 04 §2.1: "every register the instruction may read and may write" */
+    facts_velem_always(a->rs2);
+    facts_fpr(s, a->rd, false, true);
     if (require_rvv(s) &&
         require_rvf(s) &&
         vext_check_isa_ill(s)) {
@@ -3459,6 +3739,9 @@ static bool trans_vfmv_f_s(DisasContext *s, arg_vfmv_f_s *a)
 /* vfmv.s.f vd, rs1 # vd[0] = rs1 (vs2=0) */
 static bool trans_vfmv_s_f(DisasContext *s, arg_vfmv_s_f *a)
 {
+    /* PLAN 04 §2.1: "every register the instruction may read and may write" */
+    facts_velem(a->rd, 0, true);
+    facts_fpr(s, a->rs1, false, false);
     if (require_rvv(s) &&
         require_rvf(s) &&
         vext_check_isa_ill(s)) {
@@ -3488,23 +3771,66 @@ static bool trans_vfmv_s_f(DisasContext *s, arg_vfmv_s_f *a)
 /* Vector Slide Instructions */
 static bool slideup_check(DisasContext *s, arg_rmrr *a)
 {
+    /* PLAN 04 §2.1: "every register the instruction may read and may write" */
+    facts_vshape("ss", a->rd, a->rs2, -1);
     return require_rvv(s) &&
            vext_check_isa_ill(s) &&
            vext_check_slide(s, a->rd, a->rs2, a->vm, true);
 }
 
-GEN_OPIVX_TRANS(vslideup_vx, slideup_check)
-GEN_OPIVI_TRANS(vslideup_vi, IMM_ZX, vslideup_vx, slideup_check)
+/*
+ * A slide up writes from the element its offset names, x[rs1] or the uimm the
+ * same field holds: the elements below it keep what they held.  Each element
+ * it writes is the one its offset below it in vs2.
+ * PLAN 02 §1.1: "the wide one, with the extent written recorded; the consumer
+ * applies its own merge."
+ */
+static bool vslideup_vx_check(DisasContext *s, arg_rmrr *a)
+{
+    facts_vbound(VLANE_FROM, a->rs1);
+    facts_vsource(VLANE_BELOW, a->rs1);
+    return slideup_check(s, a);
+}
+
+static bool vslideup_vi_check(DisasContext *s, arg_rmrr *a)
+{
+    facts_vbound(VLANE_FROM, 32 + a->rs1);
+    facts_vsource(VLANE_BELOW, 32 + a->rs1);
+    return slideup_check(s, a);
+}
+
+GEN_OPIVX_TRANS(vslideup_vx, vslideup_vx_check)
+GEN_OPIVI_TRANS(vslideup_vi, IMM_ZX, vslideup_vx, vslideup_vi_check)
 
 static bool slidedown_check(DisasContext *s, arg_rmrr *a)
 {
+    /* PLAN 04 §2.1: "every register the instruction may read and may write" */
+    facts_vshape("ss", a->rd, a->rs2, -1);
     return require_rvv(s) &&
            vext_check_isa_ill(s) &&
            vext_check_slide(s, a->rd, a->rs2, a->vm, false);
 }
 
-GEN_OPIVX_TRANS(vslidedown_vx, slidedown_check)
-GEN_OPIVI_TRANS(vslidedown_vi, IMM_ZX, vslidedown_vx, slidedown_check)
+/*
+ * Each element a slide down writes is the one its offset above it in vs2,
+ * x[rs1] or the uimm the same field holds.
+ * PLAN 02 §1.3: "Each element access is recorded with the register lane it
+ * fills or drains."
+ */
+static bool vslidedown_vx_check(DisasContext *s, arg_rmrr *a)
+{
+    facts_vsource(VLANE_ABOVE, a->rs1);
+    return slidedown_check(s, a);
+}
+
+static bool vslidedown_vi_check(DisasContext *s, arg_rmrr *a)
+{
+    facts_vsource(VLANE_ABOVE, 32 + a->rs1);
+    return slidedown_check(s, a);
+}
+
+GEN_OPIVX_TRANS(vslidedown_vx, vslidedown_vx_check)
+GEN_OPIVI_TRANS(vslidedown_vi, IMM_ZX, vslidedown_vx, vslidedown_vi_check)
 
 typedef void gen_helper_vslide1_vx(TCGv_ptr, TCGv_ptr, TCGv_i64, TCGv_ptr,
                                 TCGv_env, TCGv_i32);
@@ -3551,19 +3877,39 @@ static bool trans_##NAME(DisasContext *s, arg_rmrr *a)                  \
     return false;                                                       \
 }
 
-GEN_OPIVX_VSLIDE1_TRANS(vslide1up_vx, slideup_check)
-GEN_OPIVX_VSLIDE1_TRANS(vslide1down_vx, slidedown_check)
+/*
+ * A slide by one element gives the element it frees a scalar: sliding up,
+ * each element above the first is the one below it in vs2; sliding down,
+ * each but the last, which vl places, is the one above it.
+ * PLAN 02 §1.3: "Each element access is recorded with the register lane it
+ * fills or drains."
+ */
+static bool slide1up_check(DisasContext *s, arg_rmrr *a)
+{
+    facts_vsource(VLANE_BELOW, 32 + 1);
+    facts_vslid_in();
+    return slideup_check(s, a);
+}
+
+static bool slide1down_check(DisasContext *s, arg_rmrr *a)
+{
+    facts_vsource(VLANE_NEXT, 0);
+    return slidedown_check(s, a);
+}
+
+GEN_OPIVX_VSLIDE1_TRANS(vslide1up_vx, slide1up_check)
+GEN_OPIVX_VSLIDE1_TRANS(vslide1down_vx, slide1down_check)
 
 /* Vector Floating-Point Slide Instructions */
 static bool fslideup_check(DisasContext *s, arg_rmrr *a)
 {
-    return slideup_check(s, a) &&
+    return slide1up_check(s, a) &&
            require_rvf(s);
 }
 
 static bool fslidedown_check(DisasContext *s, arg_rmrr *a)
 {
-    return slidedown_check(s, a) &&
+    return slide1down_check(s, a) &&
            require_rvf(s);
 }
 
@@ -3573,6 +3919,9 @@ GEN_OPFVF_TRANS(vfslide1down_vf, fslidedown_check)
 /* Vector Register Gather Instruction */
 static bool vrgather_vv_check(DisasContext *s, arg_rmrr *a)
 {
+    /* PLAN 04 §2.1: "every register the instruction may read and may write" */
+    facts_vshape("sss", a->rd, a->rs2, a->rs1);
+    facts_vsource(VLANE_ANY, 0);
     return require_rvv(s) &&
            vext_check_isa_ill(s) &&
            vext_check_input_eew(s, a->rs1, s->sew, a->rs2, s->sew, a->vm) &&
@@ -3585,6 +3934,10 @@ static bool vrgather_vv_check(DisasContext *s, arg_rmrr *a)
 
 static bool vrgatherei16_vv_check(DisasContext *s, arg_rmrr *a)
 {
+    /* PLAN 04 §2.1: "every register the instruction may read and may write" */
+    facts_vshape("ss", a->rd, a->rs2, -1);
+    facts_vop(a->rs1, FACTS_V_EEW, 0, MO_16, 1, false);
+    facts_vsource(VLANE_ANY, 0);
     int8_t emul = MO_16 - s->sew + s->lmul;
     return require_rvv(s) &&
            vext_check_isa_ill(s) &&
@@ -3606,6 +3959,8 @@ GEN_OPIVV_TRANS(vrgatherei16_vv, vrgatherei16_vv_check)
 
 static bool vrgather_vx_check(DisasContext *s, arg_rmrr *a)
 {
+    /* PLAN 04 §2.1: "every register the instruction may read and may write" */
+    facts_vshape("ss", a->rd, a->rs2, -1);
     return require_rvv(s) &&
            vext_check_isa_ill(s) &&
            vext_check_input_eew(s, -1, MO_64, a->rs2, s->sew, a->vm) &&
@@ -3618,6 +3973,15 @@ static bool vrgather_vx_check(DisasContext *s, arg_rmrr *a)
 /* vrgather.vx vd, vs2, rs1, vm # vd[i] = (x[rs1] >= VLMAX) ? 0 : vs2[rs1] */
 static bool trans_vrgather_vx(DisasContext *s, arg_rmrr *a)
 {
+    /* rs1 is read through its global, or folded where it is x0 */
+    /* PLAN 04 §2.1: "every register the instruction may read and may write" */
+    facts_gpr_read(s, a->rs1);
+    /*
+     * PLAN 02 §1.3: "Each element access is recorded with the register lane
+     * it fills or drains."
+     * Every element written is the one element of vs2 x[rs1] names.
+     */
+    facts_vsource(VLANE_AT, a->rs1);
     if (!vrgather_vx_check(s, a)) {
         return false;
     }
@@ -3648,6 +4012,12 @@ static bool trans_vrgather_vx(DisasContext *s, arg_rmrr *a)
 /* vrgather.vi vd, vs2, imm, vm # vd[i] = (imm >= VLMAX) ? 0 : vs2[imm] */
 static bool trans_vrgather_vi(DisasContext *s, arg_rmrr *a)
 {
+    /*
+     * PLAN 02 §1.3: "Each element access is recorded with the register lane
+     * it fills or drains."
+     * Every element written is the one element of vs2 the uimm names.
+     */
+    facts_vsource(VLANE_AT, 32 + a->rs1);
     if (!vrgather_vx_check(s, a)) {
         return false;
     }
@@ -3662,6 +4032,8 @@ static bool trans_vrgather_vi(DisasContext *s, arg_rmrr *a)
                                  endian_ofs(s, a->rs2, a->rs1),
                                  MAXSZ(s), MAXSZ(s));
         }
+        /* PLAN 03 §P1: "bits index src[], then load positions, then imm" */
+        facts_vimm(a->rs1);
         finalize_rvv_inst(s);
     } else {
         static gen_helper_opivx * const fns[4] = {
@@ -3682,12 +4054,24 @@ static bool trans_vrgather_vi(DisasContext *s, arg_rmrr *a)
  */
 static bool vcompress_vm_check(DisasContext *s, arg_r *a)
 {
+    /* PLAN 04 §2.1: "every register the instruction may read and may write" */
+    facts_vshape("ss", a->rd, a->rs2, -1);
+    facts_vmask(a->rs1, false);
+    /* PLAN 02 §1.3: "Each element access is recorded with the register lane" */
+    facts_vbound(VLANE_COUNT, a->rs1);
+    facts_vsource(VLANE_COUNT, a->rs1);
+    /*
+     * PLAN 02a §1: "Static facts list what MAY occur (registers, dependencies)"
+     * The mask may not be one of the registers it chooses from: it would be
+     * read at two widths. (Section 5.2)
+     */
     return require_rvv(s) &&
            vext_check_isa_ill(s) &&
            require_align(a->rd, s->lmul) &&
            require_align(a->rs2, s->lmul) &&
            (a->rd != a->rs2) &&
            !is_overlapped(a->rd, 1 << MAX(s->lmul, 0), a->rs1, 1) &&
+           !is_overlapped(a->rs2, 1 << MAX(s->lmul, 0), a->rs1, 1) &&
            s->vstart_eq_zero;
 }
 
@@ -3717,9 +4101,12 @@ static bool trans_vcompress_vm(DisasContext *s, arg_r *a)
  * Whole Vector Register Move Instructions depend on vtype register(vsew).
  * Thus, we need to check vill bit. (Section 16.6)
  */
+/* PLAN 04 §2.1: "every register the instruction may read and may write" */
 #define GEN_VMV_WHOLE_TRANS(NAME, LEN)                             \
 static bool trans_##NAME(DisasContext *s, arg_##NAME * a)               \
 {                                                                       \
+    facts_vwhole(a->rd, LEN, true);                                     \
+    facts_vwhole(a->rs2, LEN, false);                                   \
     if (require_rvv(s) &&                                               \
         vext_check_isa_ill(s) &&                                        \
         QEMU_IS_ALIGNED(a->rd, LEN) &&                                  \
@@ -3755,6 +4142,9 @@ static bool int_ext_check(DisasContext *s, arg_rmr *a, uint8_t div)
         require_noover(a->rd, s->lmul, a->rs2, s->lmul - div) &&
         vext_check_input_eew(s, -1, 0, a->rs2, s->sew, a->vm);
 
+    /* PLAN 04 §2.1: "every register the instruction may read and may write" */
+    facts_vgroup(a->rd, 0, true);
+    facts_vgroup(a->rs2, -div, false);
     return ret;
 }
 

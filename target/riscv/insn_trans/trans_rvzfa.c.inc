@@ -28,6 +28,18 @@
     }                             \
 } while (0)
 
+/*
+ * The constant an fli loads, in the bits of its format (the table's value
+ * without the NaN box), is the FPR written.
+ * PLAN 03 §P1: "bits index src[], then load positions, then imm"
+ */
+static void facts_fli(int rd, uint64_t constant)
+{
+    RegRef r = { .arch_id = rd, .role = REG_ROLE_FPR };
+
+    insn_facts_imm(tcg_ctx->insn_facts, constant, &r, false, false);
+}
+
 static bool trans_fli_s(DisasContext *ctx, arg_fli_s *a)
 {
     REQUIRE_FPU;
@@ -71,6 +83,7 @@ static bool trans_fli_s(DisasContext *ctx, arg_fli_s *a)
     };
 
     TCGv_i64 dest = dest_fpr(ctx, a->rd);
+    facts_fli(a->rd, (uint32_t)fli_s_table[a->rs1]);
     tcg_gen_movi_i64(dest, fli_s_table[a->rs1]);
     gen_set_fpr_hs(ctx, a->rd, dest);
 
@@ -120,6 +133,11 @@ static bool trans_fli_d(DisasContext *ctx, arg_fli_d *a)
     };
 
     TCGv_i64 dest = dest_fpr(ctx, a->rd);
+    /*
+     * A double is the table's value whole.
+     * PLAN 03 §P1: "bits index src[], then load positions, then imm"
+     */
+    facts_fli(a->rd, fli_d_table[a->rs1]);
     tcg_gen_movi_i64(dest, fli_d_table[a->rs1]);
     gen_set_fpr_d(ctx, a->rd, dest);
 
@@ -170,6 +188,11 @@ static bool trans_fli_h(DisasContext *ctx, arg_fli_h *a)
     };
 
     TCGv_i64 dest = dest_fpr(ctx, a->rd);
+    /*
+     * A half is the table's value without the NaN box, as a single is.
+     * PLAN 03 §P1: "bits index src[], then load positions, then imm"
+     */
+    facts_fli(a->rd, (uint16_t)fli_h_table[a->rs1]);
     tcg_gen_movi_i64(dest, fli_h_table[a->rs1]);
     gen_set_fpr_hs(ctx, a->rd, dest);
 
@@ -409,6 +432,11 @@ bool trans_fmvh_x_d(DisasContext *ctx, arg_fmvh_x_d *a)
 
     TCGv dst = dest_gpr(ctx, a->rd);
     TCGv_i64 t1 = tcg_temp_new_i64();
+    /*
+     * PLAN 04 §2.1: "the register fields of the encoding (decodetree arguments
+     * on AArch64, RISC-V and MIPS"
+     */
+    facts_fpr(ctx, a->rs1, false, false);
     tcg_gen_sari_i64(t1, cpu_fpr[a->rs1], 32);
     tcg_gen_trunc_i64_tl(dst, t1);
     gen_set_gpr(ctx, a->rd, dst);
@@ -424,6 +452,11 @@ bool trans_fmvp_d_x(DisasContext *ctx, arg_fmvp_d_x *a)
 
     TCGv src1 = get_gpr(ctx, a->rs1, EXT_NONE);
     TCGv src2 = get_gpr(ctx, a->rs2, EXT_NONE);
+    /*
+     * PLAN 04 §2.1: "the register fields of the encoding (decodetree arguments
+     * on AArch64, RISC-V and MIPS"
+     */
+    facts_fpr(ctx, a->rd, false, true);
     tcg_gen_concat_tl_i64(cpu_fpr[a->rd], src1, src2);
 
     mark_fs_dirty(ctx);

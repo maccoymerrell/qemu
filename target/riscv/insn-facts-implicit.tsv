@@ -1,0 +1,929 @@
+# PLAN 04 §2.1: "`insn-facts-implicit.tsv` (site → implicit reads, implicit writes, and for each system register the writability decision with its reason; a site with none says `none` explicitly)."
+# site	reads	writes	decisions
+trans_ecall	none	GPR:a0?user	none
+trans_ebreak	none	none	none
+trans_sctrclr	none	none	none
+trans_uret	none	none	none
+trans_sret	SYS:sepc/8,SYS:mstatus/8	SYS:mstatus/8	as trans_csrrw
+trans_mret	SYS:mepc/8,SYS:mstatus/8	SYS:mstatus/8	as trans_csrrw
+trans_wfi	none	none	none
+trans_sfence_vma	none	none	none
+trans_mnret	SYS:mnepc/8,SYS:mnstatus/8,SYS:mstatus/8	SYS:mnstatus/8,SYS:mstatus/8	as trans_csrrw
+trans_lui	none	none	none
+trans_lpad	none	none	none
+trans_auipc	PC:pc	none	none
+trans_jal	PC:pc	none	none
+trans_jalr	PC:pc	none	none
+trans_beq	none	none	none
+trans_bne	none	none	none
+trans_blt	none	none	none
+trans_bge	none	none	none
+trans_bltu	none	none	none
+trans_bgeu	none	none	none
+trans_lb	none	none	none
+trans_lh	none	none	none
+trans_lw	none	none	none
+trans_lbu	none	none	none
+trans_lhu	none	none	none
+trans_sb	none	none	none
+trans_sh	none	none	none
+trans_sw	none	none	none
+trans_addi	none	none	none
+trans_slti	none	none	none
+trans_sltiu	none	none	none
+trans_xori	none	none	none
+trans_ori	none	none	none
+trans_andi	none	none	none
+trans_slli	none	none	none
+trans_srli	none	none	none
+trans_srai	none	none	none
+trans_add	none	none	none
+trans_sub	none	none	none
+trans_sll	none	none	none
+trans_slt	none	none	none
+trans_sltu	none	none	none
+trans_xor	none	none	none
+trans_srl	none	none	none
+trans_sra	none	none	none
+trans_or	none	none	none
+trans_and	none	none	none
+trans_pause	none	none	none
+trans_fence	none	none	none
+trans_fence_i	none	none	none
+trans_csrrw	none	none	CSR_FFLAGS=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_FRM=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_FCSR=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_VSTART=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_VXSAT=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_VXRM=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_VCSR=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_VL=source: read-only as a CSR, written by vset{i}vl{i} at any time; CSR_VTYPE=source: read-only as a CSR, written by vset{i}vl{i} at any time; CSR_VLENB=fixed: read-only by its address (csr[11:10] = 11); CSR_CYCLE=source: read-only view of mcycle, which software writes at any time; CSR_INSTRET=source: read-only view of minstret, which software writes at any time; CSR_CYCLEH=source: read-only view of mcycle, which software writes at any time; CSR_INSTRETH=source: read-only view of minstret, which software writes at any time; CSR_TIME=source: read-only view of mtime, which software writes at any time; CSR_TIMEH=source: read-only view of mtime, which software writes at any time; CSR_SEED=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_JVT=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_SSP=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MCYCLE=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MINSTRET=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MCYCLEH=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MINSTRETH=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MVENDORID=fixed: read-only by its address (csr[11:10] = 11); CSR_MARCHID=fixed: read-only by its address (csr[11:10] = 11); CSR_MIMPID=fixed: read-only by its address (csr[11:10] = 11); CSR_MHARTID=fixed: read-only by its address (csr[11:10] = 11); CSR_MCONFIGPTR=fixed: read-only by its address (csr[11:10] = 11); CSR_MSTATUS=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MISA=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MIDELEG=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MEDELEG=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MIE=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MTVEC=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MCOUNTEREN=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MSTATUSH=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MEDELEGH=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_HEDELEGH=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MSCRATCH=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MEPC=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MCAUSE=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MTVAL=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MIP=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MISELECT=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MIREG=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MIREG2=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MIREG3=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MIREG4=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MIREG5=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MIREG6=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MTOPEI=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MTOPI=source: read-only view of mip, mie and the M-level interrupt priorities, which software writes at any time; CSR_MVIEN=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MVIP=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MIDELEGH=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MIEH=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MVIENH=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MVIPH=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MIPH=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MENVCFG=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MENVCFGH=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_SENVCFG=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_HENVCFG=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_HENVCFGH=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MSTATEEN0=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MSTATEEN0H=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MSTATEEN1=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MSTATEEN1H=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MSTATEEN2=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MSTATEEN2H=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MSTATEEN3=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MSTATEEN3H=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_HSTATEEN0=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_HSTATEEN0H=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_HSTATEEN1=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_HSTATEEN1H=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_HSTATEEN2=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_HSTATEEN2H=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_HSTATEEN3=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_HSTATEEN3H=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_SSTATEEN0=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_SSTATEEN1=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_SSTATEEN2=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_SSTATEEN3=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MNSCRATCH=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MNEPC=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MNCAUSE=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MNSTATUS=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_SCOUNTINHIBIT=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_SSTATUS=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_SIE=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_STVEC=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_SCOUNTEREN=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_SSCRATCH=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_SEPC=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_SCAUSE=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_STVAL=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_SIP=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_STIMECMP=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_STIMECMPH=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_VSTIMECMP=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_VSTIMECMPH=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_SATP=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_SISELECT=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_SIREG=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_SIREG2=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_SIREG3=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_SIREG4=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_SIREG5=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_SIREG6=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_STOPEI=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_STOPI=source: read-only view of sip, sie and the S-level interrupt priorities, which software writes at any time; CSR_SIEH=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_SIPH=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_HSTATUS=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_HEDELEG=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_HIDELEG=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_HVIP=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_HIP=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_HIE=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_HCOUNTEREN=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_HGEIE=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_HTVAL=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_HTINST=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_HGEIP=fixed: read-only by its address (csr[11:10] = 11); CSR_HGATP=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_HTIMEDELTA=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_HTIMEDELTAH=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_VSSTATUS=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_VSIP=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_VSIE=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_VSTVEC=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_VSSCRATCH=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_VSEPC=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_VSCAUSE=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_VSTVAL=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_VSATP=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MTVAL2=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MTINST=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_HVIEN=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_HVICTL=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_HVIPRIO1=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_HVIPRIO2=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_VSISELECT=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_VSIREG=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_VSIREG2=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_VSIREG3=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_VSIREG4=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_VSIREG5=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_VSIREG6=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_VSTOPEI=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_VSTOPI=source: read-only view of vsip, vsie, hvictl and the VS-level interrupt priorities, which software writes at any time; CSR_HIDELEGH=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_HVIENH=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_HVIPH=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_HVIPRIO1H=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_HVIPRIO2H=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_VSIEH=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_VSIPH=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MSECCFG=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_PMPCFG0=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_PMPCFG1=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_PMPCFG2=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_PMPCFG3=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_PMPADDR0=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_PMPADDR1=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_PMPADDR2=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_PMPADDR3=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_PMPADDR4=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_PMPADDR5=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_PMPADDR6=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_PMPADDR7=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_PMPADDR8=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_PMPADDR9=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_PMPADDR10=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_PMPADDR11=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_PMPADDR12=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_PMPADDR13=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_PMPADDR14=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_PMPADDR15=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_TSELECT=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_TDATA1=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_TDATA2=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_TDATA3=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_TINFO=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MCONTEXT=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MCTRCTL=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_SCTRCTL=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_VSCTRCTL=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_SCTRDEPTH=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_SCTRSTATUS=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_HPMCOUNTER3=source: read-only view of mhpmcounter3, which software writes at any time; CSR_HPMCOUNTER4=source: read-only view of mhpmcounter4, which software writes at any time; CSR_HPMCOUNTER5=source: read-only view of mhpmcounter5, which software writes at any time; CSR_HPMCOUNTER6=source: read-only view of mhpmcounter6, which software writes at any time; CSR_HPMCOUNTER7=source: read-only view of mhpmcounter7, which software writes at any time; CSR_HPMCOUNTER8=source: read-only view of mhpmcounter8, which software writes at any time; CSR_HPMCOUNTER9=source: read-only view of mhpmcounter9, which software writes at any time; CSR_HPMCOUNTER10=source: read-only view of mhpmcounter10, which software writes at any time; CSR_HPMCOUNTER11=source: read-only view of mhpmcounter11, which software writes at any time; CSR_HPMCOUNTER12=source: read-only view of mhpmcounter12, which software writes at any time; CSR_HPMCOUNTER13=source: read-only view of mhpmcounter13, which software writes at any time; CSR_HPMCOUNTER14=source: read-only view of mhpmcounter14, which software writes at any time; CSR_HPMCOUNTER15=source: read-only view of mhpmcounter15, which software writes at any time; CSR_HPMCOUNTER16=source: read-only view of mhpmcounter16, which software writes at any time; CSR_HPMCOUNTER17=source: read-only view of mhpmcounter17, which software writes at any time; CSR_HPMCOUNTER18=source: read-only view of mhpmcounter18, which software writes at any time; CSR_HPMCOUNTER19=source: read-only view of mhpmcounter19, which software writes at any time; CSR_HPMCOUNTER20=source: read-only view of mhpmcounter20, which software writes at any time; CSR_HPMCOUNTER21=source: read-only view of mhpmcounter21, which software writes at any time; CSR_HPMCOUNTER22=source: read-only view of mhpmcounter22, which software writes at any time; CSR_HPMCOUNTER23=source: read-only view of mhpmcounter23, which software writes at any time; CSR_HPMCOUNTER24=source: read-only view of mhpmcounter24, which software writes at any time; CSR_HPMCOUNTER25=source: read-only view of mhpmcounter25, which software writes at any time; CSR_HPMCOUNTER26=source: read-only view of mhpmcounter26, which software writes at any time; CSR_HPMCOUNTER27=source: read-only view of mhpmcounter27, which software writes at any time; CSR_HPMCOUNTER28=source: read-only view of mhpmcounter28, which software writes at any time; CSR_HPMCOUNTER29=source: read-only view of mhpmcounter29, which software writes at any time; CSR_HPMCOUNTER30=source: read-only view of mhpmcounter30, which software writes at any time; CSR_HPMCOUNTER31=source: read-only view of mhpmcounter31, which software writes at any time; CSR_MHPMCOUNTER3=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MHPMCOUNTER4=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MHPMCOUNTER5=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MHPMCOUNTER6=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MHPMCOUNTER7=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MHPMCOUNTER8=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MHPMCOUNTER9=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MHPMCOUNTER10=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MHPMCOUNTER11=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MHPMCOUNTER12=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MHPMCOUNTER13=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MHPMCOUNTER14=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MHPMCOUNTER15=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MHPMCOUNTER16=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MHPMCOUNTER17=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MHPMCOUNTER18=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MHPMCOUNTER19=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MHPMCOUNTER20=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MHPMCOUNTER21=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MHPMCOUNTER22=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MHPMCOUNTER23=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MHPMCOUNTER24=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MHPMCOUNTER25=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MHPMCOUNTER26=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MHPMCOUNTER27=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MHPMCOUNTER28=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MHPMCOUNTER29=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MHPMCOUNTER30=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MHPMCOUNTER31=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MCOUNTINHIBIT=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MCYCLECFG=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MINSTRETCFG=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MHPMEVENT3=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MHPMEVENT4=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MHPMEVENT5=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MHPMEVENT6=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MHPMEVENT7=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MHPMEVENT8=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MHPMEVENT9=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MHPMEVENT10=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MHPMEVENT11=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MHPMEVENT12=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MHPMEVENT13=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MHPMEVENT14=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MHPMEVENT15=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MHPMEVENT16=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MHPMEVENT17=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MHPMEVENT18=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MHPMEVENT19=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MHPMEVENT20=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MHPMEVENT21=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MHPMEVENT22=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MHPMEVENT23=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MHPMEVENT24=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MHPMEVENT25=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MHPMEVENT26=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MHPMEVENT27=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MHPMEVENT28=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MHPMEVENT29=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MHPMEVENT30=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MHPMEVENT31=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MCYCLECFGH=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MINSTRETCFGH=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MHPMEVENT3H=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MHPMEVENT4H=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MHPMEVENT5H=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MHPMEVENT6H=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MHPMEVENT7H=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MHPMEVENT8H=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MHPMEVENT9H=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MHPMEVENT10H=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MHPMEVENT11H=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MHPMEVENT12H=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MHPMEVENT13H=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MHPMEVENT14H=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MHPMEVENT15H=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MHPMEVENT16H=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MHPMEVENT17H=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MHPMEVENT18H=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MHPMEVENT19H=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MHPMEVENT20H=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MHPMEVENT21H=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MHPMEVENT22H=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MHPMEVENT23H=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MHPMEVENT24H=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MHPMEVENT25H=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MHPMEVENT26H=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MHPMEVENT27H=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MHPMEVENT28H=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MHPMEVENT29H=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MHPMEVENT30H=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MHPMEVENT31H=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_HPMCOUNTER3H=source: read-only view of mhpmcounter3, which software writes at any time; CSR_HPMCOUNTER4H=source: read-only view of mhpmcounter4, which software writes at any time; CSR_HPMCOUNTER5H=source: read-only view of mhpmcounter5, which software writes at any time; CSR_HPMCOUNTER6H=source: read-only view of mhpmcounter6, which software writes at any time; CSR_HPMCOUNTER7H=source: read-only view of mhpmcounter7, which software writes at any time; CSR_HPMCOUNTER8H=source: read-only view of mhpmcounter8, which software writes at any time; CSR_HPMCOUNTER9H=source: read-only view of mhpmcounter9, which software writes at any time; CSR_HPMCOUNTER10H=source: read-only view of mhpmcounter10, which software writes at any time; CSR_HPMCOUNTER11H=source: read-only view of mhpmcounter11, which software writes at any time; CSR_HPMCOUNTER12H=source: read-only view of mhpmcounter12, which software writes at any time; CSR_HPMCOUNTER13H=source: read-only view of mhpmcounter13, which software writes at any time; CSR_HPMCOUNTER14H=source: read-only view of mhpmcounter14, which software writes at any time; CSR_HPMCOUNTER15H=source: read-only view of mhpmcounter15, which software writes at any time; CSR_HPMCOUNTER16H=source: read-only view of mhpmcounter16, which software writes at any time; CSR_HPMCOUNTER17H=source: read-only view of mhpmcounter17, which software writes at any time; CSR_HPMCOUNTER18H=source: read-only view of mhpmcounter18, which software writes at any time; CSR_HPMCOUNTER19H=source: read-only view of mhpmcounter19, which software writes at any time; CSR_HPMCOUNTER20H=source: read-only view of mhpmcounter20, which software writes at any time; CSR_HPMCOUNTER21H=source: read-only view of mhpmcounter21, which software writes at any time; CSR_HPMCOUNTER22H=source: read-only view of mhpmcounter22, which software writes at any time; CSR_HPMCOUNTER23H=source: read-only view of mhpmcounter23, which software writes at any time; CSR_HPMCOUNTER24H=source: read-only view of mhpmcounter24, which software writes at any time; CSR_HPMCOUNTER25H=source: read-only view of mhpmcounter25, which software writes at any time; CSR_HPMCOUNTER26H=source: read-only view of mhpmcounter26, which software writes at any time; CSR_HPMCOUNTER27H=source: read-only view of mhpmcounter27, which software writes at any time; CSR_HPMCOUNTER28H=source: read-only view of mhpmcounter28, which software writes at any time; CSR_HPMCOUNTER29H=source: read-only view of mhpmcounter29, which software writes at any time; CSR_HPMCOUNTER30H=source: read-only view of mhpmcounter30, which software writes at any time; CSR_HPMCOUNTER31H=source: read-only view of mhpmcounter31, which software writes at any time; CSR_MHPMCOUNTER3H=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MHPMCOUNTER4H=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MHPMCOUNTER5H=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MHPMCOUNTER6H=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MHPMCOUNTER7H=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MHPMCOUNTER8H=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MHPMCOUNTER9H=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MHPMCOUNTER10H=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MHPMCOUNTER11H=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MHPMCOUNTER12H=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MHPMCOUNTER13H=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MHPMCOUNTER14H=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MHPMCOUNTER15H=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MHPMCOUNTER16H=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MHPMCOUNTER17H=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MHPMCOUNTER18H=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MHPMCOUNTER19H=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MHPMCOUNTER20H=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MHPMCOUNTER21H=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MHPMCOUNTER22H=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MHPMCOUNTER23H=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MHPMCOUNTER24H=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MHPMCOUNTER25H=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MHPMCOUNTER26H=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MHPMCOUNTER27H=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MHPMCOUNTER28H=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MHPMCOUNTER29H=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MHPMCOUNTER30H=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_MHPMCOUNTER31H=source: read/write by its address (csr[11:10] != 11), software writes it at any time; CSR_SCOUNTOVF=source: read-only view of the overflow bits of mhpmevent3..31, which software writes at any time
+trans_csrrs	none	none	as trans_csrrw
+trans_csrrc	none	none	as trans_csrrw
+trans_csrrwi	none	none	as trans_csrrw
+trans_csrrsi	none	none	as trans_csrrw
+trans_csrrci	none	none	as trans_csrrw
+trans_lwu	none	none	none
+trans_ld	none	none	none
+trans_sd	none	none	none
+trans_addiw	none	none	none
+trans_slliw	none	none	none
+trans_srliw	none	none	none
+trans_sraiw	none	none	none
+trans_addw	none	none	none
+trans_subw	none	none	none
+trans_sllw	none	none	none
+trans_srlw	none	none	none
+trans_sraw	none	none	none
+trans_ldu	none	none	none
+trans_cbo_clean	none	none	none
+trans_cbo_flush	none	none	none
+trans_cbo_inval	none	none	none
+trans_cbo_zero	none	none	none
+trans_prefetch_i	none	none	none
+trans_prefetch_r	none	none	none
+trans_prefetch_w	none	none	none
+trans_lq	none	none	none
+trans_sq	none	none	none
+trans_addid	none	none	none
+trans_sllid	none	none	none
+trans_srlid	none	none	none
+trans_sraid	none	none	none
+trans_addd	none	none	none
+trans_subd	none	none	none
+trans_slld	none	none	none
+trans_srld	none	none	none
+trans_srad	none	none	none
+trans_mul	none	none	none
+trans_mulh	none	none	none
+trans_mulhsu	none	none	none
+trans_mulhu	none	none	none
+trans_div	none	none	none
+trans_divu	none	none	none
+trans_rem	none	none	none
+trans_remu	none	none	none
+trans_mulw	none	none	none
+trans_divw	none	none	none
+trans_divuw	none	none	none
+trans_remw	none	none	none
+trans_remuw	none	none	none
+trans_muld	none	none	none
+trans_divd	none	none	none
+trans_divud	none	none	none
+trans_remd	none	none	none
+trans_remud	none	none	none
+trans_lr_w	none	none	none
+trans_sc_w	none	none	none
+trans_amoswap_w	none	none	none
+trans_ssamoswap_w	SYS:ssp	none	as trans_csrrw
+trans_amoadd_w	none	none	none
+trans_amoxor_w	none	none	none
+trans_amoand_w	none	none	none
+trans_amoor_w	none	none	none
+trans_amomin_w	none	none	none
+trans_amomax_w	none	none	none
+trans_amominu_w	none	none	none
+trans_amomaxu_w	none	none	none
+trans_lr_d	none	none	none
+trans_sc_d	none	none	none
+trans_amoswap_d	none	none	none
+trans_ssamoswap_d	SYS:ssp	none	as trans_csrrw
+trans_amoadd_d	none	none	none
+trans_amoxor_d	none	none	none
+trans_amoand_d	none	none	none
+trans_amoor_d	none	none	none
+trans_amomin_d	none	none	none
+trans_amomax_d	none	none	none
+trans_amominu_d	none	none	none
+trans_amomaxu_d	none	none	none
+trans_flw	none	SYS:mstatus/2=const?fs	as trans_csrrw
+trans_fsw	none	none	none
+trans_fmadd_s	FPCTRL:frm?rm==7	SYS:mstatus/2=const?fs	as trans_csrrw
+trans_fmsub_s	FPCTRL:frm?rm==7	SYS:mstatus/2=const?fs	as trans_csrrw
+trans_fnmsub_s	FPCTRL:frm?rm==7	SYS:mstatus/2=const?fs	as trans_csrrw
+trans_fnmadd_s	FPCTRL:frm?rm==7	SYS:mstatus/2=const?fs	as trans_csrrw
+trans_fadd_s	FPCTRL:frm?rm==7	SYS:mstatus/2=const?fs	as trans_csrrw
+trans_fsub_s	FPCTRL:frm?rm==7	SYS:mstatus/2=const?fs	as trans_csrrw
+trans_fmul_s	FPCTRL:frm?rm==7	SYS:mstatus/2=const?fs	as trans_csrrw
+trans_fdiv_s	FPCTRL:frm?rm==7	SYS:mstatus/2=const?fs	as trans_csrrw
+trans_fsqrt_s	FPCTRL:frm?rm==7	SYS:mstatus/2=const?fs	as trans_csrrw
+trans_fsgnj_s	none	SYS:mstatus/2=const?fs	as trans_csrrw
+trans_fsgnjn_s	none	SYS:mstatus/2=const?fs	as trans_csrrw
+trans_fsgnjx_s	none	SYS:mstatus/2=const?fs	as trans_csrrw
+trans_fmin_s	none	SYS:mstatus/2=const?fs	as trans_csrrw
+trans_fmax_s	none	SYS:mstatus/2=const?fs	as trans_csrrw
+trans_fcvt_w_s	FPCTRL:frm?rm==7	SYS:mstatus/2=const?fs	as trans_csrrw
+trans_fcvt_wu_s	FPCTRL:frm?rm==7	SYS:mstatus/2=const?fs	as trans_csrrw
+trans_fmv_x_w	none	none	none
+trans_feq_s	none	SYS:mstatus/2=const?fs	as trans_csrrw
+trans_flt_s	none	SYS:mstatus/2=const?fs	as trans_csrrw
+trans_fle_s	none	SYS:mstatus/2=const?fs	as trans_csrrw
+trans_fclass_s	none	none	none
+trans_fcvt_s_w	FPCTRL:frm?rm==7	SYS:mstatus/2=const?fs	as trans_csrrw
+trans_fcvt_s_wu	FPCTRL:frm?rm==7	SYS:mstatus/2=const?fs	as trans_csrrw
+trans_fmv_w_x	none	SYS:mstatus/2=const?fs	as trans_csrrw
+trans_fcvt_l_s	FPCTRL:frm?rm==7	SYS:mstatus/2=const?fs	as trans_csrrw
+trans_fcvt_lu_s	FPCTRL:frm?rm==7	SYS:mstatus/2=const?fs	as trans_csrrw
+trans_fcvt_s_l	FPCTRL:frm?rm==7	SYS:mstatus/2=const?fs	as trans_csrrw
+trans_fcvt_s_lu	FPCTRL:frm?rm==7	SYS:mstatus/2=const?fs	as trans_csrrw
+trans_fld	none	SYS:mstatus/2=const?fs	as trans_csrrw
+trans_fsd	none	none	none
+trans_fmadd_d	FPCTRL:frm?rm==7	SYS:mstatus/2=const?fs	as trans_csrrw
+trans_fmsub_d	FPCTRL:frm?rm==7	SYS:mstatus/2=const?fs	as trans_csrrw
+trans_fnmsub_d	FPCTRL:frm?rm==7	SYS:mstatus/2=const?fs	as trans_csrrw
+trans_fnmadd_d	FPCTRL:frm?rm==7	SYS:mstatus/2=const?fs	as trans_csrrw
+trans_fadd_d	FPCTRL:frm?rm==7	SYS:mstatus/2=const?fs	as trans_csrrw
+trans_fsub_d	FPCTRL:frm?rm==7	SYS:mstatus/2=const?fs	as trans_csrrw
+trans_fmul_d	FPCTRL:frm?rm==7	SYS:mstatus/2=const?fs	as trans_csrrw
+trans_fdiv_d	FPCTRL:frm?rm==7	SYS:mstatus/2=const?fs	as trans_csrrw
+trans_fsqrt_d	FPCTRL:frm?rm==7	SYS:mstatus/2=const?fs	as trans_csrrw
+trans_fsgnj_d	none	SYS:mstatus/2=const?fs	as trans_csrrw
+trans_fsgnjn_d	none	SYS:mstatus/2=const?fs	as trans_csrrw
+trans_fsgnjx_d	none	SYS:mstatus/2=const?fs	as trans_csrrw
+trans_fmin_d	none	SYS:mstatus/2=const?fs	as trans_csrrw
+trans_fmax_d	none	SYS:mstatus/2=const?fs	as trans_csrrw
+trans_fcvt_s_d	FPCTRL:frm?rm==7	SYS:mstatus/2=const?fs	as trans_csrrw
+trans_fcvt_d_s	FPCTRL:frm?rm==7	SYS:mstatus/2=const?fs	as trans_csrrw
+trans_feq_d	none	SYS:mstatus/2=const?fs	as trans_csrrw
+trans_flt_d	none	SYS:mstatus/2=const?fs	as trans_csrrw
+trans_fle_d	none	SYS:mstatus/2=const?fs	as trans_csrrw
+trans_fclass_d	none	none	none
+trans_fcvt_w_d	FPCTRL:frm?rm==7	SYS:mstatus/2=const?fs	as trans_csrrw
+trans_fcvt_wu_d	FPCTRL:frm?rm==7	SYS:mstatus/2=const?fs	as trans_csrrw
+trans_fcvt_d_w	FPCTRL:frm?rm==7	SYS:mstatus/2=const?fs	as trans_csrrw
+trans_fcvt_d_wu	FPCTRL:frm?rm==7	SYS:mstatus/2=const?fs	as trans_csrrw
+trans_fcvt_l_d	FPCTRL:frm?rm==7	SYS:mstatus/2=const?fs	as trans_csrrw
+trans_fcvt_lu_d	FPCTRL:frm?rm==7	SYS:mstatus/2=const?fs	as trans_csrrw
+trans_fmv_x_d	none	none	none
+trans_fcvt_d_l	FPCTRL:frm?rm==7	SYS:mstatus/2=const?fs	as trans_csrrw
+trans_fcvt_d_lu	FPCTRL:frm?rm==7	SYS:mstatus/2=const?fs	as trans_csrrw
+trans_fmv_d_x	none	SYS:mstatus/2=const?fs	as trans_csrrw
+trans_hlv_b	none	none	none
+trans_hlv_bu	none	none	none
+trans_hlv_h	none	none	none
+trans_hlv_hu	none	none	none
+trans_hlvx_hu	none	none	none
+trans_hlv_w	none	none	none
+trans_hlvx_wu	none	none	none
+trans_hsv_b	none	none	none
+trans_hsv_h	none	none	none
+trans_hsv_w	none	none	none
+trans_hfence_gvma	none	none	none
+trans_hfence_vvma	none	none	none
+trans_hlv_wu	none	none	none
+trans_hlv_d	none	none	none
+trans_hsv_d	none	none	none
+trans_vle8_v	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vle16_v	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vle32_v	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vle64_v	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vse8_v	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vse16_v	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vse32_v	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vse64_v	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vlm_v	VECCTRL:vl,VECCTRL:vtype	SYS:mstatus/2=const	as trans_csrrw
+trans_vsm_v	VECCTRL:vl,VECCTRL:vtype	SYS:mstatus/2=const	as trans_csrrw
+trans_vlse8_v	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vlse16_v	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vlse32_v	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vlse64_v	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vsse8_v	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vsse16_v	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vsse32_v	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vsse64_v	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vlxei8_v	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vlxei16_v	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vlxei32_v	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vlxei64_v	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vsxei8_v	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vsxei16_v	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vsxei32_v	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vsxei64_v	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vle8ff_v	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	VECCTRL:vl,SYS:mstatus/2=const	as trans_csrrw
+trans_vle16ff_v	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	VECCTRL:vl,SYS:mstatus/2=const	as trans_csrrw
+trans_vle32ff_v	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	VECCTRL:vl,SYS:mstatus/2=const	as trans_csrrw
+trans_vle64ff_v	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	VECCTRL:vl,SYS:mstatus/2=const	as trans_csrrw
+trans_vl1re8_v	none	SYS:mstatus/2=const	as trans_csrrw
+trans_vl1re16_v	none	SYS:mstatus/2=const	as trans_csrrw
+trans_vl1re32_v	none	SYS:mstatus/2=const	as trans_csrrw
+trans_vl1re64_v	none	SYS:mstatus/2=const	as trans_csrrw
+trans_vl2re8_v	none	SYS:mstatus/2=const	as trans_csrrw
+trans_vl2re16_v	none	SYS:mstatus/2=const	as trans_csrrw
+trans_vl2re32_v	none	SYS:mstatus/2=const	as trans_csrrw
+trans_vl2re64_v	none	SYS:mstatus/2=const	as trans_csrrw
+trans_vl4re8_v	none	SYS:mstatus/2=const	as trans_csrrw
+trans_vl4re16_v	none	SYS:mstatus/2=const	as trans_csrrw
+trans_vl4re32_v	none	SYS:mstatus/2=const	as trans_csrrw
+trans_vl4re64_v	none	SYS:mstatus/2=const	as trans_csrrw
+trans_vl8re8_v	none	SYS:mstatus/2=const	as trans_csrrw
+trans_vl8re16_v	none	SYS:mstatus/2=const	as trans_csrrw
+trans_vl8re32_v	none	SYS:mstatus/2=const	as trans_csrrw
+trans_vl8re64_v	none	SYS:mstatus/2=const	as trans_csrrw
+trans_vs1r_v	none	SYS:mstatus/2=const	as trans_csrrw
+trans_vs2r_v	none	SYS:mstatus/2=const	as trans_csrrw
+trans_vs4r_v	none	SYS:mstatus/2=const	as trans_csrrw
+trans_vs8r_v	none	SYS:mstatus/2=const	as trans_csrrw
+trans_vadd_vv	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vadd_vx	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vadd_vi	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vsub_vv	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vsub_vx	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vrsub_vx	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vrsub_vi	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vwaddu_vv	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vwaddu_vx	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vwadd_vv	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vwadd_vx	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vwsubu_vv	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vwsubu_vx	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vwsub_vv	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vwsub_vx	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vwaddu_wv	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vwaddu_wx	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vwadd_wv	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vwadd_wx	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vwsubu_wv	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vwsubu_wx	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vwsub_wv	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vwsub_wx	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vadc_vvm	VECCTRL:vl,VECCTRL:vtype,VEC:v0	SYS:mstatus/2=const	as trans_csrrw
+trans_vadc_vxm	VECCTRL:vl,VECCTRL:vtype,VEC:v0	SYS:mstatus/2=const	as trans_csrrw
+trans_vadc_vim	VECCTRL:vl,VECCTRL:vtype,VEC:v0	SYS:mstatus/2=const	as trans_csrrw
+trans_vmadc_vvm	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vmadc_vxm	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vmadc_vim	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vsbc_vvm	VECCTRL:vl,VECCTRL:vtype,VEC:v0	SYS:mstatus/2=const	as trans_csrrw
+trans_vsbc_vxm	VECCTRL:vl,VECCTRL:vtype,VEC:v0	SYS:mstatus/2=const	as trans_csrrw
+trans_vmsbc_vvm	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vmsbc_vxm	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vand_vv	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vand_vx	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vand_vi	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vor_vv	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vor_vx	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vor_vi	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vxor_vv	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vxor_vx	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vxor_vi	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vsll_vv	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vsll_vx	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vsll_vi	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vsrl_vv	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vsrl_vx	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vsrl_vi	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vsra_vv	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vsra_vx	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vsra_vi	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vnsrl_wv	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vnsrl_wx	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vnsrl_wi	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vnsra_wv	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vnsra_wx	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vnsra_wi	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vmseq_vv	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vmseq_vx	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vmseq_vi	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vmsne_vv	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vmsne_vx	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vmsne_vi	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vmsltu_vv	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vmsltu_vx	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vmslt_vv	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vmslt_vx	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vmsleu_vv	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vmsleu_vx	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vmsleu_vi	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vmsle_vv	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vmsle_vx	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vmsle_vi	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vmsgtu_vx	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vmsgtu_vi	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vmsgt_vx	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vmsgt_vi	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vminu_vv	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vminu_vx	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vmin_vv	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vmin_vx	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vmaxu_vv	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vmaxu_vx	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vmax_vv	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vmax_vx	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vmul_vv	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vmul_vx	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vmulh_vv	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vmulh_vx	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vmulhu_vv	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vmulhu_vx	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vmulhsu_vv	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vmulhsu_vx	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vdivu_vv	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vdivu_vx	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vdiv_vv	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vdiv_vx	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vremu_vv	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vremu_vx	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vrem_vv	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vrem_vx	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vwmulu_vv	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vwmulu_vx	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vwmulsu_vv	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vwmulsu_vx	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vwmul_vv	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vwmul_vx	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vmacc_vv	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vmacc_vx	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vnmsac_vv	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vnmsac_vx	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vmadd_vv	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vmadd_vx	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vnmsub_vv	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vnmsub_vx	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vwmaccu_vv	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vwmaccu_vx	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vwmacc_vv	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vwmacc_vx	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vwmaccsu_vv	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vwmaccsu_vx	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vwmaccus_vx	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vmv_v_v	VECCTRL:vl,VECCTRL:vtype	SYS:mstatus/2=const	as trans_csrrw
+trans_vmv_v_x	VECCTRL:vl,VECCTRL:vtype	SYS:mstatus/2=const	as trans_csrrw
+trans_vmv_v_i	VECCTRL:vl,VECCTRL:vtype	SYS:mstatus/2=const	as trans_csrrw
+trans_vmerge_vvm	VECCTRL:vl,VECCTRL:vtype,VEC:v0	SYS:mstatus/2=const	as trans_csrrw
+trans_vmerge_vxm	VECCTRL:vl,VECCTRL:vtype,VEC:v0	SYS:mstatus/2=const	as trans_csrrw
+trans_vmerge_vim	VECCTRL:vl,VECCTRL:vtype,VEC:v0	SYS:mstatus/2=const	as trans_csrrw
+trans_vsaddu_vv	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0,SYS:vxsat	SYS:mstatus/2=const,SYS:vxsat	as trans_csrrw
+trans_vsaddu_vx	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0,SYS:vxsat	SYS:mstatus/2=const,SYS:vxsat	as trans_csrrw
+trans_vsaddu_vi	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0,SYS:vxsat	SYS:mstatus/2=const,SYS:vxsat	as trans_csrrw
+trans_vsadd_vv	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0,SYS:vxsat	SYS:mstatus/2=const,SYS:vxsat	as trans_csrrw
+trans_vsadd_vx	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0,SYS:vxsat	SYS:mstatus/2=const,SYS:vxsat	as trans_csrrw
+trans_vsadd_vi	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0,SYS:vxsat	SYS:mstatus/2=const,SYS:vxsat	as trans_csrrw
+trans_vssubu_vv	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0,SYS:vxsat	SYS:mstatus/2=const,SYS:vxsat	as trans_csrrw
+trans_vssubu_vx	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0,SYS:vxsat	SYS:mstatus/2=const,SYS:vxsat	as trans_csrrw
+trans_vssub_vv	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0,SYS:vxsat	SYS:mstatus/2=const,SYS:vxsat	as trans_csrrw
+trans_vssub_vx	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0,SYS:vxsat	SYS:mstatus/2=const,SYS:vxsat	as trans_csrrw
+trans_vaadd_vv	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0,SYS:vxrm	SYS:mstatus/2=const	as trans_csrrw
+trans_vaadd_vx	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0,SYS:vxrm	SYS:mstatus/2=const	as trans_csrrw
+trans_vaaddu_vv	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0,SYS:vxrm	SYS:mstatus/2=const	as trans_csrrw
+trans_vaaddu_vx	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0,SYS:vxrm	SYS:mstatus/2=const	as trans_csrrw
+trans_vasub_vv	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0,SYS:vxrm	SYS:mstatus/2=const	as trans_csrrw
+trans_vasub_vx	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0,SYS:vxrm	SYS:mstatus/2=const	as trans_csrrw
+trans_vasubu_vv	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0,SYS:vxrm	SYS:mstatus/2=const	as trans_csrrw
+trans_vasubu_vx	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0,SYS:vxrm	SYS:mstatus/2=const	as trans_csrrw
+trans_vsmul_vv	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0,SYS:vxrm,SYS:vxsat	SYS:mstatus/2=const,SYS:vxsat	as trans_csrrw
+trans_vsmul_vx	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0,SYS:vxrm,SYS:vxsat	SYS:mstatus/2=const,SYS:vxsat	as trans_csrrw
+trans_vssrl_vv	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0,SYS:vxrm	SYS:mstatus/2=const	as trans_csrrw
+trans_vssrl_vx	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0,SYS:vxrm	SYS:mstatus/2=const	as trans_csrrw
+trans_vssrl_vi	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0,SYS:vxrm	SYS:mstatus/2=const	as trans_csrrw
+trans_vssra_vv	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0,SYS:vxrm	SYS:mstatus/2=const	as trans_csrrw
+trans_vssra_vx	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0,SYS:vxrm	SYS:mstatus/2=const	as trans_csrrw
+trans_vssra_vi	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0,SYS:vxrm	SYS:mstatus/2=const	as trans_csrrw
+trans_vnclipu_wv	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0,SYS:vxrm,SYS:vxsat	SYS:mstatus/2=const,SYS:vxsat	as trans_csrrw
+trans_vnclipu_wx	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0,SYS:vxrm,SYS:vxsat	SYS:mstatus/2=const,SYS:vxsat	as trans_csrrw
+trans_vnclipu_wi	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0,SYS:vxrm,SYS:vxsat	SYS:mstatus/2=const,SYS:vxsat	as trans_csrrw
+trans_vnclip_wv	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0,SYS:vxrm,SYS:vxsat	SYS:mstatus/2=const,SYS:vxsat	as trans_csrrw
+trans_vnclip_wx	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0,SYS:vxrm,SYS:vxsat	SYS:mstatus/2=const,SYS:vxsat	as trans_csrrw
+trans_vnclip_wi	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0,SYS:vxrm,SYS:vxsat	SYS:mstatus/2=const,SYS:vxsat	as trans_csrrw
+trans_vfadd_vv	VECCTRL:vl,VECCTRL:vtype,FPCTRL:frm,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vfadd_vf	VECCTRL:vl,VECCTRL:vtype,FPCTRL:frm,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vfsub_vv	VECCTRL:vl,VECCTRL:vtype,FPCTRL:frm,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vfsub_vf	VECCTRL:vl,VECCTRL:vtype,FPCTRL:frm,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vfrsub_vf	VECCTRL:vl,VECCTRL:vtype,FPCTRL:frm,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vfwadd_vv	VECCTRL:vl,VECCTRL:vtype,FPCTRL:frm,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vfwadd_vf	VECCTRL:vl,VECCTRL:vtype,FPCTRL:frm,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vfwadd_wv	VECCTRL:vl,VECCTRL:vtype,FPCTRL:frm,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vfwadd_wf	VECCTRL:vl,VECCTRL:vtype,FPCTRL:frm,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vfwsub_vv	VECCTRL:vl,VECCTRL:vtype,FPCTRL:frm,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vfwsub_vf	VECCTRL:vl,VECCTRL:vtype,FPCTRL:frm,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vfwsub_wv	VECCTRL:vl,VECCTRL:vtype,FPCTRL:frm,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vfwsub_wf	VECCTRL:vl,VECCTRL:vtype,FPCTRL:frm,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vfmul_vv	VECCTRL:vl,VECCTRL:vtype,FPCTRL:frm,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vfmul_vf	VECCTRL:vl,VECCTRL:vtype,FPCTRL:frm,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vfdiv_vv	VECCTRL:vl,VECCTRL:vtype,FPCTRL:frm,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vfdiv_vf	VECCTRL:vl,VECCTRL:vtype,FPCTRL:frm,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vfrdiv_vf	VECCTRL:vl,VECCTRL:vtype,FPCTRL:frm,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vfwmul_vv	VECCTRL:vl,VECCTRL:vtype,FPCTRL:frm,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vfwmul_vf	VECCTRL:vl,VECCTRL:vtype,FPCTRL:frm,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vfmacc_vv	VECCTRL:vl,VECCTRL:vtype,FPCTRL:frm,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vfnmacc_vv	VECCTRL:vl,VECCTRL:vtype,FPCTRL:frm,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vfnmacc_vf	VECCTRL:vl,VECCTRL:vtype,FPCTRL:frm,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vfmacc_vf	VECCTRL:vl,VECCTRL:vtype,FPCTRL:frm,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vfmsac_vv	VECCTRL:vl,VECCTRL:vtype,FPCTRL:frm,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vfmsac_vf	VECCTRL:vl,VECCTRL:vtype,FPCTRL:frm,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vfnmsac_vv	VECCTRL:vl,VECCTRL:vtype,FPCTRL:frm,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vfnmsac_vf	VECCTRL:vl,VECCTRL:vtype,FPCTRL:frm,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vfmadd_vv	VECCTRL:vl,VECCTRL:vtype,FPCTRL:frm,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vfmadd_vf	VECCTRL:vl,VECCTRL:vtype,FPCTRL:frm,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vfnmadd_vv	VECCTRL:vl,VECCTRL:vtype,FPCTRL:frm,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vfnmadd_vf	VECCTRL:vl,VECCTRL:vtype,FPCTRL:frm,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vfmsub_vv	VECCTRL:vl,VECCTRL:vtype,FPCTRL:frm,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vfmsub_vf	VECCTRL:vl,VECCTRL:vtype,FPCTRL:frm,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vfnmsub_vv	VECCTRL:vl,VECCTRL:vtype,FPCTRL:frm,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vfnmsub_vf	VECCTRL:vl,VECCTRL:vtype,FPCTRL:frm,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vfwmacc_vv	VECCTRL:vl,VECCTRL:vtype,FPCTRL:frm,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vfwmacc_vf	VECCTRL:vl,VECCTRL:vtype,FPCTRL:frm,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vfwnmacc_vv	VECCTRL:vl,VECCTRL:vtype,FPCTRL:frm,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vfwnmacc_vf	VECCTRL:vl,VECCTRL:vtype,FPCTRL:frm,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vfwmsac_vv	VECCTRL:vl,VECCTRL:vtype,FPCTRL:frm,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vfwmsac_vf	VECCTRL:vl,VECCTRL:vtype,FPCTRL:frm,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vfwnmsac_vv	VECCTRL:vl,VECCTRL:vtype,FPCTRL:frm,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vfwnmsac_vf	VECCTRL:vl,VECCTRL:vtype,FPCTRL:frm,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vfsqrt_v	VECCTRL:vl,VECCTRL:vtype,FPCTRL:frm,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vfrsqrt7_v	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vfrec7_v	VECCTRL:vl,VECCTRL:vtype,FPCTRL:frm,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vfmin_vv	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vfmin_vf	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vfmax_vv	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vfmax_vf	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vfsgnj_vv	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vfsgnj_vf	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vfsgnjn_vv	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vfsgnjn_vf	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vfsgnjx_vv	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vfsgnjx_vf	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vfslide1up_vf	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vfslide1down_vf	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vmfeq_vv	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vmfeq_vf	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vmfne_vv	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vmfne_vf	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vmflt_vv	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vmflt_vf	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vmfle_vv	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vmfle_vf	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vmfgt_vf	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vmfge_vf	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vfclass_v	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vfmerge_vfm	VECCTRL:vl,VECCTRL:vtype,VEC:v0	SYS:mstatus/2=const	as trans_csrrw
+trans_vfmv_v_f	VECCTRL:vl,VECCTRL:vtype	SYS:mstatus/2=const	as trans_csrrw
+trans_vfcvt_xu_f_v	VECCTRL:vl,VECCTRL:vtype,FPCTRL:frm,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vfcvt_x_f_v	VECCTRL:vl,VECCTRL:vtype,FPCTRL:frm,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vfcvt_f_xu_v	VECCTRL:vl,VECCTRL:vtype,FPCTRL:frm,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vfcvt_f_x_v	VECCTRL:vl,VECCTRL:vtype,FPCTRL:frm,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vfcvt_rtz_xu_f_v	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vfcvt_rtz_x_f_v	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vfwcvt_xu_f_v	VECCTRL:vl,VECCTRL:vtype,FPCTRL:frm,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vfwcvt_x_f_v	VECCTRL:vl,VECCTRL:vtype,FPCTRL:frm,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vfwcvt_f_xu_v	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vfwcvt_f_x_v	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vfwcvt_f_f_v	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vfwcvt_rtz_xu_f_v	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vfwcvt_rtz_x_f_v	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vfncvt_xu_f_w	VECCTRL:vl,VECCTRL:vtype,FPCTRL:frm,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vfncvt_x_f_w	VECCTRL:vl,VECCTRL:vtype,FPCTRL:frm,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vfncvt_f_xu_w	VECCTRL:vl,VECCTRL:vtype,FPCTRL:frm,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vfncvt_f_x_w	VECCTRL:vl,VECCTRL:vtype,FPCTRL:frm,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vfncvt_f_f_w	VECCTRL:vl,VECCTRL:vtype,FPCTRL:frm,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vfncvt_rod_f_f_w	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vfncvt_rtz_xu_f_w	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vfncvt_rtz_x_f_w	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vredsum_vs	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vredand_vs	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vredor_vs	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vredxor_vs	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vredminu_vs	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vredmin_vs	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vredmaxu_vs	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vredmax_vs	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vwredsumu_vs	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vwredsum_vs	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vfredusum_vs	VECCTRL:vl,VECCTRL:vtype,FPCTRL:frm,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vfredosum_vs	VECCTRL:vl,VECCTRL:vtype,FPCTRL:frm,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vfredmin_vs	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vfredmax_vs	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vfwredusum_vs	VECCTRL:vl,VECCTRL:vtype,FPCTRL:frm,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vfwredosum_vs	VECCTRL:vl,VECCTRL:vtype,FPCTRL:frm,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vmand_mm	VECCTRL:vl,VECCTRL:vtype	SYS:mstatus/2=const	as trans_csrrw
+trans_vmnand_mm	VECCTRL:vl,VECCTRL:vtype	SYS:mstatus/2=const	as trans_csrrw
+trans_vmandn_mm	VECCTRL:vl,VECCTRL:vtype	SYS:mstatus/2=const	as trans_csrrw
+trans_vmxor_mm	VECCTRL:vl,VECCTRL:vtype	SYS:mstatus/2=const	as trans_csrrw
+trans_vmor_mm	VECCTRL:vl,VECCTRL:vtype	SYS:mstatus/2=const	as trans_csrrw
+trans_vmnor_mm	VECCTRL:vl,VECCTRL:vtype	SYS:mstatus/2=const	as trans_csrrw
+trans_vmorn_mm	VECCTRL:vl,VECCTRL:vtype	SYS:mstatus/2=const	as trans_csrrw
+trans_vmxnor_mm	VECCTRL:vl,VECCTRL:vtype	SYS:mstatus/2=const	as trans_csrrw
+trans_vcpop_m	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	none	none
+trans_vfirst_m	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	none	none
+trans_vmsbf_m	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vmsif_m	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vmsof_m	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_viota_m	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vid_v	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vmv_x_s	VECCTRL:vtype	SYS:mstatus/2=const	as trans_csrrw
+trans_vmv_s_x	VECCTRL:vl,VECCTRL:vtype	SYS:mstatus/2=const	as trans_csrrw
+trans_vfmv_f_s	VECCTRL:vtype	SYS:mstatus/2=const	as trans_csrrw
+trans_vfmv_s_f	VECCTRL:vl,VECCTRL:vtype	SYS:mstatus/2=const	as trans_csrrw
+trans_vslideup_vx	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vslideup_vi	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vslide1up_vx	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vslidedown_vx	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vslidedown_vi	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vslide1down_vx	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vrgather_vv	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vrgatherei16_vv	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vrgather_vx	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vrgather_vi	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vcompress_vm	VECCTRL:vl,VECCTRL:vtype	SYS:mstatus/2=const	as trans_csrrw
+trans_vmv1r_v	none	SYS:mstatus/2=const	as trans_csrrw
+trans_vmv2r_v	none	SYS:mstatus/2=const	as trans_csrrw
+trans_vmv4r_v	none	SYS:mstatus/2=const	as trans_csrrw
+trans_vmv8r_v	none	SYS:mstatus/2=const	as trans_csrrw
+trans_vzext_vf2	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vzext_vf4	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vzext_vf8	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vsext_vf2	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vsext_vf4	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vsext_vf8	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vsetvli	VECCTRL:vl?rd==0&rs1==0	VECCTRL:vl,VECCTRL:vtype,SYS:mstatus/2=const	as trans_csrrw
+trans_vsetivli	none	VECCTRL:vl,VECCTRL:vtype,SYS:mstatus/2=const	as trans_csrrw
+trans_vsetvl	VECCTRL:vl?rd==0&rs1==0	VECCTRL:vl,VECCTRL:vtype,SYS:mstatus/2=const	as trans_csrrw
+trans_wrs_nto	none	none	none
+trans_wrs_sto	none	none	none
+trans_sh1add	none	none	none
+trans_sh2add	none	none	none
+trans_sh3add	none	none	none
+trans_add_uw	none	none	none
+trans_sh1add_uw	none	none	none
+trans_sh2add_uw	none	none	none
+trans_sh3add_uw	none	none	none
+trans_slli_uw	none	none	none
+trans_andn	none	none	none
+trans_rol	none	none	none
+trans_ror	none	none	none
+trans_rori	none	none	none
+trans_rev8_32	none	none	none
+trans_zext_h_32	none	none	none
+trans_pack	none	none	none
+trans_xnor	none	none	none
+trans_clz	none	none	none
+trans_cpop	none	none	none
+trans_ctz	none	none	none
+trans_max	none	none	none
+trans_maxu	none	none	none
+trans_min	none	none	none
+trans_minu	none	none	none
+trans_orc_b	none	none	none
+trans_orn	none	none	none
+trans_sext_b	none	none	none
+trans_sext_h	none	none	none
+trans_brev8	none	none	none
+trans_packh	none	none	none
+trans_unzip	none	none	none
+trans_zip	none	none	none
+trans_rev8_64	none	none	none
+trans_rolw	none	none	none
+trans_roriw	none	none	none
+trans_rorw	none	none	none
+trans_zext_h_64	none	none	none
+trans_packw	none	none	none
+trans_clzw	none	none	none
+trans_ctzw	none	none	none
+trans_cpopw	none	none	none
+trans_clmul	none	none	none
+trans_clmulh	none	none	none
+trans_clmulr	none	none	none
+trans_xperm4	none	none	none
+trans_xperm8	none	none	none
+trans_bclr	none	none	none
+trans_bclri	none	none	none
+trans_bext	none	none	none
+trans_bexti	none	none	none
+trans_binv	none	none	none
+trans_binvi	none	none	none
+trans_bset	none	none	none
+trans_bseti	none	none	none
+trans_fli_s	none	SYS:mstatus/2=const?fs	as trans_csrrw
+trans_fli_d	none	SYS:mstatus/2=const?fs	as trans_csrrw
+trans_fli_h	none	SYS:mstatus/2=const?fs	as trans_csrrw
+trans_fminm_s	none	SYS:mstatus/2=const?fs	as trans_csrrw
+trans_fmaxm_s	none	SYS:mstatus/2=const?fs	as trans_csrrw
+trans_fminm_d	none	SYS:mstatus/2=const?fs	as trans_csrrw
+trans_fmaxm_d	none	SYS:mstatus/2=const?fs	as trans_csrrw
+trans_fminm_h	none	SYS:mstatus/2=const?fs	as trans_csrrw
+trans_fmaxm_h	none	SYS:mstatus/2=const?fs	as trans_csrrw
+trans_fround_s	FPCTRL:frm?rm==7	SYS:mstatus/2=const?fs	as trans_csrrw
+trans_froundnx_s	FPCTRL:frm?rm==7	SYS:mstatus/2=const?fs	as trans_csrrw
+trans_fround_d	FPCTRL:frm?rm==7	SYS:mstatus/2=const?fs	as trans_csrrw
+trans_froundnx_d	FPCTRL:frm?rm==7	SYS:mstatus/2=const?fs	as trans_csrrw
+trans_fround_h	FPCTRL:frm?rm==7	SYS:mstatus/2=const?fs	as trans_csrrw
+trans_froundnx_h	FPCTRL:frm?rm==7	SYS:mstatus/2=const?fs	as trans_csrrw
+trans_fcvtmod_w_d	none	SYS:mstatus/2=const?fs	as trans_csrrw
+trans_fmvh_x_d	none	none	none
+trans_fmvp_d_x	none	SYS:mstatus/2=const?fs	as trans_csrrw
+trans_fleq_s	none	SYS:mstatus/2=const?fs	as trans_csrrw
+trans_fltq_s	none	SYS:mstatus/2=const?fs	as trans_csrrw
+trans_fleq_d	none	SYS:mstatus/2=const?fs	as trans_csrrw
+trans_fltq_d	none	SYS:mstatus/2=const?fs	as trans_csrrw
+trans_fleq_h	none	SYS:mstatus/2=const?fs	as trans_csrrw
+trans_fltq_h	none	SYS:mstatus/2=const?fs	as trans_csrrw
+trans_flh	none	SYS:mstatus/2=const?fs	as trans_csrrw
+trans_fsh	none	none	none
+trans_fmadd_h	FPCTRL:frm?rm==7	SYS:mstatus/2=const?fs	as trans_csrrw
+trans_fmsub_h	FPCTRL:frm?rm==7	SYS:mstatus/2=const?fs	as trans_csrrw
+trans_fnmsub_h	FPCTRL:frm?rm==7	SYS:mstatus/2=const?fs	as trans_csrrw
+trans_fnmadd_h	FPCTRL:frm?rm==7	SYS:mstatus/2=const?fs	as trans_csrrw
+trans_fadd_h	FPCTRL:frm?rm==7	SYS:mstatus/2=const?fs	as trans_csrrw
+trans_fsub_h	FPCTRL:frm?rm==7	SYS:mstatus/2=const?fs	as trans_csrrw
+trans_fmul_h	FPCTRL:frm?rm==7	SYS:mstatus/2=const?fs	as trans_csrrw
+trans_fdiv_h	FPCTRL:frm?rm==7	SYS:mstatus/2=const?fs	as trans_csrrw
+trans_fsqrt_h	FPCTRL:frm?rm==7	SYS:mstatus/2=const?fs	as trans_csrrw
+trans_fsgnj_h	none	SYS:mstatus/2=const?fs	as trans_csrrw
+trans_fsgnjn_h	none	SYS:mstatus/2=const?fs	as trans_csrrw
+trans_fsgnjx_h	none	SYS:mstatus/2=const?fs	as trans_csrrw
+trans_fmin_h	none	SYS:mstatus/2=const?fs	as trans_csrrw
+trans_fmax_h	none	SYS:mstatus/2=const?fs	as trans_csrrw
+trans_fcvt_h_s	FPCTRL:frm?rm==7	SYS:mstatus/2=const?fs	as trans_csrrw
+trans_fcvt_s_h	FPCTRL:frm?rm==7	SYS:mstatus/2=const?fs	as trans_csrrw
+trans_fcvt_h_d	FPCTRL:frm?rm==7	SYS:mstatus/2=const?fs	as trans_csrrw
+trans_fcvt_d_h	FPCTRL:frm?rm==7	SYS:mstatus/2=const?fs	as trans_csrrw
+trans_fcvt_w_h	FPCTRL:frm?rm==7	SYS:mstatus/2=const?fs	as trans_csrrw
+trans_fcvt_wu_h	FPCTRL:frm?rm==7	SYS:mstatus/2=const?fs	as trans_csrrw
+trans_fmv_x_h	none	none	none
+trans_feq_h	none	SYS:mstatus/2=const?fs	as trans_csrrw
+trans_flt_h	none	SYS:mstatus/2=const?fs	as trans_csrrw
+trans_fle_h	none	SYS:mstatus/2=const?fs	as trans_csrrw
+trans_fclass_h	none	none	none
+trans_fcvt_h_w	FPCTRL:frm?rm==7	SYS:mstatus/2=const?fs	as trans_csrrw
+trans_fcvt_h_wu	FPCTRL:frm?rm==7	SYS:mstatus/2=const?fs	as trans_csrrw
+trans_fmv_h_x	none	SYS:mstatus/2=const?fs	as trans_csrrw
+trans_fcvt_l_h	FPCTRL:frm?rm==7	SYS:mstatus/2=const?fs	as trans_csrrw
+trans_fcvt_lu_h	FPCTRL:frm?rm==7	SYS:mstatus/2=const?fs	as trans_csrrw
+trans_fcvt_h_l	FPCTRL:frm?rm==7	SYS:mstatus/2=const?fs	as trans_csrrw
+trans_fcvt_h_lu	FPCTRL:frm?rm==7	SYS:mstatus/2=const?fs	as trans_csrrw
+trans_sinval_vma	none	none	none
+trans_sfence_w_inval	none	none	none
+trans_sfence_inval_ir	none	none	none
+trans_hinval_vvma	none	none	none
+trans_hinval_gvma	none	none	none
+trans_aes32dsmi	none	none	none
+trans_aes32dsi	none	none	none
+trans_aes64dsm	none	none	none
+trans_aes64ds	none	none	none
+trans_aes64im	none	none	none
+trans_aes32esmi	none	none	none
+trans_aes32esi	none	none	none
+trans_aes64es	none	none	none
+trans_aes64esm	none	none	none
+trans_aes64ks2	none	none	none
+trans_aes64ks1i	none	none	none
+trans_sha256sig0	none	none	none
+trans_sha256sig1	none	none	none
+trans_sha256sum0	none	none	none
+trans_sha256sum1	none	none	none
+trans_sha512sum0r	none	none	none
+trans_sha512sum1r	none	none	none
+trans_sha512sig0l	none	none	none
+trans_sha512sig0h	none	none	none
+trans_sha512sig1l	none	none	none
+trans_sha512sig1h	none	none	none
+trans_sha512sig0	none	none	none
+trans_sha512sig1	none	none	none
+trans_sha512sum0	none	none	none
+trans_sha512sum1	none	none	none
+trans_sm3p0	none	none	none
+trans_sm3p1	none	none	none
+trans_sm4ed	none	none	none
+trans_sm4ks	none	none	none
+trans_czero_eqz	none	none	none
+trans_czero_nez	none	none	none
+trans_fcvt_bf16_s	FPCTRL:frm?rm==7	SYS:mstatus/2=const?fs	as trans_csrrw
+trans_fcvt_s_bf16	FPCTRL:frm?rm==7	SYS:mstatus/2=const?fs	as trans_csrrw
+trans_vfncvtbf16_f_f_w	VECCTRL:vl,VECCTRL:vtype,FPCTRL:frm,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vfwcvtbf16_f_f_v	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vfwmaccbf16_vv	VECCTRL:vl,VECCTRL:vtype,FPCTRL:frm,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vfwmaccbf16_vf	VECCTRL:vl,VECCTRL:vtype,FPCTRL:frm,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vclmul_vv	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vclmul_vx	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vclmulh_vv	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vclmulh_vx	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vrol_vv	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vrol_vx	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vror_vv	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vror_vx	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vror_vi	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vbrev8_v	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vrev8_v	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vandn_vv	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vandn_vx	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vbrev_v	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vclz_v	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vctz_v	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vcpop_v	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vwsll_vv	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vwsll_vx	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vwsll_vi	VECCTRL:vl,VECCTRL:vtype,VEC:v0?vm==0	SYS:mstatus/2=const	as trans_csrrw
+trans_vaesef_vv	VECCTRL:vl,VECCTRL:vtype	SYS:mstatus/2=const	as trans_csrrw
+trans_vaesef_vs	VECCTRL:vl,VECCTRL:vtype	SYS:mstatus/2=const	as trans_csrrw
+trans_vaesdf_vv	VECCTRL:vl,VECCTRL:vtype	SYS:mstatus/2=const	as trans_csrrw
+trans_vaesdf_vs	VECCTRL:vl,VECCTRL:vtype	SYS:mstatus/2=const	as trans_csrrw
+trans_vaesem_vv	VECCTRL:vl,VECCTRL:vtype	SYS:mstatus/2=const	as trans_csrrw
+trans_vaesem_vs	VECCTRL:vl,VECCTRL:vtype	SYS:mstatus/2=const	as trans_csrrw
+trans_vaesdm_vv	VECCTRL:vl,VECCTRL:vtype	SYS:mstatus/2=const	as trans_csrrw
+trans_vaesdm_vs	VECCTRL:vl,VECCTRL:vtype	SYS:mstatus/2=const	as trans_csrrw
+trans_vaesz_vs	VECCTRL:vl,VECCTRL:vtype	SYS:mstatus/2=const	as trans_csrrw
+trans_vaeskf1_vi	VECCTRL:vl,VECCTRL:vtype	SYS:mstatus/2=const	as trans_csrrw
+trans_vaeskf2_vi	VECCTRL:vl,VECCTRL:vtype	SYS:mstatus/2=const	as trans_csrrw
+trans_vsha2ms_vv	VECCTRL:vl,VECCTRL:vtype	SYS:mstatus/2=const	as trans_csrrw
+trans_vsha2ch_vv	VECCTRL:vl,VECCTRL:vtype	SYS:mstatus/2=const	as trans_csrrw
+trans_vsha2cl_vv	VECCTRL:vl,VECCTRL:vtype	SYS:mstatus/2=const	as trans_csrrw
+trans_vsm3me_vv	VECCTRL:vl,VECCTRL:vtype	SYS:mstatus/2=const	as trans_csrrw
+trans_vsm3c_vi	VECCTRL:vl,VECCTRL:vtype	SYS:mstatus/2=const	as trans_csrrw
+trans_vghsh_vv	VECCTRL:vl,VECCTRL:vtype	SYS:mstatus/2=const	as trans_csrrw
+trans_vgmul_vv	VECCTRL:vl,VECCTRL:vtype	SYS:mstatus/2=const	as trans_csrrw
+trans_vsm4k_vi	VECCTRL:vl,VECCTRL:vtype	SYS:mstatus/2=const	as trans_csrrw
+trans_vsm4r_vv	VECCTRL:vl,VECCTRL:vtype	SYS:mstatus/2=const	as trans_csrrw
+trans_vsm4r_vs	VECCTRL:vl,VECCTRL:vtype	SYS:mstatus/2=const	as trans_csrrw
+trans_amocas_w	none	none	none
+trans_amocas_d	none	none	none
+trans_amocas_q	none	none	none
+trans_ssrdp	SYS:ssp	none	as trans_csrrw
+trans_sspopchk	SYS:ssp	SYS:ssp	as trans_csrrw
+trans_mop_r_n	none	none	none
+trans_sspush	SYS:ssp	SYS:ssp	as trans_csrrw
+trans_mop_rr_n	none	none	none
+trans_amoswap_b	none	none	none
+trans_amoadd_b	none	none	none
+trans_amoxor_b	none	none	none
+trans_amoand_b	none	none	none
+trans_amoor_b	none	none	none
+trans_amomin_b	none	none	none
+trans_amomax_b	none	none	none
+trans_amominu_b	none	none	none
+trans_amomaxu_b	none	none	none
+trans_amoswap_h	none	none	none
+trans_amoadd_h	none	none	none
+trans_amoxor_h	none	none	none
+trans_amoand_h	none	none	none
+trans_amoor_h	none	none	none
+trans_amomin_h	none	none	none
+trans_amomax_h	none	none	none
+trans_amominu_h	none	none	none
+trans_amomaxu_h	none	none	none
+trans_amocas_b	none	none	none
+trans_amocas_h	none	none	none
+trans_illegal	none	none	none
+trans_c_fld	none	SYS:mstatus/2=const?fs	as trans_csrrw
+trans_c_fsd	none	none	none
+trans_c_flw	none	SYS:mstatus/2=const?fs	as trans_csrrw
+trans_c_fsw	none	none	none
+trans_c_mop_n	none	none	none
+trans_c64_illegal	none	none	none
+trans_cm_push	none	none	none
+trans_cm_pop	none	none	none
+trans_cm_popret	none	none	none
+trans_cm_popretz	none	none	none
+trans_cm_mva01s	none	none	none
+trans_cm_mvsa01	none	none	none
+trans_cm_jalt	PC:pc,SYS:jvt	none	as trans_csrrw
+trans_c_zext_b	none	none	none
+trans_c_sext_b	none	none	none
+trans_c_zext_h	none	none	none
+trans_c_sext_h	none	none	none
+trans_c_zext_w	none	none	none
+trans_c_not	none	none	none
+trans_c_mul	none	none	none
+trans_c_lbu	none	none	none
+trans_c_lhu	none	none	none
+trans_c_lh	none	none	none
+trans_c_sb	none	none	none
+trans_c_sh	none	none	none
+trans_th_addsl0	none	none	none
+trans_th_addsl1	none	none	none
+trans_th_addsl2	none	none	none
+trans_th_addsl3	none	none	none
+trans_th_ext	none	none	none
+trans_th_extu	none	none	none
+trans_th_ff0	none	none	none
+trans_th_ff1	none	none	none
+trans_th_srri	none	none	none
+trans_th_srriw	none	none	none
+trans_th_rev	none	none	none
+trans_th_revw	none	none	none
+trans_th_tstnbz	none	none	none
+trans_th_tst	none	none	none
+trans_th_dcache_call	none	none	none
+trans_th_dcache_ciall	none	none	none
+trans_th_dcache_iall	none	none	none
+trans_th_dcache_cpa	none	none	none
+trans_th_dcache_cipa	none	none	none
+trans_th_dcache_ipa	none	none	none
+trans_th_dcache_cva	none	none	none
+trans_th_dcache_civa	none	none	none
+trans_th_dcache_iva	none	none	none
+trans_th_dcache_csw	none	none	none
+trans_th_dcache_cisw	none	none	none
+trans_th_dcache_isw	none	none	none
+trans_th_dcache_cpal1	none	none	none
+trans_th_dcache_cval1	none	none	none
+trans_th_icache_iall	none	none	none
+trans_th_icache_ialls	none	none	none
+trans_th_icache_ipa	none	none	none
+trans_th_icache_iva	none	none	none
+trans_th_l2cache_call	none	none	none
+trans_th_l2cache_ciall	none	none	none
+trans_th_l2cache_iall	none	none	none
+trans_th_mveqz	none	none	none
+trans_th_mvnez	none	none	none
+trans_th_flrd	none	SYS:mstatus/2=const?fs	as trans_csrrw
+trans_th_flrw	none	SYS:mstatus/2=const?fs	as trans_csrrw
+trans_th_flurd	none	SYS:mstatus/2=const?fs	as trans_csrrw
+trans_th_flurw	none	SYS:mstatus/2=const?fs	as trans_csrrw
+trans_th_fsrd	none	none	none
+trans_th_fsrw	none	none	none
+trans_th_fsurd	none	none	none
+trans_th_fsurw	none	none	none
+trans_th_fmv_hw_x	none	SYS:mstatus/2=const?fs	as trans_csrrw
+trans_th_fmv_x_hw	none	SYS:mstatus/2=const?fs	as trans_csrrw
+trans_th_mula	none	none	none
+trans_th_mulah	none	none	none
+trans_th_mulaw	none	none	none
+trans_th_muls	none	none	none
+trans_th_mulsh	none	none	none
+trans_th_mulsw	none	none	none
+trans_th_ldia	none	none	none
+trans_th_ldib	none	none	none
+trans_th_lwia	none	none	none
+trans_th_lwib	none	none	none
+trans_th_lwuia	none	none	none
+trans_th_lwuib	none	none	none
+trans_th_lhia	none	none	none
+trans_th_lhib	none	none	none
+trans_th_lhuia	none	none	none
+trans_th_lhuib	none	none	none
+trans_th_lbia	none	none	none
+trans_th_lbib	none	none	none
+trans_th_lbuia	none	none	none
+trans_th_lbuib	none	none	none
+trans_th_sdia	none	none	none
+trans_th_sdib	none	none	none
+trans_th_swia	none	none	none
+trans_th_swib	none	none	none
+trans_th_shia	none	none	none
+trans_th_shib	none	none	none
+trans_th_sbia	none	none	none
+trans_th_sbib	none	none	none
+trans_th_lrd	none	none	none
+trans_th_lrw	none	none	none
+trans_th_lrwu	none	none	none
+trans_th_lrh	none	none	none
+trans_th_lrhu	none	none	none
+trans_th_lrb	none	none	none
+trans_th_lrbu	none	none	none
+trans_th_srd	none	none	none
+trans_th_srw	none	none	none
+trans_th_srh	none	none	none
+trans_th_srb	none	none	none
+trans_th_lurd	none	none	none
+trans_th_lurw	none	none	none
+trans_th_lurwu	none	none	none
+trans_th_lurh	none	none	none
+trans_th_lurhu	none	none	none
+trans_th_lurb	none	none	none
+trans_th_lurbu	none	none	none
+trans_th_surd	none	none	none
+trans_th_surw	none	none	none
+trans_th_surh	none	none	none
+trans_th_surb	none	none	none
+trans_th_ldd	none	none	none
+trans_th_lwd	none	none	none
+trans_th_lwud	none	none	none
+trans_th_sdd	none	none	none
+trans_th_swd	none	none	none
+trans_th_sfence_vmas	none	none	none
+trans_th_sync	none	none	none
+trans_th_sync_i	none	none	none
+trans_th_sync_is	none	none	none
+trans_th_sync_s	none	none	none
+trans_vt_maskc	none	none	none
+trans_vt_maskcn	none	none	none

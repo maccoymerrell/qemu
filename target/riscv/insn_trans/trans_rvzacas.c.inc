@@ -34,9 +34,16 @@ static TCGv_i64 get_gpr_pair(DisasContext *ctx, int reg_num)
 
     assert(get_ol(ctx) == MXL_RV32);
 
+    /*
+     * The register pair the field names.
+     * PLAN 04 §2.1: "the register fields of the encoding (decodetree
+     * arguments on AArch64, RISC-V and MIPS"
+     */
+    facts_reg(REG_ROLE_GPR, reg_num, false);
     if (reg_num == 0) {
         return tcg_constant_i64(0);
     }
+    facts_reg(REG_ROLE_GPR, reg_num + 1, false);
 
     t = tcg_temp_new_i64();
     tcg_gen_concat_tl_i64(t, cpu_gpr[reg_num], cpu_gpr[reg_num + 1]);
@@ -47,7 +54,9 @@ static void gen_set_gpr_pair(DisasContext *ctx, int reg_num, TCGv_i64 t)
 {
     assert(get_ol(ctx) == MXL_RV32);
 
+    facts_reg(REG_ROLE_GPR, reg_num, true);
     if (reg_num != 0) {
+        facts_reg(REG_ROLE_GPR, reg_num + 1, true);
 #ifdef TARGET_RISCV32
         tcg_gen_extr_i64_i32(cpu_gpr[reg_num], cpu_gpr[reg_num + 1], t);
 #else
@@ -77,6 +86,11 @@ static bool gen_cmpxchg64(DisasContext *ctx, arg_atomic *a, MemOp mop)
     TCGv_i64 src2 = get_gpr_pair(ctx, a->rs2);
 
     decode_save_opc(ctx, RISCV_UW2_ALWAYS_STORE_AMO);
+    facts_atomic(ctx, &(FactsAtomic) {
+        .addr = a->rs1, .keeps = true, .width = 8,
+        .data = { a->rd, a->rd ? a->rd + 1 : 0, a->rs2,
+                  a->rs2 ? a->rs2 + 1 : 0 }, .n_data = 4,
+        .dst = { a->rd, a->rd ? a->rd + 1 : 0 }, .n_dst = 2 });
     tcg_gen_atomic_cmpxchg_i64(dest, src1, dest, src2, ctx->mem_idx, mop);
 
     gen_set_gpr_pair(ctx, a->rd, dest);
@@ -122,13 +136,26 @@ static bool trans_amocas_q(DisasContext *ctx, arg_amocas_q *a)
     tcg_gen_concat_i64_i128(src2, src2l, src2h);
     tcg_gen_concat_i64_i128(dest, destl, desth);
     decode_save_opc(ctx, RISCV_UW2_ALWAYS_STORE_AMO);
+    /*
+     * PLAN 04 §2.1: "one load or store position the instruction performs
+     * inside a helper, invisible to the op-walk"
+     */
+    facts_atomic(ctx, &(FactsAtomic) {
+        .addr = a->rs1, .keeps = true, .width = 16,
+        .data = { a->rd, a->rd ? a->rd + 1 : 0, a->rs2,
+                  a->rs2 ? a->rs2 + 1 : 0 }, .n_data = 4,
+        .dst = { a->rd, a->rd ? a->rd + 1 : 0 }, .n_dst = 2 });
     tcg_gen_atomic_cmpxchg_i128(dest, src1, dest, src2, ctx->mem_idx,
                                 (MO_ALIGN | MO_TEUO));
 
     tcg_gen_extr_i128_i64(destl, desth, dest);
 
+    /*
+     * PLAN 02 §1.1: "the zero register (`x0`, `$zero`, `xzr`) is a real
+     * register the architecture names, so a read or write of it is recorded"
+     */
+    gen_set_gpr(ctx, a->rd, destl);
     if (a->rd != 0) {
-        gen_set_gpr(ctx, a->rd, destl);
         gen_set_gpr(ctx, a->rd + 1, desth);
     }
 #endif

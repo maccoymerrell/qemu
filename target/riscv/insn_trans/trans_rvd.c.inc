@@ -62,6 +62,12 @@ static bool trans_fld(DisasContext *ctx, arg_fld *a)
     }
 
     decode_save_opc(ctx, 0);
+    /*
+     * PLAN 04 §2.1: "the register fields of the encoding (decodetree arguments
+     * on AArch64, RISC-V and MIPS"
+     */
+    facts_fpr(ctx, a->rd, false, true);
+    facts_imm(a->imm, -1, true);
     addr = get_address(ctx, a->rs1, a->imm);
     tcg_gen_qemu_ld_i64(cpu_fpr[a->rd], addr, ctx->mem_idx, memop);
 
@@ -86,6 +92,12 @@ static bool trans_fsd(DisasContext *ctx, arg_fsd *a)
     }
 
     decode_save_opc(ctx, 0);
+    /*
+     * PLAN 04 §2.1: "the register fields of the encoding (decodetree arguments
+     * on AArch64, RISC-V and MIPS"
+     */
+    facts_fpr(ctx, a->rs2, false, false);
+    facts_imm(a->imm, -1, true);
     addr = get_address(ctx, a->rs1, a->imm);
     tcg_gen_qemu_st_i64(cpu_fpr[a->rs2], addr, ctx->mem_idx, memop);
     return true;
@@ -548,6 +560,11 @@ static bool trans_fmv_x_d(DisasContext *ctx, arg_fmv_x_d *a)
     REQUIRE_EXT(ctx, RVD);
 
 #ifdef TARGET_RISCV64
+    /*
+     * PLAN 04 §2.1: "the register fields of the encoding (decodetree arguments
+     * on AArch64, RISC-V and MIPS"
+     */
+    facts_fpr(ctx, a->rs1, false, false);
     gen_set_gpr(ctx, a->rd, cpu_fpr[a->rs1]);
     return true;
 #else
@@ -598,6 +615,11 @@ static bool trans_fmv_d_x(DisasContext *ctx, arg_fmv_d_x *a)
     REQUIRE_EXT(ctx, RVD);
 
 #ifdef TARGET_RISCV64
+    /*
+     * PLAN 04 §2.1: "the register fields of the encoding (decodetree arguments
+     * on AArch64, RISC-V and MIPS"
+     */
+    facts_fpr(ctx, a->rd, false, true);
     tcg_gen_mov_tl(cpu_fpr[a->rd], get_gpr(ctx, a->rs1, EXT_NONE));
     mark_fs_dirty(ctx);
     return true;

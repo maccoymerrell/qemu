@@ -32,12 +32,22 @@ static bool trans_c64_illegal(DisasContext *ctx, arg_empty *a)
 
 static bool trans_lui(DisasContext *ctx, arg_lui *a)
 {
+    /*
+     * PLAN 04 §2.1: "Width and extent of each write as the rule gives them."
+     */
+    facts_imm(a->imm, a->rd, false);
     gen_set_gpri(ctx, a->rd, a->imm);
     return true;
 }
 
 static bool trans_lpad(DisasContext *ctx, arg_lpad *a)
 {
+    /*
+     * The label is the instruction's immediate whether a landing pad is
+     * expected or not.
+     * PLAN 03 §P1: "bits index src[], then load positions, then imm"
+     */
+    facts_imm(a->label, -1, false);
     /*
      * fcfi_lp_expected can set only if fcfi was eanbled.
      * translate further only if fcfi_lp_expected set.
@@ -82,8 +92,11 @@ static bool trans_lpad(DisasContext *ctx, arg_lpad *a)
 static bool trans_auipc(DisasContext *ctx, arg_auipc *a)
 {
     TCGv target_pc = dest_gpr(ctx, a->rd);
+
+    facts_imm(a->imm, a->rd, false);
     gen_pc_plus_diff(target_pc, ctx, a->imm);
     gen_set_gpr(ctx, a->rd, target_pc);
+    facts_link_pc(a->rd);
     return true;
 }
 
@@ -138,11 +151,39 @@ static void gen_ctr_jalr(DisasContext *ctx, arg_jalr *a, TCGv dest)
 }
 #endif
 
+/*
+ * The kind and flags of a jalr, by the return-address-stack hint over rd and
+ * rs1.
+ * PLAN 04 §2.1: "The RISC-V link-register rule is the spec's
+ * return-address-stack hint over `rd`/`rs1` (02 §2). The return flag never
+ * comes from a mnemonic alias."
+ */
+static bool facts_is_link(int reg)
+{
+    return reg == xRA || reg == xT0;
+}
+
+static void facts_jalr(int rd, int rs1)
+{
+    int flags = 0;
+
+    if (facts_is_link(rs1) && !(facts_is_link(rd) && rd == rs1)) {
+        flags |= FLAG_RETURN;
+    }
+    if (facts_is_link(rd)) {
+        flags |= FLAG_CALL;
+    }
+    insn_facts_branch(tcg_ctx->insn_facts, KIND_INDIRECT, flags, 0, false);
+}
+
 static bool trans_jalr(DisasContext *ctx, arg_jalr *a)
 {
     TCGLabel *misaligned = NULL;
     TCGv target_pc = tcg_temp_new();
     TCGv succ_pc = dest_gpr(ctx, a->rd);
+
+    facts_jalr(a->rd, a->rs1);
+    facts_imm(a->imm, -1, false);
 
     tcg_gen_addi_tl(target_pc, get_gpr(ctx, a->rs1, EXT_NONE), a->imm);
     tcg_gen_andi_tl(target_pc, target_pc, (target_ulong)-2);
@@ -163,6 +204,7 @@ static bool trans_jalr(DisasContext *ctx, arg_jalr *a)
 
     gen_pc_plus_diff(succ_pc, ctx, ctx->cur_insn_len);
     gen_set_gpr(ctx, a->rd, succ_pc);
+    facts_link_pc(a->rd);
 
 #ifndef CONFIG_USER_ONLY
     if (ctx->cfg_ptr->ext_smctr || ctx->cfg_ptr->ext_ssctr) {
@@ -272,6 +314,11 @@ static bool gen_branch(DisasContext *ctx, arg_b *a, TCGCond cond)
     TCGv src1 = get_gpr(ctx, a->rs1, EXT_SIGN);
     TCGv src2 = get_gpr(ctx, a->rs2, EXT_SIGN);
     target_ulong orig_pc_save = ctx->pc_save;
+
+    /* PLAN 03 §P1: "a conditional branch is `DIRECT|CONDITIONAL`" */
+    insn_facts_branch(tcg_ctx->insn_facts, KIND_DIRECT, FLAG_CONDITIONAL,
+                      ctx->base.pc_next + a->imm, true);
+    facts_imm(a->imm, -1, false);
 
     if (get_xl(ctx) == MXL_RV128) {
         TCGv src1h = get_gprh(ctx, a->rs1);
@@ -405,6 +452,10 @@ static bool gen_load(DisasContext *ctx, arg_lb *a, MemOp memop)
     if (ctx->cfg_ptr->ext_zama16b) {
         memop |= MO_ATOM_WITHIN16;
     }
+    /*
+     * PLAN 03 §P1: "bits index src[], then load positions, then imm"
+     */
+    facts_imm(a->imm, -1, true);
     decode_save_opc(ctx, 0);
     if (get_xl(ctx) == MXL_RV128) {
         out = gen_load_i128(ctx, a, memop);
@@ -506,6 +557,10 @@ static bool gen_store(DisasContext *ctx, arg_sb *a, MemOp memop)
     if (ctx->cfg_ptr->ext_zama16b) {
         memop |= MO_ATOM_WITHIN16;
     }
+    /*
+     * PLAN 03 §P1: "bits index src[], then load positions, then imm"
+     */
+    facts_imm(a->imm, -1, true);
     decode_save_opc(ctx, 0);
     if (get_xl(ctx) == MXL_RV128) {
         return gen_store_i128(ctx, a, memop);
@@ -944,6 +999,11 @@ static bool trans_pause(DisasContext *ctx, arg_pause *a)
 
 static bool trans_fence(DisasContext *ctx, arg_fence *a)
 {
+    /*
+     * fm, pred and succ are the number the encoding holds.
+     * PLAN 03 §P1: "bits index src[], then load positions, then imm"
+     */
+    facts_imm(extract32(ctx->opcode, 20, 12), -1, false);
     /* FENCE is a full memory barrier. */
     tcg_gen_mb(TCG_MO_ALL | TCG_BAR_SC);
     return true;
@@ -974,6 +1034,173 @@ static bool do_csr_post(DisasContext *ctx)
     exit_tb(ctx);
     ctx->base.is_jmp = DISAS_NORETURN;
     return true;
+}
+
+/*
+ * The CSR an access names, numbered by its address.  A CSR that is a register
+ * a role names is stated under that role, where its writer and its readers
+ * meet: fflags, frm and fcsr are the FP control register, vl and vtype the
+ * vector configuration; every other CSR is a system register.
+ * PLAN 04 §3.2: "`FPCTRL → REG_FCSR`, `VECCTRL → REG_VCTRL`,
+ * `THREADPTR → REG_TLS`, `PC → REG_PC`"
+ * A CSR that is a view of registers the declared file holds is stated as
+ * them, for the same reason: sstatus is mstatus as the supervisor sees it,
+ * vcsr is vxrm and vxsat side by side, and fcsr is frm with the flags beside
+ * it.  How many registers that is.
+ * PLAN 02 §1.1: "architectural registers share one ID exactly when a consumer
+ * ordering one against the other is"
+ * A width the declaration does not give is the CSR's, XLEN.
+ */
+static unsigned int facts_csr_refs(int rc, RegRef refs[2])
+{
+    RegRef r = { .arch_id = rc, .role = REG_ROLE_SYS,
+                 .width = sizeof(target_ulong) };
+    unsigned int n = 0;
+
+    switch (rc) {
+    case CSR_FFLAGS:
+    case CSR_FRM:
+        r.role = REG_ROLE_FPCTRL;
+        break;
+    case CSR_FCSR:
+        r.role = REG_ROLE_FPCTRL;
+        r.arch_id = CSR_FRM;
+        break;
+    case CSR_VL:
+    case CSR_VTYPE:
+        r.role = REG_ROLE_VECCTRL;
+        break;
+    case CSR_SSTATUS:
+        r.arch_id = CSR_MSTATUS;
+        break;
+    case CSR_VCSR:
+        r.arch_id = CSR_VXRM;
+        refs[n++] = r;
+        r.arch_id = CSR_VXSAT;
+        break;
+    default:
+        break;
+    }
+    refs[n++] = r;
+    return n;
+}
+
+/*
+ * A write of a floating-point or a vector CSR marks that state dirty in
+ * mstatus, as an instruction that writes the state does (mark_fs_dirty(),
+ * mark_vs_dirty()); the CSR's accessor makes the mark, where the translator
+ * knows the state is not dirty already.  The mark is a constant, and mstatus
+ * keeps its other bits.
+ * PLAN 02 §1.1: "Every architectural write is a destination."
+ * PLAN 02 §1.1: "the wide one, with the extent written recorded; the consumer
+ * applies its own merge."
+ */
+static void facts_csr_dirties(DisasContext *ctx, int rc)
+{
+#ifndef CONFIG_USER_ONLY
+    RegRef mstatus = { .arch_id = CSR_MSTATUS, .role = REG_ROLE_SYS,
+                       .width = sizeof(target_ulong) };
+    InsnFactsMask constant = {};
+    bool dirties;
+
+    switch (rc) {
+    case CSR_FFLAGS:
+    case CSR_FRM:
+    case CSR_FCSR:
+        dirties = ctx->mstatus_fs != EXT_STATUS_DIRTY;
+        break;
+    case CSR_VSTART:
+    case CSR_VXSAT:
+    case CSR_VXRM:
+    case CSR_VCSR:
+        dirties = ctx->mstatus_vs != EXT_STATUS_DIRTY;
+        break;
+    default:
+        dirties = false;
+        break;
+    }
+    if (dirties) {
+        insn_facts_operands(tcg_ctx->insn_facts, NULL, 0, &mstatus, 1);
+        facts_dep(mstatus.role, mstatus.arch_id, &constant);
+    }
+#endif
+}
+
+/*
+ * What a Zicsr instruction does with its CSR, as QEMU's own arms pick it: read
+ * it alone (rs1 or the uimm is zero), write it alone (rd is x0), replace it,
+ * or set or clear bits of it and keep the others.
+ */
+typedef enum FactsCsr {
+    FACTS_CSR_READ,
+    FACTS_CSR_WRITE,
+    FACTS_CSR_SWAP,
+    FACTS_CSR_MODIFY,
+} FactsCsr;
+
+/*
+ * The operands of a Zicsr instruction: rd, the register @operand or (@imm)
+ * the uimm in its place, and the CSR.  A write of the CSR is a destination,
+ * and the value written depends on the register operand and, where bits are
+ * kept, on the old value; a read is a source exactly when the CSR's decision
+ * says so, and rd then depends on it.  x0 is stated where the encoding names
+ * it, though the generator QEMU picks for it reaches no accessor.  A CSR the
+ * table does not decide has no csr_ops entry: the access raises the illegal
+ * instruction exception at execution, and no CSR is stated.
+ * PLAN 02 §1.1: "A system or control register is a source exactly when the
+ * architecture lets software write it at any time, so that a dependency on its
+ * last writer is real"
+ * PLAN 02 §1.1: "Every architectural write is a destination."
+ * PLAN 02a §1: "A dependency the architecture defines between a destination
+ * and a source is stated with them where the implementation does not exhibit
+ * it."
+ */
+static void facts_csr(DisasContext *ctx, FactsCsr how, int rc, int rd,
+                      int operand, bool imm)
+{
+    bool reads = how != FACTS_CSR_WRITE, writes = how != FACTS_CSR_READ;
+    bool decided = insn_facts_sys_decision(rc) >= 0;
+    bool source = insn_facts_sys_decision(rc) > 0;
+    InsnFactsMask value = {}, old = {};
+    RegRef csr[2];
+    unsigned int n = facts_csr_refs(rc, csr);
+
+    if (imm) {
+        insn_facts_imm(tcg_ctx->insn_facts, operand, NULL, false, false);
+    } else {
+        facts_gpr_read(ctx, operand);
+        facts_src(&value, REG_ROLE_GPR, operand);
+    }
+    facts_gpr_write(ctx, rd);
+    if (!decided) {
+        return;
+    }
+    if (reads && source) {
+        insn_facts_operands(tcg_ctx->insn_facts, csr, n, NULL, 0);
+        for (unsigned int i = 0; i < n; i++) {
+            facts_src(&old, csr[i].role, csr[i].arch_id);
+        }
+        facts_dep(REG_ROLE_GPR, rd, &old);
+    }
+    if (!writes) {
+        return;
+    }
+    insn_facts_operands(tcg_ctx->insn_facts, NULL, 0, csr, n);
+    for (unsigned int i = 0; i < n; i++) {
+        unsigned int dst = insn_facts_index(tcg_ctx->insn_facts, true,
+                                            csr[i].role, csr[i].arch_id);
+
+        if (how == FACTS_CSR_MODIFY && source) {
+            facts_src(&value, csr[i].role, csr[i].arch_id);
+        }
+        if (imm) {
+            insn_facts_imm_feeds(tcg_ctx->insn_facts, dst);
+        }
+    }
+    for (unsigned int i = 0; i < n; i++) {
+        facts_dep(csr[i].role, csr[i].arch_id, &value);
+    }
+    facts_csr_dirties(ctx, rc);
 }
 
 static bool do_csrr(DisasContext *ctx, int rd, int rc)
@@ -1046,6 +1273,10 @@ static bool do_csrrw_i128(DisasContext *ctx, int rd, int rc,
 static bool trans_csrrw(DisasContext *ctx, arg_csrrw *a)
 {
     RISCVMXL xl = get_xl(ctx);
+
+    /* PLAN 04 §2.1: "every register the instruction may read and may write" */
+    facts_csr(ctx, a->rd == 0 ? FACTS_CSR_WRITE : FACTS_CSR_SWAP,
+              a->csr, a->rd, a->rs1, false);
     if (xl < MXL_RV128) {
         TCGv src = get_gpr(ctx, a->rs1, EXT_NONE);
 
@@ -1079,6 +1310,9 @@ static bool trans_csrrw(DisasContext *ctx, arg_csrrw *a)
 
 static bool trans_csrrs(DisasContext *ctx, arg_csrrs *a)
 {
+    /* PLAN 04 §2.1: "every register the instruction may read and may write" */
+    facts_csr(ctx, a->rs1 == 0 ? FACTS_CSR_READ : FACTS_CSR_MODIFY,
+              a->csr, a->rd, a->rs1, false);
     /*
      * If rs1 == 0, the insn shall not write to the csr at all, nor
      * cause any of the side effects that might occur on a csr write.
@@ -1108,6 +1342,9 @@ static bool trans_csrrs(DisasContext *ctx, arg_csrrs *a)
 
 static bool trans_csrrc(DisasContext *ctx, arg_csrrc *a)
 {
+    /* PLAN 04 §2.1: "every register the instruction may read and may write" */
+    facts_csr(ctx, a->rs1 == 0 ? FACTS_CSR_READ : FACTS_CSR_MODIFY,
+              a->csr, a->rd, a->rs1, false);
     /*
      * If rs1 == 0, the insn shall not write to the csr at all, nor
      * cause any of the side effects that might occur on a csr write.
@@ -1137,6 +1374,10 @@ static bool trans_csrrc(DisasContext *ctx, arg_csrrc *a)
 static bool trans_csrrwi(DisasContext *ctx, arg_csrrwi *a)
 {
     RISCVMXL xl = get_xl(ctx);
+
+    /* PLAN 04 §2.1: "every register the instruction may read and may write" */
+    facts_csr(ctx, a->rd == 0 ? FACTS_CSR_WRITE : FACTS_CSR_SWAP,
+              a->csr, a->rd, a->rs1, true);
     if (xl < MXL_RV128) {
         TCGv src = tcg_constant_tl(a->rs1);
 
@@ -1169,6 +1410,9 @@ static bool trans_csrrwi(DisasContext *ctx, arg_csrrwi *a)
 
 static bool trans_csrrsi(DisasContext *ctx, arg_csrrsi *a)
 {
+    /* PLAN 04 §2.1: "every register the instruction may read and may write" */
+    facts_csr(ctx, a->rs1 == 0 ? FACTS_CSR_READ : FACTS_CSR_MODIFY,
+              a->csr, a->rd, a->rs1, true);
     /*
      * If rs1 == 0, the insn shall not write to the csr at all, nor
      * cause any of the side effects that might occur on a csr write.
@@ -1197,6 +1441,9 @@ static bool trans_csrrsi(DisasContext *ctx, arg_csrrsi *a)
 
 static bool trans_csrrci(DisasContext *ctx, arg_csrrci * a)
 {
+    /* PLAN 04 §2.1: "every register the instruction may read and may write" */
+    facts_csr(ctx, a->rs1 == 0 ? FACTS_CSR_READ : FACTS_CSR_MODIFY,
+              a->csr, a->rd, a->rs1, true);
     /*
      * If rs1 == 0, the insn shall not write to the csr at all, nor
      * cause any of the side effects that might occur on a csr write.

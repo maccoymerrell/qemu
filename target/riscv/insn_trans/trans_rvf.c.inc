@@ -53,6 +53,12 @@ static bool trans_flw(DisasContext *ctx, arg_flw *a)
     }
 
     decode_save_opc(ctx, 0);
+    /*
+     * PLAN 04 §2.1: "the register fields of the encoding (decodetree arguments
+     * on AArch64, RISC-V and MIPS"
+     */
+    facts_fpr(ctx, a->rd, false, true);
+    facts_imm(a->imm, -1, true);
     addr = get_address(ctx, a->rs1, a->imm);
     dest = cpu_fpr[a->rd];
     tcg_gen_qemu_ld_i64(dest, addr, ctx->mem_idx, memop);
@@ -75,6 +81,12 @@ static bool trans_fsw(DisasContext *ctx, arg_fsw *a)
     }
 
     decode_save_opc(ctx, 0);
+    /*
+     * PLAN 04 §2.1: "the register fields of the encoding (decodetree arguments
+     * on AArch64, RISC-V and MIPS"
+     */
+    facts_fpr(ctx, a->rs2, false, false);
+    facts_imm(a->imm, -1, true);
     addr = get_address(ctx, a->rs1, a->imm);
     tcg_gen_qemu_st_i64(cpu_fpr[a->rs2], addr, ctx->mem_idx, memop);
     return true;
@@ -426,7 +438,12 @@ static bool trans_fmv_x_w(DisasContext *ctx, arg_fmv_x_w *a)
 {
     /* NOTE: This was FMV.X.S in an earlier version of the ISA spec! */
     REQUIRE_FPU;
-    REQUIRE_ZFINX_OR_F(ctx);
+    /*
+     * Zfinx has no transfer between the register files (ChampSim Tracer, P1).
+     * PLAN 02 §1.6: "The instruction is classified as illegal, with its
+     * length, in its block's template"
+     */
+    REQUIRE_EXT(ctx, RVF);
 
     TCGv dest = dest_gpr(ctx, a->rd);
     TCGv_i64 src1 = get_fpr_hs(ctx, a->rs1);
@@ -529,7 +546,11 @@ static bool trans_fmv_w_x(DisasContext *ctx, arg_fmv_w_x *a)
 {
     /* NOTE: This was FMV.S.X in an earlier version of the ISA spec! */
     REQUIRE_FPU;
-    REQUIRE_ZFINX_OR_F(ctx);
+    /*
+     * PLAN 02 §1.6: "The instruction is classified as illegal, with its
+     * length, in its block's template"
+     */
+    REQUIRE_EXT(ctx, RVF);
 
     TCGv_i64 dest = dest_fpr(ctx, a->rd);
     TCGv src = get_gpr(ctx, a->rs1, EXT_ZERO);

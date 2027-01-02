@@ -55,6 +55,13 @@ static bool gen_aes32_sm4(DisasContext *ctx, arg_k_aes *a,
     TCGv src1 = get_gpr(ctx, a->rs1, EXT_NONE);
     TCGv src2 = get_gpr(ctx, a->rs2, EXT_NONE);
 
+    /*
+     * PLAN 03 §P1: "bits index src[], then load positions, then imm"
+     * The immediate is the number of the byte, which the decode rule has as a
+     * shift.  It names no row: the helper's result shows no source, so no map
+     * is written, and that reads as every source and the immediate.
+     */
+    facts_imm(a->shamt >> 3, -1, false);
     func(dest, src1, src2, shamt);
     gen_set_gpr(ctx, a->rd, dest);
     return true;

@@ -324,6 +324,9 @@ def sites_aarch64(root):
 def sites_riscv64(root):
     meson = read(root, 'target/riscv/meson.build')
     names = re.findall(r"decodetree\.process\(\s*'([^']+\.decode)'", meson)
+    # the decoders built as custom_targets, one ['<name>', [<decodetree options>]] each
+    names += [n + '.decode' for n in
+              re.findall(r"\['([A-Za-z0-9_]+)', \['--static-decode=", meson)]
     if not names:
         raise Failure('target/riscv/meson.build: no decodetree file')
     sites = set()
@@ -467,6 +470,41 @@ def enumerate_sites(root, target):
     return sites
 
 
+# PLAN 04 §2.1: "a system register only when the architecture lets software write it at any
+# time (the implicit table records that decision per register, with its reason)"
+# On riscv64 the registers are the CSRs of target/riscv/csr.c's csr_ops table, and the decisions
+# are the entries of trans_csrrw's row (the other Zicsr rows say `as trans_csrrw`): every CSR
+# the base can execute has exactly one, and none names a CSR the table does not have.
+CSR_OP = re.compile(r'^\s*\[(CSR_\w+)\]', re.M)
+CSR_DECISION = re.compile(r'^(CSR_\w+)=(source|fixed):\s*\S')
+
+
+def check_riscv64_csrs(root, implicit):
+    rel = 'target/riscv/csr.c'
+    csrs = set(CSR_OP.findall(read(root, rel)))
+    if not csrs:
+        raise Failure(f'{rel}: no csr_ops entry found')
+    cell = implicit.get('trans_csrrw', [None, None, 'none'])[2]
+    decided = []
+    for entry in cell.split(';'):
+        m = CSR_DECISION.match(entry.strip())
+        if not m:
+            return [f'trans_csrrw: malformed decision "{entry.strip()}"']
+        decided.append(m.group(1))
+    problems = [f'{name}: decided twice' for name in sorted(set(decided))
+                if decided.count(name) > 1]
+    problems += [f'{rel}: {name} has no decision on trans_csrrw\'s row'
+                 for name in sorted(csrs - set(decided))]
+    problems += [f'trans_csrrw: the decision on {name} names no CSR of {rel}'
+                 for name in sorted(set(decided) - csrs)]
+    return problems
+
+
+EXTRA_CHECKS = {
+    'riscv64': check_riscv64_csrs,
+}
+
+
 def check_target(root, target):
     """Every disagreement between the sites of `target` and its two tables."""
     sites = enumerate_sites(root, target)
@@ -477,6 +515,8 @@ def check_target(root, target):
         problems += [f'{rel}: site {site} has no row' for site in sorted(sites - set(rows))]
         problems += [f'{rel}: the row for {site} names a site that does not exist'
                      for site in sorted(set(rows) - sites)]
+        if name == IMPLICIT and target in EXTRA_CHECKS:
+            problems += EXTRA_CHECKS[target](root, rows)
     return problems
 
 

@@ -71,6 +71,31 @@ FIELD(VDATA, VMA, 6, 1)
 FIELD(VDATA, NF, 7, 4)
 FIELD(VDATA, WD, 7, 1)
 
+/*
+ * Which elements of one vector operand an instruction may read or write, as
+ * its decode site states them.
+ * PLAN 02a §1: "Static facts list what MAY occur (registers, dependencies)"
+ */
+typedef enum VLaneKind {
+    VLANE_NONE,         /* not a vector operand: no lanes */
+    VLANE_GROUP,        /* a group whose element width follows SEW */
+    VLANE_EEW,          /* a group whose element width the encoding fixes */
+    VLANE_MASK,         /* a mask register: a lane is a bit */
+    VLANE_ELEM,         /* element 0 */
+    VLANE_WHOLE,        /* every element, whatever vl is */
+    VLANE_MASK_KEEP,    /* a written mask register: the bits it keeps */
+    VLANE_MASK_ALL,     /* a mask register read both ways: every bit */
+    VLANE_ANY,          /* a group read wherever the data says: all it holds */
+    VLANE_FROM,         /* a group written from the element an offset names */
+    VLANE_COUNT,        /* a compress's: the group read where a selector's */
+                        /* bits are set, and written up to their count */
+    VLANE_ABOVE,        /* a group read an offset above each element written */
+    VLANE_BELOW,        /* a group read an offset below each element written */
+    VLANE_NEXT,         /* a group read one above each written but the last */
+    VLANE_AT,           /* a group read at the one element an index names */
+    VLANE_ELSE,         /* a group read where v0 selects it: its bit clear */
+} VLaneKind;
+
 /* float point classify helpers */
 target_ulong fclass_h(uint64_t frs1);
 target_ulong fclass_s(uint64_t frs1);

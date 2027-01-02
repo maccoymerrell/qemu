@@ -28,6 +28,12 @@ static bool trans_sinval_vma(DisasContext *ctx, arg_sinval_vma *a)
     /* Do the same as sfence.vma currently */
     REQUIRE_EXT(ctx, RVS);
 #ifndef CONFIG_USER_ONLY
+    /*
+     * PLAN 02 §1.2: "A software prefetch, a cache operation by address and a
+     * TLB maintenance operation by address carry a synthesized effective
+     * address"
+     */
+    facts_tlb(a->rs1, a->rs2, true);
     decode_save_opc(ctx, 0);
     gen_helper_tlb_flush(tcg_env);
     return true;
@@ -57,6 +63,12 @@ static bool trans_hinval_vvma(DisasContext *ctx, arg_hinval_vvma *a)
     /* Do the same as hfence.vvma currently */
     REQUIRE_EXT(ctx, RVH);
 #ifndef CONFIG_USER_ONLY
+    /*
+     * PLAN 02 §1.2: "A software prefetch, a cache operation by address and a
+     * TLB maintenance operation by address carry a synthesized effective
+     * address"
+     */
+    facts_tlb(a->rs1, a->rs2, true);
     decode_save_opc(ctx, 0);
     gen_helper_hyp_tlb_flush(tcg_env);
     return true;
@@ -70,6 +82,12 @@ static bool trans_hinval_gvma(DisasContext *ctx, arg_hinval_gvma *a)
     /* Do the same as hfence.gvma currently */
     REQUIRE_EXT(ctx, RVH);
 #ifndef CONFIG_USER_ONLY
+    /*
+     * rs1 holds a guest-physical address: a source, and no virtual address.
+     * PLAN 02 §1.2: "An operation with no address (by ASID, by set,
+     * whole-structure) carries none."
+     */
+    facts_tlb(a->rs1, a->rs2, false);
     decode_save_opc(ctx, 0);
     gen_helper_hyp_gvma_tlb_flush(tcg_env);
     return true;

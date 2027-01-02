@@ -528,6 +528,16 @@ void pmpaddr_csr_write(CPURISCVState *env, uint32_t addr_index,
     trace_pmpaddr_csr_write(env->mhartid, addr_index, val);
     bool is_next_cfg_tor = false;
 
+    /*
+     * An RV64 pmpaddr holds bits 55:2 of a physical address in its bits 53:0;
+     * its bits 63:54 are WARL and hold zero whatever is written.
+     * PLAN 01 §1: "The tracer models **what a real processor physically does**
+     * on every line it emits."
+     */
+    if (riscv_cpu_mxl(env) != MXL_RV32) {
+        val = extract64(val, 0, 54);
+    }
+
     if (addr_index < MAX_RISCV_PMPS) {
         /*
          * In TOR mode, need to check the lock bit of the next pmp

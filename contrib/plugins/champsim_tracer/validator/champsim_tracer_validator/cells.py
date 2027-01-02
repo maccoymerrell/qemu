@@ -295,12 +295,18 @@ def selfloop(ctx, report):
         report.none('selfloop', '%s has no REP string and no MOPS instruction' % ctx.isa.NAME)
 
 
-# The header's datetime is the wall clock of the run and the one row two runs may differ in.
+# The header's datetime is the wall clock of the run and the one field two runs may differ
+# in.  The size the header member has in the container goes with it: it is what the codec
+# makes of a header with that datetime in it.
+# PLAN 03 §T9: "`simpoint_weight`, `command`, `datetime`, `comment`, `target_name`"
 def timeless(trace):
-    """A run's rows without the one the wall clock of the run decides, one at a time."""
+    """A run's rows without what the wall clock of the run decides, one at a time."""
     for row in rows(trace.path):
-        if row[:2] != ['header', 'datetime']:
-            yield row
+        if row[:2] == ['header', 'datetime']:
+            continue
+        if row[0] == 'member' and row[1].split('.')[0] == 'header':
+            row[2] = ''                 # its size in the container
+        yield row
 
 
 # PLAN 02 §9.5: "Where the guest's execution is a function of its inputs (a single-vCPU user-mode
@@ -320,7 +326,8 @@ def determinism(ctx, report):
         count += mine is not None
         differ += mine != yours
     report.hold('determinism', count and not differ,
-                'both runs decode to the same %d rows, the header\'s datetime aside' % count)
+                'both runs decode to the same %d rows, the header\'s datetime and the '
+                'size its member compresses to aside' % count)
 
 
 CELLS = (container, audit, guest, threads, attribution, recorded_bytes, memops, counts, values,

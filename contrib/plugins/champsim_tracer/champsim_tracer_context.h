@@ -23,6 +23,7 @@
 #ifndef CHAMPSIM_TRACER_CONTEXT_H
 #define CHAMPSIM_TRACER_CONTEXT_H
 
+#include <array>
 #include <deque>
 #include <functional>
 #include <memory_resource>
@@ -318,6 +319,21 @@ struct Context {
 };
 
 // there; an entry that was cut has none in any.
+// The doorbells the emulator told, each under the number it gave it, and whose store each was:
+// a thread's, or no traced work's (an ungated context, a handler left out).  The last KEPT are
+// kept: a request that names an older doorbell has no owner.
+// PLAN 02 §5.5: "attributed to the thread whose store published it. A request whose publishing
+// store was not observed (a device path that bypasses the vCPU) has an absent owner; an owner is
+// never guessed from stream position"
+struct Doorbells {
+    static constexpr size_t KEPT = 4096;
+    struct Rung {
+        uint64_t number = 0;                // the emulator's, which is never 0
+        const Thread *thread = nullptr;
+        uint64_t upto = 0;                  // the last segment opened as it was issued
+    };
+    std::array<Rung, KEPT> rung{};
+};
 
 enum class Policy : uint8_t { LATCH, TRACE_ALL };
 
@@ -432,6 +448,18 @@ Thread *mint_thread(uint32_t space, const RegFile &regs);
 // regfile → `emit::regfile(thread, full)`."
 void state_regfile(unsigned int vcpu, uint64_t pc);
 
+// The device hook's events (P8).  Each takes the Tracer's lock; none is called under it.
+// vCPU `vcpu` is inside a store that rang doorbell `number`: the requests the ring publishes are
+// its thread's, where the store is traced work.
+// PLAN 04 §2.7: "owner absent when no doorbell was observed"
+void doorbell_rung(unsigned int vcpu, uint64_t number);
+
+// A request starts, on any thread of the emulator's, and completes.  With a segment open the
+// start is recorded with its owner.
+// PLAN 02 §5.5: "Each disk request is recorded at its start (id, direction, length, block number)
+// and at its completion"
+void request_starts(const DevioRequest &req);
+void request_completes(uint64_t id);
 
 } // namespace champsim_tracer
 

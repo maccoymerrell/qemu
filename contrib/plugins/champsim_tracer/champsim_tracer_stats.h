@@ -101,6 +101,11 @@ struct Counters {
     // PLAN 02 §9.2: "an address that would fault is skipped and counted"
     Counter static_skips{0};
     Counter rerun_sessions{0};              // sessions ended by RERUN and run again (03 T6.run)
+    // The device requests started in the segment, and those of them with no owner.
+    // PLAN 02 §5.5: "A request whose publishing store was not observed (a device path that
+    // bypasses the vCPU) has an absent owner"
+    Counter devio_requests{0};
+    Counter devio_unowned{0};
     Counter closes[CLOSE_COUNT]{};          // one per close reason
 
     Profile total;                          // the statistics summary

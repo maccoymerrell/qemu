@@ -312,6 +312,8 @@ struct Tracer {
     std::set<BlockHead> heads;
     ThreadTable threads;
     SpaceTable spaces;
+    // PLAN 04 §2.7: "owner absent when no doorbell was observed"
+    Doorbells doorbells;
     LatchSet latches;
     // The target's START ([0]) and END ([1]) sequences, under a marker window.
     // PLAN 04 §1.1: "the START/END byte sequences per ISA (the same encodings `cst_attach`

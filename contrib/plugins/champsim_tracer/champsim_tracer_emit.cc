@@ -196,10 +196,21 @@ void update(const Thread &thread, const RegFile &rows)
     }
 }
 
-void devio_start(const DevioRequest &req, const Thread *owner)
+// PLAN 02 §5.5: "A request whose publishing store was not observed (a device path that bypasses
+// the vCPU) has an absent owner"
+void devio_start(Segment &segment, const DevioRequest &req, const Thread *owner)
+{
+    segment.counters.devio_requests++;
+    segment.counters.devio_unowned += owner == nullptr;
+    segment.encoder->devio_start(req, owner);
+}
+
+void devio_start(const DevioRequest &req, const Thread *owner, uint64_t upto)
 {
     for (const std::unique_ptr<Segment> &segment : tracer().segments) {
-        segment->encoder->devio_start(req, owner);
+        if (segment->ordinal <= upto) {
+            devio_start(*segment, req, owner);
+        }
     }
 }
 

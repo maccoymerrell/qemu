@@ -1228,5 +1228,42 @@ void state_regfile(unsigned int vcpu, uint64_t pc)
     thread.stated = self.joined;
 }
 
+// The store is traced work where the vCPU's context is the traced program's, a segment is open
+// and no handler left out of its thread is running: the doorbell is then its thread's, and no
+// traced work's otherwise.
+// PLAN 02 §5.5: "attributed to the thread whose store published it"
+void doorbell_rung(unsigned int vcpu, uint64_t number)
+{
+    Tracer &state = tracer();
+    std::lock_guard<std::mutex> hold(state.lock);
+    Vcpu &self = vcpu_of(vcpu);
+    const bool traced = records(self);
+
+    state.doorbells.rung[number % Doorbells::KEPT] =
+        Doorbells::Rung{ number, traced ? self.ctx.thread : nullptr };
+}
+
+// A request that names no doorbell, or one no longer kept, has no owner.
+// PLAN 04 §2.7: "owner absent when no doorbell was observed"
+void request_starts(const DevioRequest &req)
+{
+    Tracer &state = tracer();
+    std::lock_guard<std::mutex> hold(state.lock);
+    const Doorbells::Rung &rung = state.doorbells.rung[req.doorbell % Doorbells::KEPT];
+    const bool rang = req.has_doorbell && rung.number == req.doorbell;
+
+    if (!state.segments.empty()) {
+        emit::devio_start(req, rang ? rung.thread : nullptr);
+    }
+}
+
+// PLAN 02 §5.5: "Each disk request is recorded at its start (id, direction, length, block number)
+// and at its completion"
+void request_completes(uint64_t id)
+{
+    std::lock_guard<std::mutex> hold(tracer().lock);
+
+    emit::devio_stop(id);
+}
 
 } // namespace champsim_tracer

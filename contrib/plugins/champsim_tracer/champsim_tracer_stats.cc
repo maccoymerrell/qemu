@@ -76,6 +76,9 @@ std::string stats_text(const Counters &counters, Close close, const std::string 
     line("unopened_regions", std::to_string(counters.unopened_regions));
     line("static_skips", std::to_string(counters.static_skips));
     line("rerun_sessions", std::to_string(counters.rerun_sessions));
+    // PLAN 02 §5.5: "an owner is never guessed from stream position"
+    line("devio_requests", std::to_string(counters.devio_requests));
+    line("devio_unowned", std::to_string(counters.devio_unowned));
     for (unsigned int i = 0; i < ALERT_COUNT; i++) {
         line(ALERT_NAMES[i], std::to_string(counters.alerts[i]));
     }

@@ -243,8 +243,10 @@ const Name DEP_BLOCK_FLAGS[] = { NAMED(CST_DEP_BLOCK_HAS_REG), NAMED(CST_DEP_BLO
 const Name BODY_TAGS[] = {
     NAMED(BODY_TAG_END), NAMED(BODY_TAG_ENTRY), NAMED(BODY_TAG_THREAD_SWITCH),
     NAMED(BODY_TAG_IFRAME), NAMED(BODY_TAG_REGFILE), NAMED(BODY_TAG_SPACE_SWITCH),
-    NAMED(BODY_TAG_DEVIO_START), NAMED(BODY_TAG_DEVIO_STOP),
 };
+
+// PLAN format §4.1b: "carries none, and their names are omitted from the ``body_tag`` encoding"
+const Name DEVIO_TAGS[] = { NAMED(BODY_TAG_DEVIO_START), NAMED(BODY_TAG_DEVIO_STOP) };
 
 const Name BB_FLAGS[] = {
     NAMED(CST_BB_FLAG_SYNTHETIC_FAULT), NAMED(CST_BB_FLAG_TRANSLATION_UNAVAIL),
@@ -452,6 +454,20 @@ Map field_id_map()
     return map;
 }
 
+// The body's tags: the device requests' two with the device hook active, and not otherwise.
+// PLAN format §4.1b: "tag names appear in the map only when the disk-I/O hook is active (the"
+Map body_tag_map(bool devio)
+{
+    Map map = names_of("body_tag", BODY_TAGS);
+
+    if (devio) {
+        for (const Name &row : DEVIO_TAGS) {
+            map.entries.emplace_back(row.value, row.name);
+        }
+    }
+    return map;
+}
+
 // The header's flags: the physical pages' one with their capture active, and not otherwise.
 // PLAN format §2: "its name is present in the ``header_flag`` map only when physical-page
 // capture is active"
@@ -466,7 +482,7 @@ Map header_flag_map(bool physaddr)
 }
 
 // PLAN format §3.1: "The writer populates each map with its full canonical name set"
-Out maps_section(bool physaddr)
+Out maps_section(bool devio, bool physaddr)
 {
     const Map maps[] = {
         names_of("opcode", OPCODES),
@@ -476,7 +492,7 @@ Out maps_section(bool physaddr)
         header_flag_map(physaddr),
         names_of("insn_flag", INSN_FLAGS),
         names_of("dep_block_flag", DEP_BLOCK_FLAGS),
-        names_of("body_tag", BODY_TAGS),
+        body_tag_map(devio),
         names_of("bb_flag", BB_FLAGS),
         names_of("metaflags", META_FLAGS),
         names_of("mem_access_pattern", ACCESS_PATTERNS),
@@ -1234,6 +1250,12 @@ struct CstEncoder::Impl {
     uint64_t insns = 0;
     bool warm = false;
     uint64_t warmup_end = std::numeric_limits<uint64_t>::max();
+    // Whether the device hook is active, and the requests whose start the segment holds, each by
+    // the emulator's name for it under the id it has in the segment.
+    // PLAN format §4.1b: "compact monotonic id, per segment (from 1)"
+    bool devio = false;
+    std::unordered_map<uint64_t, uint64_t> requests{};
+    uint64_t next_request = 1;
 
     Capture capture(bool wrong_path) const
     {
@@ -1386,10 +1408,13 @@ struct CstEncoder::Impl {
 // follow as they are handed over.
 // PLAN 04 §3.10: "Each member is handed to the writer as a stream."
 // PLAN format §Step5: "The body member is bracketed by two ``CST_MAGIC`` markers; the"
-CstEncoder::CstEncoder(Writer &writer, const Options &options, const std::string &target_name)
+// PLAN format §4.1b: "tag names appear in the map only when the disk-I/O hook is active (the"
+CstEncoder::CstEncoder(Writer &writer, const Options &options, const std::string &target_name,
+                       bool devio)
     : impl_(new Impl{ writer, options, isa_of(target_name), Head(), {}, {}, {}, 0, 0, 0, false,
                       {}, {} })
 {
+    impl_->devio = devio;
     writer.write(Member::BODY, magic());
     writer.write(Member::TEMPLATES, magic());
 }
@@ -1456,7 +1481,7 @@ void CstEncoder::finish()
     out.str(head.datetime);
     out.str(head.comment);
     out.str(head.target_name);
-    out.section(maps_section(impl_->options.physaddr));
+    out.section(maps_section(impl_->devio, impl_->options.physaddr));
     // PLAN format §Step2: "0 = the boundary sits before the first entry: no warmup applies to
     // the segment"
     // PLAN format §Step2: "Sentinel ULEB-encoded `UINT64_MAX` = no boundary was placed in this
@@ -1564,7 +1589,7 @@ void CstEncoder::devio_start(const DevioRequest &req, const Thread *owner)
     Out out;
 
     out.u8(BODY_TAG_DEVIO_START);
-    out.uleb(req.id);
+    out.uleb(impl_->requests[req.id] = impl_->next_request++);
     out.u8(req.dir);
     out.uleb(req.bytes);
     out.uleb(req.block);
@@ -1576,12 +1601,19 @@ void CstEncoder::devio_start(const DevioRequest &req, const Thread *owner)
     impl_->writer.write(Member::BODY, std::move(out.bytes));
 }
 
+// A request that started before the segment opened has no start in it, and no completion.
+// PLAN format §4.1b: "a ``DEVIO_STOP`` never precedes its ``DEVIO_START`` on the wire."
 void CstEncoder::devio_stop(uint64_t id)
 {
+    auto request = impl_->requests.find(id);
     Out out;
 
+    if (request == impl_->requests.end()) {
+        return;
+    }
     out.u8(BODY_TAG_DEVIO_STOP);
-    out.uleb(id);
+    out.uleb(request->second);
+    impl_->requests.erase(request);
     impl_->writer.write(Member::BODY, std::move(out.bytes));
 }
 

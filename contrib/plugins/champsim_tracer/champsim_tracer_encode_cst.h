@@ -45,9 +45,13 @@ public:
     // `writer` is the segment's and outlives the encoder.  `options` selects what is captured
     // (memdata, regdata, physaddr and their wrong-path forms).  `target_name` is the ISA the
     // header records; it also selects the bit map that derives the canonical flags byte.
+    // `devio` says the device hook is active: the run can hold device requests, and the header
+    // names their tags.
     // PLAN 04 §3.10: "`METAFLAGS` from the `FLAGS`-role destination's value by the per-ISA bit
     // map"
-    CstEncoder(Writer &writer, const Options &options, const std::string &target_name);
+    // PLAN format §4.1b: "tag names appear in the map only when the disk-I/O hook is active (the"
+    CstEncoder(Writer &writer, const Options &options, const std::string &target_name,
+               bool devio);
     ~CstEncoder() override;
 
     CstEncoder(const CstEncoder &) = delete;

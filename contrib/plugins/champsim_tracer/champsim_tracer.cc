@@ -584,6 +584,25 @@ void vm_reset(unsigned int, bool)
     machine_ends(Close::RESET);
 }
 
+// The device hook's three events: a request's start and its completion, on whichever thread of
+// the emulator's the device runs, and a doorbell, on the vCPU whose store rang it.
+// PLAN 04 §2.7: "`qemu_plugin_register_devio_cb` from the block backend with the per-vCPU
+// doorbell FIFO matched by device token"
+void devio_issue(const DevioRequest *req)
+{
+    request_starts(*req);
+}
+
+void devio_complete(uint64_t id)
+{
+    request_completes(id);
+}
+
+void devio_doorbell(unsigned int vcpu, uint64_t doorbell)
+{
+    doorbell_rung(vcpu, doorbell);
+}
+
 } // namespace
 
 // The run's state is made at first use and never destroyed, and neither is a vCPU's record:
@@ -647,6 +666,10 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_install(qemu_plugin_id_t id, const qemu_info_
     qemu_plugin_register_atexit_cb(id, at_exit, nullptr);
     qemu_plugin_register_vm_shutdown_cb(id, vm_shutdown);
     qemu_plugin_register_vm_reset_cb(id, vm_reset);
+    // PLAN 04 §3.1: "`atexit`/`vm_shutdown`/`vm_reset` (T7 closes), devio (T9)"
+    if (state.system && state.options.devio) {
+        qemu_plugin_register_devio_cb(id, devio_issue, devio_complete, devio_doorbell);
+    }
     // A system-mode capture has a marker window, or was refused above.
     // PLAN 04 §3.1: "nosplit sequences (T7 markers, system mode or `marker` window)"
     if (marker_window(state.options)) {

@@ -166,8 +166,10 @@ Segment *open_segment(const Window &window)
     segment->shift_since = qemu_plugin_time_shift_ns();
     segment->ordinal = ++state.opened;
     segment->writer = std::make_unique<Writer>(segment->name, state.options.compress);
+    // PLAN format §4.1b: "tag names appear in the map only when the disk-I/O hook is active (the"
     segment->encoder = std::make_unique<CstEncoder>(*segment->writer, state.options,
-                                                    state.target_name);
+                                                    state.target_name,
+                                                    state.system && state.options.devio);
     state.segments.push_back(std::move(segment));
     state.live = state.segments.size();
     set_due();

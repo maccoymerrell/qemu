@@ -487,6 +487,7 @@ void vcpu_init(qemu_plugin_id_t, unsigned int vcpu)
         std::lock_guard<std::mutex> hold(tracer().lock);
 
         seal(vcpu, SealHow::CUT);
+        (*slot)->build.thread_ends = false;
     }
     // A segment opened before any vCPU started, the whole run's among them, has its page
     // mappings from the first that does: the program is loaded by then, and none of it has
@@ -510,6 +511,8 @@ void vcpu_init(qemu_plugin_id_t, unsigned int vcpu)
     // PLAN 03 §T4: "It is called at every `AS_CHANGE`, at vCPU start, and at the vCPU's next tick
     // after a latch change"
     refresh(vcpu);
+    // PLAN 04 §3.1: "system mode or `marker` window), `cpu_events_set(on)` per vCPU at init"
+    qemu_plugin_cpu_events_set(vcpu, true);
 }
 
 // The program's exit closes every segment still open.
@@ -521,11 +524,16 @@ void at_exit(qemu_plugin_id_t, void *)
     std::lock_guard<std::mutex> hold(state.lock);
 
     // No block boundary is coming for a thread the exit stops: what each vCPU has open is
-    // sealed where it stands.  The exit instruction itself is delivered with the event queue.
+    // sealed where it stands, as its thread's last.  The thread that made the exit call was
+    // delivered it, and has nothing open.
     // PLAN 04 §3.7: "`close_segment` with no boundary coming (SHUTDOWN/RESET/CEILING) seals
     // every vCPU's `open` as CUT first."
+    // PLAN 03 §T7: "every thread still live ends here (`thread_end` on its final entry)"
     for (int vcpu = 0; vcpu < qemu_plugin_num_vcpus(); vcpu++) {
-        if (*static_cast<Vcpu **>(qemu_plugin_scoreboard_find(vcpu_board, vcpu)) != nullptr) {
+        Vcpu *record = *static_cast<Vcpu **>(qemu_plugin_scoreboard_find(vcpu_board, vcpu));
+
+        if (record != nullptr) {
+            record->build.thread_ends = true;
             seal(vcpu, SealHow::CUT);
         }
     }

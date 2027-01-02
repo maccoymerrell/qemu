@@ -10,8 +10,8 @@
  */
 
 // What is written of T4: the list of address spaces, the minting of a thread with its
-// register file, and the gate of a run with no marker window.  The content gate, the events
-// and the return to user land with the markers and the instrument's event queue.
+// register file, the gate of a run with no marker window, and the events of user mode.  The
+// content gate, the system-mode events and the return to user land with the markers.
 
 #include "champsim_tracer_context.h"
 
@@ -124,6 +124,35 @@ void refresh(unsigned int vcpu)
     const Options &options = tracer().options;
 
     vcpu_of(vcpu).ctx.gated = !(options.window && options.window->mode == WindowMode::MARKER);
+}
+
+// PLAN 04 §3.5: "the per-type arms of 03 T4.apply, in that order, each one block of code"
+// The arms written are user mode's, where the OS is outside the trace and what it does to a
+// thread arrives as an event.  The caller holds the Tracer's lock.
+void apply(unsigned int vcpu, const Event *e)
+{
+    Vcpu &self = vcpu_of(vcpu);
+
+    switch (e->type) {
+    case EVENT_THREAD_EXIT:
+        // The event is drained in the delivery of the call the thread ends with, which seals
+        // its block.
+        // PLAN 03 §T4: "`THREAD_EXIT`: the thread's current entry seals with `thread_end`."
+        self.build.thread_ends = true;
+        break;
+    case EVENT_SIGNAL:
+    case EVENT_SIGRETURN:
+        // Execution left the block the thread was in, if it was in one: its entry ends there,
+        // ahead of the registers the OS changed.
+        // PLAN 03 §T4: "the changed registers go to T9 as a register-file update; the next
+        // `after` at `target_pc` is a continuation if `cuts` has it, else a block start"
+        seal(vcpu, SealHow::CUT);
+        emit::regfile(*self.ctx.thread,
+                      register_rows(e->changed, e->changed_values, e->n_changed));
+        break;
+    default:
+        break;
+    }
 }
 
 // The registers are the calling vCPU's own and are read before the lock is taken; the thread

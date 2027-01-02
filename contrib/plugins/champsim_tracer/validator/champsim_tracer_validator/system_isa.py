@@ -241,6 +241,52 @@ def aarch64_plain(raw):
     return None
 
 
+# ---- x86-64 ----
+
+X86_REGISTERS = names({4: 'REG_SP', 5: 'REG_FP_REG'})[:16]
+
+
+def x86_64_privileged(pc):
+    """The upper canonical half."""
+    return pc >> 63 == 1
+
+
+def x86_64_vector(kernel, pc, _was):
+    """The gates of the IDT, by the kernel's names for the entries it writes there: eight bytes
+    of a table for each device interrupt, and a function for every other vector."""
+    if 0 <= pc - kernel.at['irq_entries_start'][0] < 0xcb0 or \
+            0 <= pc - kernel.at['spurious_entries_start'][0] < 0x140:
+        return ASYNC
+    if not hasattr(kernel, 'gates'):
+        kernel.gates = {a: ASYNC if name.startswith('asm_sysvec_') else SYNC
+                        for name, at in kernel.at.items() for a in at
+                        if name.startswith(('asm_exc_', 'asm_sysvec_', 'asm_int'))}
+    return kernel.gates.get(pc)
+
+
+def x86_64_plain(raw):
+    """PUSH, POP, CALL and RET, which address the stack, and MOV of a general register and a
+    memory operand of a base and a displacement."""
+    rex = raw[0] if raw[0] & 0xf0 == 0x40 else 0
+    code = raw[1:] if rex else raw
+    if 0x50 <= code[0] < 0x58 or code[0] in (0x68, 0x6a, 0xe8):
+        return Plain(True, 'REG_SP', -8, 1)
+    if 0x58 <= code[0] < 0x60 or code[0] in (0xc2, 0xc3):
+        return Plain(False, 'REG_SP', 0, 1)
+    if code[0] not in (0x88, 0x89, 0x8a, 0x8b) or code[1] >> 6 == 3:
+        return None
+    mod, rm, at = code[1] >> 6, code[1] & 7, 2
+    if rm == 4:
+        if code[2] & 0x38 != 0x20 or rex & 2:   # a SIB byte with an index
+            return None
+        rm, at = code[2] & 7, 3
+    if mod == 0 and rm == 5:                    # no base: RIP, or a displacement alone
+        return None
+    width = (0, 1, 4)[mod]
+    offset = signed(int.from_bytes(code[at:at + width], 'little'), 8 * width) if width else 0
+    return Plain(code[0] < 0x8a, X86_REGISTERS[rm | (rex & 1) << 3], offset, 1)
+
+
 # Where each kernel is once for an interrupt taken.  RISC-V's and MIPS's have one function every
 # interrupt goes to; AArch64's table has entries of an interrupt's alone, and x86-64's kernel a
 # function for the device interrupts and a gate for each other.
@@ -253,8 +299,21 @@ def aarch64_taken(kernel):
     return {base + (n << 7) for base in kernel.at['vectors'] for n in range(16) if n & 3}
 
 
+def x86_64_taken(kernel):
+    return kernel.named('common_interrupt') | {
+        a for name, at in kernel.at.items() for a in at if name.startswith('asm_sysvec_')}
+
+
+# RFLAGS as a program holds it: bit 1 is always set, interrupts are on, and the bits the
+# architecture reserves are clear.
+RFLAGS_BITS = (MASK ^ 0x3fffff) | 0x822a
+
 # A kernel that places itself at random is told not to: its functions are found where System.map
-# has them.
+# has them.  A kernel that would isolate its page tables from the process's is told not to
+# either.
+# PLAN 02 §5.1: "so kernel work is traced; KPTI off is the canonical"
+# PLAN 02 §3.2: "its own architectural writes (x86 `SYSCALL` writes RCX and R11) are its
+# destinations in either mode"
 TARGETS = {
     'riscv64': Target(
         'qemu-system-riscv64', ['-M', 'virt', '-m', '512M'], 'ttyS0', '', 'riscv64-linux-gnu-',
@@ -278,4 +337,19 @@ TARGETS = {
         bank('REG_VEC', 32) + bank('REG_PRED', 16) + ('REG_FLAGS', 'REG_FCSR', 'REG_TLS'),
         ('REG_VEC31', (1 << 128) - 1, KEPT << 64 | KEPT),
         'insn:d5384020:ffffffe0:0', aarch64_taken),         # mrs xN, elr_el1
+    'x86_64': Target(
+        'qemu-system-x86_64', ['-M', 'pc', '-cpu', 'max', '-m', '512M'], 'ttyS0',
+        'nokaslr nopti', 'x86_64-linux-gnu-', 'rax',
+        ('sysvec_apic_timer_interrupt', 'common_interrupt'), 14, x86_64_privileged,
+        x86_64_vector, X86_REGISTERS, x86_64_plain,
+        ('0f05', (('REG_GPR1', MASK, lambda pc: pc + 2),
+                  ('REG_GPR11', RFLAGS_BITS, lambda pc: 0x202),
+                  # the privilege level, the selector (Linux's __KERNEL_CS) and the base
+                  ('REG_SEG0', 0x60ffff << 96 | MASK, lambda pc: 0x10 << 96))),
+        # stac; clac.  The kernel's tables and the program's are two pages in a row.
+        # PLAN 02 §5.4: "Kernel work a thread does under KPTI's kernel tables stays that thread's."
+        ('1:0f01cb', '0:0f01ca'), (), None, ('nokaslr pti=on', 0x1000), 2,
+        bank('REG_VEC', 16) + bank('REG_FPR', 8) + bank('REG_SEG', 6) + ('REG_FLAGS', 'REG_FCSR'),
+        ('REG_VEC15', (1 << 128) - 1, KEPT), 'stack', x86_64_taken,
+        (0xffffffffff600000,)),                         # the vsyscall page
 }

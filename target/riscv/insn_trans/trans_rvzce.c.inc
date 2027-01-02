@@ -229,7 +229,13 @@ static bool gen_pop(DisasContext *ctx, arg_cmpp *a, bool ret, bool ret_val)
         }
 #endif
         tcg_gen_mov_tl(cpu_pc, ret_addr);
-        tcg_gen_lookup_and_goto_ptr();
+        /*
+         * PLAN lessons §2: "RISC-V instruction-count trigger arms a past
+         * deadline and miscounts privilege"
+         * A block's exit is where its instruction retires, and the trigger
+         * matches there.
+         */
+        lookup_and_goto_ptr(ctx);
         ctx->base.is_jmp = DISAS_NORETURN;
     }
 
@@ -373,7 +379,13 @@ static bool trans_cm_jalt(DisasContext *ctx, arg_cm_jalt *a)
 
     tcg_gen_mov_tl(cpu_pc, addr);
 
-    tcg_gen_lookup_and_goto_ptr();
+    /*
+     * PLAN lessons §2: "RISC-V instruction-count trigger arms a past deadline
+     * and miscounts privilege"
+     * A block's exit is where its instruction retires, and the trigger matches
+     * there.
+     */
+    lookup_and_goto_ptr(ctx);
     ctx->base.is_jmp = DISAS_NORETURN;
     return true;
 }

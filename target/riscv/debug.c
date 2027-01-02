@@ -30,7 +30,6 @@
 #include "trace.h"
 #include "exec/exec-all.h"
 #include "exec/helper-proto.h"
-#include "system/cpu-timers.h"
 
 /*
  * The following M-mode trigger CSRs are implemented:
@@ -685,117 +684,102 @@ itrigger_set_count(CPURISCVState *env, int index, int value)
                                    ITRIGGER_COUNT, value);
 }
 
-static bool check_itrigger_priv(CPURISCVState *env, int index)
+/*
+ * PLAN lessons §2: "RISC-V instruction-count trigger arms a past deadline and
+ * miscounts privilege"
+ *
+ * The trigger is the debug specification's (Sdtrig, icount).  It matches when
+ * an instruction retires after having been fetched at a level the trigger is
+ * enabled for, and when a trap is taken from such a level.  A match takes one
+ * off a count above 1; at 1 it ends the count and leaves the trigger pending,
+ * and a pending trigger fires, as a breakpoint whose tval is 0, before the
+ * next instruction at a level it is enabled for.  The count is kept by this
+ * one means whatever the clock, so there is no deadline to arm.
+ */
+
+/* The instruction-count triggers that an event at the hart's level matches. */
+static uint32_t itrigger_matching(CPURISCVState *env)
 {
-    target_ulong tdata1 = env->tdata1[index];
-    if (env->virt_enabled) {
-        /* check VU/VS bit against current privilege level */
-        return (get_field(tdata1, ITRIGGER_VS) == env->priv) ||
-               (get_field(tdata1, ITRIGGER_VU) == env->priv);
-    } else {
-        /* check U/S/M bit against current privilege level */
-        return (get_field(tdata1, ITRIGGER_M) == env->priv) ||
-               (get_field(tdata1, ITRIGGER_S) == env->priv) ||
-               (get_field(tdata1, ITRIGGER_U) == env->priv);
+    uint32_t matching = 0;
+
+    for (int i = 0; i < RV_MAX_TRIGGERS; i++) {
+        if (get_trigger_type(env, i) == TRIGGER_TYPE_INST_CNT &&
+            trigger_common_match(env, TRIGGER_TYPE_INST_CNT, i)) {
+            matching |= BIT(i);
+        }
+    }
+
+    return matching;
+}
+
+static void itrigger_match(CPURISCVState *env, uint32_t matching)
+{
+    for (int i = 0; i < RV_MAX_TRIGGERS; i++) {
+        int count = itrigger_get_count(env, i);
+
+        if (!(matching & BIT(i)) || !count) {
+            continue;
+        }
+        itrigger_set_count(env, i, count - 1);
+        if (count == 1) {
+            env->tdata1[i] |= ITRIGGER_PENDING;
+        }
     }
 }
 
+/* Whether any instruction-count trigger is counting or waiting to fire. */
 bool riscv_itrigger_enabled(CPURISCVState *env)
 {
-    int count;
     for (int i = 0; i < RV_MAX_TRIGGERS; i++) {
-        if (get_trigger_type(env, i) != TRIGGER_TYPE_INST_CNT) {
-            continue;
+        if (get_trigger_type(env, i) == TRIGGER_TYPE_INST_CNT &&
+            (itrigger_get_count(env, i) ||
+             (env->tdata1[i] & ITRIGGER_PENDING))) {
+            return true;
         }
-        if (check_itrigger_priv(env, i)) {
-            continue;
-        }
-        count = itrigger_get_count(env, i);
-        if (!count) {
-            continue;
-        }
-        return true;
     }
 
     return false;
 }
 
+/*
+ * PLAN lessons §2: "RISC-V instruction-count trigger arms a past deadline and
+ * miscounts privilege"
+ *
+ * An instruction is about to begin.  A pending trigger enabled at this level
+ * fires in its place; otherwise the triggers that match here are the ones its
+ * retirement is a match of.  An instruction the emulator begins twice is asked
+ * twice, and answered the same.
+ */
+void helper_itrigger_fetch(CPURISCVState *env)
+{
+    bool fires = false;
+
+    for (int i = 0; i < RV_MAX_TRIGGERS; i++) {
+        if (get_trigger_type(env, i) == TRIGGER_TYPE_INST_CNT &&
+            (env->tdata1[i] & ITRIGGER_PENDING) &&
+            trigger_priv_match(env, TRIGGER_TYPE_INST_CNT, i)) {
+            env->tdata1[i] &= ~ITRIGGER_PENDING;
+            fires = true;
+        }
+    }
+    if (fires) {
+        env->itrigger_enabled = riscv_itrigger_enabled(env);
+        env->badaddr = 0;
+        riscv_raise_exception(env, RISCV_EXCP_BREAKPOINT, GETPC());
+    }
+    env->itrigger_fetched = itrigger_matching(env);
+}
+
+/* The instruction retired. */
 void helper_itrigger_match(CPURISCVState *env)
 {
-    int count;
-    for (int i = 0; i < RV_MAX_TRIGGERS; i++) {
-        if (get_trigger_type(env, i) != TRIGGER_TYPE_INST_CNT) {
-            continue;
-        }
-        if (!trigger_common_match(env, TRIGGER_TYPE_INST_CNT, i)) {
-            continue;
-        }
-        count = itrigger_get_count(env, i);
-        if (!count) {
-            continue;
-        }
-        itrigger_set_count(env, i, count--);
-        if (!count) {
-            env->itrigger_enabled = riscv_itrigger_enabled(env);
-            do_trigger_action(env, i);
-        }
-    }
+    itrigger_match(env, env->itrigger_fetched);
 }
 
-static void riscv_itrigger_update_count(CPURISCVState *env)
+/* A trap is taken from the level the hart is at. */
+void riscv_itrigger_trap(CPURISCVState *env)
 {
-    int count, executed;
-    /*
-     * Record last icount, so that we can evaluate the executed instructions
-     * since last privilege mode change or timer expire.
-     */
-    int64_t last_icount = env->last_icount, current_icount;
-    current_icount = env->last_icount = icount_get_raw();
-
-    for (int i = 0; i < RV_MAX_TRIGGERS; i++) {
-        if (get_trigger_type(env, i) != TRIGGER_TYPE_INST_CNT) {
-            continue;
-        }
-        count = itrigger_get_count(env, i);
-        if (!count) {
-            continue;
-        }
-        /*
-         * Only when privilege is changed or itrigger timer expires,
-         * the count field in itrigger tdata1 register is updated.
-         * And the count field in itrigger only contains remaining value.
-         */
-        if (check_itrigger_priv(env, i)) {
-            /*
-             * If itrigger enabled in this privilege mode, the number of
-             * executed instructions since last privilege change
-             * should be reduced from current itrigger count.
-             */
-            executed = current_icount - last_icount;
-            itrigger_set_count(env, i, count - executed);
-            if (count == executed) {
-                do_trigger_action(env, i);
-            }
-        } else {
-            /*
-             * If itrigger is not enabled in this privilege mode,
-             * the number of executed instructions will be discard and
-             * the count field in itrigger will not change.
-             */
-            timer_mod(env->itrigger_timer[i],
-                      current_icount + count);
-        }
-    }
-}
-
-static void riscv_itrigger_timer_cb(void *opaque)
-{
-    riscv_itrigger_update_count((CPURISCVState *)opaque);
-}
-
-void riscv_itrigger_update_priv(CPURISCVState *env)
-{
-    riscv_itrigger_update_count(env);
+    itrigger_match(env, itrigger_matching(env));
 }
 
 static target_ulong itrigger_validate(CPURISCVState *env,
@@ -809,11 +793,15 @@ static target_ulong itrigger_validate(CPURISCVState *env,
     /* validate unimplemented (always zero) bits */
     warn_always_zero_bit(ctrl, ITRIGGER_ACTION, "action");
     warn_always_zero_bit(ctrl, ITRIGGER_HIT, "hit");
-    warn_always_zero_bit(ctrl, ITRIGGER_PENDING, "pending");
 
+    /*
+     * PLAN lessons §2: "RISC-V instruction-count trigger arms a past deadline
+     * and miscounts privilege"
+     * Pending is the guest's to write as it is the guest's to read.
+     */
     /* keep the mode and attribute bits */
     val |= ctrl & (ITRIGGER_VU | ITRIGGER_VS | ITRIGGER_U | ITRIGGER_S |
-                   ITRIGGER_M | ITRIGGER_COUNT);
+                   ITRIGGER_M | ITRIGGER_COUNT | ITRIGGER_PENDING);
 
     return val;
 }
@@ -821,23 +809,14 @@ static target_ulong itrigger_validate(CPURISCVState *env,
 static void itrigger_reg_write(CPURISCVState *env, target_ulong index,
                                int tdata_index, target_ulong val)
 {
-    target_ulong new_val;
-
     switch (tdata_index) {
     case TDATA1:
-        /* set timer for icount */
-        new_val = itrigger_validate(env, val);
-        if (new_val != env->tdata1[index]) {
-            env->tdata1[index] = new_val;
-            if (icount_enabled()) {
-                env->last_icount = icount_get_raw();
-                /* set the count to timer */
-                timer_mod(env->itrigger_timer[index],
-                          env->last_icount + itrigger_get_count(env, index));
-            } else {
-                env->itrigger_enabled = riscv_itrigger_enabled(env);
-            }
-        }
+        /*
+         * PLAN lessons §2: "RISC-V instruction-count trigger arms a past
+         * deadline and miscounts privilege"
+         * The count is the field: nothing is armed beside it.
+         */
+        env->tdata1[index] = itrigger_validate(env, val);
         break;
     case TDATA2:
         qemu_log_mask(LOG_UNIMP,
@@ -853,27 +832,10 @@ static void itrigger_reg_write(CPURISCVState *env, target_ulong index,
     return;
 }
 
-static int itrigger_get_adjust_count(CPURISCVState *env)
-{
-    int count = itrigger_get_count(env, env->trigger_cur), executed;
-    if ((count != 0) && check_itrigger_priv(env, env->trigger_cur)) {
-        executed = icount_get_raw() - env->last_icount;
-        count += executed;
-    }
-    return count;
-}
-
 target_ulong tdata_csr_read(CPURISCVState *env, int tdata_index)
 {
-    int trigger_type;
     switch (tdata_index) {
     case TDATA1:
-        trigger_type = extract_trigger_type(env,
-                                            env->tdata1[env->trigger_cur]);
-        if ((trigger_type == TRIGGER_TYPE_INST_CNT) && icount_enabled()) {
-            return deposit64(env->tdata1[env->trigger_cur], 10, 14,
-                             itrigger_get_adjust_count(env));
-        }
         return env->tdata1[env->trigger_cur];
     case TDATA2:
         return env->tdata2[env->trigger_cur];
@@ -918,12 +880,28 @@ void tdata_csr_write(CPURISCVState *env, int tdata_index, target_ulong val)
     default:
         g_assert_not_reached();
     }
+
+    /*
+     * PLAN lessons §2: "RISC-V instruction-count trigger arms a past deadline
+     * and miscounts privilege"
+     * The instruction that writes a trigger is not counted against what it
+     * wrote, and any write of a tdata1 can change whether an instruction-count
+     * trigger is left counting.
+     */
+    if (tdata_index == TDATA1) {
+        env->itrigger_fetched &= ~BIT(env->trigger_cur);
+        env->itrigger_enabled = riscv_itrigger_enabled(env);
+    }
 }
 
 target_ulong tinfo_csr_read(CPURISCVState *env)
 {
-    /* assume all triggers support the same types of triggers */
+    /*
+     * assume all triggers support the same types of triggers; the
+     * instruction-count type is one of them
+     */
     return BIT(TRIGGER_TYPE_AD_MATCH) |
+           BIT(TRIGGER_TYPE_INST_CNT) |
            BIT(TRIGGER_TYPE_AD_MATCH6);
 }
 
@@ -1049,16 +1027,6 @@ bool riscv_cpu_debug_check_watchpoint(CPUState *cs, CPUWatchpoint *wp)
     return false;
 }
 
-void riscv_trigger_realize(CPURISCVState *env)
-{
-    int i;
-
-    for (i = 0; i < RV_MAX_TRIGGERS; i++) {
-        env->itrigger_timer[i] = timer_new_ns(QEMU_CLOCK_VIRTUAL,
-                                              riscv_itrigger_timer_cb, env);
-    }
-}
-
 void riscv_trigger_reset_hold(CPURISCVState *env)
 {
     target_ulong tdata1 = build_tdata1(env, TRIGGER_TYPE_AD_MATCH, 0, 0);
@@ -1084,8 +1052,13 @@ void riscv_trigger_reset_hold(CPURISCVState *env)
         env->tdata3[i] = 0;
         env->cpu_breakpoint[i] = NULL;
         env->cpu_watchpoint[i] = NULL;
-        timer_del(env->itrigger_timer[i]);
     }
 
     env->mcontext = 0;
+    /*
+     * PLAN lessons §2: "RISC-V instruction-count trigger arms a past deadline
+     * and miscounts privilege"
+     * No trigger is of the instruction-count type after a reset.
+     */
+    env->itrigger_enabled = false;
 }

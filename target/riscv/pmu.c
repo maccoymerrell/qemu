@@ -200,7 +200,13 @@ static void riscv_pmu_icount_update_priv(CPURISCVState *env,
     if (icount_enabled()) {
         current_icount = icount_get_raw();
     } else {
-        current_icount = cpu_get_host_ticks();
+        /*
+         * PLAN 04 §2.6: "the instrumentation's wall time never reaches the
+         * guest clock"
+         * The emulator's tick counter stands still where the machine's clock
+         * does; the host's own cycle counter never does.
+         */
+        current_icount = cpu_get_ticks();
     }
 
     if (env->virt_enabled) {
@@ -240,7 +246,12 @@ static void riscv_pmu_cycle_update_priv(CPURISCVState *env,
     if (icount_enabled()) {
         current_ticks = icount_get();
     } else {
-        current_ticks = cpu_get_host_ticks();
+        /*
+         * PLAN 04 §2.6: "the instrumentation's wall time never reaches the
+         * guest clock"
+         * As the instruction counter's source above.
+         */
+        current_ticks = cpu_get_ticks();
     }
 
     if (env->virt_enabled) {

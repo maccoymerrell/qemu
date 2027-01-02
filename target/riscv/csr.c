@@ -1020,9 +1020,22 @@ static RISCVException write_vcsr(CPURISCVState *env, int csrno,
 
 #if defined(CONFIG_USER_ONLY)
 /* User Timers and Counters */
-static target_ulong get_ticks(bool shift)
+/*
+ * PLAN 04 §2.6: "served by `RDTSC`/`RDTSCP`,
+ * `CNTVCT_EL0`/`CNTVCTSS_EL0`/`PMCCNTR_EL0`, `rdcycle`/`rdtime`/ `rdinstret`"
+ * With no plugin loaded the counters are the host's, as upstream has them.
+ */
+static int64_t user_ticks(CPURISCVState *env)
 {
-    int64_t val = cpu_get_host_ticks();
+    if (qemu_plugin_loaded()) {
+        return cpu_plugin_user_det_ticks(env_cpu(env));
+    }
+    return cpu_get_host_ticks();
+}
+
+static target_ulong get_ticks(CPURISCVState *env, bool shift)
+{
+    int64_t val = user_ticks(env);
     target_ulong result = shift ? val >> 32 : val;
 
     return result;
@@ -1031,28 +1044,28 @@ static target_ulong get_ticks(bool shift)
 static RISCVException read_time(CPURISCVState *env, int csrno,
                                 target_ulong *val)
 {
-    *val = cpu_get_host_ticks();
+    *val = user_ticks(env);
     return RISCV_EXCP_NONE;
 }
 
 static RISCVException read_timeh(CPURISCVState *env, int csrno,
                                  target_ulong *val)
 {
-    *val = cpu_get_host_ticks() >> 32;
+    *val = user_ticks(env) >> 32;
     return RISCV_EXCP_NONE;
 }
 
 static RISCVException read_hpmcounter(CPURISCVState *env, int csrno,
                                       target_ulong *val)
 {
-    *val = get_ticks(false);
+    *val = get_ticks(env, false);
     return RISCV_EXCP_NONE;
 }
 
 static RISCVException read_hpmcounterh(CPURISCVState *env, int csrno,
                                        target_ulong *val)
 {
-    *val = get_ticks(true);
+    *val = get_ticks(env, true);
     return RISCV_EXCP_NONE;
 }
 
@@ -1264,7 +1277,13 @@ static target_ulong riscv_pmu_ctr_get_fixed_counters_val(CPURISCVState *env,
         if (icount_enabled()) {
                 curr_val = inst ? icount_get_raw() : icount_get();
         } else {
-            curr_val = cpu_get_host_ticks();
+            /*
+             * PLAN 04 §2.6: "the instrumentation's wall time never reaches
+             * the guest clock"
+             * The emulator's tick counter stands still where the machine's
+             * clock does; the host's own cycle counter never does.
+             */
+            curr_val = cpu_get_ticks();
         }
 
         goto done;

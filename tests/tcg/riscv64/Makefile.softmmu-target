@@ -20,5 +20,13 @@ EXTRA_RUNS += run-issue1060
 run-issue1060: issue1060
 	$(call run-test, $<, $(QEMU) $(QEMU_OPTS)$<)
 
+# The instruction-count trigger keeps its count by one means whatever the
+# clock: the test runs under both.
+EXTRA_RUNS += run-itrigger-priv run-itrigger-priv-icount
+run-itrigger-priv: itrigger-priv
+	$(call run-test, $@, $(QEMU) $(QEMU_OPTS)$<)
+run-itrigger-priv-icount: itrigger-priv
+	$(call run-test, $@, $(QEMU) -icount shift=1 $(QEMU_OPTS)$<)
+
 # We don't currently support the multiarch system tests
 undefine MULTIARCH_TESTS

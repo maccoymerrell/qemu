@@ -270,7 +270,13 @@ static bool trans_mnret(DisasContext *ctx, arg_mnret *a)
                                      mstatus.arch_id), &src, NULL);
     decode_save_opc(ctx, 0);
     gen_helper_mnret(cpu_pc, tcg_env);
-    tcg_gen_exit_tb(NULL, 0); /* no chaining */
+    /*
+     * PLAN lessons §2: "RISC-V instruction-count trigger arms a past deadline
+     * and miscounts privilege"
+     * A block's exit is where its instruction retires, and the trigger matches
+     * there.
+     */
+    exit_tb(ctx); /* no chaining */
     ctx->base.is_jmp = DISAS_NORETURN;
     return true;
 #else

@@ -443,8 +443,13 @@ struct CPUArchState {
     target_ulong mcontext;
     struct CPUBreakpoint *cpu_breakpoint[RV_MAX_TRIGGERS];
     struct CPUWatchpoint *cpu_watchpoint[RV_MAX_TRIGGERS];
-    QEMUTimer *itrigger_timer[RV_MAX_TRIGGERS];
-    int64_t last_icount;
+    /*
+     * PLAN lessons §2: "RISC-V instruction-count trigger arms a past deadline
+     * and miscounts privilege"
+     * The instruction-count triggers that matched where the instruction now
+     * executing was fetched: its retirement is one match of each.
+     */
+    uint32_t itrigger_fetched;
     bool itrigger_enabled;
 
     /* machine specific rdtime callback */

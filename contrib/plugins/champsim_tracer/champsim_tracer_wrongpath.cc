@@ -173,6 +173,13 @@ bool goes_on(unsigned int vcpu, Session session, Entry::WrongPath &wp, const Res
     std::optional<uint64_t> next;
 
     if (result.ended_by != SPEC_END_TERMINATOR) {
+        // A block stopped inside by the instructions left to it has its rest all the same; one
+        // a fetch that raised cut has what was fetched, and no more.
+        // PLAN format §6: "is a block whose continuation was never translated, which leaves what
+        // was translated as a template of its own"
+        if (result.ended_by != SPEC_END_IFETCH_FAULT) {
+            decode_whole(vcpu);
+        }
         std::lock_guard<std::mutex> hold(tracer().lock);
 
         seal(vcpu, SealHow::CUT);

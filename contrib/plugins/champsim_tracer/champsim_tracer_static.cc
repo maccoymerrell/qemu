@@ -105,6 +105,8 @@ std::optional<uint64_t> untaken_side(const Entry &entry, const std::vector<const
     return block.back()->next_pc();
 }
 
+} // namespace
+
 // The block that starts at `pc`, decoded through P4 to its terminator and the terminator's
 // slot; empty where it does not end so far as a fetch reaches, or within BLOCK_MAX.  A block
 // longer than one decode gives comes in parts, and a branch that ends a part without its slot
@@ -135,6 +137,8 @@ std::vector<Insn> decoded_block(unsigned int vcpu, uint64_t pc)
     }
     return block;
 }
+
+namespace {
 
 // The PCs a minted block leads to: its fall-through and a DIRECT terminator's static target.
 // PLAN 03 §T8: "then follow `fall_through_pc` and, for a `DIRECT` terminator, `static_target`"

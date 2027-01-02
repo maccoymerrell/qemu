@@ -298,12 +298,13 @@ Segment *recorded_in(const VcpuBuild &build)
 
 // Seal for a session: the block goes to the wrong path the session fills, under its template in
 // the store of the segment the excursion is recorded in.  A block that executed nothing is no
-// block.  A session decodes nothing ahead: its block is what it ran from the block's start
-// (`VcpuBuild::block`), and the whole block where the log has it with those instructions first,
-// so that a block a fetch cut short is no shorter revision of one known whole.  The caller holds
-// the Tracer's lock.
+// block.  The block is what the session ran from the block's start (`VcpuBuild::block`), with
+// the rest of it where the session left it before its end (`decode_whole`).  The log of
+// decodes is not asked: the name is the same whatever was decoded before, by the sessions of
+// this segment or of another.  The caller holds the Tracer's lock.
 // PLAN 03 §T6: "T3's callbacks have built and sealed the block's entry `b` (templates first seen
 // here are created with `origin = WP`)"
+// PLAN 02 §8.3: "a region's trace is the same whether traced alone or as one of N"
 void seal_speculated(Vcpu &self)
 {
     VcpuBuild &build = self.build;
@@ -311,14 +312,8 @@ void seal_speculated(Vcpu &self)
     Segment *segment = recorded_in(build);
 
     if (segment != nullptr && entry.last != entry.first) {
-        const std::vector<const Insn *> &ran = build.block;
-        const std::vector<const Insn *> whole =
-            tracer().decoded.block(build.start_pc, ran.front()->delay_slot);
-        const bool begins = whole.size() >= ran.size() &&
-                            std::equal(ran.begin(), ran.end(), whole.begin());
-
-        entry.tmpl = segment->store.find_or_create(build.start_pc, begins ? whole : ran,
-                                                   Origin::WP, build.system);
+        entry.tmpl = segment->store.find_or_create(build.start_pc, build.block, Origin::WP,
+                                                   build.system);
         build.wrong_path->blocks.push_back(std::move(entry));
     }
     build.open.reset();
@@ -384,6 +379,9 @@ void speculated(unsigned int vcpu, const Insn *insn, const InsnExec *exec)
         return;
     }
     build.open->outcome = outcome_of(insn, exec);
+    // A branch that annulled its slot ends its block without it.
+    // PLAN 02 §2: "A not-taken branch-likely annuls its slot: the slot is never recorded."
+    decode_whole(vcpu);
 
     // T8 at a seal of a wrong path.  The block is its template's, read while the lock is held;
     // the minter takes the lock itself.
@@ -622,6 +620,34 @@ void traced(std::unique_lock<std::mutex> &hold, unsigned int vcpu, const Insn *i
 }
 
 } // namespace
+
+// A session's block that the session leaves before its end, made whole: its rest is decoded
+// through the live context, as the correct path's is (decode_block), and follows what ran in
+// `VcpuBuild::block`.  A session executes one instruction to a translation, so nothing it
+// translates says how its block goes on: a branch that annulled its slot left without it, and
+// a block of more instructions than the session had left to run was stopped inside.  The
+// block has the rest all the same.  One with no end so far as a block is decoded, or whose
+// rest no fetch reaches, stays what ran.  Called without the Tracer's lock, which no decode is
+// made under.
+// PLAN format §6: "the entry names the whole block and declares the range that ran"
+// PLAN 02 §0: "its extent follows from its bytes, it is never minted at another length"
+void decode_whole(unsigned int vcpu)
+{
+    std::vector<const Insn *> &block = vcpu_of(vcpu).build.block;
+
+    if (block.empty() || block.back()->ends_block()) {
+        return;
+    }
+    // After a branch it is the branch that is decoded again, which brings its slot.
+    const size_t again = block.back()->slot_follows ? 1 : 0;
+    std::vector<Insn> rest =
+        decoded_block(vcpu, again ? block.back()->pc : block.back()->next_pc());
+    std::lock_guard<std::mutex> hold(tracer().lock);
+
+    for (size_t i = again; i < rest.size(); i++) {
+        block.push_back(tracer().decoded.put(std::move(rest[i])));
+    }
+}
 
 // PLAN 02 §2: "fault in a slot re-executes the branch: neither retires, and the entry's range"
 void branch_restarts(VcpuBuild &build)

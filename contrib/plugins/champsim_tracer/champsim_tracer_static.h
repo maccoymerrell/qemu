@@ -60,6 +60,13 @@ namespace champsim_tracer {
 // `start_pc` is written in its place."
 void mint_untaken(unsigned int vcpu, const Entry &entry, const std::vector<const Insn *> &block);
 
+// The block that starts at `pc`, decoded through the vCPU's live context and executing nothing;
+// empty where it does not end so far as a fetch reaches, or within the most instructions a
+// block is decoded to.
+// PLAN 04 §2.1: "returns the facts up to and including the first `kind != NONE` instruction
+// and, on MIPS, its slot"
+std::vector<Insn> decoded_block(unsigned int vcpu, uint64_t pc);
+
 } // namespace champsim_tracer
 
 #endif // CHAMPSIM_TRACER_STATIC_H

@@ -248,6 +248,12 @@ enum class SealHow : uint8_t { TERMINATOR, CUT };
 // PLAN 03 §T3: "An entry with `last == first` is discarded (nothing executed is not an event)."
 void seal(unsigned int vcpu, SealHow how);
 
+// The rest of the block a session leaves before its end, decoded through the live context and
+// put behind what ran, so that the seal names the whole block.  Called without the Tracer's
+// lock.
+// PLAN format §6: "the entry names the whole block and declares the range that ran"
+void decode_whole(unsigned int vcpu);
+
 // A branch whose delay slot does not retire executes again, so neither has retired.  The
 // position goes back to the branch, and the branch leaves the open entry; an entry that was
 // the branch alone is no entry.  The slot does not retire where it raises, and where

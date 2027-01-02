@@ -34,7 +34,8 @@ def tool(command, **more):
 
 
 def link(isa, source, elf):
-    done = tool([isa.TOOL + 'gcc'] + isa.CC_FLAGS + LINK + [source, '-o', elf])
+    """Link the program; a place CC_FLAGS gives the text is taken over LINK's."""
+    done = tool([isa.TOOL + 'gcc'] + LINK + isa.CC_FLAGS + [source, '-o', elf])
     if done.returncode != 0:
         raise Failure('the program does not build: %s'
                       % done.stderr.decode(errors='replace')[-600:])

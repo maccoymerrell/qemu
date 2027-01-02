@@ -99,9 +99,12 @@ void push(Segment &segment, const Entry &entry);
 // PLAN 04 §3.9: "`regfile(thread, regs)`, `devio_start(req, owner?)`, `devio_stop(id)`: straight
 // through."
 // These are no segment's own: every open segment takes them, a register file every segment
-// opened after the `after`-th of the run (0: every one).  A register file keeps its place among
-// its thread's records, so in a segment where they wait it waits with them.
-void regfile(const Thread &thread, const RegFile &regs, uint64_t after);
+// opened after the `after`-th of the run (0: every one) and up to the `upto`-th.  A register
+// file keeps its place among its thread's records, so in a segment where they wait it waits
+// with them.
+// PLAN 02 §9.4: "each thread's full register file at its first appearance in a segment"
+void regfile(const Thread &thread, const RegFile &regs, uint64_t after,
+             uint64_t upto = UINT64_MAX);
 // The registers of a thread that changed with no instruction to show it, for the segments that
 // hold the thread's file: one opened since is owed the whole file instead.
 // PLAN 02 §9.4: "wherever its registers change with no instruction to show it (§3.4, §4)"

@@ -291,8 +291,15 @@ void run(unsigned int vcpu, Entry &entry, uint64_t start)
     // PLAN 03 §T6: "If `!paging_enabled` → no excursion (02 §6.4). `priv = ctx.priv`; `space` as
     // the entry's."
     // Both are the terminator's, and excursion() has them of the session it begins.
+    // The session's blocks are entered through the translated code that counts a block's
+    // instructions to the vCPU's position (Tracer.ahead): what they add is taken off again.
+    // PLAN 03 §T6: "the position clock does not advance; a marker match on the wrong path is
+    // ignored."
+    const uint64_t kept = count_kept(vcpu);
+
     while (!excursion(vcpu, entry, start)) {
     }
+    count_put_back(vcpu, kept);
 }
 
 } // namespace champsim_tracer

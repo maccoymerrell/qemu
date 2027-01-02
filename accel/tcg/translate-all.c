@@ -349,6 +349,17 @@ TranslationBlock *tb_gen_code(CPUState *cpu,
      */
     max_insns = TCG_MAX_INSNS;
     QEMU_BUILD_BUG_ON(CF_COUNT_MASK + 1 != TCG_MAX_INSNS);
+#ifdef CONFIG_PLUGIN
+    /*
+     * PLAN 02 §9.5: "turning the wrong path on, `wpdepth`, host code size
+     * and host load change nothing on the correct path"
+     * so a plugin is told what the block held before its host code's size
+     * cut it: see the retry with half as many instructions below.
+     */
+    if (tcg_ctx->plugin_tb) {
+        tcg_ctx->plugin_tb->n_uncut = 0;
+    }
+#endif
 
  buffer_overflow:
     assert_no_pages_locked();
@@ -438,6 +449,17 @@ TranslationBlock *tb_gen_code(CPUState *cpu,
              */
             assert(max_insns > 1);
             max_insns /= 2;
+#ifdef CONFIG_PLUGIN
+            /*
+             * PLAN 02 §8.2: "The position counts correct-path instructions
+             * exactly as the BBV plugin counts them"
+             * and that plugin's code leaves the block whole: what the
+             * first attempt held is what it counts at this block's entry.
+             */
+            if (tcg_ctx->plugin_tb && !tcg_ctx->plugin_tb->n_uncut) {
+                tcg_ctx->plugin_tb->n_uncut = tb->icount;
+            }
+#endif
             qemu_log_mask(CPU_LOG_TB_OP | CPU_LOG_TB_OP_OPT,
                           "Restarting code generation with "
                           "smaller translation block (max %d insns)\n",

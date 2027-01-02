@@ -79,9 +79,6 @@ struct Arg {
     std::string value;
 };
 
-// The largest count: a window with no stop never reaches it.
-const uint64_t NO_STOP = std::numeric_limits<uint64_t>::max();
-
 Arg split(const std::string &text, const char *what)
 {
     size_t equals = text.find('=');
@@ -412,6 +409,14 @@ Options parse_options(int argc, char **argv)
     if (!given.wp_regdata) {
         options.wp_regdata = options.regdata;
     }
+    // A trace is named by its basename, and `.cst` behind the user's is the extension already.
+    // PLAN 02 §8.6: "The user-facing surface is the golden's, as `quickstart` and `reference`
+    // document it, options and defaults alike"
+    const size_t base = options.outfile.size() - std::min<size_t>(options.outfile.size(), 4);
+
+    if (options.outfile.compare(base, std::string::npos, ".cst") == 0) {
+        options.outfile.erase(base);
+    }
     if (options.outfile.empty()) {
         refuse("malformed value: outfile= names no file");
     }
@@ -513,8 +518,15 @@ void vcpu_init(qemu_plugin_id_t, unsigned int vcpu)
         // the entry there."
         std::lock_guard<std::mutex> hold(tracer().lock);
 
+        // The emulator delivers every instruction of the new thread until it is told less, and
+        // its position is between blocks.
+        // PLAN 02 §5.3: "In user mode each `clone` is its own thread and its exit is recorded"
+        Vcpu &self = *slot.load();
+
         seal(vcpu, SealHow::CUT);
-        slot.load()->build.thread_ends = false;
+        self.build.thread_ends = false;
+        self.build.index = 0;
+        self.level = QEMU_PLUGIN_AFTER_ALL;
     }
     // A segment opened before any vCPU started, the whole run's among them, has its page
     // mappings from the first that does: the program is loaded by then, and none of it has
@@ -529,6 +541,8 @@ void vcpu_init(qemu_plugin_id_t, unsigned int vcpu)
     // PLAN 03 §T4: "It is called at every `AS_CHANGE`, at vCPU start, and at the vCPU's next tick
     // after a latch change"
     start_context(vcpu);
+    // PLAN 02 §8.2: "In user mode the count is kept per thread, as the BBV plugin keeps it"
+    count_starts(vcpu);
     // PLAN 04 §3.1: "system mode or `marker` window), `cpu_events_set(on)` per vCPU at init"
     qemu_plugin_cpu_events_set(vcpu, true);
 }
@@ -541,13 +555,18 @@ void at_exit(qemu_plugin_id_t, void *)
     Tracer &state = tracer();
     std::lock_guard<std::mutex> hold(state.lock);
 
-    // With no segment open nothing is: a refusal exits here with its vCPUs still running.
+    // With no segment open nothing is to be closed: a refusal exits here with its vCPUs still
+    // running.
+    // PLAN 02 §8.3: "If the run ends before the last scheduled region is traced, the tracer
+    // alarms loudly, naming the regions not traced"
     if (state.segments.empty()) {
+        alarm_unopened();
         return;
     }
     // The emulator has stopped every vCPU ahead of this call, and none runs the tracer again.
-    // The thread that made the exit call was delivered it, and has nothing open.
-    end_run(Close::EXIT);
+    // The thread that made the exit call was delivered it, and has nothing open.  An exit that
+    // comes while the emulator is being asked to stop for a window's close is that close's.
+    end_run(state.closing ? state.reason : Close::EXIT);
 }
 
 } // namespace
@@ -607,6 +626,8 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_install(qemu_plugin_id_t id, const qemu_info_
     // Every other part's registration is added by the part's own commit.
     qemu_plugin_register_vcpu_init_cb(id, vcpu_init);
     qemu_plugin_register_vcpu_tb_trans_cb(id, translate);
+    // PLAN 03 §P3: "The queue never drops. The plugin drains at the start of every `after`"
+    qemu_plugin_register_vcpu_events_waiting_cb(id, waiting);
     // PLAN 04 §3.1: "`atexit`/`vm_shutdown`/`vm_reset` (T7 closes)"
     qemu_plugin_register_atexit_cb(id, at_exit, nullptr);
     // A system-mode capture has a marker window, or was refused above.
@@ -615,14 +636,12 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_install(qemu_plugin_id_t id, const qemu_info_
         register_markers();
     }
     // PLAN 04 §3.5: "T7 sets the flag on every vCPU at each latch change"
-    state.refreshing = qemu_plugin_scoreboard_u64(qemu_plugin_scoreboard_new(sizeof(uint64_t)));
-    // PLAN 02 §8.1: "With no `trace_window` a user-mode run is traced whole, from process start
-    // to exit."
-    if (!state.options.window) {
-        Window whole;
-
-        whole.stop = NO_STOP;
-        open_segment(whole);
-    }
+    state.counting = qemu_plugin_scoreboard_u64(qemu_plugin_scoreboard_new(sizeof(uint64_t)));
+    // PLAN 04 §3.7: "an inline add on a per-vCPU scoreboard plus a conditional callback at the
+    // next boundary"
+    state.ahead = qemu_plugin_scoreboard_u64(qemu_plugin_scoreboard_new(sizeof(uint64_t)));
+    // PLAN 04 §3.1: "Open the first `Segment` when the window is "whole run" (no
+    // `trace_window`); otherwise the window opens by T7."
+    arm_window();
     return 0;
 }

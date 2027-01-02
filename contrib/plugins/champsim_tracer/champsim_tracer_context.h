@@ -258,6 +258,11 @@ struct Context {
     uint32_t space = 0;                     // index into SpaceTable.spaces
     PRIV priv = PRIV_USER;                  // the privilege in force, from the last event's stamp
     bool gated = false;                     // the content gate; recomputed by refresh()
+    // Whether its user instructions advance the process clock: a gated context's do, and under
+    // TRACE_ALL, which gates every one, those of the process that ran the first START.
+    // PLAN 02 §8.2: "Under `policy=trace-all` the first marker process's clock positions the
+    // capture."
+    bool clocked = false;
     // In system mode, the vCPU's stack pointer register and the buffer it is read into: the
     // stack pointer is read ahead of an instruction that writes it otherwise than by arithmetic
     // on it or returns from an exception, and where kernel work calls and returns.
@@ -312,11 +317,7 @@ struct Context {
     // guest's other programs, which the trace holds nothing of, raise none.
 };
 
-// after the `after`-th; the registers a return from an exception left, a level the span did not
-// enter; or an entry, with what names its block (where it starts, its side, its instructions
-// as the entry's context had them) and the ordinals of the segments open at its seal.  An entry
-// that retired its terminator has its wrong path in each of those segments beside the segment's
-// ordinal, absent where it has none there; an entry that was cut has none in any.
+// there; an entry that was cut has none in any.
 
 enum class Policy : uint8_t { LATCH, TRACE_ALL };
 
@@ -325,6 +326,7 @@ enum class Policy : uint8_t { LATCH, TRACE_ALL };
 // the same bytes at that address"
 struct LatchSet {
     std::set<uint64_t> vaddrs;
+    std::optional<uint64_t> first;          // the first of the run, latched still or not
     Policy policy = Policy::LATCH;
 };
 

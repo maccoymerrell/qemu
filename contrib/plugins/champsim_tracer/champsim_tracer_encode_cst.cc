@@ -658,6 +658,7 @@ Out template_payload(const Template &t)
 // What header() is told of the segment, kept until the member is written.
 struct Head {
     uint64_t start_insn = 0;
+    uint64_t warmup_insns = 0;
     uint64_t total_target_insns = 0;
     double weight = 0.0;
     std::string command;
@@ -1226,6 +1227,13 @@ struct CstEncoder::Impl {
     // The sums of the profile block, and the pages the correct path's accesses touched.
     std::unordered_map<uint32_t, Sums> sums;
     std::unordered_set<uint64_t> cp_pages;
+    // The correct-path instructions of the entries written, and how many of them lie ahead of
+    // the first entry written once the clock had crossed the warmup's end.
+    // PLAN format §Step2: "counted as the sum of each correct-path BODY_TAG_ENTRY's executed
+    // range width"
+    uint64_t insns = 0;
+    bool warm = false;
+    uint64_t warmup_end = std::numeric_limits<uint64_t>::max();
 
     Capture capture(bool wrong_path) const
     {
@@ -1399,6 +1407,9 @@ void CstEncoder::header(const Segment &segment, const Options &options,
     bool bounded = window.stop != std::numeric_limits<uint64_t>::max();
 
     head.start_insn = window.start;
+    // PLAN format §3: "On a user-mode simpoint segment it is the warmup the segment actually
+    // holds"
+    head.warmup_insns = window.warmup;
     // PLAN format §3: "``total_target_insns`` is the configured length of the segment"
     head.total_target_insns = bounded ? window.stop - window.start : 0;
     head.weight = segment.weight.value_or(0.0);
@@ -1438,7 +1449,7 @@ void CstEncoder::finish()
     // A warmup is a SimPoint region's, recorded with its schedule; no other window holds one.
     // PLAN format §3: "it is zero outside simpoint mode and on simpoint runs with no warmup
     // configured"
-    out.uleb(0);
+    out.uleb(head.warmup_insns);
     out.uleb(head.total_target_insns);
     out.fixed(weight_bits, 8);
     out.str(head.command);
@@ -1448,7 +1459,9 @@ void CstEncoder::finish()
     out.section(maps_section(impl_->options.physaddr));
     // PLAN format §Step2: "0 = the boundary sits before the first entry: no warmup applies to
     // the segment"
-    out.uleb(0);
+    // PLAN format §Step2: "Sentinel ULEB-encoded `UINT64_MAX` = no boundary was placed in this
+    // segment, and every record in it is warmup."
+    out.uleb(head.warmup_insns != 0 ? impl_->warmup_end : 0);
     impl_->trailer(out);
     impl_->writer.write(Member::HEADER, std::move(out.bytes));
 }
@@ -1464,6 +1477,13 @@ void CstEncoder::entry(const Entry &e)
     out.u8(BODY_TAG_ENTRY);
     out.sleb(int64_t(e.tmpl->id) - int64_t(s.prev_template));
     s.prev_template = e.tmpl->id;
+    // PLAN format §Step2: "the index is placed at the first correct-path entry emitted at or
+    // after it"
+    if (s.warm) {
+        s.warmup_end = s.insns;
+        s.warm = false;
+    }
+    s.insns += e.last - e.first;
     s.sections(out, e, false);
     s.sum(e, false);
     for (size_t k = 0; e.wrong_path && k < e.wrong_path->blocks.size(); k++) {
@@ -1611,6 +1631,13 @@ void CstEncoder::mappings(const Mappings &list)
     }
     out.fixed(CST_MAGIC, 4);
     impl_->writer.write(Member::MAPPINGS, std::move(out.bytes));
+}
+
+// PLAN 04 §3.10: "`warmup_end_trace_insn_idx` counted by the encoder as the correct-path
+// instruction count emitted before the clock crossed `warmup_insns`."
+void CstEncoder::warmup_over()
+{
+    impl_->warm = true;
 }
 
 // The body closes on its END record and its second magic, the mark a reader tells a whole

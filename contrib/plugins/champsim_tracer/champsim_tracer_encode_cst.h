@@ -84,6 +84,10 @@ public:
     // segments"
     void mappings(const Mappings &list) override;
 
+    // PLAN 04 §3.10: "`warmup_end_trace_insn_idx` counted by the encoder as the correct-path
+    // instruction count emitted before the clock crossed `warmup_insns`."
+    void warmup_over() override;
+
     void end(uint64_t entries) override;
 
     // The templates trailer (targets, profile sums) and the header member with the encoding

@@ -106,6 +106,12 @@ public:
     // The page mappings at the segment's open.
     virtual void mappings(const Mappings &list) = 0;
 
+    // The clock has crossed the end of the segment's warmup: the next entry is the first the
+    // consumer measures.
+    // PLAN 04 §3.10: "`warmup_end_trace_insn_idx` counted by the encoder as the correct-path
+    // instruction count emitted before the clock crossed `warmup_insns`."
+    virtual void warmup_over() = 0;
+
     // The end of the body.
     // PLAN 03 §T9: "segment finalize | `END` with the entry count"
     virtual void end(uint64_t entries) = 0;

@@ -173,10 +173,10 @@ void push(Segment &segment, const Entry &entry)
 // through."
 // PLAN 03 §T7: "overlapping regions are open at once, each receiving every entry and excursion
 // independently"
-void regfile(const Thread &thread, const RegFile &regs, uint64_t after)
+void regfile(const Thread &thread, const RegFile &regs, uint64_t after, uint64_t upto)
 {
     for (const std::unique_ptr<Segment> &segment : tracer().segments) {
-        if (segment->ordinal > after) {
+        if (segment->ordinal > after && segment->ordinal <= upto) {
             place_regfile(*segment, thread, regs);
         }
     }

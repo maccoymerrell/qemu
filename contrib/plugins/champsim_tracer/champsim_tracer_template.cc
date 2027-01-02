@@ -408,28 +408,77 @@ qemu_plugin_after_insn_cb_t marker_ending(const std::vector<const Insn *> &decod
     return after;
 }
 
-// The callbacks at a translation block's entry, and what they are told of the block.  They read
-// the registers: a thread's register file is read there, at the block's start.  The caller
-// holds the Tracer's lock.
-// PLAN 04 §3.7: "the `vcpu_tb_exec` callback registered per translation block with `udata =
-// n_insns`"
-void entry_callbacks(struct qemu_plugin_tb *tb)
+// Whether `symbol`, QEMU's at a translation's first instruction, is the one a `symbol` window
+// names: a block inside the function has it as its start has.
+// PLAN 03 §T7: "The `symbol` window counts block entries whose template's `symbol` is the named
+// one and opens at the Nth."
+bool seeks(const char *symbol)
+{
+    const std::optional<Window> &window = tracer().options.window;
+
+    return window && window->mode == WindowMode::SYMBOL && symbol != nullptr &&
+           window->keys.at("name") == symbol;
+}
+
+// `count` at the entry of the translation block `head` is of.  A user-mode run under a window
+// counts the block in the translated code, and calls `count` where the vCPU's slot is on, where
+// the block's entry takes its thread's position to the one a window is next decided at
+// (Tracer.ahead, whose test is unsigned; the position behind the block a cut one belongs to is
+// `whole - insns` further on), and at every entry of a block of the symbol a `symbol` window
+// names.  Every other run calls it where the vCPU's slot is on.
+// PLAN 04 §3.7: "an inline add on a per-vCPU scoreboard plus a conditional callback at the
+// next boundary, in user mode; system mode keeps the plain callback"
+// PLAN 03 §T7: "The `symbol` window counts block entries whose template's `symbol` is the named
+// one and opens at the Nth."
+void count_callbacks(struct qemu_plugin_tb *tb, const BlockHead &head)
 {
     Tracer &state = tracer();
-    const BlockHead &head =
-        *state.heads.insert(BlockHead{ qemu_plugin_tb_vaddr(tb), qemu_plugin_tb_n_insns(tb) })
-             .first;
+    void *udata = const_cast<BlockHead *>(&head);
+    const bool ahead = !state.system && state.options.window.has_value();
+
+    if (ahead) {
+        qemu_plugin_register_vcpu_tb_exec_inline_per_vcpu(tb, QEMU_PLUGIN_INLINE_ADD_U64,
+                                                          state.ahead, head.insns);
+    }
+    if (ahead && head.named) {
+        qemu_plugin_register_vcpu_tb_exec_cb(tb, count, QEMU_PLUGIN_CB_R_REGS, udata);
+        return;
+    }
+    qemu_plugin_register_vcpu_tb_exec_cond_cb(tb, count, QEMU_PLUGIN_CB_R_REGS,
+                                              QEMU_PLUGIN_COND_NE, state.counting, 0, udata);
+    if (ahead) {
+        qemu_plugin_register_vcpu_tb_exec_cond_cb(tb, count, QEMU_PLUGIN_CB_R_REGS,
+                                                  QEMU_PLUGIN_COND_GE, state.ahead,
+                                                  REACHED - (head.whole - head.insns), udata);
+    }
+}
+
+// The callbacks at a translation block's entry, and what they are told of the block; `symbol`
+// is QEMU's at its first instruction.  They read the registers: a thread's register file is read
+// there, at the block's start.  The caller holds the Tracer's lock.
+// PLAN 04 §3.7: "the `vcpu_tb_exec` callback registered per translation block with `udata =
+// n_insns`"
+void entry_callbacks(struct qemu_plugin_tb *tb, const char *symbol)
+{
+    Tracer &state = tracer();
+    BlockHead made{ qemu_plugin_tb_vaddr(tb), qemu_plugin_tb_n_insns(tb), seeks(symbol) };
+
+    // PLAN 02 §9.5: "turning the wrong path on, `wpdepth`, host code size and host load change
+    // nothing on the correct path"
+    made.whole = qemu_plugin_tb_n_insns_uncut(tb);
+    const BlockHead &head = *state.heads.insert(made).first;
 
     // `tick` runs where the vCPU's instructions are delivered or an event waits to be drained,
-    // and the emulator makes no call for it on a vCPU that has neither.  A vCPU another one
-    // asked to read its gate again is told so first, by its slot.
+    // and the emulator makes no call for it on a vCPU that has neither.  `count` runs behind it
+    // on a vCPU whose slot is on, whatever is delivered to it: the position counts every block
+    // of the threads it is kept for.
     // PLAN 04 §3.7: "an inline add on a per-vCPU scoreboard plus a conditional callback at the
     // next boundary"
-    qemu_plugin_register_vcpu_tb_exec_cond_cb(tb, asked, QEMU_PLUGIN_CB_NO_REGS,
-                                              QEMU_PLUGIN_COND_NE, state.refreshing, 0,
-                                              const_cast<BlockHead *>(&head));
+    // PLAN 02 §8.2: "The position counts correct-path instructions exactly as the BBV plugin
+    // counts them"
     qemu_plugin_register_vcpu_tb_exec_owed_cb(tb, tick, QEMU_PLUGIN_CB_R_REGS,
                                               const_cast<BlockHead *>(&head));
+    count_callbacks(tb, head);
 }
 } // namespace
 
@@ -482,7 +531,7 @@ void translate(qemu_plugin_id_t, struct qemu_plugin_tb *tb)
         qemu_plugin_register_vcpu_mem_cb(insn, mem, QEMU_PLUGIN_CB_NO_REGS, QEMU_PLUGIN_MEM_RW,
                                          const_cast<Insn *>(logged));
     }
-    entry_callbacks(tb);
+    entry_callbacks(tb, decoded.front()->symbol);
 }
 
 // PLAN 04 §2.1: "returns the facts up to and including the first `kind != NONE` instruction

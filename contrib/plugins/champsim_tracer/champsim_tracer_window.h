@@ -22,17 +22,16 @@
 // PLAN 03 §T7: "Install refusals (02 §8.1, §8.6): unknown option; a window key from another
 // mode"
 //
-// SKELETON: open_segment, record_mappings, close_segment, finalize and the markers are
-// written, and of the tick the refresh a latch change owes; the clock, the window decision,
-// the sweeps, the schedule and segment_name are declarations only.  What another part brings
-// to a segment's close lands with that part: the cuts of a close with no boundary coming
-// (T3), the sidecar (T10).
+// SKELETON: the ceiling and idle sweeps of the tick are named and not written, and the closes
+// a machine's shutdown and reset make wait for P8's hooks.
 
 #ifndef CHAMPSIM_TRACER_WINDOW_H
 #define CHAMPSIM_TRACER_WINDOW_H
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
+#include <limits>
 #include <map>
 #include <memory>
 #include <memory_resource>
@@ -59,10 +58,27 @@ namespace champsim_tracer {
 // PLAN 02 §8.2: "The position counts correct-path instructions exactly as the BBV plugin counts
 // them, never wrong-path ones"
 // PLAN 03 §T7: "user mode: thread → count; system mode: process clock count"
+// A count is its thread's own, except where a window that opens at an event sets them all to 0;
+// a map's element never moves, so each vCPU keeps the place of its thread's.
 struct PositionClock {
-    std::unordered_map<const Thread *, uint64_t> by_thread;     // user mode
-    uint64_t process = 0;                                       // system mode
+    std::unordered_map<const Thread *, std::atomic<uint64_t>> by_thread;    // user mode
+    std::atomic<uint64_t> process{ 0 };     // system mode
+    // The position at which the counts were last set to 0: a position is this and a count.
+    std::atomic<uint64_t> origin{ 0 };
+    // How many times the counts were set to 0: a vCPU that has blocks still to credit to its
+    // thread's count (Tracer.ahead) finds here that they were entered before the counts began
+    // again.
+    std::atomic<uint64_t> restarts{ 0 };
 };
+
+// The largest count: a window with no stop never reaches it.
+constexpr uint64_t NO_STOP = std::numeric_limits<uint64_t>::max();
+
+// What a vCPU's slot of Tracer.ahead holds where its thread's position is the one a window is
+// next decided at; the emulator's test of the slot is unsigned.
+// PLAN 04 §3.7: "an inline add on a per-vCPU scoreboard plus a conditional callback at the
+// next boundary"
+constexpr uint64_t REACHED = uint64_t{ 1 } << 63;
 
 enum class WindowMode : uint8_t { ICOUNT, SYMBOL, SIMPOINT, MARKER };
 
@@ -72,6 +88,11 @@ struct Window {
     WindowMode mode = WindowMode::ICOUNT;
     uint64_t start = 0;                     // the position the window opens past
     uint64_t stop = 0;                      // the budget's end
+    // How many instructions after its start are a SimPoint region's warmup; its SimPoint is
+    // where they end.
+    // PLAN 03 §T7: "`warmup` moves the open earlier by `warmup` instructions (clamped at 0,
+    // recorded)"
+    uint64_t warmup = 0;
     std::map<std::string, std::string> keys;    // the mode's keys, as the user gave them
 };
 
@@ -89,6 +110,17 @@ struct Segment {
     // PLAN 03 §T9: "segment finalize | `END` with the entry count"
     EmitState emit;
     std::optional<Close> close;             // the reason, once the segment is to close
+    // Under BUDGET, the thread whose block is the segment's last and where that block starts,
+    // until the block's terminator has sealed.
+    // PLAN 03 §T7: "this block is the last; after its terminator seals, close with `BUDGET`"
+    const Thread *closer = nullptr;
+    uint64_t last_block = 0;
+    bool warmed = false;                    // the position has crossed the end of the warmup
+    std::string name;                       // the trace's file, less its `.cst`
+    std::chrono::steady_clock::time_point since;    // when it opened, on the host's clock
+    // How long plugin work had held the guest's clock still when the segment opened.
+    // PLAN 04 §2.6: "`time_shift_ns` = the sum of every frozen interval in a run (both freezes)"
+    uint64_t shift_since = 0;
     // Whether the page mappings in force at the open are with the encoder.  A segment opened
     // where no vCPU runs yet is owed them until one starts.
     // PLAN 02 §9.6: "The page mappings in force when the segment opens are recorded as a
@@ -100,17 +132,21 @@ struct Segment {
     uint64_t ordinal = 0;
 };
 
-// One region of a SimPoint schedule.
+// One region of a SimPoint schedule: it opens `warmup` instructions ahead of its SimPoint, and
+// its length holds them.
 struct Region {
     uint64_t start = 0;
     uint64_t length = 0;
     double weight = 0.0;
+    uint64_t warmup = 0;
 };
 
 // PLAN 03 §T7: "regions in ascending start; each region a fresh `Segment` (new store, history,
 // encoder)"
+// An `icount` window is a schedule of one region.
 struct Schedule {
     std::vector<Region> regions;
+    size_t next = 0;                        // the first region that has not opened
 };
 
 // What the user set (04 §3.1 `Options`): every plugin argument reference.rst lists under
@@ -180,6 +216,27 @@ struct Vcpu {
     std::atomic<bool> refresh_owed{false};
     // Which of the vCPU's instructions the instrument was last told to deliver (set_level).
     qemu_plugin_after_level level = QEMU_PLUGIN_AFTER_ALL;
+    // How many segments had opened when the vCPU last began a block: what it records goes to
+    // those alone.  A segment another vCPU opened while this one was inside a block has from it
+    // the next block on.
+    // PLAN 02 §0: "A window opens at the block entry at which the position (§8.2) crosses its
+    // start, so a window's first entry is a whole block (§8.5)."
+    uint64_t joined = 0;
+    // User mode: the thread the vCPU counts for, and the place of its count.
+    // PLAN 02 §8.2: "In user mode the count is kept per thread, as the BBV plugin keeps it"
+    const Thread *counted = nullptr;
+    std::atomic<uint64_t> *position = nullptr;
+    // What the vCPU's slot of Tracer.ahead held when the blocks entered were last credited to
+    // the count, how many times the counts had begun again by then, and the position due
+    // (Tracer.due) the slot was then set against.  Where the counts have begun again since, or
+    // the position due is another, the vCPU's next block runs `count` (asked).
+    // PLAN 04 §3.7: "an inline add on a per-vCPU scoreboard plus a conditional callback at the
+    // next boundary"
+    uint64_t seen = 0;
+    uint64_t restarts = 0;
+    uint64_t awaited = 0;
+    // The entry about to be sealed is the last of the segments whose budget its block completed.
+    bool spends = false;
 };
 
 // The record of vCPU `vcpu`.  The table is champsim_tracer.cc's, which allocates a record in
@@ -197,10 +254,23 @@ Vcpu *vcpu_record(unsigned int vcpu);
 struct BlockHead {
     uint64_t pc = 0;
     uint64_t insns = 0;
+    // Whether QEMU's symbol at `pc` is the one a `symbol` window names.
+    // PLAN 03 §T7: "The `symbol` window counts block entries whose template's `symbol` is the
+    // named one and opens at the Nth."
+    bool named = false;
+    // How many the BBV plugin counts as execution enters here: more than `insns` where the
+    // tracer's own callbacks made the host's code of the block too long, and the emulator cut
+    // the block in two for it, which the emulator states (qemu_plugin_tb_n_insns_uncut).  A
+    // window opens and closes as though it had not.
+    // PLAN 02 §9.5: "turning the wrong path on, `wpdepth`, host code size and host load change
+    // nothing on the correct path"
+    uint64_t whole = 0;
 
     bool operator<(const BlockHead &other) const
     {
-        return pc != other.pc ? pc < other.pc : insns < other.insns;
+        return pc != other.pc         ? pc < other.pc
+               : insns != other.insns ? insns < other.insns
+                                      : whole < other.whole;
     }
 };
 
@@ -209,11 +279,23 @@ struct BlockHead {
 // PLAN 03 §4: "`ThreadTable`, `SpaceTable`, `LatchSet` and the encoder are guarded by one lock
 // held for the duration of a mutation, never across a session."
 struct Tracer {
-    // One slot a vCPU: a latch changed and the vCPU has not read its gate again.  Another
-    // vCPU sets it (owe_refresh), and the emulator tests it at each block's entry (asked).
+    // One slot a vCPU: the vCPU's next block is to run `count`.  The vCPU writes its own
+    // (set_level); another turns it on where it changes what this one is to find there (a
+    // latch, a segment opened), and the emulator tests it at each block's entry.
     // PLAN 04 §3.7: "an inline add on a per-vCPU scoreboard plus a conditional callback at the
     // next boundary"
-    qemu_plugin_u64 refreshing = {};
+    qemu_plugin_u64 counting = {};
+    // One slot a vCPU, in a user-mode run with a window: the translated code adds each block's
+    // instructions to it as the block is entered, and the emulator runs `count` where it has
+    // reached REACHED.  The vCPU sets it to its thread's position less the one a window is
+    // next decided at (Tracer.due), and REACHED more, so `count` runs at the block whose entry
+    // takes the position there and at none before it; with no such position it is set to 0.
+    // What the slot has advanced by since the vCPU last looked (Vcpu.seen) is the instructions
+    // of the blocks entered since, which are credited to the thread's count there.
+    // PLAN 04 §3.7: "an inline add on a per-vCPU scoreboard plus a conditional callback at the
+    // next boundary"
+    // PLAN 02 §8.2: "In user mode the count is kept per thread, as the BBV plugin keeps it"
+    qemu_plugin_u64 ahead = {};
     qemu_plugin_id_t id = 0;                // the plugin, as the emulator names it
     Options options;
     bool system = false;                    // a *-softmmu run
@@ -231,12 +313,20 @@ struct Tracer {
     // PLAN 04 §1.1: "the START/END byte sequences per ISA (the same encodings `cst_attach`
     // writes)"
     CstMarkerSeq markers[2] = {};
-    // Whether an END has closed the last window: the run is ending, and an END another vCPU
-    // runs meanwhile ends nothing more.
+    // Whether the run is ending, by an END that closed the last window or for want of a window
+    // still to open, and as what: an END or a budget another vCPU completes meanwhile ends
+    // nothing more.
     // PLAN 02 §8.4: "**END kills the tracer**, regardless of SimPoints, just as a"
-    bool closing = false;
+    std::atomic<bool> closing{ false };
+    Close reason = Close::EXIT;
     PositionClock clock;
-    Schedule schedule;                      // the SimPoint regions still to open
+    Schedule schedule;                      // the regions a count window opens
+    // How many more times the block of a `symbol` window's symbol is to be entered.
+    // PLAN 02 §8.1: "`icount` (start/stop), `symbol` (Nth occurrence), `simpoint` (a schedule"
+    std::atomic<uint64_t> sought{ 0 };
+    // The least position at which a window is to open or close or a warmup ends: a tick short
+    // of it has no window to decide.  It changes under the lock and is read without it.
+    std::atomic<uint64_t> due{ NO_STOP };
     // The open segments: one, except where SimPoint regions overlap.
     // PLAN 03 §T7: "overlapping regions are open at once, each receiving every entry and
     // excursion independently"
@@ -244,36 +334,133 @@ struct Tracer {
     // The segments opened so far.  It changes under the lock and is read at every tick without
     // it.
     std::atomic<uint64_t> opened{ 0 };
+    std::atomic<size_t> live{ 0 };          // how many are open, likewise
 };
 
 // The one Tracer of the run, defined in champsim_tracer.cc.
 Tracer &tracer();
 
-// The block-entry callback of every translation block; `udata` is the block's BlockHead.
+// Whether what the vCPU executes is recorded: its context is gated and a segment is open.
+// PLAN 03 §T4: "Only a gated context is traced (entries, excursions, clock); an ungated
+// context's `after` callbacks apply events and return."
+// PLAN 02 §8.5: "Before a window opens nothing is recorded, but the position and thread
+// identity are kept exactly."
+inline bool traces(const Vcpu &self)
+{
+    return self.ctx.gated && tracer().live != 0;
+}
+
+// Whether the instruction the vCPU retires is recorded: what it executes is traced, and it is no
+// part of a handler left out of its thread.  What is not recorded is not delivered one
+// instruction at a time either (set_level).
+// PLAN 02 §4: "The handler and everything it runs are excluded, from delivery to the return to
+// the interrupted PC"
+inline bool records(const Vcpu &self)
+{
+    return traces(self) && !(self.ctx.thread != nullptr && self.ctx.thread->exclusion);
+}
+
+// Whether the position counts the block the vCPU comes to: every thread's under a window of a
+// user-mode run, and in system mode the user instructions of a context the clock is kept for.
+// PLAN 03 §T7: "user mode: `clock[ctx.thread] += n`; system mode: if `gated && ctx.priv ==
+// PRIV_USER`: `clock += n`"
+inline bool counts(const Vcpu &self)
+{
+    const Tracer &state = tracer();
+
+    return state.system ? self.ctx.clocked && priv_is_user(self.ctx.priv)
+                        : state.options.window.has_value();
+}
+
+// Whether the vCPU's blocks are counted by the translated code itself (Tracer.ahead): a
+// user-mode run's, under a window.
+// PLAN 04 §3.7: "an inline add on a per-vCPU scoreboard plus a conditional callback at the
+// next boundary, in user mode; system mode keeps the plain callback"
+inline bool counts_ahead(const Vcpu &self)
+{
+    return !tracer().system && counts(self);
+}
+
+// Whether the vCPU's next block is to run `count` whatever its position: in system mode the
+// position counts it; in user mode `count` has something of the vCPU's own to settle, which is
+// that its thread is not the one its count is kept for yet, that the counts have begun again
+// since its blocks were last credited, or that its slot stands against a position due that is
+// no longer the one; or another vCPU left the vCPU something to find there (a gate to read
+// again, a segment to join).  The vCPU's flag (Tracer.counting) is written from this and from
+// nothing else (set_level), at `tick` as at `count`: what only `count` settles is therefore
+// stated here, so that a `tick` ahead of it takes nothing away.
+// PLAN 04 §3.5: "at the vCPU's next `tick` when its `refresh_owed` flag is set"
+// PLAN 04 §3.7: "an inline add on a per-vCPU scoreboard plus a conditional callback at the
+// next boundary"
+inline bool asked(const Vcpu &self)
+{
+    const Tracer &state = tracer();
+    const bool unsettled = self.counted != self.ctx.thread ||
+                           self.restarts != state.clock.restarts || self.awaited != state.due;
+    const bool clock = state.system ? counts(self) : counts(self) && unsettled;
+
+    return clock || self.refresh_owed || self.joined != state.opened;
+}
+
+// The block-entry callbacks of every translation block; `udata` is the block's BlockHead.
 // PLAN 04 §3.7: "the `vcpu_tb_exec` callback registered per translation block with `udata =
 // n_insns`"
 //
-// In order: advance the clock (user mode: the thread's count; system mode: the process clock,
-// for a gated context at user privilege); decide the window; run the ceiling and idle sweeps.
-// With c the count before and c' the count after:
+// `tick` goes with the deliveries: the emulator makes it where the vCPU's instructions are
+// delivered or an event waits to be drained, and makes no call for it on a vCPU that has
+// neither.  `count` follows it on a vCPU whose slot is on (Tracer.counting), delivered to or
+// not: an untraced stretch the position does not count runs with no call at its blocks.  In a
+// user-mode run with a window the translated code counts each block itself (Tracer.ahead), and
+// `count` runs at the block that takes the thread's position to the one a window is next
+// decided at, at every block of a `symbol` window's symbol, and where the vCPU's slot is on: a
+// stretch with no window to decide runs with no call at its blocks either.  Where both of its
+// conditions hold at one entry it is called twice, and the second call finds the slot where
+// the first left it and does nothing.
+// PLAN 04 §3.7: "an inline add on a per-vCPU scoreboard plus a conditional callback at the
+// next boundary, in user mode; system mode keeps the plain callback"
+//
+// `count`, in order: advance the clock (user mode: the thread's count, by the blocks entered
+// since it last ran; system mode: the process clock, for a gated context at user privilege);
+// decide the window; run the ceiling and idle sweeps.  With c the count before and c' the count
+// after:
 // PLAN 03 §T7: "if no window open and `c' > start`: open the segment now; this block is traced
 // whole"
 // PLAN 03 §T7: "if a window is open and `c' >= stop`: this block is the last; after its
 // terminator seals, close with `BUDGET`"
 // For the second, tick records BUDGET in the segment's `close`; the close itself waits for the
-// block's terminator.
-// Before all of these, a vCPU whose gate a latch change made stale has it refreshed at the first
-// tick that is a block's entry, and a gated context's thread has its register file written to
-// the segments that lack it: the block's first instruction has not run, so it is the state the
-// block begins with, at the block's start.  It is registered reading the registers.
+// block's terminator.  A translation block that goes on a block begun before it opens nothing:
+// the window opens at the next that begins one.
+// Before all of these, in either callback, the events that precede the block are applied and a
+// vCPU whose gate a latch change made stale has it refreshed at the first that is a block's
+// entry; after them, a traced context's thread has its register file written to the segments
+// that lack it: the block's first instruction has not run, so it is the state the block begins
+// with, at the block's start.  Both are registered reading the registers.
 // PLAN 04 §3.5: "at the vCPU's next `tick` when its `refresh_owed` flag is set"
 // PLAN 02 §9.4: "each thread's full register file at its first appearance in a segment"
 void tick(unsigned int vcpu, void *udata);
+void count(unsigned int vcpu, void *udata);
 
-// The block-entry callback of a vCPU that owes a refresh, ahead of `tick`: its instructions are
-// delivered from here, so the refresh is made at the next block that begins (set_level).
-// PLAN 04 §3.5: "at the vCPU's next `tick` when its `refresh_owed` flag is set"
-void asked(unsigned int vcpu, void *udata);
+// A vCPU starts, a new thread's or one given an ended thread's index: its first block runs
+// `count`, and the blocks it enters from here are its thread's.
+// PLAN 02 §8.2: "In user mode the count is kept per thread, as the BBV plugin keeps it"
+void count_starts(unsigned int vcpu);
+
+// The vCPU's slot of Tracer.ahead as it stands, and put back as it stood: a session's blocks
+// are entered through the same translated code, and the position is none of theirs.
+// PLAN 03 §T6: "the position clock does not advance; a marker match on the wrong path is ignored."
+uint64_t count_kept(unsigned int vcpu);
+void count_put_back(unsigned int vcpu, uint64_t kept);
+
+// The emulator's word that a vCPU's events wait with no block entry and no instruction coming
+// to apply them: a delivery whose handler cannot be fetched.  They are applied where it is made.
+// PLAN 03 §P3: "The queue never drops. The plugin drains at the start of every `after` callback"
+void waiting(qemu_plugin_id_t id, unsigned int vcpu);
+
+// What install does of the window: with none the whole run is one, and its segment opens; a
+// count window's regions are laid out, and a `symbol` window's occurrences are to be counted.
+// PLAN 04 §3.1: "Open the first `Segment` when the window is "whole run" (no `trace_window`);
+// otherwise the window opens by T7."
+void arm_window();
 
 // Fill the Tracer's START and END sequences for the target and register them with the
 // instrument as never-split sequences.  Install calls it for a marker window.
@@ -290,9 +477,10 @@ void register_markers();
 // fires one"
 //
 // START latches the sequence's address and marks every vCPU's gate for a refresh; the first
-// zeroes the clock and opens the window.  It refuses first when the core reports no programmed
-// address-space root.  The vCPU that ran it is gated at its next block entry, where the
-// window's first entry begins.
+// zeroes the clock and opens the window, or, with a schedule composed onto it, leaves the
+// schedule's regions to open on the clock that begins there.  It refuses first when the core
+// reports no programmed address-space root.  The vCPU that ran it is gated at its next block
+// entry, where the window's first entry begins.
 // PLAN 02 §0: "A window opens at the block entry at which the position (§8.2) crosses its
 // start, so a window's first entry is a whole block (§8.5)."
 void marker_start(unsigned int vcpu, const Insn *last);
@@ -320,19 +508,38 @@ void marker_end(unsigned int vcpu, const Insn *last);
 // PLAN 02 §8.4: "END is looked for only in a latched process `[ruling 2026-11-04]`"
 bool end_closes(std::unique_lock<std::mutex> &hold, unsigned int vcpu);
 
-// The run ends at the block END fired in, once that is sealed, as it ends where a program exits:
-// the emulator is asked to stop every vCPU, and the close is made when it has (end_run, reason
-// END), after which the process exits.  Until then the other vCPUs execute and are recorded;
-// vCPU `vcpu`, whose delivery the caller is in, records nothing more.  `hold` holds the Tracer's
-// lock, which is let go while the emulator is asked and held again on return.
+// Whether the block that ends with `insn` is the last of a segment whose budget it completed;
+// its entry, sealed next, is then its thread's last there.  A bulk-memory instruction whose
+// loop goes on ends no window: the last block is its next iteration's.  The caller holds the
+// Tracer's lock.
+// PLAN 02 §8.5: "closes on the whole block that completes its budget"
+// PLAN format §5.2: "a window never ends part-way through one architectural instruction's
+// iterations"
+bool budget_ends(unsigned int vcpu, const Insn *insn, const InsnExec *exec);
+
+// The segments that block was the last of close, the block sealed.  Where another is open or a
+// region is still to open the run goes on, and what the other threads have of a block then is
+// of no use to the closed segment, which has each of them up to the last block it ended.  Where
+// none is, the run ends here as at an END: a traced run does not outlive its trace.
+// PLAN 02 §8.1: "The user picks exactly one, as the golden's `quickstart` documents them, with
+// the defaults and refusals stated there"
+void close_at_budget(std::unique_lock<std::mutex> &hold, unsigned int vcpu);
+
+// The run ends at the block that closed the last window, once that is sealed, as it ends where a
+// program exits: the emulator is asked to stop every vCPU, and the close is made when it has
+// (end_run, for the Tracer's `reason`), after which the process exits.  Until then the other
+// vCPUs execute and are recorded; vCPU `vcpu`, whose callback the caller is in, records nothing
+// more.  `hold` holds the Tracer's lock, which is let go while the emulator is asked and held
+// again on return.
 // PLAN 02 §8.4: "**END kills the tracer**, regardless of SimPoints, just as a"
 // PLAN 02 §8.4: "program ending in user mode would `[ruling 2026-08-02]`; the block END fired in"
 // PLAN 03 §T7: "if `LatchSet` is empty → segment close `END`, and the run ends."
 void close_at_end(std::unique_lock<std::mutex> &hold, unsigned int vcpu);
 
-// The run ends for `reason`, END or EXIT, with every vCPU stopped by the emulator: none is in a
-// callback of the tracer and none begins one.  What each vCPU has open or holds in a span is its
-// thread's last (end_work), and every open segment closes.  The caller holds the Tracer's lock.
+// The run ends for `reason` with every vCPU stopped by the emulator: none is in a callback of the
+// tracer and none begins one.  What each vCPU has open is its thread's last (end_work), and
+// every open segment closes.  A window that never opened is alarmed.  The caller holds the
+// Tracer's lock.
 // PLAN 04 §3.7: "`close_segment` with no boundary coming (SHUTDOWN/RESET/CEILING) seals every
 // vCPU's `open` as CUT first"
 // PLAN 03 §T7: "every thread still live ends here (`thread_end` on its final entry)"
@@ -364,7 +571,16 @@ void close_segment(Close reason);
 // CEILING read as incomplete); drain the writer; close the container"
 void finalize(Segment &segment);
 
-// Read a SimPoint schedule file into regions sorted by start.
+// Say, once, which regions the run ended before opening, and count them against the segments
+// that are open.  The caller holds the Tracer's lock.
+// PLAN 02 §8.3: "If the run ends before the last scheduled region is traced, the tracer alarms
+// loudly, naming the regions not traced"
+void alarm_unopened();
+
+// Read a SimPoint schedule file into regions sorted by start.  A `simulation` of 0 is one
+// interval.  The weights are those of the file beside it, where there is one.
+// PLAN 02 §8.3: "The schedule file, `interval`, `warmup`, `simulation` and the sibling weights
+// file are the golden's, as `quickstart` documents them."
 // PLAN 03 §T7: "`warmup` moves the open earlier by `warmup` instructions (clamped at 0,
 // recorded)"
 // PLAN 02 §8.3: "If the run ends before the last scheduled region is traced, the tracer alarms
@@ -372,7 +588,8 @@ void finalize(Segment &segment);
 Schedule schedule_load(const std::string &path, uint64_t interval, uint64_t warmup,
                        uint64_t simulation);
 
-// The file name of the region at `position`.
+// The file name of the region whose SimPoint is at `position`, less the `.cst` the writer gives
+// it.
 // PLAN 04 §3.7: "`<basename>-<positionB>.cst` with `_` for the decimal point"
 std::string segment_name(uint64_t position);
 

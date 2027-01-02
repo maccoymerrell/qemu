@@ -294,6 +294,15 @@ size_t qemu_plugin_tb_n_insns(const struct qemu_plugin_tb *tb)
     return tb->n;
 }
 
+/*
+ * PLAN 02 §9.5: "turning the wrong path on, `wpdepth`, host code size and
+ * host load change nothing on the correct path"
+ */
+size_t qemu_plugin_tb_n_insns_uncut(const struct qemu_plugin_tb *tb)
+{
+    return tb->n_uncut ? tb->n_uncut : tb->n;
+}
+
 uint64_t qemu_plugin_tb_vaddr(const struct qemu_plugin_tb *tb)
 {
     const DisasContextBase *db = tcg_ctx->plugin_db;

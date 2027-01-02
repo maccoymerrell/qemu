@@ -296,8 +296,8 @@ void leave_exclusion(Vcpu &self, Thread &t, const RegFile &regs)
 {
     if (self.ctx.gated) {
         emit::update(t, changed_rows(t.exclusion->departure, regs));
-        emit::regfile(t, regs, t.stated);
-        t.stated = tracer().opened;
+        emit::regfile(t, regs, t.stated, self.joined);
+        t.stated = self.joined;
     }
     t.exclusion.reset();
 }
@@ -435,8 +435,8 @@ void state_whole(Vcpu &self, Thread &t, const RegFile &regs)
 {
     t.stated = 0;
     if (self.ctx.gated && !t.exclusion) {
-        emit::regfile(t, regs, 0);
-        t.stated = tracer().opened;
+        emit::regfile(t, regs, 0, self.joined);
+        t.stated = self.joined;
     }
 }
 
@@ -835,6 +835,7 @@ void as_change(std::unique_lock<std::mutex> &hold, unsigned int vcpu, const Even
     hold.unlock();
     refresh(vcpu);
     ctx.gated = ctx.gated && (was || !self.refresh_owed);
+    ctx.clocked = ctx.clocked && ctx.gated;
     hold.lock();
     if (ctx.space != space || (was && !ctx.gated)) {
         seal(vcpu, SealHow::CUT);
@@ -956,6 +957,23 @@ bool content_gate()
                : std::any_of(latched.begin(), latched.end(), maps_start);
 }
 
+namespace {
+// Whether the calling vCPU's gated context is the first marker process's: what a START of its own
+// latches later is another's.
+// PLAN 03 §T7: "(`TRACE_ALL`: only the first marker process's user instructions)"
+bool first_process()
+{
+    Tracer &state = tracer();
+    std::optional<uint64_t> first;
+
+    {
+        std::lock_guard<std::mutex> hold(state.lock);
+        first = state.latches.first;
+    }
+    return first && maps_start(*first);
+}
+} // namespace
+
 // With no marker window there is nothing to gate on: every context of the run is the traced
 // program's.  A marker window gates by content.
 // PLAN 02 §8.4: "In a user-mode window that is not a marker window, the marker bytes are
@@ -963,6 +981,7 @@ bool content_gate()
 // A traced context stays traced to the end of a block END ran in, whatever it maps by then: a
 // change of the address space behind END is one more space of the block's entries.
 // PLAN 02 §8.4: "the block END fired in is recorded whole"
+// PLAN 02 §8.2: "In system mode it counts the marked process's user instructions only:"
 void refresh(unsigned int vcpu)
 {
     Tracer &state = tracer();
@@ -971,6 +990,7 @@ void refresh(unsigned int vcpu)
     const bool whole = ctx.gated && !self.build.ends.empty();
 
     ctx.gated = !marker_window(state.options) || content_gate() || whole;
+    ctx.clocked = ctx.gated && (state.latches.policy == Policy::LATCH || first_process());
     // What the thread runs ungated changes its registers where no traced instruction shows it,
     // so every open segment is owed its file again once it is gated.
     // PLAN 02 §9.4: "wherever its registers change with no instruction to show it"
@@ -1204,8 +1224,8 @@ void state_regfile(unsigned int vcpu, uint64_t pc)
     Vcpu &self = vcpu_of(vcpu);
     Thread &thread = *self.ctx.thread;
 
-    emit::regfile(thread, regs, thread.stated);
-    thread.stated = state.opened;
+    emit::regfile(thread, regs, thread.stated, self.joined);
+    thread.stated = self.joined;
 }
 
 

@@ -172,6 +172,14 @@ struct VcpuBuild {
     // Set where the thread's end is reported, and at a close for every thread still live:
     // the entry sealed next is the thread's last.
     bool thread_ends = false;
+    // How many segments had opened when the vCPU began the block `open` is of (Vcpu.joined):
+    // the entry is theirs alone.
+    // PLAN 02 §8.5: "A window opens at the block entry at which the position crosses its start"
+    uint64_t joined = 0;
+    // The block ended last was an iteration of a bulk-memory instruction whose loop goes on.
+    // PLAN format §Step2: "Boundary rule (fan-out atomicity): the boundary never splits one
+    // architectural instruction's records across the warmup/measure line."
+    bool looping = false;
 };
 
 // The memory callback of an instrumented instruction: one access, as the emulator made it.
@@ -214,12 +222,12 @@ void catch_up(std::unique_lock<std::mutex> &hold, unsigned int vcpu, uint64_t pc
 
 // Which of the vCPU's instructions the instrument delivers from here: every one of a context
 // that is traced, or whose gate is to be read again at its next block (a latch changed: START's
-// own block, and an END in it, run to their terminator in view); in the kernel of any other
-// context the calls and returns, which T4 follows on every vCPU (`went`); and otherwise only
-// what follows an event.  Set at the end of every delivery and of every block-entry callback,
-// with `pc` where the vCPU is.  Where the level turns to every
-// instruction inside a translation block, the block's side is read here, as the block-entry
-// callback would have read it.  The vCPU's slot stays on until a refresh it owes is made.
+// own block, and an END in it, run to their terminator in view), or that is gated while an END
+// waits for its block's terminator; in the kernel of any other context the calls and returns,
+// which T4 follows on every vCPU (`went`); and otherwise only what follows an event.  Set at the
+// end of every delivery and of every block-entry callback, with `pc` where the vCPU is.  Where
+// the level turns to every instruction inside a translation block, the block's side is read
+// here, as the block-entry callback would have read it.
 // PLAN 03 §T4: "Only a gated context is traced (entries, excursions, clock); an ungated
 // context's `after` callbacks apply events and return."
 void set_level(unsigned int vcpu, uint64_t pc);

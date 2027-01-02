@@ -85,6 +85,9 @@ void open_entry(Vcpu &self)
     VcpuBuild &build = self.build;
     Entry &opened = build.open.emplace(&self.arena);
 
+    // PLAN 02 §0: "A window opens at the block entry at which the position (§8.2) crosses its
+    // start, so a window's first entry is a whole block (§8.5)."
+    build.joined = self.joined;
     opened.first = opened.last = build.index;
     // PLAN 04 §0.4: "Hot-path allocation only from per-vCPU arenas."
     // Once, for what the block is known to have from here on, where that is no long run.
@@ -195,6 +198,9 @@ bool advance(VcpuBuild &build, const Insn *insn, const InsnExec *exec)
         if (exec->has_outcome && exec->has_target) {
             build.expect = exec->target;
         }
+        // PLAN 03 §P2: "SELFLOOP: which iteration this is (outcome.taken says whether another
+        // follows)"
+        build.looping = insn->kind == KIND_SELFLOOP && exec->taken;
         return true;
     }
     return false;
@@ -384,14 +390,14 @@ void speculated(unsigned int vcpu, const Insn *insn, const InsnExec *exec)
     seal(vcpu, exec->has_outcome ? SealHow::TERMINATOR : SealHow::CUT);
 }
 
-// An instruction of an ungated context makes no entry; the position goes on.  An entry still
-// open from while the context was gated ends where the context turned.  Execution stays in
-// the block, so no cut is kept: the position continues it.
+// An instruction of a context that is not traced makes no entry; the position goes on.  An entry
+// still open from while it was ends where it turned.  Execution stays in the block, so no cut is
+// kept: the position continues it.
 // PLAN 03 §T4: "if `was && !gated`: seal `open` as CUT (unresolved; the block departed into
 // an untraced span)"
-// START's own block is one: the window's first entry is the next.  An END that ran in it, or
-// in a block that has since been left and come back to ungated, ends the run at the block's
-// terminator all the same.
+// START's own block is one: the window's first entry is the next.  An END that ran in it, in a
+// block between two regions of a schedule, or in a block that has since been left and come back
+// to ungated, ends the run at the block's terminator all the same.
 // PLAN 02 §0: "A window opens at the block entry at which the position (§8.2) crosses its
 // start, so a window's first entry is a whole block (§8.5)."
 // PLAN 02 §8.5: "END closes on the whole block it fired in"
@@ -454,7 +460,8 @@ Segment *excursion(std::unique_lock<std::mutex> &hold, unsigned int vcpu, Entry 
 void seal_terminator(std::unique_lock<std::mutex> &hold, unsigned int vcpu,
                      const Insn *terminator, std::optional<uint64_t> vector)
 {
-    VcpuBuild &build = vcpu_of(vcpu).build;
+    Vcpu &self = vcpu_of(vcpu);
+    VcpuBuild &build = self.build;
     std::vector<uint64_t> ordinals;
 
     if (!hold.owns_lock()) {
@@ -466,8 +473,13 @@ void seal_terminator(std::unique_lock<std::mutex> &hold, unsigned int vcpu,
     build.open.reset();
     build.block.clear();
     entry.thread_end = build.thread_ends;
+    // A segment opened since the vCPU began the block takes nothing of it.
+    // PLAN 02 §0: "A window opens at the block entry at which the position (§8.2) crosses its
+    // start, so a window's first entry is a whole block (§8.5)."
     for (const std::unique_ptr<Segment> &segment : tracer().segments) {
-        ordinals.push_back(segment->ordinal);
+        if (segment->ordinal <= build.joined) {
+            ordinals.push_back(segment->ordinal);
+        }
     }
     for (uint64_t ordinal : ordinals) {
         build.recorded = ordinal;
@@ -483,6 +495,12 @@ void seal_terminator(std::unique_lock<std::mutex> &hold, unsigned int vcpu,
         segment = excursion(hold, vcpu, entry, terminator, vector,
                             named.block.back()->next_pc(), ordinal);
         if (segment != nullptr) {
+            // Where the block completed the segment's budget it is its thread's last there.
+            // PLAN 03 §T7: "this block is the last; after its terminator seals, close with
+            // `BUDGET`"
+            entry.thread_end = build.thread_ends ||
+                               (self.spends && segment->close == Close::BUDGET &&
+                                segment->closer == nullptr);
             emit::push(*segment, entry);
         }
     }
@@ -517,22 +535,29 @@ void traced(std::unique_lock<std::mutex> &hold, unsigned int vcpu, const Insn *i
     self.build.open->outcome = outcome_of(insn, exec);
     // Where an END in the block closes the last window, the entry is its thread's last.
     // PLAN 03 §T7: "every thread still live ends here (`thread_end` on its final entry)"
+    // Where the block completes a segment's budget it is its thread's last in that segment.
+    // PLAN 03 §T7: "this block is the last; after its terminator seals, close with `BUDGET`"
     const bool closes = end_closes(hold, vcpu);
 
     self.build.thread_ends = self.build.thread_ends || closes;
+    self.spends = budget_ends(vcpu, insn, exec);
     seal_terminator(hold, vcpu, terminator,
                     exec->has_vector ? std::optional<uint64_t>(exec->vector) : std::nullopt);
     // What a completed system call changed beside its stated destinations has no place in the
-    // block's template: it follows the call's entry as its thread's update.
+    // block's template: it follows the call's entry as its thread's update, in the segments
+    // that hold the thread's file.
     // PLAN 02 §3.2: "return value and whatever else it wrote) are recorded as the syscall's
     // destinations"
     if (exec->n_changed != 0 && regdata) {
-        emit::regfile(*self.ctx.thread,
-                      register_rows(exec->changed, exec->changed_values, exec->n_changed), 0);
+        emit::update(*self.ctx.thread,
+                     register_rows(exec->changed, exec->changed_values, exec->n_changed));
     }
-    // PLAN 02 §8.5: "END closes on the whole block it fired in"
+    // PLAN 02 §8.5: "on the whole block that completes its budget, so it lands exactly where a
+    // BBV-cut schedule put it (§8.2); END closes on the whole block it fired in."
     if (closes) {
         close_at_end(hold, vcpu);
+    } else if (self.spends) {
+        close_at_budget(hold, vcpu);
     }
 }
 
@@ -563,7 +588,9 @@ void mem(unsigned int vcpu, qemu_plugin_meminfo_t info, uint64_t vaddr, void *)
 {
     Vcpu &self = vcpu_of(vcpu);
 
-    if (!self.ctx.gated) {
+    // PLAN 02 §8.5: "Before a window opens nothing is recorded, but the position and thread
+    // identity are kept exactly."
+    if (!traces(self)) {
         return;
     }
     Tracer &state = tracer();
@@ -589,7 +616,10 @@ void mem(unsigned int vcpu, qemu_plugin_meminfo_t info, uint64_t vaddr, void *)
 // PLAN 03 §T3: "`how ∈ {TERMINATOR, CUT}`; a CUT entry has no `outcome` and no wrong path."
 // The entry's template is looked up here, in each open segment's store, by the block named
 // where the entry opened (name_block): the log is not asked again, since another context may
-// have decoded other bytes at the block's addresses meanwhile.
+// have decoded other bytes at the block's addresses meanwhile.  A segment opened since the vCPU
+// began the block takes nothing of it, and one whose budget the block completed has in it the
+// thread's last.
+// PLAN 02 §8.3: "a region's trace is the same whether traced alone or as one of N"
 void seal(unsigned int vcpu, SealHow how)
 {
     Tracer &state = tracer();
@@ -619,9 +649,11 @@ void seal(unsigned int vcpu, SealHow how)
 
         // The entry's template is the segment's revision that is the block the entry ran in.
         // PLAN 03 §T2: "bytes equal to an older revision's select that revision"
-        entry.tmpl = segment.store.find_or_create(build.start_pc, build.block, Origin::CP,
-                                                  build.system);
-        emit::push(segment, entry);
+        if (segment.ordinal <= build.joined) {
+            entry.tmpl = segment.store.find_or_create(build.start_pc, build.block, Origin::CP,
+                                                      build.system);
+            emit::push(segment, entry);
+        }
     }
     build.open.reset();
     build.block.clear();
@@ -689,7 +721,7 @@ namespace {
 // not: the stack a load of the stack pointer took the work to, and the place a call left or a
 // return went back to.
 // PLAN 04 §3.4: "Step 2: the ungated case (`!ctx.gated`) returns after step 1."
-// So does a thread whose handler is excluded.
+// So does a thread whose handler is excluded, and every one while no segment is open.
 // PLAN 03 §T4: "while present, `after` callbacks for this vCPU only apply events"
 // PLAN 02 §5.2: "each live thread's stack is its own memory, so no two live threads of one
 // address space enter or leave the kernel at the same stack pointer"
@@ -699,7 +731,7 @@ void completed(std::unique_lock<std::mutex> &hold, unsigned int vcpu, const Insn
     Vcpu &self = vcpu_of(vcpu);
     const Insn *branch = self.build.branch != nullptr ? self.build.branch : insn;
 
-    if (self.ctx.gated && !self.ctx.thread->exclusion) {
+    if (records(self)) {
         traced(hold, vcpu, insn, exec, branch);
     } else {
         untraced(hold, vcpu, insn, exec);
@@ -792,26 +824,32 @@ void catch_up(std::unique_lock<std::mutex> &hold, unsigned int vcpu, uint64_t pc
 void set_level(unsigned int vcpu, uint64_t pc)
 {
     Vcpu &self = vcpu_of(vcpu);
-    const bool all = self.ctx.gated || self.refresh_owed || !self.build.ends.empty();
+    // PLAN 03 §T4: "Only a gated context is traced (entries, excursions, clock); an ungated
+    // context's `after` callbacks apply events and return."
+    // A handler left out of its thread is watched as kernel work no segment records is: what
+    // ends it, and a switch of threads inside it, are events and marked instructions.
+    const bool all = records(self) || self.refresh_owed || !self.build.ends.empty();
     const qemu_plugin_after_level level =
         all                                                 ? QEMU_PLUGIN_AFTER_ALL
         : tracer().system && self.ctx.priv != PRIV_USER     ? QEMU_PLUGIN_AFTER_WATCHED
                                                             : QEMU_PLUGIN_AFTER_EVENTS;
-    const bool every = level == QEMU_PLUGIN_AFTER_ALL;
 
     if (level != self.level) {
-        if (every) {
+        if (level == QEMU_PLUGIN_AFTER_ALL) {
             self.build.tb_system = qemu_plugin_vaddr_is_kernel(vcpu, pc);
         }
         self.level = level;
         qemu_plugin_after_set_level(vcpu, level);
     }
-    // A latch that changes on another vCPU turns the slot on from there (owe_refresh), and it
-    // stays on until the refresh is made: the flag is read again once the slot is written, so
-    // the other vCPU's two writes cannot both fall between this one's read and its write.
-    qemu_plugin_u64_set(tracer().refreshing, vcpu, 0);
-    if (self.refresh_owed) {
-        qemu_plugin_u64_set(tracer().refreshing, vcpu, 1);
+    // What another vCPU changes of these (a latch, a segment opened) it turns the slot on for,
+    // and this one finds at its next block's entry (count), where this is called again.  What
+    // the slot stands for is read again once the slot is written, so the other vCPU's two
+    // writes cannot both fall between this one's read and its write.
+    // PLAN 04 §3.7: "an inline add on a per-vCPU scoreboard plus a conditional callback at the
+    // next boundary"
+    qemu_plugin_u64_set(tracer().counting, vcpu, 0);
+    if (asked(self)) {
+        qemu_plugin_u64_set(tracer().counting, vcpu, 1);
     }
 }
 
@@ -834,7 +872,8 @@ void delivered(unsigned int vcpu, const void *udata)
         !t->exclusion) {
         self.refresh_owed = false;
         refresh(vcpu);
-        if (self.ctx.gated && self.ctx.thread->stated != tracer().opened) {
+        self.joined = tracer().opened;
+        if (traces(self) && self.ctx.thread->stated != self.joined) {
             state_regfile(vcpu, self.build.expect);
         }
     }

@@ -303,6 +303,14 @@ struct qemu_plugin_scoreboard {
 struct qemu_plugin_tb {
     GPtrArray *insns;
     size_t n;
+    /*
+     * PLAN 02 §9.5: "turning the wrong path on, `wpdepth`, host code size
+     * and host load change nothing on the correct path"
+     * The instructions of the first attempt at this block, where the block
+     * is translated again with fewer because that attempt's host code was
+     * too long; 0 where it is not.  tb_gen_code alone writes it.
+     */
+    size_t n_uncut;
 
     /* if set, the TB calls helpers that might access guest memory */
     bool mem_helper;

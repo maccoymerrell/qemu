@@ -483,6 +483,28 @@ QEMU_PLUGIN_API
 size_t qemu_plugin_tb_n_insns(const struct qemu_plugin_tb *tb);
 
 /*
+ * PLAN 02 §9.5: "turning the wrong path on, `wpdepth`, host code size and
+ * host load change nothing on the correct path"
+ */
+/**
+ * qemu_plugin_tb_n_insns_uncut() - the instructions a TB has where the size
+ * of its host code does not shorten it
+ * @tb: opaque handle to TB passed to callback
+ *
+ * A block whose host code is too long is translated again with half as many
+ * instructions, and its rest is a block of its own.  How long the host code
+ * is depends on the callbacks the plugins register, so a plugin that counts
+ * instructions at block entries counts in other steps than one that
+ * registers less.
+ *
+ * Returns: the number of instructions of the first translation attempted
+ * for this block, which is qemu_plugin_tb_n_insns() where that attempt is
+ * the block
+ */
+QEMU_PLUGIN_API
+size_t qemu_plugin_tb_n_insns_uncut(const struct qemu_plugin_tb *tb);
+
+/*
  * PLAN 04 §2.6: "`time_shift_ns` = the sum of every frozen interval in a run
  * (both freezes), reported in the stats sidecar beside run and close time"
  */

@@ -83,6 +83,41 @@ void cpu_enable_ticks(void);
 void cpu_disable_ticks(void);
 
 /*
+ * PLAN 02a §6: "the virtual clock stands still while the plugin runs
+ * between two guest instructions"
+ * One more dispatch holds the clock and the tick counter still, or one
+ * fewer; the count is the machine's.  No lock of the caller's is needed.
+ */
+void cpu_ticks_plugin_freeze(void);
+void cpu_ticks_plugin_thaw(void);
+
+/*
+ * PLAN 04 §2.6: "the instrumentation's wall time never reaches the guest
+ * clock"
+ * A vCPU enters translated code whose every instruction is delivered, or
+ * leaves it: the clock stands still while any vCPU is inside such code and
+ * none of them is at a block's entry, where cpu_ticks_plugin_turn() lets it
+ * run for as long as the call takes.  No lock of the caller's is needed.
+ */
+void cpu_ticks_plugin_block(bool enters);
+void cpu_ticks_plugin_turn(void);
+
+/*
+ * PLAN 04 §2.6: "`time_shift_ns` = the sum of every frozen interval in a run
+ * (both freezes)"
+ * How long, in nanoseconds of the host's clock, plugin work has held still a
+ * clock the run state wanted running, up to now.
+ */
+int64_t cpu_ticks_plugin_held(void);
+
+/*
+ * PLAN 04 §2.6: "x86 locks the TSC to the virtual clock once (two oscillators
+ * cannot be frozen together; the ratio is measured at start)"
+ * From the first call the tick counter is a function of the clock.
+ */
+void cpu_ticks_follow_clock(void);
+
+/*
  * return the time elapsed in VM between vm_start and vm_stop.
  * cpu_get_ticks() uses units of the host CPU cycle counter.
  */

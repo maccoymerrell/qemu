@@ -582,6 +582,45 @@ static void gen_block_begins(uint64_t pc)
 }
 
 /*
+ * PLAN 04 §2.6: "the instrumentation's wall time never reaches the guest
+ * clock"
+ * A block whose instructions are delivered turns the clock at its entry on
+ * a vCPU that has every instruction delivered, or that holds the clock yet
+ * from such a block (helper_plugin_turn()); any other vCPU passes it with
+ * two loads.  A block no `after` is registered in never takes the hold, so
+ * a plugin that delivers nothing leaves the clock to its dispatches.  There
+ * is no such clock in user mode.
+ */
+static void gen_clock_turn(const struct qemu_plugin_tb *ptb)
+{
+#ifndef CONFIG_USER_ONLY
+    const struct qemu_plugin_insn *first;
+    intptr_t cpu = -(intptr_t)offsetof(ArchCPU, env);
+    TCGLabel *none;
+    TCGv_i32 level, block;
+
+    first = ptb->n ? g_ptr_array_index(ptb->insns, 0) : NULL;
+    if (!first || !first->after) {
+        return;
+    }
+    none = gen_new_label();
+    level = tcg_temp_ebb_new_i32();
+    block = tcg_temp_ebb_new_i32();
+    tcg_gen_ld8u_i32(level, tcg_env,
+                     cpu + offsetof(CPUState, plugin_after_level));
+    tcg_gen_ld8u_i32(block, tcg_env,
+                     cpu + offsetof(CPUState, plugin_vclock_block));
+    tcg_gen_setcondi_i32(TCG_COND_EQ, level, level, QEMU_PLUGIN_AFTER_ALL);
+    tcg_gen_or_i32(level, level, block);
+    tcg_gen_brcondi_i32(TCG_COND_EQ, level, 0, none);
+    tcg_temp_free_i32(level);
+    tcg_temp_free_i32(block);
+    gen_helper_plugin_turn(tcg_env);
+    gen_set_label(none);
+#endif
+}
+
+/*
  * Every vCPU that reaches a translation executes it, so a vCPU's index is a
  * constant of the translation only where no second vCPU can: one thread in
  * user mode, where a second sets CF_PARALLEL and flushes every translation,
@@ -617,13 +656,28 @@ static TCGv_i32 gen_cpu_index(void)
     return cpu_index;
 }
 
+/*
+ * PLAN 02a §6: "the virtual clock stands still while the plugin runs between
+ * two guest instructions"
+ * A callback registered at a block's entry or at an instruction is made by
+ * a call that holds the clock still round it, which reads what the callback
+ * was registered to read.
+ */
+static void gen_udata_call(void *f, const TCGHelperInfo *info, void *userp)
+{
+    TCGv_ptr cb = tcg_constant_ptr((intptr_t)f);
+    TCGv_ptr udata = tcg_constant_ptr(userp);
+
+    if (info->flags & TCG_CALL_NO_READ_GLOBALS) {
+        gen_helper_plugin_exec(tcg_env, cb, udata);
+    } else {
+        gen_helper_plugin_exec_regs(tcg_env, cb, udata);
+    }
+}
+
 static void gen_udata_cb(struct qemu_plugin_regular_cb *cb)
 {
-    TCGv_i32 cpu_index = gen_cpu_index();
-    tcg_gen_call2(cb->f.vcpu_udata, cb->info, NULL,
-                  tcgv_i32_temp(cpu_index),
-                  tcgv_ptr_temp(tcg_constant_ptr(cb->userp)));
-    tcg_temp_free_i32(cpu_index);
+    gen_udata_call(cb->f.vcpu_udata, cb->info, cb->userp);
 }
 
 /*
@@ -692,11 +746,13 @@ static void gen_udata_cond_cb(struct qemu_plugin_conditional_cb *cb)
 
     tcg_gen_ld_i64(val, ptr, 0);
     tcg_gen_brcondi_i64(cond, val, cb->imm, after_cb);
-    TCGv_i32 cpu_index = gen_cpu_index();
-    tcg_gen_call2(cb->f.vcpu_udata, cb->info, NULL,
-                  tcgv_i32_temp(cpu_index),
-                  tcgv_ptr_temp(tcg_constant_ptr(cb->userp)));
-    tcg_temp_free_i32(cpu_index);
+    /*
+     * PLAN 02a §6: "the virtual clock stands still while the plugin runs
+     * between two guest instructions"
+     * The callback a condition lets through is made as one registered with
+     * no condition is.
+     */
+    gen_udata_call(cb->f.vcpu_udata, cb->info, cb->userp);
     gen_set_label(after_cb);
 
     tcg_temp_free_i64(val);
@@ -879,6 +935,11 @@ static void plugin_gen_inject(struct qemu_plugin_tb *plugin_tb)
             case PLUGIN_GEN_FROM_TB:
                 gen_block_begins(tcg_ctx->plugin_db->pc_first);
                 assert(insn == NULL);
+                /*
+                 * PLAN 04 §2.6: "the instrumentation's wall time never
+                 * reaches the guest clock"
+                 */
+                gen_clock_turn(plugin_tb);
 
                 cbs = plugin_tb->cbs;
                 for (i = 0, n = (cbs ? cbs->len : 0); i < n; i++) {
@@ -1080,6 +1141,18 @@ void plugin_gen_tb_end(CPUState *cpu, size_t num_insns)
      * A decode-only translation dispatches no callback and injects nothing.
      */
     if (insn_facts_tb_end(num_insns)) {
+        /*
+         * PLAN 04 §2.6: "instrumentation's wall time never reaches the guest
+         * clock"
+         * From here the block is the plugins' as much as the translator's:
+         * their callback, their operations, and host code that is mostly
+         * theirs.  The clock is held until that code is written
+         * (setjmp_gen_code()); the translator's own work, ahead of this,
+         * is charged to the guest as it is with no plugin.
+         */
+        ptb->held = true;
+        cpu_plugin_vclock_pause(cpu);
+
         /* collect instrumentation requests */
         qemu_plugin_tb_trans_cb(cpu, ptb);
 

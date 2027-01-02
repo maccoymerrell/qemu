@@ -24,6 +24,16 @@ bool all_cpu_threads_idle(void);
 bool cpu_can_run(CPUState *cpu);
 void qemu_wait_io_event_common(CPUState *cpu);
 void qemu_wait_io_event(CPUState *cpu);
+/*
+ * PLAN 04 §2.6: "(`qemu_clock_use_for_deadline(VIRTUAL)` reads false; the
+ * halt rule lifts the exclusion when every vCPU is parked)"
+ * A vCPU thread runs from where it starts executing and is parked through
+ * its idle wait and at its end; each is told under the BQL.
+ * vclock_agency_arm() is the loading of a plugin, before any of them starts.
+ */
+void vclock_agency_arm(void);
+void vclock_agency_unpark(void);
+void vclock_agency_park(void);
 void cpu_thread_signal_created(CPUState *cpu);
 void cpu_thread_signal_destroyed(CPUState *cpu);
 void cpu_handle_guest_debug(CPUState *cpu);

@@ -285,6 +285,15 @@ struct qemu_plugin_tb {
     /* if set, the TB calls helpers that might access guest memory */
     bool mem_helper;
 
+    /*
+     * PLAN 04 §2.6: "instrumentation's wall time never reaches the guest
+     * clock"
+     * The virtual clock is held for this translation: plugin_gen_tb_end()
+     * takes the hold where the plugins' operations enter the block, and
+     * tb_gen_code ends it once the block's host code is written.
+     */
+    bool held;
+
     GArray *cbs;
 };
 
@@ -368,6 +377,31 @@ void plugin_syscall_completed(CPUState *cpu);
  * that retired into its trap, once the exception's entry is made.
  */
 void plugin_trap_entered(CPUState *cpu);
+
+/*
+ * PLAN 02a §6: "the virtual clock stands still while the plugin runs
+ * between two guest instructions"
+ * The pair goes round a dispatch on @cpu's thread, and round one made inside
+ * another.  In user mode there is no such clock, and each does nothing.
+ */
+void cpu_plugin_vclock_pause(CPUState *cpu);
+void cpu_plugin_vclock_resume(CPUState *cpu);
+
+/*
+ * PLAN 02 §7.2: "Guest time keeps progressing for every vCPU."
+ * @cpu has left translated code: a hold of the clock it took for delivered
+ * code ends here, unless the code left was a session's.
+ */
+void cpu_plugin_vclock_block_leave(CPUState *cpu);
+
+/*
+ * PLAN 04 §2.6: "one counter per process (shared by its threads under
+ * `clone_lock`), strictly increasing, advancing on every read"
+ * cpu_plugin_user_det_ticks(): what a cycle or time read of a user-mode
+ * guest returns while a plugin is loaded, in place of the host's
+ * oscillator.
+ */
+uint64_t cpu_plugin_user_det_ticks(CPUState *cpu);
 
 /*
  * PLAN 04 §2.2: "every declared register whose value differs from a snapshot
@@ -613,6 +647,16 @@ static inline bool qemu_plugin_loaded(void)
 }
 
 /*
+ * PLAN 02 §7.4: "While the tracer is loaded a user-mode guest's time reads
+ * come from one deterministic time base per process"
+ * No plugin is ever loaded in this build, and no read asks.
+ */
+static inline uint64_t cpu_plugin_user_det_ticks(CPUState *cpu)
+{
+    return 0;
+}
+
+/*
  * PLAN 04 §2.1: "called by the translators; each a no-op when
  * `plugin_enabled` is off"
  * Without plugins no instruction has an `after` to deliver.
@@ -621,6 +665,9 @@ static inline void plugin_attempt(CPUState *cpu, uint64_t addr, bool store)
 { }
 
 static inline void plugin_deliver_raise(CPUState *cpu)
+{ }
+
+static inline void cpu_plugin_vclock_block_leave(CPUState *cpu)
 { }
 
 static inline void plugin_syscall_completed(CPUState *cpu)

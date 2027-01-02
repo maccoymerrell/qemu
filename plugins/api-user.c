@@ -67,6 +67,18 @@ void qemu_plugin_update_ns(const void *handle, int64_t new_time)
 }
 
 /*
+ * PLAN 04 §2.6: "`time_shift_ns` = the sum of every frozen interval in a run
+ * (both freezes), reported in the stats sidecar beside run and close time"
+ * PLAN 02 §7.4: "a user-mode guest's time reads come from one deterministic
+ * time base per process"
+ * No clock of the emulator's is held for a plugin here, so nothing is frozen.
+ */
+uint64_t qemu_plugin_time_shift_ns(void)
+{
+    return 0;
+}
+
+/*
  * The state view (03 P4) in user mode.  No target fills a hook: a guest
  * thread runs at the least privilege, in the one address space there is,
  * and what it may fetch and what is mapped are the guest's own map's to

@@ -261,6 +261,24 @@ void page_init(void)
 }
 
 /*
+ * PLAN 04 §2.6: "instrumentation's wall time never reaches the guest clock"
+ * The hold plugin_gen_tb_end() took on the virtual clock ends here: the
+ * block's host code is written, or the attempt at it is abandoned to be
+ * made again.
+ */
+static void plugin_tb_hold_end(CPUState *cpu)
+{
+#ifdef CONFIG_PLUGIN
+    struct qemu_plugin_tb *ptb = tcg_ctx->plugin_tb;
+
+    if (ptb && ptb->held) {
+        ptb->held = false;
+        cpu_plugin_vclock_resume(cpu);
+    }
+#endif
+}
+
+/*
  * Isolate the portion of code gen which can setjmp/longjmp.
  * Return the size of the generated code, or negative on error.
  */
@@ -268,8 +286,10 @@ static int setjmp_gen_code(CPUArchState *env, TranslationBlock *tb,
                            vaddr pc, void *host_pc,
                            int *max_insns, int64_t *ti)
 {
+    int size;
     int ret = sigsetjmp(tcg_ctx->jmp_trans, 0);
     if (unlikely(ret != 0)) {
+        plugin_tb_hold_end(env_cpu(env));
         return ret;
     }
 
@@ -283,7 +303,9 @@ static int setjmp_gen_code(CPUArchState *env, TranslationBlock *tb,
     tcg_ctx->cpu = NULL;
     *max_insns = tb->icount;
 
-    return tcg_gen_code(tcg_ctx, tb, pc);
+    size = tcg_gen_code(tcg_ctx, tb, pc);
+    plugin_tb_hold_end(cs);
+    return size;
 }
 
 /* Called with mmap_lock held for user mode emulation.  */

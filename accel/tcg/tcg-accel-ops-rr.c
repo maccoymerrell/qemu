@@ -62,9 +62,25 @@ void rr_kick_vcpu_thread(CPUState *unused)
 static QEMUTimer *rr_kick_vcpu_timer;
 static CPUState *rr_current_cpu;
 
+/*
+ * PLAN 02 §9.5: "The only channels through which the host reaches the trace
+ * are the measured time shift (§7.2), the interleaving of parallel vCPUs"
+ * A turn is the emulator's own interleaving of the vCPUs on its one thread,
+ * and no deadline of the guest's.  Upstream counts it on the virtual clock,
+ * which there runs at the host's rate.  Where the vCPUs evaluate that clock
+ * it stands still through the instrument's work, and a turn of its time is
+ * many times as long to the host: a vCPU that waits for another's answer
+ * waits a turn for it.  There a turn is counted on the host's clock.
+ */
+static QEMUClockType rr_kick_clock(void)
+{
+    return qemu_clock_vcpus_took_virtual() ? QEMU_CLOCK_REALTIME
+                                           : QEMU_CLOCK_VIRTUAL;
+}
+
 static inline int64_t rr_next_kick_time(void)
 {
-    return qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + TCG_KICK_PERIOD;
+    return qemu_clock_get_ns(rr_kick_clock()) + TCG_KICK_PERIOD;
 }
 
 /* Kick the currently round-robin scheduled vCPU to next */
@@ -90,7 +106,12 @@ static void rr_kick_thread(void *opaque)
 static void rr_start_kick_timer(void)
 {
     if (!rr_kick_vcpu_timer && CPU_NEXT(first_cpu)) {
-        rr_kick_vcpu_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
+        /*
+         * PLAN 02 §9.5: "The only channels through which the host reaches
+         * the trace are the measured time shift (§7.2), the interleaving of
+         * parallel vCPUs"
+         */
+        rr_kick_vcpu_timer = timer_new_ns(rr_kick_clock(),
                                            rr_kick_thread, NULL);
     }
     if (rr_kick_vcpu_timer && !timer_pending(rr_kick_vcpu_timer)) {
@@ -108,10 +129,23 @@ static void rr_stop_kick_timer(void)
 static void rr_wait_io_event(void)
 {
     CPUState *cpu;
+    bool parked = false;
 
+    /*
+     * PLAN 04 §2.6: "the halt rule lifts the exclusion when every vCPU is
+     * parked"
+     * This one thread is every vCPU, and waits here when all of them idle.
+     */
     while (all_cpu_threads_idle()) {
+        if (!parked) {
+            parked = true;
+            vclock_agency_park();
+        }
         rr_stop_kick_timer();
         qemu_cond_wait_bql(first_cpu->halt_cond);
+    }
+    if (parked) {
+        vclock_agency_unpark();
     }
 
     rr_start_kick_timer();
@@ -207,6 +241,12 @@ static void *rr_cpu_thread_fn(void *arg)
         }
     }
 
+    /*
+     * PLAN 04 §2.6: "the halt rule lifts the exclusion when every vCPU is
+     * parked"
+     * The thread runs from here, where execution begins.
+     */
+    vclock_agency_unpark();
     rr_start_kick_timer();
 
     cpu = first_cpu;

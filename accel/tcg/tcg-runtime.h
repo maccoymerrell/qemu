@@ -41,13 +41,27 @@ DEF_HELPER_FLAGS_1(exit_atomic, TCG_CALL_NO_WG, noreturn, env)
  * `tcg/tcg-op.c`"
  * PLAN 02a §2: "Each memory access as it happens**: address, size,
  * direction, and the value moved"
+ * A callback registered at a block's entry or at an instruction is made by
+ * a call that holds the clock still round it, in the same two forms:
+ * plugin_exec and plugin_exec_regs.
+ * PLAN 02a §6: "the virtual clock stands still while the plugin runs between
+ * two guest instructions"
  */
 DEF_HELPER_FLAGS_1(plugin_after, TCG_CALL_NO_WG, void, env)
 DEF_HELPER_FLAGS_2(plugin_after_exit, TCG_CALL_NO_WG, void, env, i32)
 DEF_HELPER_FLAGS_3(plugin_after_jump, TCG_CALL_NO_WG, void, env, i64, i32)
 DEF_HELPER_FLAGS_5(plugin_mem, TCG_CALL_NO_RWG, void, env, ptr, ptr, i32, i64)
 DEF_HELPER_5(plugin_mem_regs, void, env, ptr, ptr, i32, i64)
+DEF_HELPER_FLAGS_3(plugin_exec, TCG_CALL_NO_RWG, void, env, ptr, ptr)
+DEF_HELPER_3(plugin_exec_regs, void, env, ptr, ptr)
 DEF_HELPER_FLAGS_2(plugin_arm_lanes, TCG_CALL_NO_WG, void, env, ptr)
+/*
+ * PLAN 04 §2.6: "the instrumentation's wall time never reaches the guest
+ * clock"
+ * plugin_turn is the entry of a block whose instructions are delivered, on
+ * a vCPU that holds the clock through such code.
+ */
+DEF_HELPER_1(plugin_turn, void, env)
 /*
  * PLAN 03 §T4: "an ungated context's `after` callbacks apply events and
  * return."

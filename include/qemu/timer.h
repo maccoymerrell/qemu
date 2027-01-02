@@ -176,6 +176,33 @@ bool qemu_clock_expired(QEMUClockType type);
  */
 bool qemu_clock_use_for_deadline(QEMUClockType type);
 
+/*
+ * PLAN 02a §6: "Exactly one agent evaluates the guest's virtual-time
+ * deadlines, at instruction boundaries the vCPU owns"
+ * qemu_clock_vcpus_take_virtual() gives the virtual clock's deadlines to the
+ * vCPUs, for good; qemu_clock_vcpu_runs() tells of a vCPU thread that runs
+ * (true) or parks, under the BQL, and returns how many run.
+ * qemu_clock_vcpus_evaluate() is whether the vCPUs evaluate now: they have
+ * taken the clock and one of their threads runs.
+ */
+void qemu_clock_vcpus_take_virtual(void);
+bool qemu_clock_vcpus_took_virtual(void);
+unsigned int qemu_clock_vcpu_runs(bool runs);
+bool qemu_clock_vcpus_evaluate(void);
+
+/*
+ * PLAN 04 §2.6: "`qemu_clock_plugin_stall_set(bool)` (`util/qemu-timer.c`):
+ * while a session is open the virtual clock is also not *evaluated*"
+ * One more wrong-path session is open (@on) or one fewer.  While any is, no
+ * deadline of the virtual clock is reported and no callback of its timers is
+ * entered; the timers stay armed.  The release that leaves none open where
+ * a deadline was asked for meanwhile wakes the clock's lists and says so
+ * (true), for a vCPU that releases to read the deadline afresh itself.
+ * Called with the BQL held, as a timer pass of the main loop's lists runs,
+ * so a pass is over before a session opens.
+ */
+bool qemu_clock_plugin_stall_set(bool on);
+
 /**
  * qemu_clock_deadline_ns_all:
  * @type: the clock type

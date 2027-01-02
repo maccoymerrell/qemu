@@ -482,6 +482,25 @@ void qemu_plugin_register_vcpu_insn_exec_inline_per_vcpu(
 QEMU_PLUGIN_API
 size_t qemu_plugin_tb_n_insns(const struct qemu_plugin_tb *tb);
 
+/*
+ * PLAN 04 §2.6: "`time_shift_ns` = the sum of every frozen interval in a run
+ * (both freezes), reported in the stats sidecar beside run and close time"
+ */
+/**
+ * qemu_plugin_time_shift_ns() - how long plugin work has held the guest's
+ * clock still
+ *
+ * The guest's clock stands still while a plugin's callbacks and speculative
+ * sessions run, so a guest reads less time than its host has spent.
+ *
+ * Returns: the sum so far, in nanoseconds, of every interval over which
+ * plugin work held still a clock the machine would otherwise have had
+ * running; 0 where the guest's time is a count of its instructions, and in
+ * user mode, where the guest has no clock of the emulator's to hold
+ */
+QEMU_PLUGIN_API
+uint64_t qemu_plugin_time_shift_ns(void);
+
 /**
  * qemu_plugin_tb_vaddr() - query helper for vaddr of TB start
  * @tb: opaque handle to TB passed to callback

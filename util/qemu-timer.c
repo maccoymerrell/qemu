@@ -26,6 +26,12 @@
 #include "qemu/main-loop.h"
 #include "qemu/timer.h"
 #include "qemu/lockable.h"
+/*
+ * PLAN 04 §2.6: "a callback that re-arms its timer at a time not strictly
+ * later than the one it fired for is deferred to the next pass and named"
+ * The naming is a warning.
+ */
+#include "qemu/error-report.h"
 #include "system/cpu-timers.h"
 #include "system/replay.h"
 #include "system/cpus.h"
@@ -133,9 +139,47 @@ static void qemu_clock_init(QEMUClockType type, QEMUTimerListNotifyCB *notify_cb
     main_loop_tlg.tl[type] = timerlist_new(type, notify_cb, NULL);
 }
 
+/*
+ * PLAN 02a §6: "Exactly one agent evaluates the guest's virtual-time
+ * deadlines, at instruction boundaries the vCPU owns"
+ * Once the vCPUs have taken the virtual clock, which they do for good, they
+ * evaluate its deadlines while any of their threads runs and the main loop
+ * only while none does.  @vcpus_running is written under the BQL.
+ */
+static bool vcpus_took_virtual;
+static unsigned int vcpus_running;
+
+void qemu_clock_vcpus_take_virtual(void)
+{
+    qatomic_set(&vcpus_took_virtual, true);
+}
+
+bool qemu_clock_vcpus_took_virtual(void)
+{
+    return qatomic_read(&vcpus_took_virtual);
+}
+
+unsigned int qemu_clock_vcpu_runs(bool runs)
+{
+    unsigned int now = vcpus_running + (runs ? 1 : -1);
+
+    qatomic_set_mb(&vcpus_running, now);
+    return now;
+}
+
+bool qemu_clock_vcpus_evaluate(void)
+{
+    return qatomic_read(&vcpus_took_virtual) && qatomic_read(&vcpus_running);
+}
+
+/*
+ * PLAN 04 §2.6: "(`qemu_clock_use_for_deadline(VIRTUAL)` reads false; the
+ * halt rule lifts the exclusion when every vCPU is parked)"
+ */
 bool qemu_clock_use_for_deadline(QEMUClockType type)
 {
-    return !(icount_enabled() && (type == QEMU_CLOCK_VIRTUAL));
+    return !((icount_enabled() || qemu_clock_vcpus_evaluate()) &&
+             (type == QEMU_CLOCK_VIRTUAL));
 }
 
 void qemu_clock_notify(QEMUClockType type)
@@ -145,6 +189,52 @@ void qemu_clock_notify(QEMUClockType type)
     QLIST_FOREACH(timer_list, &clock->timerlists, list) {
         timerlist_notify(timer_list);
     }
+}
+
+/*
+ * PLAN 04 §2.6: "while a session is open the virtual clock is also not
+ * *evaluated*"
+ * @plugin_stalls is how many sessions are open, over every vCPU, since the
+ * clock is the machine's.  While any is, a question about the virtual
+ * clock's deadlines is answered as for a clock that has none, no callback
+ * of its timers is entered, and @plugin_stall_hid remembers that one was
+ * asked.  The one who asks writes that before it reads the count again, and
+ * the release counts down before it takes what was written: a deadline is
+ * hidden from no one the release does not wake.
+ * PLAN 04 §2.6: "timers stay on the active list, so every armed deadline is
+ * still armed at the thaw and fires exactly once afterwards"
+ */
+static unsigned int plugin_stalls;
+static bool plugin_stall_hid;
+
+static bool vclock_stalled(QEMUClockType type)
+{
+    if (type != QEMU_CLOCK_VIRTUAL || !qatomic_read(&plugin_stalls)) {
+        return false;
+    }
+    qatomic_set_mb(&plugin_stall_hid, true);
+    return qatomic_read(&plugin_stalls) != 0;
+}
+
+/*
+ * PLAN 04 §2.6: "with a reader/releaser handoff so a deadline hidden from a
+ * waiting main loop is re-notified"
+ * True from the release that leaves no session open where a deadline was
+ * hidden meanwhile: every list of the clock is woken to read its own
+ * afresh, and a vCPU that releases reads the deadline afresh itself.
+ */
+bool qemu_clock_plugin_stall_set(bool on)
+{
+    if (on) {
+        qatomic_inc(&plugin_stalls);
+        return false;
+    }
+    if (qatomic_dec_fetch(&plugin_stalls) ||
+        !qatomic_xchg(&plugin_stall_hid, false)) {
+        return false;
+    }
+    qemu_clock_notify(QEMU_CLOCK_VIRTUAL);
+    return true;
 }
 
 /* Disabling the clock will wait for related timerlists to stop
@@ -188,6 +278,15 @@ bool timerlist_expired(QEMUTimerList *timer_list)
         return false;
     }
 
+    /*
+     * PLAN 04 §2.6: "`timerlist_expired`, `timerlist_deadline_ns`,
+     * `qemu_clock_deadline_ns_all` and `timerlist_run_timers` report no
+     * virtual deadline and run no virtual-timer callback"
+     */
+    if (vclock_stalled(timer_list->clock->type)) {
+        return false;
+    }
+
     WITH_QEMU_LOCK_GUARD(&timer_list->active_timers_lock) {
         if (!timer_list->active_timers) {
             return false;
@@ -218,7 +317,13 @@ int64_t timerlist_deadline_ns(QEMUTimerList *timer_list)
         return -1;
     }
 
-    if (!timer_list->clock->enabled) {
+    /*
+     * PLAN 04 §2.6: "`timerlist_expired`, `timerlist_deadline_ns`,
+     * `qemu_clock_deadline_ns_all` and `timerlist_run_timers` report no
+     * virtual deadline and run no virtual-timer callback"
+     */
+    if (!timer_list->clock->enabled ||
+        vclock_stalled(timer_list->clock->type)) {
         return -1;
     }
 
@@ -256,7 +361,12 @@ int64_t qemu_clock_deadline_ns_all(QEMUClockType type, int attr_mask)
     QEMUTimerList *timer_list;
     QEMUClock *clock = qemu_clock_ptr(type);
 
-    if (!clock->enabled) {
+    /*
+     * PLAN 04 §2.6: "`timerlist_expired`, `timerlist_deadline_ns`,
+     * `qemu_clock_deadline_ns_all` and `timerlist_run_timers` report no
+     * virtual deadline and run no virtual-timer callback"
+     */
+    if (!clock->enabled || vclock_stalled(type)) {
         return -1;
     }
 
@@ -497,7 +607,13 @@ bool timerlist_run_timers(QEMUTimerList *timer_list)
     }
 
     qemu_event_reset(&timer_list->timers_done_ev);
-    if (!timer_list->clock->enabled) {
+    /*
+     * PLAN 04 §2.6: "`timerlist_expired`, `timerlist_deadline_ns`,
+     * `qemu_clock_deadline_ns_all` and `timerlist_run_timers` report no
+     * virtual deadline and run no virtual-timer callback"
+     */
+    if (!timer_list->clock->enabled ||
+        vclock_stalled(timer_list->clock->type)) {
         goto out;
     }
 
@@ -532,6 +648,13 @@ bool timerlist_run_timers(QEMUTimerList *timer_list)
     current_time = qemu_clock_get_ns(timer_list->clock->type);
     qemu_mutex_lock(&timer_list->active_timers_lock);
     while ((ts = timer_list->active_timers)) {
+        /*
+         * PLAN 02a §6: "A timer callback never re-arms at a time that is not
+         * strictly later than when it fired"
+         * The time the timer about to run was armed for.
+         */
+        int64_t fired;
+
         if (!timer_expired_ns(ts, current_time)) {
             /* No expired timers left.  The checkpoint can be skipped
              * if no timers fired or they were all external.
@@ -553,6 +676,7 @@ bool timerlist_run_timers(QEMUTimerList *timer_list)
         /* remove timer from the list before calling the callback */
         timer_list->active_timers = ts->next;
         ts->next = NULL;
+        fired = ts->expire_time;
         ts->expire_time = -1;
         cb = ts->cb;
         opaque = ts->opaque;
@@ -563,6 +687,22 @@ bool timerlist_run_timers(QEMUTimerList *timer_list)
         qemu_mutex_lock(&timer_list->active_timers_lock);
 
         progress = true;
+        /*
+         * PLAN 04 §2.6: "a callback that re-arms its timer at a time not
+         * strictly later than the one it fired for is deferred to the next
+         * pass and named"
+         * This pass's time is read once, so such a timer is expired however
+         * often it runs, and where the clock stands still the next pass's
+         * time is no later: the loop would not end.  The timer is looked at
+         * only where it heads the list again, so one its callback freed is
+         * not touched.
+         */
+        if (timer_list->active_timers == ts && ts->expire_time <= fired) {
+            warn_report_once("the timer callback at %p armed its timer no "
+                             "later than the time it fired for; it runs "
+                             "again at the next pass", cb);
+            break;
+        }
     }
     qemu_mutex_unlock(&timer_list->active_timers_lock);
 

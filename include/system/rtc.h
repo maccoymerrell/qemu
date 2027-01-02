@@ -55,4 +55,13 @@ void qemu_get_timedate(struct tm *tm, time_t offset);
  */
 time_t qemu_timedate_diff(struct tm *tm);
 
+/*
+ * PLAN 04 §2.6: "the instrumentation's wall time never reaches the guest
+ * clock"
+ * rtc_follow_virtual_clock(): a plugin is loaded, and the RTC keeps the
+ * virtual clock unless the user named its clock (-rtc clock=).  It is called
+ * before the board makes its RTC.
+ */
+void rtc_follow_virtual_clock(void);
+
 #endif

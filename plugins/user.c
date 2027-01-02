@@ -19,6 +19,16 @@ void qemu_plugin_fillin_mode_info(qemu_info_t *info)
 }
 
 /*
+ * PLAN 04 §2.6: "while a plugin is loaded the vCPU evaluates virtual-clock
+ * deadlines at its own instruction-slice boundaries and the iothread does
+ * not"
+ * A user-mode process has no virtual clock and no thread but its vCPUs'.
+ */
+void plugin_installed(void)
+{
+}
+
+/*
  * The descriptors the plugins hold.
  * PLAN 02a §10: "the environment the guest sees is the user's, not the
  * harness's"

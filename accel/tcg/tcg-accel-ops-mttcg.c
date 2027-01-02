@@ -83,6 +83,12 @@ static void *mttcg_cpu_thread_fn(void *arg)
     current_cpu = cpu;
     cpu_thread_signal_created(cpu);
     qemu_guest_random_seed_thread_part2(cpu->random_seed);
+    /*
+     * PLAN 04 §2.6: "the halt rule lifts the exclusion when every vCPU is
+     * parked"
+     * This thread runs from here to its end, but for its idle waits.
+     */
+    vclock_agency_unpark();
 
     /* process any pending work */
     cpu->exit_request = 1;
@@ -117,6 +123,7 @@ static void *mttcg_cpu_thread_fn(void *arg)
         qemu_wait_io_event(cpu);
     } while (!cpu->unplug || cpu_can_run(cpu));
 
+    vclock_agency_park();
     tcg_cpu_destroy(cpu);
     bql_unlock();
     rcu_remove_force_rcu_notifier(&force_rcu.notifier);

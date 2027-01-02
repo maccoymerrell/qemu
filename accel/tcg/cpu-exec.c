@@ -456,6 +456,8 @@ cpu_tb_exec(CPUState *cpu, TranslationBlock *itb, int *tb_exit)
 
     qemu_thread_jit_execute();
     ret = tcg_qemu_tb_exec(cpu_env(cpu), tb_ptr);
+    /* PLAN 02 §7.2: "Guest time keeps progressing for every vCPU." */
+    cpu_plugin_vclock_block_leave(cpu);
     cpu->neg.can_do_io = true;
     qemu_plugin_disable_mem_helpers(cpu);
     /*
@@ -565,9 +567,119 @@ static void cpu_exec_longjmp_cleanup(CPUState *cpu)
     assert_no_pages_locked();
     /* PLAN 04 §1.2: "raise delivery into the pending `after`;" */
     plugin_deliver_raise(cpu);
+    /* PLAN 02 §7.2: "Guest time keeps progressing for every vCPU." */
+    cpu_plugin_vclock_block_leave(cpu);
 }
 
 #ifdef CONFIG_PLUGIN
+/*
+ * PLAN 02a §6: "the virtual clock stands still while the plugin runs
+ * between two guest instructions"
+ * A dispatch made inside another holds the clock no longer than the outer
+ * one does, so the depth is the vCPU's and the clock is asked by the
+ * outermost dispatch alone.  The hold of the vCPU's delivered code, the level
+ * under it where there is one (helper_plugin_turn()), is no dispatch's:
+ * another vCPU's turn lifts it, and no turn may run the clock under a
+ * dispatch or the session inside one.  There is nothing to hold where time
+ * is the count of instructions retired.
+ * PLAN 04 §2.6: "under `-icount` guest time is a function of retired
+ * instructions"
+ */
+void cpu_plugin_vclock_pause(CPUState *cpu)
+{
+#ifndef CONFIG_USER_ONLY
+    if (cpu->plugin_vclock_depth++ == cpu->plugin_vclock_block &&
+        !icount_enabled()) {
+        cpu_ticks_plugin_freeze();
+    }
+#endif
+}
+
+/*
+ * PLAN 04 §2.6: "`TCGCPUOps::spec_clock_resync(cpu)`, run at every thaw of
+ * either freeze, idempotent"
+ * A dispatch that ends inside delivered code leaves the clock to that code's
+ * hold (helper_plugin_turn()) and reconciles as any other does.
+ */
+void cpu_plugin_vclock_resume(CPUState *cpu)
+{
+#ifndef CONFIG_USER_ONLY
+    const TCGCPUOps *ops = cpu->cc->tcg_ops;
+
+    g_assert(cpu->plugin_vclock_depth > cpu->plugin_vclock_block);
+    if (--cpu->plugin_vclock_depth > cpu->plugin_vclock_block ||
+        icount_enabled()) {
+        return;
+    }
+    cpu_ticks_plugin_thaw();
+    if (ops->spec_clock_resync) {
+        ops->spec_clock_resync(cpu);
+    }
+#endif
+}
+
+/*
+ * PLAN 02 §7.2: "Guest time keeps progressing for every vCPU."
+ * The hold of a vCPU's delivered code ends where the vCPU leaves translated
+ * code, by a block's return or at a raise's landing: what the loop does
+ * between blocks is timed as it is with no plugin, and no vCPU waits, halts
+ * or idles holding the clock.  Inside a dispatch the code left is a
+ * session's, within the block whose hold it is.
+ */
+void cpu_plugin_vclock_block_leave(CPUState *cpu)
+{
+#ifndef CONFIG_USER_ONLY
+    const TCGCPUOps *ops = cpu->cc->tcg_ops;
+
+    if (!cpu->plugin_vclock_block || cpu->plugin_vclock_depth != 1) {
+        return;
+    }
+    cpu->plugin_vclock_block = false;
+    cpu->plugin_vclock_depth = 0;
+    cpu_ticks_plugin_block(false);
+    if (ops->spec_clock_resync) {
+        ops->spec_clock_resync(cpu);
+    }
+#endif
+}
+
+/*
+ * PLAN 04 §2.6: "the instrumentation's wall time never reaches the guest
+ * clock"
+ * The entry of a block whose instructions are delivered, on a vCPU that has
+ * every instruction delivered or holds the clock yet from such a block
+ * (gen_clock_turn()).  The first such block takes the hold; each later one
+ * lets the clock run for the length of the turn, which is what the guest's
+ * clock is charged for the block; one entered at any other level lets the
+ * hold go.  A session's blocks are inside a dispatch, whose hold stands.
+ * PLAN 04 §2.6: "under `-icount` guest time is a function of retired
+ * instructions"
+ */
+void HELPER(plugin_turn)(CPUArchState *env)
+{
+#ifndef CONFIG_USER_ONLY
+    CPUState *cpu = env_cpu(env);
+    const TCGCPUOps *ops = cpu->cc->tcg_ops;
+
+    if (cpu->plugin_vclock_depth != cpu->plugin_vclock_block ||
+        icount_enabled()) {
+        return;
+    }
+    if (cpu->plugin_after_level != QEMU_PLUGIN_AFTER_ALL) {
+        cpu_plugin_vclock_block_leave(cpu);
+    } else if (!cpu->plugin_vclock_block) {
+        cpu->plugin_vclock_block = true;
+        cpu->plugin_vclock_depth = 1;
+        cpu_ticks_plugin_block(true);
+    } else {
+        cpu_ticks_plugin_turn();
+        if (ops->spec_clock_resync) {
+            ops->spec_clock_resync(cpu);
+        }
+    }
+#endif
+}
+
 /*
  * PLAN 04 §2.2: "instrumented emulator sees the same shape, which is what
  * 02 §8.2 requires"
@@ -834,6 +946,12 @@ static void plugin_after_deliver(CPUState *cpu, InsnExec *exec)
  * The destinations the instruction states have their values read once a
  * call of its own has written them, as any instruction's; every other
  * declared register the call changed goes beside them.
+ * PLAN 02a §6: "the virtual clock stands still while the plugin runs between
+ * two guest instructions"
+ * The delivery is the instrument's work from its first read to the release
+ * of the events the callback drained, and the clock stands still through
+ * it, whatever the delivery is made for: a look the plugin takes at a
+ * marked instruction costs the guest no more time than a record of one.
  */
 static void plugin_after_make(CPUState *cpu, InsnExec *exec)
 {
@@ -845,6 +963,7 @@ static void plugin_after_make(CPUState *cpu, InsnExec *exec)
     RegRef *call_changed;
     uint8_t *lens = few_len;
 
+    cpu_plugin_vclock_pause(cpu);
     if (rec->n_dst > ARRAY_SIZE(few)) {
         values = g_malloc(rec->n_dst * sizeof(*values));
         lens = g_malloc(rec->n_dst);
@@ -900,6 +1019,7 @@ static void plugin_after_make(CPUState *cpu, InsnExec *exec)
     }
     g_free(call_changed);
     g_free(call_values);
+    cpu_plugin_vclock_resume(cpu);
 }
 
 /*
@@ -932,6 +1052,10 @@ void HELPER(plugin_after)(CPUArchState *env)
  * test is made here, in a call, and not in the translated code: a branch
  * between an instruction's own memory operations would end the extended
  * block their temporaries live in.
+ * PLAN 04 §2.6: "the virtual clock's *value* stands still around every plugin
+ * callback dispatch (translation, `after`, memory, event drain)"
+ * What the plugin does with an access (it may walk the page tables for the
+ * page the access touched) is none of the instruction's own time.
  */
 static void plugin_mem_deliver(CPUArchState *env, void *cb, void *udata,
                                uint32_t meminfo, uint64_t addr)
@@ -939,7 +1063,9 @@ static void plugin_mem_deliver(CPUArchState *env, void *cb, void *udata,
     CPUState *cpu = env_cpu(env);
 
     if (cpu->plugin_after_level == QEMU_PLUGIN_AFTER_ALL) {
+        cpu_plugin_vclock_pause(cpu);
         ((qemu_plugin_vcpu_mem_cb_t)cb)(cpu->cpu_index, meminfo, addr, udata);
+        cpu_plugin_vclock_resume(cpu);
     }
 }
 
@@ -953,6 +1079,33 @@ void HELPER(plugin_mem_regs)(CPUArchState *env, void *cb, void *udata,
                              uint32_t meminfo, uint64_t addr)
 {
     plugin_mem_deliver(env, cb, udata, meminfo, addr);
+}
+
+/*
+ * PLAN 02a §6: "the virtual clock stands still while the plugin runs between
+ * two guest instructions"
+ * A callback a plugin registered at a block's entry or at an instruction is
+ * the plugin's work between two of the guest's instructions, whatever it
+ * does there, and the clock stands still through it as it does through a
+ * delivery.
+ */
+static void plugin_exec_deliver(CPUArchState *env, void *cb, void *udata)
+{
+    CPUState *cpu = env_cpu(env);
+
+    cpu_plugin_vclock_pause(cpu);
+    ((qemu_plugin_vcpu_udata_cb_t)cb)(cpu->cpu_index, udata);
+    cpu_plugin_vclock_resume(cpu);
+}
+
+void HELPER(plugin_exec)(CPUArchState *env, void *cb, void *udata)
+{
+    plugin_exec_deliver(env, cb, udata);
+}
+
+void HELPER(plugin_exec_regs)(CPUArchState *env, void *cb, void *udata)
+{
+    plugin_exec_deliver(env, cb, udata);
 }
 
 /*
@@ -1117,11 +1270,14 @@ void plugin_deliver_raise(CPUState *cpu)
      * With no instruction in flight it is the fetch of the next one that
      * raised, and where a delivery is the last thing queued, the fetch was
      * of that delivery's handler: no `after` came between and none is
-     * coming, so the plugin is told that events wait.
+     * coming, so the plugin is told that events wait, the clock still as
+     * through any dispatch.
      */
     if (!rec) {
         if (plugin_events_end_entered(cpu)) {
+            cpu_plugin_vclock_pause(cpu);
             qemu_plugin_vcpu_events_waiting_cb(cpu);
+            cpu_plugin_vclock_resume(cpu);
         }
         return;
     }
@@ -1571,6 +1727,70 @@ static inline void cpu_handle_debug_exception(CPUState *cpu)
     }
 }
 
+#ifndef CONFIG_USER_ONLY
+/*
+ * PLAN 04 §2.6: "while a plugin is loaded the vCPU evaluates virtual-clock
+ * deadlines at its own instruction-slice boundaries and the iothread does
+ * not"
+ * A slice is the most the count holds, and it is counted in the guest's own
+ * steps, an instruction or an exception's delivery: the bound on how late a
+ * due timer runs, and so on how many timer interrupts a stretch of the
+ * guest's steps takes, whatever its instructions cost on the host.  A slice
+ * that ended where the clock reached a deadline would have the guest take
+ * every tick of a clock the tracer's work has run ahead of its
+ * instructions, and a handler that is traced then meets the next tick as
+ * it returns.  None cuts a block: every block takes its instructions off
+ * the count as it is entered (gen_tb_start()), and one the count was too
+ * short for left before it ran (cpu_loop_exec_tb()); the one instruction
+ * the vCPU runs alone where a block asks for it (cpu_exec_step_atomic())
+ * takes its count as any other block does.
+ * PLAN 02 §7.2: "shifts guest-visible time as little as possible, and the
+ * remaining shift is measured and reported"
+ */
+#define VCLOCK_SLICE_INSNS 0xffff
+
+/*
+ * A slice ends with the vCPU's loop having it and no block looked up.  It
+ * reads the deadline afresh and runs the timers that are due in its own
+ * thread, under the BQL, as it does under `-icount`; a timer list another
+ * context keeps is woken to run its own.  An interrupt a timer raises is
+ * taken by the loop's pass over its interrupts, ahead of the next block.
+ * The deadline is never looked at between a block's lookup and its entry.
+ * PLAN 02a §6: "Exactly one agent evaluates the guest's virtual-time
+ * deadlines, at instruction boundaries the vCPU owns"
+ */
+static void vclock_agency_slice(CPUState *cpu)
+{
+    if (!qemu_clock_deadline_ns_all(QEMU_CLOCK_VIRTUAL, QEMU_TIMER_ATTR_ALL)) {
+        bql_lock();
+        qemu_clock_notify(QEMU_CLOCK_VIRTUAL);
+        qemu_clock_run_timers(QEMU_CLOCK_VIRTUAL);
+        bql_unlock();
+    }
+    cpu->neg.icount_decr.u16.low = VCLOCK_SLICE_INSNS;
+}
+
+/*
+ * An exception's delivery is a step of the slice, since no instruction need
+ * run between two: a handler whose first instruction cannot be fetched is
+ * entered again and again with no block entered, and its deliveries end the
+ * slice whose timer ends the faults.
+ * PLAN 02 §7.2: "Guest time keeps progressing for every vCPU. The tracer's
+ * own cost, instrumentation"
+ */
+static void vclock_agency_delivered(CPUState *cpu)
+{
+    if (!qemu_clock_vcpus_took_virtual()) {
+        return;
+    }
+    if (cpu->neg.icount_decr.u16.low) {
+        cpu->neg.icount_decr.u16.low--;
+    } else {
+        vclock_agency_slice(cpu);
+    }
+}
+#endif
+
 static inline bool cpu_handle_exception(CPUState *cpu, int *ret)
 {
     if (cpu->exception_index < 0) {
@@ -1617,6 +1837,11 @@ static inline bool cpu_handle_exception(CPUState *cpu, int *ret)
         /* PLAN 04 §1.2: "raise delivery into the pending `after`;" */
         plugin_trap_entered(cpu);
         cpu->exception_index = -1;
+        /*
+         * PLAN 02a §6: "Exactly one agent evaluates the guest's virtual-time
+         * deadlines, at instruction boundaries the vCPU owns"
+         */
+        vclock_agency_delivered(cpu);
 
         if (unlikely(cpu->singlestep_enabled)) {
             /*
@@ -1789,6 +2014,23 @@ static inline void cpu_loop_exec_tb(CPUState *cpu, TranslationBlock *tb,
     }
 
     /* Instruction counter expired.  */
+#ifndef CONFIG_USER_ONLY
+    /*
+     * PLAN 04 §2.6: "while a plugin is loaded the vCPU evaluates
+     * virtual-clock deadlines at its own instruction-slice boundaries and
+     * the iothread does not"
+     * Where the vCPUs have the clock the count is a slice's, which ends
+     * here: the loop has the vCPU again with the block it left not run,
+     * the timers that came due are run, and the block is looked up again
+     * behind the pass over the interrupts and entered on a whole count.
+     * It is `-icount`'s budget otherwise, as upstream asserts.
+     */
+    if (qemu_clock_vcpus_took_virtual()) {
+        g_assert(tb->icount < VCLOCK_SLICE_INSNS);
+        vclock_agency_slice(cpu);
+        return;
+    }
+#endif
     assert(icount_enabled());
 #ifndef CONFIG_USER_ONLY
     /* Ensure global icount has gone forward */

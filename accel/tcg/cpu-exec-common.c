@@ -46,6 +46,23 @@ void tcg_cflags_set_pcrel(CPUState *cpu)
     }
 }
 
+#ifdef CONFIG_PLUGIN
+/*
+ * PLAN 04 §2.6: "one counter per process (shared by its threads under
+ * `clone_lock`), strictly increasing, advancing on every read"
+ * The counter is the emulator process's one object: a thread shares it
+ * from its creation, and a read moves it on by one stride and returns it.
+ */
+#define PLUGIN_USER_TICK_STRIDE 1000
+
+uint64_t cpu_plugin_user_det_ticks(CPUState *cpu)
+{
+    static uint64_t ticks;
+
+    return qatomic_add_fetch(&ticks, PLUGIN_USER_TICK_STRIDE);
+}
+#endif
+
 uint32_t curr_cflags(CPUState *cpu)
 {
     uint32_t cflags = cpu->tcg_cflags;

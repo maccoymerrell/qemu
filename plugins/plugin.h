@@ -43,6 +43,16 @@ struct qemu_plugin_state {
      */
     QemuRecMutex lock;
     /*
+     * PLAN 02a §10: "the environment the guest sees is the user's, not the
+     * harness's"
+     * @held_lock protects the descriptor numbers plugins hold in user mode
+     * (plugins/user.c).  It is not @lock: a plugin's reset or uninstall
+     * callback runs with @lock held, and may wait for a thread of the
+     * plugin's that gives a descriptor back.  Where both are taken, @lock
+     * is taken first.
+     */
+    QemuRecMutex held_lock;
+    /*
      * HT of callbacks invoked from helpers. All entries are freed when
      * the code cache is flushed.
      */

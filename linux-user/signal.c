@@ -376,7 +376,11 @@ static inline void host_to_target_siginfo_noswap(target_siginfo_t *tinfo,
         /* Sent via kill(), tkill() or tgkill(), or direct from the kernel.
          * These are the only unspoofable si_code values.
          */
-        tinfo->_sifields._kill._pid = info->si_pid;
+        /*
+         * PLAN 04 §2.7: "`-pid` names the thread group and refuses `fork`"
+         * A sender that is one of the guest's own threads has its name.
+         */
+        tinfo->_sifields._kill._pid = vpid_name(info->si_pid);
         tinfo->_sifields._kill._uid = info->si_uid;
         si_type = QEMU_SI_KILL;
         break;
@@ -403,7 +407,8 @@ static inline void host_to_target_siginfo_noswap(target_siginfo_t *tinfo,
             break;
         default:
             /* Assume a sigqueue()/mq_notify()/rt_sigqueueinfo() source. */
-            tinfo->_sifields._rt._pid = info->si_pid;
+            /* PLAN 04 §2.7: "`-pid` names the thread group and refuses `fork`" */
+            tinfo->_sifields._rt._pid = vpid_name(info->si_pid);
             tinfo->_sifields._rt._uid = info->si_uid;
             /* XXX: potential problem if 64 bit */
             tinfo->_sifields._rt._sigval.sival_ptr

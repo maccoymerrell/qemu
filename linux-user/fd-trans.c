@@ -361,6 +361,11 @@ static abi_long host_to_target_for_each_nlmsg(struct nlmsghdr *nlh,
             nlmsg_len > len) {
             break;
         }
+        /*
+         * PLAN 04 §2.7: "`-pid` names the thread group and refuses `fork`"
+         * A message is for a port, which the kernel numbers by the pid.
+         */
+        nlh->nlmsg_pid = vpid_name(nlh->nlmsg_pid);
 
         switch (nlh->nlmsg_type) {
         case NLMSG_DONE:
@@ -1805,7 +1810,8 @@ host_to_target_signalfd_siginfo(struct signalfd_siginfo *tinfo,
     tinfo->ssi_signo = tswap32(sig);
     tinfo->ssi_errno = tswap32(tinfo->ssi_errno);
     tinfo->ssi_code = tswap32(info->ssi_code);
-    tinfo->ssi_pid = tswap32(info->ssi_pid);
+    /* PLAN 04 §2.7: "`-pid` names the thread group and refuses `fork`" */
+    tinfo->ssi_pid = tswap32(vpid_name(info->ssi_pid));
     tinfo->ssi_uid = tswap32(info->ssi_uid);
     tinfo->ssi_fd = tswap32(info->ssi_fd);
     tinfo->ssi_tid = tswap32(info->ssi_tid);

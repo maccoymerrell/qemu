@@ -22,3 +22,19 @@ void qemu_plugin_fillin_mode_info(qemu_info_t *info)
     info->system.smp_vcpus = ms->smp.cpus;
     info->system.max_vcpus = ms->smp.max_cpus;
 }
+
+/*
+ * PLAN 02a §10: "the environment the guest sees is the user's, not the
+ * harness's"
+ * A system-mode guest has none of this process's descriptors: a plugin's
+ * stays where it was opened.
+ */
+int qemu_plugin_hold_fd(int fd)
+{
+    return fd;
+}
+
+int qemu_plugin_release_fd(int fd)
+{
+    return close(fd);
+}

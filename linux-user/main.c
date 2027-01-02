@@ -357,6 +357,21 @@ static void handle_arg_seed(const char *arg)
     seed_optarg = arg;
 }
 
+/* PLAN 04 §2.7: "`-pid` names the thread group and refuses `fork`" */
+static int pid_first;
+
+static void handle_arg_pid(const char *arg)
+{
+    unsigned long first;
+
+    if (qemu_strtoul(arg, NULL, 10, &first) || first == 0 ||
+        first > INT_MAX / 2) {
+        fprintf(stderr, "Invalid -pid %s\n", arg);
+        exit(EXIT_FAILURE);
+    }
+    pid_first = first;
+}
+
 static void handle_arg_gdb(const char *arg)
 {
     gdbstub = g_strdup(arg);
@@ -535,6 +550,9 @@ static const struct qemu_argument arg_table[] = {
      "",           "log system calls"},
     {"seed",       "QEMU_RAND_SEED",   true,  handle_arg_seed,
      "",           "Seed for pseudo-random number generator"},
+    /* PLAN 04 §2.7: "`-pid` names the thread group and refuses `fork`" */
+    {"pid",        "QEMU_PID",         true,  handle_arg_pid,
+     "number",     "name the guest's threads from this number on"},
     {"trace",      "QEMU_TRACE",       true,  handle_arg_trace,
      "",           "[[enable=]<pattern>][,events=<file>][,file=<file>]"},
 #ifdef CONFIG_PLUGIN
@@ -980,6 +998,10 @@ int main(int argc, char **argv, char **envp)
     ts->bprm = &bprm;
     cpu->opaque = ts;
     task_settid(ts);
+    /* PLAN 04 §2.7: "`-pid` names the thread group and refuses `fork`" */
+    if (pid_first) {
+        vpid_start(pid_first);
+    }
 
     fd_trans_init();
 

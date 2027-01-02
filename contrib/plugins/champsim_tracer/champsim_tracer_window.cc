@@ -535,33 +535,67 @@ void end_run(Close reason)
 }
 
 namespace {
-// What the emulator calls once it has stopped every vCPU for what closed the last window: the
-// run's end, and the process's.  The stall ceiling's is an error, and names its cause.
-// PLAN 03 §T7: "if `LatchSet` is empty → segment close `END`, and the run ends."
+// The run's end, and the process's, with every vCPU stopped: what is open closes by `reason`.
+// A close no block boundary came for is an error, and names its cause.
 // PLAN 02 §8.5: "the segment is finalised by the entry rule (§0), marked incomplete, and the run
 // exits with an error naming the cause"
+[[noreturn]] void finish(Close reason)
+{
+    Tracer &state = tracer();
+    const unsigned long long ceiling = state.options.stall_ceiling_any;
+
+    {
+        std::lock_guard<std::mutex> hold(state.lock);
+
+        end_run(reason);
+    }
+    if (reason == Close::CEILING) {
+        std::fprintf(stderr, "champsim_tracer: the trace is incomplete: the traced program's "
+                     "clock stood still while the guest ran more than %llu instructions in any "
+                     "context (stall_ceiling_any=%llu)\n", ceiling, ceiling);
+    } else if (close_incomplete(reason)) {
+        std::fprintf(stderr, "champsim_tracer: the trace is incomplete: the machine was %s with "
+                     "a window open\n", reason == Close::RESET ? "reset" : "shut down");
+    }
+    std::fflush(nullptr);
+    _exit(close_incomplete(reason) ? EXIT_FAILURE : EXIT_SUCCESS);
+}
+
+// What the emulator calls once it has stopped every vCPU for what closed the last window.
+// PLAN 03 §T7: "if `LatchSet` is empty → segment close `END`, and the run ends."
 void closed_at_end(qemu_plugin_id_t)
+{
+    finish(tracer().reason);
+}
+} // namespace
+
+// The machine shuts down or is reset.  The emulator tells it on a vCPU with every other vCPU
+// outside the code it executes, so what each has open is sealed where it stands; an instruction
+// in flight on this one has had no `after`, and is in no entry's range.  A window is open from
+// its START on, between the regions of a schedule too: the machine that comes back is another
+// run's.  A close already under way (an END, a budget) is the run's, and this ends it.
+// PLAN 03 §T7: "`SHUTDOWN`, `RESET` hooks: if a window is open → seal every vCPU's `open` as CUT"
+// PLAN 03 §T7: "close; exit non-zero naming the cause. With no window open: nothing."
+// PLAN 02 §8.5: "guest shutdown; guest reset (the rebooted world is never recorded into the old
+// window)"
+void machine_ends(Close reason)
 {
     Tracer &state = tracer();
 
     {
         std::lock_guard<std::mutex> hold(state.lock);
 
-        end_run(state.reason);
+        if (state.segments.empty() && state.latches.vaddrs.empty()) {
+            return;
+        }
+        if (state.closing.exchange(true)) {
+            reason = state.reason;
+        } else {
+            state.reason = reason;
+        }
     }
-    if (state.reason == Close::CEILING) {
-        std::fprintf(stderr, "champsim_tracer: the trace is incomplete: the traced program's "
-                     "clock stood still while the guest ran more than %llu instructions in any "
-                     "context (stall_ceiling_any=%llu)\n",
-                     static_cast<unsigned long long>(state.options.stall_ceiling_any),
-                     static_cast<unsigned long long>(state.options.stall_ceiling_any));
-        std::fflush(nullptr);
-        _exit(EXIT_FAILURE);
-    }
-    std::fflush(nullptr);
-    _exit(EXIT_SUCCESS);
+    finish(reason);
 }
-} // namespace
 
 // The emulator's reset of a plugin is the stop asked for: its callback runs with every other
 // vCPU outside the code it executes, and this one out of it at the end of the translation block

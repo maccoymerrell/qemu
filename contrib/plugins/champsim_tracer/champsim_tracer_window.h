@@ -22,7 +22,7 @@
 // PLAN 03 §T7: "Install refusals (02 §8.1, §8.6): unknown option; a window key from another
 // mode"
 //
-// SKELETON: the closes a machine's shutdown and reset make wait for P8's hooks.
+// The closes a machine's shutdown and reset make are made at P8's hooks.
 // PLAN 03 §T7: "`SHUTDOWN`, `RESET` hooks: if a window is open → seal every vCPU's `open` as CUT"
 
 #ifndef CHAMPSIM_TRACER_WINDOW_H
@@ -560,6 +560,13 @@ void close_at_end(std::unique_lock<std::mutex> &hold, unsigned int vcpu);
 // vCPU's `open` as CUT first"
 // PLAN 03 §T7: "every thread still live ends here (`thread_end` on its final entry)"
 void end_run(Close reason);
+
+// The machine shuts down (`SHUTDOWN`) or is reset (`RESET`), told by the emulator on a vCPU with
+// every other vCPU outside the code it executes.  With a window open, a segment's or a START's
+// whose regions are still to come, the run ends here as an error that names the cause and the
+// call does not return; with none it does nothing.  It takes the Tracer's lock.
+// PLAN 03 §T7: "close; exit non-zero naming the cause. With no window open: nothing."
+void machine_ends(Close reason);
 
 // Open a segment for `window` and add it to the open segments: a fresh store, encoder, writer
 // and counters.  Its page mappings are record_mappings's to hand over.

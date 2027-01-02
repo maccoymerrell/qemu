@@ -569,6 +569,21 @@ void at_exit(qemu_plugin_id_t, void *)
     end_run(state.closing ? state.reason : Close::EXIT);
 }
 
+// The machine's shutdown and its reset, as the emulator tells them: on a vCPU, before it takes
+// the machine down, with every other vCPU outside the code it executes.  An instruction in
+// flight on the vCPU told has had no `after`, so no entry's range holds it.
+// PLAN 04 §2.7: "`qemu_plugin_register_vm_shutdown_cb`/`vm_reset_cb` dispatched on a vCPU thread
+// before teardown"
+void vm_shutdown(unsigned int, bool)
+{
+    machine_ends(Close::SHUTDOWN);
+}
+
+void vm_reset(unsigned int, bool)
+{
+    machine_ends(Close::RESET);
+}
+
 } // namespace
 
 // The run's state is made at first use and never destroyed, and neither is a vCPU's record:
@@ -630,6 +645,8 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_install(qemu_plugin_id_t id, const qemu_info_
     qemu_plugin_register_vcpu_events_waiting_cb(id, waiting);
     // PLAN 04 §3.1: "`atexit`/`vm_shutdown`/`vm_reset` (T7 closes)"
     qemu_plugin_register_atexit_cb(id, at_exit, nullptr);
+    qemu_plugin_register_vm_shutdown_cb(id, vm_shutdown);
+    qemu_plugin_register_vm_reset_cb(id, vm_reset);
     // A system-mode capture has a marker window, or was refused above.
     // PLAN 04 §3.1: "nosplit sequences (T7 markers, system mode or `marker` window)"
     if (marker_window(state.options)) {

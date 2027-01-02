@@ -22,7 +22,10 @@
 // PLAN 03 §T7: "Install refusals (02 §8.1, §8.6): unknown option; a window key from another
 // mode"
 //
-// SKELETON: declarations only.  Part T7 writes champsim_tracer_window.cc behind them.
+// SKELETON: open_segment, close_segment and finalize are written; the clock's tick, the
+// markers, the schedule and segment_name are declarations only.  What another part brings to
+// a segment's open and close lands with that part: the page mappings at the open (P4), the
+// cuts of a close with no boundary coming (T3), the body's end (T9), the sidecar (T10).
 
 #ifndef CHAMPSIM_TRACER_WINDOW_H
 #define CHAMPSIM_TRACER_WINDOW_H

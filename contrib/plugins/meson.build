@@ -134,6 +134,14 @@ if get_option('plugins') and host_os != 'windows'
                           cpp_args: ['-Wall', '-Wextra'],
                           override_options: ['cpp_std=c++17'],
                           dependencies: threads)
+  # PLAN 04 §4.2: "**`cst_visualize`** (new): the metrics of the golden's
+  # `visualizer.rst`."
+  cst_tools += executable('cst_visualize',
+                          files('champsim_tracer/tools/cst_visualize.cc'),
+                          include_directories: 'champsim_tracer/tools',
+                          cpp_args: ['-Wall', '-Wextra'],
+                          override_options: ['cpp_std=c++17'],
+                          dependencies: threads)
   # cst_attach runs inside a guest and reads no container.  This one is the host's own
   # program, for a guest of the host's architecture; any other guest's is built with that
   # guest's compiler, from the same file.

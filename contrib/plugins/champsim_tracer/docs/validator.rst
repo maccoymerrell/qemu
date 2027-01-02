@@ -341,6 +341,16 @@ These run on all four ISAs.
        their templates state, and no other
      - the number of elements each instruction moves at the CPU's vector
        lengths (:ref:`limits-bounds`)
+   * - ``visualize``
+     - every table ``cst_visualize`` writes: of a seed's program with one
+       thread and with two, on bins of two widths, and of two regions of
+       a schedule drawn as one aggregate; and that every chart is a
+       well-formed picture.  ``--trace`` holds a trace of another run, a
+       system-mode one among them, to the same counts, and ``--with``
+       names the metrics that trace must give something to count
+     - each metric counted again from the decoded trace, by a program of
+       the module's own that shares nothing with the tool
+       (:doc:`visualizer`)
        budget; that the emulator and the compressor it starts execute no
        more of the host's instructions than one core does in five minutes,
        a count the host's load does not change; that the emulator at its
@@ -361,7 +371,8 @@ These run on all four ISAs.
        of the decoder
 
 ``static_templates`` and ``wrongpath`` also take ``--seed``, because one of
-their programs is the seed's ``solo``.  ``windows`` as an example:
+their programs is the seed's ``solo``.  ``visualize`` takes
+``--cst-visualize`` for a visualizer that is not the build's.  ``windows`` as an example:
 
 .. code-block:: console
 

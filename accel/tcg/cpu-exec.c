@@ -307,6 +307,28 @@ static void log_cpu_exec(vaddr pc, CPUState *cpu,
     }
 }
 
+/*
+ * Whether a block that begins at @pc may reach a breakpoint at @bp.  One on
+ * @pc's page it may.  Where sequences are registered a block goes on through
+ * one that lies across its page's end, to the page behind and no further, so
+ * there one on that page counts as well: the breakpoint is the guest's event
+ * and is taken where the machine takes it.
+ * PLAN 03 §P7: "a translation block never ends inside a registered byte
+ * pattern"
+ */
+static bool breakpoint_in_reach(vaddr pc, vaddr bp)
+{
+    vaddr page = pc & TARGET_PAGE_MASK;
+
+    bp &= TARGET_PAGE_MASK;
+#ifdef CONFIG_PLUGIN
+    if (bp == page + TARGET_PAGE_SIZE && plugin_nosplit_sequences(NULL, NULL)) {
+        return true;
+    }
+#endif
+    return bp == page;
+}
+
 static bool check_for_breakpoints_slow(CPUState *cpu, vaddr pc,
                                        uint32_t *cflags)
 {
@@ -350,7 +372,11 @@ static bool check_for_breakpoints_slow(CPUState *cpu, vaddr pc,
                 cpu->exception_index = EXCP_DEBUG;
                 return true;
             }
-        } else if (((pc ^ bp->pc) & TARGET_PAGE_MASK) == 0) {
+        } else if (breakpoint_in_reach(pc, bp->pc)) {
+            /*
+             * PLAN 02a §10: "Fabricate, drop, reorder or re-phase an event,
+             * on either path (02 §4, §7.1)."
+             */
             match_page = true;
         }
     }
@@ -2082,6 +2108,18 @@ static inline void cpu_loop_exec_tb(CPUState *cpu, TranslationBlock *tb,
         assert(insns_left <= CF_COUNT_MASK);
         assert(cpu->icount_extra == 0);
         cpu->cflags_next_tb = (tb->cflags & ~CF_COUNT_MASK) | insns_left;
+        /*
+         * PLAN 04 §2.7: "checks whether the block's final bytes are a proper
+         * prefix of a pattern and continues through it, extending
+         * `max_insns`": a block made for the instructions left and longer
+         * than them holds a never-split sequence whole, and asking for it
+         * again finds it again.  It is lent the difference, counted as any
+         * instruction is: the deadline passes by less than a sequence.
+         */
+        if ((tb->cflags & CF_COUNT_MASK) == insns_left) {
+            cpu->icount_budget += tb->icount - insns_left;
+            cpu->neg.icount_decr.u16.low = tb->icount;
+        }
     }
 #endif
 }

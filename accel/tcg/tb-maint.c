@@ -1011,6 +1011,17 @@ TranslationBlock *tb_link_page(TranslationBlock *tb)
     return tb;
 }
 
+/*
+ * PLAN 04 §2.7: "checks whether the block's final bytes are a proper prefix
+ * of a pattern and continues through it, extending `max_insns`"
+ * so a block asked for as one instruction may hold a sequence: only one
+ * that is one instruction has nothing after a store of its own to stop for.
+ */
+static inline bool tb_is_one_insn(const TranslationBlock *tb)
+{
+    return (tb_cflags(tb) & CF_COUNT_MASK) == 1 && tb->icount == 1;
+}
+
 #ifdef CONFIG_USER_ONLY
 /*
  * Invalidate all TBs which intersect with the target address range.
@@ -1078,8 +1089,11 @@ bool tb_invalidate_phys_page_unwind(tb_page_addr_t addr, uintptr_t pc)
     current_tb_modified = false;
 
     PAGE_FOR_EACH_TB(addr, last, unused, tb, n) {
-        if (current_tb == tb &&
-            (tb_cflags(current_tb) & CF_COUNT_MASK) != 1) {
+        /*
+         * PLAN 03 §P7: "a translation block never ends inside a registered
+         * byte pattern": one asked for as one instruction may be longer.
+         */
+        if (current_tb == tb && !tb_is_one_insn(current_tb)) {
             /*
              * If we are modifying the current TB, we must stop its
              * execution. We could be more precise by checking that
@@ -1140,8 +1154,12 @@ tb_invalidate_phys_page_range__locked(struct page_collection *pages,
         }
         if (!(tb_last < start || tb_start > last)) {
 #ifdef TARGET_HAS_PRECISE_SMC
-            if (current_tb == tb &&
-                (tb_cflags(current_tb) & CF_COUNT_MASK) != 1) {
+            /*
+             * PLAN 03 §P7: "a translation block never ends inside a
+             * registered byte pattern": one asked for as one instruction
+             * may be longer.
+             */
+            if (current_tb == tb && !tb_is_one_insn(current_tb)) {
                 /*
                  * If we are modifying the current TB, we must stop
                  * its execution. We could be more precise by checking

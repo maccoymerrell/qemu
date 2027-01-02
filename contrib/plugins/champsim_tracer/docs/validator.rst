@@ -110,8 +110,9 @@ A cell prints one line for each verdict.
 
 The line goes on with what was compared and how much of it, so a verdict
 can be read without the code.  The seed's cells, ``bounds``, ``markers``,
-``memory_limit``, ``summary``, ``windows`` and ``windows_system`` print the
-first of each pair of words, the other modules the second.  The last line
+``memory_limit``, ``performance``, ``summary``, ``visualize``, ``windows``
+and ``windows_system`` print the first of each pair of words, the other
+modules the second.  The last line
 of a run counts the verdicts.
 
 The exit status is the same everywhere: 0 when every cell held, 1 when
@@ -351,6 +352,10 @@ These run on all four ISAs.
      - each metric counted again from the decoded trace, by a program of
        the module's own that shares nothing with the tool
        (:doc:`visualizer`)
+   * - ``performance``
+     - what a trace costs: one program's first twenty million
+       instructions, traced with the wrong path off and with it on,
+       values captured on both paths.  That the window closes on its
        budget; that the emulator and the compressor it starts execute no
        more of the host's instructions than one core does in five minutes,
        a count the host's load does not change; that the emulator at its

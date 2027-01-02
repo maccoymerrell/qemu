@@ -46,16 +46,16 @@ Setup = collections.namedtuple('Setup', 'cfg out macros report')
 
 # PLAN 02a §10: "Let a plugin setting reach the guest: the environment the guest sees is the
 # user's, not the harness's (02 §9.5)."
-def emulate(at, plugin, elf, base, ahead=()):
-    """One run of a program under a plugin, the emulator given `ahead` of its own arguments:
-    (qemu's exit status, its peak resident size in KiB, what the program and the run
-    printed)."""
+def emulate(at, plugin, elf, base, ahead=(), under=()):
+    """One run of a program under a plugin, the emulator given `ahead` of its own arguments and
+    the run made under `under`, a command of the host's that measures what it starts: (qemu's
+    exit status, its peak resident size in KiB, what the program and the run printed)."""
     cfg = at.cfg
     # A process starts with the peak size of the one it was forked from, so it is measured under
     # a parent that is small.
-    command = ['/usr/bin/time', '-q', '-f', '%M', '-o', base + '.size', '/usr/bin/timeout',
-               str(cfg.timeout), cfg.qemu, *ahead, '-seed', '1', '-pid', str(PID), '-plugin',
-               plugin, elf]
+    command = [*under, '/usr/bin/time', '-q', '-f', '%M', '-o', base + '.size',
+               '/usr/bin/timeout', str(cfg.timeout), cfg.qemu, *ahead, '-seed', '1', '-pid',
+               str(PID), '-plugin', plugin, elf]
     try:
         with open(base + '.stdout', 'wb') as out, open(base + '.stderr', 'wb') as err:
             status = subprocess.run(command, stdout=out, stderr=err, env={},

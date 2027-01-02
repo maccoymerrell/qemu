@@ -1380,7 +1380,11 @@ static bool riscv_tcg_cpu_realize(CPUState *cs, Error **errp)
 #ifndef CONFIG_USER_ONLY
     CPURISCVState *env = &cpu->env;
 
-    tcg_cflags_set(CPU(cs), CF_PCREL);
+    /*
+     * PLAN 04 §2.7: "`tcg_cflags_set_pcrel` withholds `CF_PCREL` while a
+     * plugin is loaded so a block's identity carries its virtual PC"
+     */
+    tcg_cflags_set_pcrel(CPU(cs));
 
     if (cpu->cfg.ext_sstc) {
         riscv_timer_init(cpu);

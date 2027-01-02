@@ -58,6 +58,33 @@ static int choose_nonexcluded_tag(int tag, int offset, uint16_t exclude)
     return tag;
 }
 
+#ifndef CONFIG_USER_ONLY
+/*
+ * The probe of a page a tag check starts from.  Where a plugin's memory
+ * callbacks are on, the emulator's probe answers that every page is device
+ * memory, so that an access is made where the callbacks see it; device
+ * memory has no tags, and every access of an instrumented instruction went
+ * unchecked and every tag it stored was dropped.  Where the probe says
+ * device memory the mapping is asked.
+ * PLAN 01 §3.8: "The tracer is an instrument on the vCPU thread, **not part
+ * of the machine**."
+ */
+static int mte_probe_page(CPUARMState *env, uint64_t ptr,
+                          MMUAccessType access, int mmu_idx,
+                          CPUTLBEntryFull **full, uintptr_t ra)
+{
+    void *host;
+    int flags = probe_access_full(env, ptr, 0, access, mmu_idx, ra == 0,
+                                  &host, full, ra);
+
+    if ((flags & (TLB_INVALID_MASK | TLB_MMIO)) == TLB_MMIO) {
+        flags = probe_access_full_mmu(env, ptr, 0, access, mmu_idx, &host,
+                                      full);
+    }
+    return flags;
+}
+#endif
+
 uint8_t *allocation_tag_mem_probe(CPUARMState *env, int ptr_mmu_idx,
                                   uint64_t ptr, MMUAccessType ptr_access,
                                   int ptr_size, MMUAccessType tag_access,
@@ -97,7 +124,6 @@ uint8_t *allocation_tag_mem_probe(CPUARMState *env, int ptr_mmu_idx,
     MemoryRegion *mr;
     ARMASIdx tag_asi;
     AddressSpace *tag_as;
-    void *host;
 
     /*
      * Probe the first byte of the virtual address.  This raises an
@@ -109,8 +135,11 @@ uint8_t *allocation_tag_mem_probe(CPUARMState *env, int ptr_mmu_idx,
      * for the pure probe, or assert that we received a valid page for the
      * no-fault-expected probe.
      */
-    flags = probe_access_full(env, ptr, 0, ptr_access, ptr_mmu_idx,
-                              ra == 0, &host, &full, ra);
+    /*
+     * PLAN 01 §3.8: "The tracer is an instrument on the vCPU thread, **not
+     * part of the machine**."
+     */
+    flags = mte_probe_page(env, ptr, ptr_access, ptr_mmu_idx, &full, ra);
     if (probe && (flags & TLB_INVALID_MASK)) {
         return NULL;
     }
@@ -148,8 +177,8 @@ uint8_t *allocation_tag_mem_probe(CPUARMState *env, int ptr_mmu_idx,
      */
     in_page = -(ptr | TARGET_PAGE_MASK);
     if (unlikely(ptr_size > in_page)) {
-        flags |= probe_access_full(env, ptr + in_page, 0, ptr_access,
-                                   ptr_mmu_idx, ra == 0, &host, &full, ra);
+        flags |= mte_probe_page(env, ptr + in_page, ptr_access, ptr_mmu_idx,
+                                &full, ra);
         assert(!(flags & TLB_INVALID_MASK));
     }
 

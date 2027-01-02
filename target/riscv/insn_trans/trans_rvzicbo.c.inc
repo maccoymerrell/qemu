@@ -64,6 +64,7 @@ static bool gen_prefetch(DisasContext *ctx, arg_i *a)
     facts_reg(REG_ROLE_GPR, a->rs1, false);
     facts_imm(a->imm, -1, true);
     facts_cbo(a->rs1, 0);
+    facts_address_only(ctx, a->rs1, a->imm);
     return true;
 }
 
@@ -89,6 +90,11 @@ static bool trans_cbo_clean(DisasContext *ctx, arg_cbo_clean *a)
 
     facts_cbo(a->rs1, 0);
     gen_helper_cbo_clean_flush(tcg_env, src);
+    /*
+     * PLAN 04 §2.2: "Address-only operations fire one callback with
+     * `size = 0` at the synthesized address"
+     */
+    facts_address_only(ctx, a->rs1, 0);
     return true;
 }
 
@@ -99,6 +105,11 @@ static bool trans_cbo_flush(DisasContext *ctx, arg_cbo_flush *a)
 
     facts_cbo(a->rs1, 0);
     gen_helper_cbo_clean_flush(tcg_env, src);
+    /*
+     * PLAN 04 §2.2: "Address-only operations fire one callback with
+     * `size = 0` at the synthesized address"
+     */
+    facts_address_only(ctx, a->rs1, 0);
     return true;
 }
 
@@ -109,6 +120,11 @@ static bool trans_cbo_inval(DisasContext *ctx, arg_cbo_inval *a)
 
     facts_cbo(a->rs1, 0);
     gen_helper_cbo_inval(tcg_env, src);
+    /*
+     * PLAN 04 §2.2: "Address-only operations fire one callback with
+     * `size = 0` at the synthesized address"
+     */
+    facts_address_only(ctx, a->rs1, 0);
     return true;
 }
 
@@ -123,5 +139,6 @@ static bool trans_cbo_zero(DisasContext *ctx, arg_cbo_zero *a)
      */
     facts_cbo(a->rs1, ctx->cfg_ptr->cboz_blocksize);
     gen_helper_cbo_zero(tcg_env, src);
+    facts_block_store(ctx, src, ctx->cfg_ptr->cboz_blocksize);
     return true;
 }

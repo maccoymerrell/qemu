@@ -324,6 +324,9 @@ static bool trans_ ## insn(DisasContext *ctx, arg_ ## insn * a) \
     extcheck(ctx);                                              \
     privcheck(ctx);                                             \
     facts_th_cache(a->rs1, by_va);                              \
+    if (by_va) {                                                \
+        facts_address_only(ctx, a->rs1, 0);                     \
+    }                                                           \
     return true;                                                \
 }
 
@@ -1083,6 +1086,9 @@ static bool trans_th_sfence_vmas(DisasContext *ctx, arg_th_sfence_vmas *a)
      */
     facts_tlb(a->rs1, a->rs2, true);
     gen_helper_tlb_flush_all(tcg_env);
+    if (a->rs1 != 0) {
+        facts_address_only(ctx, a->rs1, 0);
+    }
     return true;
 #else
     return false;

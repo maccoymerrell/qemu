@@ -29,6 +29,14 @@
 #include "tcg/tcg-gvec-desc.h"
 #include "internals.h"
 #include "vector_internals.h"
+/*
+ * page_check_range(), for ldff_probe() below.
+ * PLAN 01 §3.8: "The tracer is an instrument on the vCPU thread, **not part
+ * of the machine**."
+ */
+#ifdef CONFIG_USER_ONLY
+#include "user/page-protection.h"
+#endif
 #include <math.h>
 
 target_ulong HELPER(vsetvl)(CPURISCVState *env, target_ulong s1,
@@ -618,6 +626,28 @@ GEN_VEXT_ST_INDEX(vsxei64_64_v, int64_t, idx_d, ste_d_tlb)
 /*
  * unit-stride fault-only-fisrt load instructions
  */
+
+/*
+ * Whether an element past the first can be loaded, asked of the mapping
+ * alone.  probe_access_flags() also answers TLB_MMIO whenever a plugin
+ * watches memory, to send the access down the slow path where it is
+ * reported; taken for a reason to stop, that ended every fault-only-first
+ * load at its first element under a plugin, and left the guest a vl it
+ * does not have without one.
+ * PLAN 01 §3.8: "The tracer is an instrument on the vCPU thread, **not part
+ * of the machine**."
+ */
+static int ldff_probe(CPURISCVState *env, target_ulong addr,
+                      target_ulong size, int mmu_index)
+{
+#ifdef CONFIG_USER_ONLY
+    return page_check_range(addr, size, PAGE_READ) ? 0 : TLB_INVALID_MASK;
+#else
+    return probe_access_full_mmu(env, addr, size, MMU_DATA_LOAD, mmu_index,
+                                 NULL, NULL);
+#endif
+}
+
 static inline void
 vext_ldff(void *vd, void *v0, target_ulong base, CPURISCVState *env,
           uint32_t desc, vext_ldst_elem_fn_tlb *ldst_tlb,
@@ -678,10 +708,13 @@ vext_ldff(void *vd, void *v0, target_ulong base, CPURISCVState *env,
                 while (remain > 0) {
                     offset = -(addr_i | TARGET_PAGE_MASK);
 
-                    /* Probe nonfault on subsequent elements. */
-                    flags = probe_access_flags(env, addr_i, offset,
-                                               MMU_DATA_LOAD, mmu_index, true,
-                                               &host, 0);
+                    /*
+                     * Probe nonfault on subsequent elements: the mapping's
+                     * answer, the same with a plugin as without one.
+                     * PLAN 01 §3.8: "The tracer is an instrument on the vCPU
+                     * thread, **not part of the machine**."
+                     */
+                    flags = ldff_probe(env, addr_i, offset, mmu_index);
 
                     /*
                      * Stop if invalid (unmapped) or mmio (transaction may

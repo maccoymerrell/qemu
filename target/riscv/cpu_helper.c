@@ -35,6 +35,8 @@
 #include "cpu_bits.h"
 #include "debug.h"
 #include "pmp.h"
+/* PLAN 02a §2: "An instruction that raises reports the attempt it made" */
+#include "qemu/plugin.h"
 
 int riscv_env_mmu_index(CPURISCVState *env, bool ifetch)
 {
@@ -1791,6 +1793,11 @@ void riscv_cpu_do_transaction_failed(CPUState *cs, hwaddr physaddr,
         cs->exception_index = RISCV_EXCP_INST_ACCESS_FAULT;
     }
 
+    /*
+     * PLAN 02a §2: "An instruction that raises reports the attempt it made
+     * (the faulting access) and that it did not retire"
+     */
+    plugin_attempt(cs, addr, access_type == MMU_DATA_STORE);
     env->badaddr = addr;
     env->two_stage_lookup = mmuidx_2stage(mmu_idx);
     env->two_stage_indirect_lookup = false;
@@ -1824,6 +1831,11 @@ void riscv_cpu_do_unaligned_access(CPUState *cs, vaddr addr,
     default:
         g_assert_not_reached();
     }
+    /*
+     * PLAN 02a §2: "An instruction that raises reports the attempt it made
+     * (the faulting access) and that it did not retire"
+     */
+    plugin_attempt(cs, addr, access_type == MMU_DATA_STORE);
     env->badaddr = addr;
     env->two_stage_lookup = mmuidx_2stage(mmu_idx);
     env->two_stage_indirect_lookup = false;
@@ -1990,6 +2002,11 @@ bool riscv_cpu_tlb_fill(CPUState *cs, vaddr address, int size,
         cpu_check_watchpoint(cs, address, size, MEMTXATTRS_UNSPECIFIED,
                              wp_access, retaddr);
 
+        /*
+         * PLAN 02a §2: "An instruction that raises reports the attempt it
+         * made (the faulting access) and that it did not retire"
+         */
+        plugin_attempt(cs, address, access_type == MMU_DATA_STORE);
         raise_mmu_exception(env, address, access_type, pmp_violation,
                             first_stage_error, two_stage_lookup,
                             two_stage_indirect_error);

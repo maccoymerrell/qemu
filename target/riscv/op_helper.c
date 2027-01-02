@@ -25,6 +25,8 @@
 #include "exec/cputlb.h"
 #include "exec/cpu_ldst.h"
 #include "exec/helper-proto.h"
+/* PLAN 02a §2: "address, size, direction, and the value moved" */
+#include "qemu/plugin.h"
 #include "trace.h"
 
 /* Exceptions processing helpers */
@@ -702,8 +704,16 @@ target_ulong helper_hyp_hlvx_hu(CPURISCVState *env, target_ulong addr)
     uintptr_t ra = GETPC();
     int mmu_idx = check_access_hlsv(env, true, ra);
     MemOpIdx oi = make_memop_idx(MO_TEUW, mmu_idx);
+    /*
+     * PLAN 02a §2: "address, size, direction, and the value moved, up to the
+     * 64-byte bound"
+     * The load goes by execute permission, through the code loader, which
+     * reports nothing to a plugin: it is reported here.
+     */
+    uint16_t val = cpu_ldw_code_mmu(env, addr, oi, GETPC());
 
-    return cpu_ldw_code_mmu(env, addr, oi, GETPC());
+    qemu_plugin_vcpu_mem_cb(env_cpu(env), addr, val, 0, oi, QEMU_PLUGIN_MEM_R);
+    return val;
 }
 
 target_ulong helper_hyp_hlvx_wu(CPURISCVState *env, target_ulong addr)
@@ -711,8 +721,14 @@ target_ulong helper_hyp_hlvx_wu(CPURISCVState *env, target_ulong addr)
     uintptr_t ra = GETPC();
     int mmu_idx = check_access_hlsv(env, true, ra);
     MemOpIdx oi = make_memop_idx(MO_TEUL, mmu_idx);
+    /*
+     * PLAN 02a §2: "address, size, direction, and the value moved, up to the
+     * 64-byte bound"
+     */
+    uint32_t val = cpu_ldl_code_mmu(env, addr, oi, ra);
 
-    return cpu_ldl_code_mmu(env, addr, oi, ra);
+    qemu_plugin_vcpu_mem_cb(env_cpu(env), addr, val, 0, oi, QEMU_PLUGIN_MEM_R);
+    return val;
 }
 
 void helper_ssamoswap_disabled(CPURISCVState *env)

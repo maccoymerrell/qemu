@@ -767,6 +767,13 @@ void do_common_semihosting(CPUState *cs)
             ret = (args == ADP_Stopped_ApplicationExit) ? 0 : 1;
         }
         gdb_exit(ret);
+#ifndef CONFIG_USER_ONLY
+        /*
+         * PLAN 02a §8: "are delivered to the plugin on a vCPU with the machine
+         * still readable,"
+         */
+        qemu_plugin_vm_exits();
+#endif
         exit(ret);
     }
 

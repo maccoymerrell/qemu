@@ -22,6 +22,11 @@
 #include "qemu/osdep.h"
 #include "qemu/option.h"
 #include "qemu/config-file.h"
+/*
+ * PLAN 02a §8: "are delivered to the plugin on a vCPU with the machine still
+ * readable,"
+ */
+#include "qemu/plugin.h"
 #include "qemu/queue.h"
 #include "qapi/error.h"
 #include "qapi/qapi-commands-run-state.h"
@@ -59,6 +64,7 @@ void watchdog_perform_action(void)
 
     case WATCHDOG_ACTION_POWEROFF:  /* same as 'quit' command in monitor */
         qapi_event_send_watchdog(WATCHDOG_ACTION_POWEROFF);
+        qemu_plugin_vm_exits();
         exit(0);
 
     case WATCHDOG_ACTION_PAUSE:     /* same as 'stop' command in monitor */

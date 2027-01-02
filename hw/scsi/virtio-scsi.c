@@ -22,6 +22,11 @@
 #include "qemu/error-report.h"
 #include "qemu/iov.h"
 #include "qemu/module.h"
+/*
+ * PLAN 04 §2.7: "from the block backend with the per-vCPU doorbell FIFO
+ * matched by device token, owner absent when no doorbell was observed."
+ */
+#include "qemu/plugin.h"
 #include "system/block-backend.h"
 #include "system/dma.h"
 #include "hw/qdev-properties.h"
@@ -901,9 +906,18 @@ static int virtio_scsi_handle_cmd_req_prepare(VirtIOSCSI *s, VirtIOSCSIReq *req)
 static void virtio_scsi_handle_cmd_req_submit(VirtIOSCSI *s, VirtIOSCSIReq *req)
 {
     SCSIRequest *sreq = req->sreq;
+    /*
+     * PLAN 02 §5.5: "and at its completion, attributed to the thread whose
+     * store published it."
+     * What the disk asks of the block backend for this command, it asks here
+     * or out of the completion of what it asked for here.
+     */
+    uint64_t publisher = qemu_plugin_devio_work_for(req->elem.publisher);
+
     if (scsi_req_enqueue(sreq)) {
         scsi_req_continue(sreq);
     }
+    qemu_plugin_devio_work_for(publisher);
     defer_call_end();
     scsi_req_unref(sreq);
 }

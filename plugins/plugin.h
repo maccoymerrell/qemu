@@ -168,4 +168,16 @@ bool plugin_read_guest(CPUState *cpu, vaddr addr, void *buf, size_t len);
  */
 void plugin_events_free(CPUState *cpu);
 
+/*
+ * PLAN 04 §1.2: "the event queue, the state view, the session entry points,
+ * the lifecycle hooks"
+ * The dispatches of the lifecycle hooks (core.c), each to every plugin that
+ * registered; plugin_event_wanted(): whether one did.
+ */
+bool plugin_event_wanted(enum qemu_plugin_event ev);
+void plugin_vm_event_cb(CPUState *cpu, enum qemu_plugin_event ev);
+void plugin_devio_issue_cb(const DevioRequest *req);
+void plugin_devio_complete_cb(uint64_t id);
+void plugin_devio_doorbell_cb(CPUState *cpu, uint64_t doorbell);
+
 #endif /* PLUGIN_H */

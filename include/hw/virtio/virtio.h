@@ -71,6 +71,13 @@ typedef struct VirtQueueElement
     unsigned int in_num;
     /* Element has been processed (VIRTIO_F_IN_ORDER) */
     bool in_order_filled;
+    /*
+     * PLAN 02 §5.5: "and at its completion, attributed to the thread whose
+     * store published it."
+     * The doorbell whose store published the element, by its number; 0 when
+     * none was seen to.
+     */
+    uint64_t publisher;
     hwaddr *in_addr;
     hwaddr *out_addr;
     struct iovec *in_sg;

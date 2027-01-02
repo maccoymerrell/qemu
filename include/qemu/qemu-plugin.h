@@ -1684,19 +1684,25 @@ typedef enum DevioDir {
 
 /*
  * PLAN 04 §2.7: "owner absent when no doorbell was observed"
+ * A doorbell is named by the number its callback is given, which no other
+ * doorbell of the run has, and a request names the doorbell that published
+ * it: what a plugin noted in that callback, on the vCPU that rang and while
+ * the store was being made, is the request's, however long after and on
+ * whichever thread the device issues it.  The number is never 0.
  */
 typedef struct DevioRequest {
     uint64_t id;
     uint8_t dir;                /* DevioDir */
-    bool has_doorbell_vcpu;
-    unsigned int doorbell_vcpu;
+    bool has_doorbell;
+    uint64_t doorbell;
     uint64_t bytes;
     uint64_t block;
 } DevioRequest;
 
 typedef void (*qemu_plugin_devio_issue_cb_t)(const DevioRequest *req);
 typedef void (*qemu_plugin_devio_complete_cb_t)(uint64_t id);
-typedef void (*qemu_plugin_devio_doorbell_cb_t)(unsigned int vcpu_index);
+typedef void (*qemu_plugin_devio_doorbell_cb_t)(unsigned int vcpu_index,
+                                                uint64_t doorbell);
 
 QEMU_PLUGIN_API
 void qemu_plugin_register_vm_shutdown_cb(qemu_plugin_id_t id,

@@ -46,6 +46,11 @@
 #include "qemu/job.h"
 #include "qemu/log.h"
 #include "qemu/module.h"
+/*
+ * PLAN 04 §2.7: "`qemu_plugin_register_vm_shutdown_cb`/`vm_reset_cb`
+ * dispatched on a vCPU thread before teardown"
+ */
+#include "qemu/plugin.h"
 #include "qemu/sockets.h"
 #include "qemu/timer.h"
 #include "qemu/thread.h"
@@ -624,8 +629,16 @@ void qemu_system_guest_pvshutdown(void)
     qemu_system_shutdown_request(SHUTDOWN_CAUSE_GUEST_SHUTDOWN);
 }
 
+/*
+ * PLAN 02a §8: "before teardown, stating whether an instruction was in flight
+ * (02 §8.5). A reset never arrives as"
+ * What the machine will do is what the plugins are told of: a reset, or the
+ * shutdown the user has made of it.
+ */
 void qemu_system_reset_request(ShutdownCause reason)
 {
+    enum qemu_plugin_event ev = QEMU_PLUGIN_EV_VM_SHUTDOWN;
+
     if (reboot_action == REBOOT_ACTION_SHUTDOWN &&
         reason != SHUTDOWN_CAUSE_SUBSYSTEM_RESET) {
         shutdown_requested = reason;
@@ -634,7 +647,9 @@ void qemu_system_reset_request(ShutdownCause reason)
         shutdown_requested = reason;
     } else {
         reset_requested = reason;
+        ev = QEMU_PLUGIN_EV_VM_RESET;
     }
+    qemu_plugin_vm_event_asked(ev);
     cpu_stop_current();
     qemu_notify_event();
 }
@@ -730,6 +745,11 @@ void qemu_system_shutdown_request(ShutdownCause reason)
     trace_qemu_system_shutdown_request(reason);
     replay_shutdown_request(reason);
     shutdown_requested = reason;
+    /*
+     * PLAN 04 §2.7: "`qemu_plugin_register_vm_shutdown_cb`/`vm_reset_cb`
+     * dispatched on a vCPU thread before teardown"
+     */
+    qemu_plugin_vm_event_asked(QEMU_PLUGIN_EV_VM_SHUTDOWN);
     qemu_notify_event();
 }
 
@@ -741,6 +761,12 @@ static void qemu_system_powerdown(void)
 
 static void qemu_system_shutdown(ShutdownCause cause)
 {
+    /*
+     * PLAN 02a §8: "are delivered to the plugin on a vCPU with the machine
+     * still readable,"
+     * Every shutdown comes here, a host signal's by no other way.
+     */
+    qemu_plugin_vm_event_settle(QEMU_PLUGIN_EV_VM_SHUTDOWN);
     qapi_event_send_shutdown(shutdown_caused_by_guest(cause), cause);
     notifier_list_notify(&shutdown_notifiers, &cause);
 }
@@ -797,6 +823,11 @@ static bool main_loop_should_exit(int *status)
     }
     request = qemu_reset_requested();
     if (request) {
+        /*
+         * PLAN 02a §8: "are delivered to the plugin on a vCPU with the
+         * machine still readable,"
+         */
+        qemu_plugin_vm_event_settle(QEMU_PLUGIN_EV_VM_RESET);
         pause_all_vcpus();
         qemu_system_reset(request);
         resume_all_vcpus();

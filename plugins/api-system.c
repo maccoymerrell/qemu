@@ -24,7 +24,16 @@
 #include "accel/tcg/cpu-ops.h"
 #include "exec/page-protection.h"
 #include "exec/target_page.h"
+/*
+ * PLAN 04 §2.7: "from the block backend with the per-vCPU doorbell FIFO
+ * matched by device token, owner absent when no doorbell was observed."
+ * The device a request is for, the unit it is counted in, the vCPUs' pause
+ * and the clock that stands still through a dispatch.
+ */
+#include "block/block-common.h"
+#include "hw/qdev-core.h"
 #include "system/cpu-timers.h"
+#include "system/cpus.h"
 #include "plugin.h"
 
 /*
@@ -594,5 +603,340 @@ void qemu_plugin_walk_mappings(unsigned int vcpu_index,
 
     if (ops->walk_page_tables && s.programmed && s.paging && !s.no_root) {
         ops->walk_page_tables(cpu, s.root, cb, userdata);
+    }
+}
+
+/*
+ * PLAN 04 §2.7: "`qemu_plugin_register_vm_shutdown_cb`/`vm_reset_cb`
+ * dispatched on a vCPU thread before teardown"
+ * The vCPU each event is told on, from where it is placed there to where the
+ * machine goes; NULL while none is due.  Under the BQL.
+ */
+static CPUState *vm_event_vcpu[2];
+
+static CPUState **vm_event_place(enum qemu_plugin_event ev)
+{
+    return &vm_event_vcpu[ev == QEMU_PLUGIN_EV_VM_RESET];
+}
+
+/*
+ * PLAN 02a §8: "are delivered to the plugin on a vCPU with the machine still
+ * readable,"
+ * Run from the vCPU's work queue, between two blocks, or from its own call that
+ * ends the machine (qemu_plugin_vm_exits()); under the BQL either way.  The
+ * vCPU told is the current one, whose state the plugin reads, though one
+ * thread run every vCPU.
+ * PLAN 03 §T7: "if a window is open → seal every vCPU's `open` as CUT (if
+ * `in_guest_insn`, the in-flight instruction is excluded from the range);"
+ * What the plugin ends there is every vCPU's, so the event is told with every
+ * other vCPU out of the guest's code and of the plugin's callbacks: in an
+ * exclusive section, which a vCPU told inside an instruction enters as one
+ * that executes nothing, and which is not entered under the BQL, since a vCPU
+ * that waits for the BQL inside a block does not leave the block.
+ */
+static void vm_event_tell(CPUState *cpu, run_on_cpu_data ev)
+{
+    CPUState *current = current_cpu;
+    bool inside = cpu->running;
+
+    current_cpu = cpu;
+    bql_unlock();
+    if (inside) {
+        cpu_exec_end(cpu);
+    }
+    start_exclusive();
+    plugin_vm_event_cb(cpu, ev.host_int);
+    end_exclusive();
+    if (inside) {
+        cpu_exec_start(cpu);
+    }
+    bql_lock();
+    current_cpu = current;
+}
+
+static void vm_event_told(CPUState *cpu, run_on_cpu_data unused)
+{
+}
+
+/*
+ * PLAN 04 §2.7: "dispatched on a vCPU thread before teardown with
+ * `in_guest_insn`;"
+ * A vCPU that asks does so inside an instruction, a device's write as a rule,
+ * and is told when that instruction's block is over.  One event asked for
+ * twice before the machine goes is one event.
+ */
+void qemu_plugin_vm_event_asked(enum qemu_plugin_event ev)
+{
+    CPUState **place = vm_event_place(ev);
+
+    BQL_LOCK_GUARD();
+    if (current_cpu && !*place && plugin_event_wanted(ev)) {
+        *place = current_cpu;
+        async_run_on_cpu(current_cpu, vm_event_tell, RUN_ON_CPU_HOST_INT(ev));
+    }
+}
+
+/*
+ * PLAN 02a §8: "are delivered to the plugin on a vCPU with the machine still
+ * readable,"
+ * With every vCPU stopped, nothing asks for the event again until the machine
+ * is gone.  An event a vCPU asked for is waited for behind it in that vCPU's
+ * queue; one that came from outside the guest (a signal, the monitor) is told
+ * on the first vCPU.
+ */
+void qemu_plugin_vm_event_settle(enum qemu_plugin_event ev)
+{
+    CPUState **place = vm_event_place(ev);
+
+    if (first_cpu && plugin_event_wanted(ev)) {
+        pause_all_vcpus();
+        if (*place) {
+            run_on_cpu(*place, vm_event_told, RUN_ON_CPU_NULL);
+        } else {
+            *place = first_cpu;
+            run_on_cpu(first_cpu, vm_event_tell, RUN_ON_CPU_HOST_INT(ev));
+        }
+    }
+    *place = NULL;
+}
+
+/*
+ * PLAN 02 §8.5: "A segment closes by exactly one of: its budget; END; program
+ * exit (user mode); guest shutdown;"
+ * The guest ends the machine by a call or a device that ends the emulator where
+ * it stands, and no main loop comes to settle it: the event is told here, on
+ * the vCPU that ends it, inside the instruction that does; or on the first,
+ * between two blocks, where a device's timer does off every vCPU.
+ */
+void qemu_plugin_vm_exits(void)
+{
+    enum qemu_plugin_event ev = QEMU_PLUGIN_EV_VM_SHUTDOWN;
+
+    BQL_LOCK_GUARD();
+    if (first_cpu && plugin_event_wanted(ev)) {
+        run_on_cpu(current_cpu ?: first_cpu, vm_event_tell,
+                   RUN_ON_CPU_HOST_INT(ev));
+    }
+}
+
+/*
+ * PLAN 04 §2.6: "the virtual clock's *value* stands still around every plugin
+ * callback dispatch (translation, `after`, memory, event drain) and across a
+ * session"
+ * A request is issued or completes on a vCPU's thread or on another, which
+ * has no depth of its own to count: the clock counts its dispatch itself.
+ */
+static void devio_clock_hold(void)
+{
+    if (current_cpu) {
+        cpu_plugin_vclock_pause(current_cpu);
+    } else if (!icount_enabled()) {
+        cpu_ticks_plugin_freeze();
+    }
+}
+
+static void devio_clock_release(void)
+{
+    if (current_cpu) {
+        cpu_plugin_vclock_resume(current_cpu);
+    } else if (!icount_enabled()) {
+        cpu_ticks_plugin_thaw();
+    }
+}
+
+/*
+ * PLAN 04 §2.7: "from the block backend with the per-vCPU doorbell FIFO
+ * matched by device token, owner absent when no doorbell was observed."
+ * One ring: the queue rung, and the place in that queue up to which it was
+ * published when it was.  The device takes what is published there on
+ * whichever thread it runs, so the FIFOs of all vCPUs are under one lock.
+ */
+typedef struct Doorbell {
+    const void *token;
+    uint16_t upto;
+    uint64_t order;
+} Doorbell;
+
+static QemuSpin doorbell_lock;
+
+/*
+ * PLAN 02 §5.5: "and at its completion, attributed to the thread whose store
+ * published it."
+ * The doorbell that published the work this thread does for a device now, as
+ * the device said, by its number; 0 while none is known to have.
+ */
+static __thread uint64_t devio_publisher;
+
+bool qemu_plugin_devio_watched(void)
+{
+    return plugin_event_wanted(QEMU_PLUGIN_EV_DEVIO_ISSUE) ||
+           plugin_event_wanted(QEMU_PLUGIN_EV_DEVIO_COMPLETE) ||
+           plugin_event_wanted(QEMU_PLUGIN_EV_DEVIO_DOORBELL);
+}
+
+/*
+ * PLAN 02a §8: "and the vCPU-context doorbell store that published it, so the
+ * plugin attributes the request to the"
+ * The plugins are told of the ring, by the number the requests it published
+ * will name, before a device on another thread can take what it published, so
+ * that a request never comes ahead of its doorbell.  A ring that publishes
+ * nothing past one of the vCPU's that still stands adds nothing, and what is
+ * taken stays the earlier one's: no plugin is told of it.
+ */
+void qemu_plugin_doorbell_rung(const void *token, uint16_t upto)
+{
+    static uint64_t rings;
+    Doorbell *bell;
+    uint64_t order;
+    GList *l;
+
+    if (!current_cpu || !qemu_plugin_devio_watched()) {
+        return;
+    }
+    qemu_spin_lock(&doorbell_lock);
+    for (l = current_cpu->plugin_doorbells.head; l; l = l->next) {
+        bell = l->data;
+        if (bell->token == token && bell->upto == upto) {
+            break;
+        }
+    }
+    order = l ? 0 : ++rings;
+    qemu_spin_unlock(&doorbell_lock);
+    if (!order) {
+        return;
+    }
+    devio_clock_hold();
+    plugin_devio_doorbell_cb(current_cpu, order);
+    devio_clock_release();
+    bell = g_new(Doorbell, 1);
+    *bell = (Doorbell) { .token = token, .upto = upto, .order = order };
+    qemu_spin_lock(&doorbell_lock);
+    g_queue_push_tail(&current_cpu->plugin_doorbells, bell);
+    qemu_spin_unlock(&doorbell_lock);
+}
+
+/*
+ * PLAN 02 §5.5: "publishing store was not observed (a device path that
+ * bypasses the vCPU) has an absent owner; an"
+ * What the device takes was published by the first ring that reached past it.
+ * A ring that reaches no further than this has nothing left to answer for.
+ */
+uint64_t qemu_plugin_doorbell_take(const void *token, uint16_t item)
+{
+    uint64_t first = 0;
+    CPUState *cpu;
+
+    if (!qemu_plugin_devio_watched()) {
+        return 0;
+    }
+    RCU_READ_LOCK_GUARD();
+    qemu_spin_lock(&doorbell_lock);
+    CPU_FOREACH(cpu) {
+        GList *l, *next;
+
+        for (l = cpu->plugin_doorbells.head; l; l = next) {
+            Doorbell *bell = l->data;
+            int16_t reach = bell->upto - item;
+
+            next = l->next;
+            if (bell->token != token) {
+                continue;
+            }
+            if (reach > 0 && (!first || bell->order < first)) {
+                first = bell->order;
+            }
+            if (reach <= 1) {
+                g_queue_delete_link(&cpu->plugin_doorbells, l);
+                g_free(bell);
+            }
+        }
+    }
+    qemu_spin_unlock(&doorbell_lock);
+    return first;
+}
+
+/*
+ * PLAN 04 §2.7: "from the block backend with the per-vCPU doorbell FIFO
+ * matched by device token, owner absent when no doorbell was observed."
+ * A queue that starts afresh holds nothing an earlier ring published.
+ */
+void qemu_plugin_doorbell_forget(const void *token)
+{
+    CPUState *cpu;
+
+    RCU_READ_LOCK_GUARD();
+    qemu_spin_lock(&doorbell_lock);
+    CPU_FOREACH(cpu) {
+        GList *l, *next;
+
+        for (l = cpu->plugin_doorbells.head; l; l = next) {
+            Doorbell *bell = l->data;
+
+            next = l->next;
+            if (bell->token == token) {
+                g_queue_delete_link(&cpu->plugin_doorbells, l);
+                g_free(bell);
+            }
+        }
+    }
+    qemu_spin_unlock(&doorbell_lock);
+}
+
+/*
+ * PLAN 02 §5.5: "and at its completion, attributed to the thread whose store
+ * published it."
+ */
+uint64_t qemu_plugin_devio_publisher(void)
+{
+    return devio_publisher;
+}
+
+uint64_t qemu_plugin_devio_work_for(uint64_t publisher)
+{
+    uint64_t before = devio_publisher;
+
+    devio_publisher = publisher;
+    return before;
+}
+
+/*
+ * PLAN 02a §8: "a block-device request's issue (direction, length, block, id)
+ * and completion,"
+ * A device not yet realized is being made by the emulator, whose reads of its
+ * medium are no request of the guest's.  A flush names no bytes and no block.
+ * The callbacks are made on the thread the device works on, which is a
+ * vCPU's, the main loop's or an I/O thread's.
+ */
+uint64_t qemu_plugin_devio_issue(DeviceState *dev, DevioDir dir,
+                                 int64_t offset, int64_t bytes)
+{
+    static uint64_t issued;
+    DevioRequest req = {
+        .dir = dir, .bytes = bytes, .block = offset >> BDRV_SECTOR_BITS
+    };
+
+    if (!dev || !qdev_is_realized(dev) ||
+        !(plugin_event_wanted(QEMU_PLUGIN_EV_DEVIO_ISSUE) ||
+          plugin_event_wanted(QEMU_PLUGIN_EV_DEVIO_COMPLETE))) {
+        return 0;
+    }
+    req.id = qatomic_inc_fetch(&issued);
+    /* PLAN 04 §2.7: "owner absent when no doorbell was observed" */
+    if (devio_publisher) {
+        req.has_doorbell = true;
+        req.doorbell = devio_publisher;
+    }
+    devio_clock_hold();
+    plugin_devio_issue_cb(&req);
+    devio_clock_release();
+    return req.id;
+}
+
+void qemu_plugin_devio_complete(uint64_t id)
+{
+    if (id) {
+        devio_clock_hold();
+        plugin_devio_complete_cb(id);
+        devio_clock_release();
     }
 }

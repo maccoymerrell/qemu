@@ -25,6 +25,11 @@
 #include "qemu/id.h"
 #include "qemu/main-loop.h"
 #include "qemu/option.h"
+/*
+ * PLAN 04 §2.7: "`qemu_plugin_register_devio_cb` from the block backend with
+ * the per-vCPU"
+ */
+#include "qemu/plugin.h"
 #include "trace.h"
 #include "migration/misc.h"
 
@@ -1376,12 +1381,22 @@ int coroutine_fn blk_co_preadv(BlockBackend *blk, int64_t offset,
                                int64_t bytes, QEMUIOVector *qiov,
                                BdrvRequestFlags flags)
 {
+    /* PLAN 02 §5.5: "Each disk request is recorded at its start (id," */
+    uint64_t id;
     int ret;
     IO_OR_GS_CODE();
 
+    /*
+     * PLAN 02a §8: "a block-device request's issue (direction, length, block,
+     * id) and completion,"
+     * Of a request the device waits for, here and below; of one it is called
+     * back for, in blk_aio_prwv() and its callers.
+     */
+    id = qemu_plugin_devio_issue(blk->dev, DEVIO_READ, offset, bytes);
     blk_inc_in_flight(blk);
     ret = blk_co_do_preadv_part(blk, offset, bytes, qiov, 0, flags);
     blk_dec_in_flight(blk);
+    qemu_plugin_devio_complete(id);
 
     return ret;
 }
@@ -1390,12 +1405,19 @@ int coroutine_fn blk_co_preadv_part(BlockBackend *blk, int64_t offset,
                                     int64_t bytes, QEMUIOVector *qiov,
                                     size_t qiov_offset, BdrvRequestFlags flags)
 {
+    uint64_t id;
     int ret;
     IO_OR_GS_CODE();
 
+    /*
+     * PLAN 02a §8: "a block-device request's issue (direction, length, block,
+     * id) and completion,"
+     */
+    id = qemu_plugin_devio_issue(blk->dev, DEVIO_READ, offset, bytes);
     blk_inc_in_flight(blk);
     ret = blk_co_do_preadv_part(blk, offset, bytes, qiov, qiov_offset, flags);
     blk_dec_in_flight(blk);
+    qemu_plugin_devio_complete(id);
 
     return ret;
 }
@@ -1444,12 +1466,19 @@ int coroutine_fn blk_co_pwritev_part(BlockBackend *blk, int64_t offset,
                                      QEMUIOVector *qiov, size_t qiov_offset,
                                      BdrvRequestFlags flags)
 {
+    uint64_t id;
     int ret;
     IO_OR_GS_CODE();
 
+    /*
+     * PLAN 02a §8: "a block-device request's issue (direction, length, block,
+     * id) and completion,"
+     */
+    id = qemu_plugin_devio_issue(blk->dev, DEVIO_WRITE, offset, bytes);
     blk_inc_in_flight(blk);
     ret = blk_co_do_pwritev_part(blk, offset, bytes, qiov, qiov_offset, flags);
     blk_dec_in_flight(blk);
+    qemu_plugin_devio_complete(id);
 
     return ret;
 }
@@ -1554,6 +1583,14 @@ typedef struct BlkAioEmAIOCB {
     BlkRwCo rwco;
     int64_t bytes;
     bool has_returned;
+    /*
+     * PLAN 02a §8: "a block-device request's issue (direction, length, block,
+     * id) and completion,"
+     * The id a plugin knows the request by, and the doorbell that published
+     * it, for which the device goes on once it is done.
+     */
+    uint64_t devio_id;
+    uint64_t publisher;
 } BlkAioEmAIOCB;
 
 static const AIOCBInfo blk_aio_em_aiocb_info = {
@@ -1563,7 +1600,17 @@ static const AIOCBInfo blk_aio_em_aiocb_info = {
 static void blk_aio_complete(BlkAioEmAIOCB *acb)
 {
     if (acb->has_returned) {
+        /*
+         * PLAN 02 §5.5: "and at its completion, attributed to the thread
+         * whose store published it."
+         * What the device asks for next to finish the same work was published
+         * by the same doorbell.
+         */
+        uint64_t publisher = qemu_plugin_devio_work_for(acb->publisher);
+
+        qemu_plugin_devio_complete(acb->devio_id);
         acb->common.cb(acb->common.opaque, acb->rwco.ret);
+        qemu_plugin_devio_work_for(publisher);
         blk_dec_in_flight(acb->rwco.blk);
         qemu_aio_unref(acb);
     }
@@ -1576,10 +1623,16 @@ static void blk_aio_complete_bh(void *opaque)
     blk_aio_complete(acb);
 }
 
+/*
+ * PLAN 02a §8: "a block-device request's issue (direction, length, block, id)
+ * and completion,"
+ * The caller says which request this is of those a plugin is told of, on the
+ * device's own thread, before the block layer may put it off; 0 for none.
+ */
 static BlockAIOCB *blk_aio_prwv(BlockBackend *blk, int64_t offset,
                                 int64_t bytes,
                                 void *iobuf, CoroutineEntry co_entry,
-                                BdrvRequestFlags flags,
+                                BdrvRequestFlags flags, uint64_t devio_id,
                                 BlockCompletionFunc *cb, void *opaque)
 {
     BlkAioEmAIOCB *acb;
@@ -1596,6 +1649,8 @@ static BlockAIOCB *blk_aio_prwv(BlockBackend *blk, int64_t offset,
     };
     acb->bytes = bytes;
     acb->has_returned = false;
+    acb->devio_id = devio_id;
+    acb->publisher = qemu_plugin_devio_publisher();
 
     co = qemu_coroutine_create(co_entry, acb);
     aio_co_enter(qemu_get_current_aio_context(), co);
@@ -1638,8 +1693,12 @@ BlockAIOCB *blk_aio_pwrite_zeroes(BlockBackend *blk, int64_t offset,
                                   BlockCompletionFunc *cb, void *opaque)
 {
     IO_CODE();
+    /* PLAN 02 §5.5: "Each disk request is recorded at its start (id," */
     return blk_aio_prwv(blk, offset, bytes, NULL, blk_aio_write_entry,
-                        flags | BDRV_REQ_ZERO_WRITE, cb, opaque);
+                        flags | BDRV_REQ_ZERO_WRITE,
+                        qemu_plugin_devio_issue(blk->dev, DEVIO_WRITE, offset,
+                                                bytes),
+                        cb, opaque);
 }
 
 int64_t coroutine_fn blk_co_getlength(BlockBackend *blk)
@@ -1709,8 +1768,15 @@ BlockAIOCB *blk_aio_preadv(BlockBackend *blk, int64_t offset,
 {
     IO_CODE();
     assert((uint64_t)qiov->size <= INT64_MAX);
+    /*
+     * PLAN 02 §5.5: "Each disk request is recorded at its start (id,
+     * direction, length, block number)"
+     */
     return blk_aio_prwv(blk, offset, qiov->size, qiov,
-                        blk_aio_read_entry, flags, cb, opaque);
+                        blk_aio_read_entry, flags,
+                        qemu_plugin_devio_issue(blk->dev, DEVIO_READ, offset,
+                                                qiov->size),
+                        cb, opaque);
 }
 
 BlockAIOCB *blk_aio_pwritev(BlockBackend *blk, int64_t offset,
@@ -1720,7 +1786,10 @@ BlockAIOCB *blk_aio_pwritev(BlockBackend *blk, int64_t offset,
     IO_CODE();
     assert((uint64_t)qiov->size <= INT64_MAX);
     return blk_aio_prwv(blk, offset, qiov->size, qiov,
-                        blk_aio_write_entry, flags, cb, opaque);
+                        blk_aio_write_entry, flags,
+                        qemu_plugin_devio_issue(blk->dev, DEVIO_WRITE, offset,
+                                                qiov->size),
+                        cb, opaque);
 }
 
 void blk_aio_cancel(BlockAIOCB *acb)
@@ -1778,7 +1847,14 @@ BlockAIOCB *blk_aio_ioctl(BlockBackend *blk, unsigned long int req, void *buf,
                           BlockCompletionFunc *cb, void *opaque)
 {
     IO_CODE();
-    return blk_aio_prwv(blk, req, 0, buf, blk_aio_ioctl_entry, 0, cb, opaque);
+    /*
+     * PLAN 02 §5.5: "Each disk request is recorded at its start (id,
+     * direction, length, block number)"
+     * A command passed through to the host's device is opaque here: it names
+     * no direction, no length and no block, and is not told of.
+     */
+    return blk_aio_prwv(blk, req, 0, buf, blk_aio_ioctl_entry, 0, 0, cb,
+                        opaque);
 }
 
 /* To be called between exactly one pair of blk_inc/dec_in_flight() */
@@ -1813,7 +1889,13 @@ BlockAIOCB *blk_aio_pdiscard(BlockBackend *blk,
                              BlockCompletionFunc *cb, void *opaque)
 {
     IO_CODE();
-    return blk_aio_prwv(blk, offset, bytes, NULL, blk_aio_pdiscard_entry, 0,
+    /*
+     * PLAN 02 §5.5: "Each disk request is recorded at its start (id,
+     * direction, length, block number)"
+     * A discard has no direction: it gives blocks up, and moves nothing to the
+     * disk or from it.  It is not told of, here or below.
+     */
+    return blk_aio_prwv(blk, offset, bytes, NULL, blk_aio_pdiscard_entry, 0, 0,
                         cb, opaque);
 }
 
@@ -1857,17 +1939,26 @@ BlockAIOCB *blk_aio_flush(BlockBackend *blk,
                           BlockCompletionFunc *cb, void *opaque)
 {
     IO_CODE();
-    return blk_aio_prwv(blk, 0, 0, NULL, blk_aio_flush_entry, 0, cb, opaque);
+    return blk_aio_prwv(blk, 0, 0, NULL, blk_aio_flush_entry, 0,
+                        qemu_plugin_devio_issue(blk->dev, DEVIO_FLUSH, 0, 0),
+                        cb, opaque);
 }
 
 int coroutine_fn blk_co_flush(BlockBackend *blk)
 {
+    uint64_t id;
     int ret;
     IO_OR_GS_CODE();
 
+    /*
+     * PLAN 02a §8: "a block-device request's issue (direction, length, block,
+     * id) and completion,"
+     */
+    id = qemu_plugin_devio_issue(blk->dev, DEVIO_FLUSH, 0, 0);
     blk_inc_in_flight(blk);
     ret = blk_co_do_flush(blk);
     blk_dec_in_flight(blk);
+    qemu_plugin_devio_complete(id);
 
     return ret;
 }
@@ -1902,6 +1993,14 @@ BlockAIOCB *blk_aio_zone_report(BlockBackend *blk, int64_t offset,
     };
     acb->bytes = (int64_t)(uintptr_t)nr_zones,
     acb->has_returned = false;
+    /*
+     * PLAN 02 §5.5: "Each disk request is recorded at its start (id,
+     * direction, length, block number)"
+     * A report asks what zones there are: it has no direction and no length,
+     * and is not told of.
+     */
+    acb->devio_id = 0;
+    acb->publisher = qemu_plugin_devio_publisher();
 
     co = qemu_coroutine_create(blk_aio_zone_report_entry, acb);
     aio_co_enter(qemu_get_current_aio_context(), co);
@@ -1943,6 +2042,14 @@ BlockAIOCB *blk_aio_zone_mgmt(BlockBackend *blk, BlockZoneOp op,
     };
     acb->bytes = len;
     acb->has_returned = false;
+    /*
+     * PLAN 02 §5.5: "Each disk request is recorded at its start (id,
+     * direction, length, block number)"
+     * To open, close, finish or reset a zone has no direction: it moves
+     * nothing to the disk or from it, and is not told of.
+     */
+    acb->devio_id = 0;
+    acb->publisher = qemu_plugin_devio_publisher();
 
     co = qemu_coroutine_create(blk_aio_zone_mgmt_entry, acb);
     aio_co_enter(qemu_get_current_aio_context(), co);
@@ -1983,6 +2090,15 @@ BlockAIOCB *blk_aio_zone_append(BlockBackend *blk, int64_t *offset,
     };
     acb->bytes = (int64_t)(uintptr_t)offset;
     acb->has_returned = false;
+    /*
+     * PLAN 02 §5.5: "Each disk request is recorded at its start (id,
+     * direction, length, block number)"
+     * An append is a write.  The block it names at its start is the first of
+     * its zone; where in the zone it lands, the disk says at its completion.
+     */
+    acb->devio_id = qemu_plugin_devio_issue(blk->dev, DEVIO_WRITE, *offset,
+                                            qiov->size);
+    acb->publisher = qemu_plugin_devio_publisher();
 
     co = qemu_coroutine_create(blk_aio_zone_append_entry, acb);
     aio_co_enter(qemu_get_current_aio_context(), co);

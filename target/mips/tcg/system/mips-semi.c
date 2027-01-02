@@ -239,6 +239,11 @@ void mips_semihosting(CPUMIPSState *env)
     switch (op) {
     case UHI_exit:
         gdb_exit(gpr[4]);
+        /*
+         * PLAN 02a §8: "are delivered to the plugin on a vCPU with the machine
+         * still readable,"
+         */
+        qemu_plugin_vm_exits();
         exit(gpr[4]);
 
     case UHI_open:

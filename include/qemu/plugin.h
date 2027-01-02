@@ -90,6 +90,14 @@ union qemu_plugin_cb_sig {
     qemu_plugin_vcpu_mem_cb_t        vcpu_mem;
     qemu_plugin_vcpu_syscall_cb_t    vcpu_syscall;
     qemu_plugin_vcpu_syscall_ret_cb_t vcpu_syscall_ret;
+    /*
+     * PLAN 03 §P8: "issue_cb(req { id, dir, bytes, block, doorbell_vcpu? }),
+     * complete_cb(id), doorbell_cb(vcpu)"
+     */
+    qemu_plugin_vm_event_cb_t        vm_event;
+    qemu_plugin_devio_issue_cb_t     devio_issue;
+    qemu_plugin_devio_complete_cb_t  devio_complete;
+    qemu_plugin_devio_doorbell_cb_t  devio_doorbell;
     void *generic;
 };
 
@@ -622,6 +630,51 @@ void plugin_exc_return(CPUState *cpu, uint64_t target_pc);
 void plugin_as_change(CPUState *cpu);
 void plugin_os_transfer(CPUState *cpu, EventType type, uint64_t target_pc,
                         GByteArray *before);
+/*
+ * PLAN 04 §2.7: "`qemu_plugin_register_vm_shutdown_cb`/`vm_reset_cb`
+ * dispatched on a vCPU thread before teardown"
+ * In system mode, of QEMU_PLUGIN_EV_VM_SHUTDOWN or QEMU_PLUGIN_EV_VM_RESET:
+ * qemu_plugin_vm_event_asked() where the event is asked for, which tells the
+ * plugins of one a vCPU asks for as soon as its block is over;
+ * qemu_plugin_vm_event_settle() in the main loop before the machine goes,
+ * which returns once the plugins have been told, every vCPU stopped; and
+ * qemu_plugin_vm_exits() where the guest's own doing makes the emulator exit
+ * without its main loop, which tells them of the shutdown that is.
+ */
+void qemu_plugin_vm_event_asked(enum qemu_plugin_event ev);
+void qemu_plugin_vm_event_settle(enum qemu_plugin_event ev);
+void qemu_plugin_vm_exits(void);
+/*
+ * PLAN 04 §2.7: "from the block backend with the per-vCPU doorbell FIFO
+ * matched by device token, owner absent when no doorbell was observed."
+ * The token is the virtqueue that a store to the transport's notify register
+ * rings.  Where the emulator takes that store off the vCPU's thread before the
+ * transport sees it (the transport's ioeventfd), and for a disk that is not
+ * virtio's, no doorbell is observed and the request has no owner.
+ * qemu_plugin_devio_watched(): whether a plugin asked to be told.
+ * qemu_plugin_doorbell_rung() as a store of the vCPU that runs tells the
+ * device that @token holds work up to, not including, item @upto (off a vCPU
+ * it does nothing); qemu_plugin_doorbell_take() as the device takes @item from
+ * @token, which returns the doorbell whose store published it, by the number
+ * the plugins were told of it by, or 0; and qemu_plugin_doorbell_forget()
+ * where @token starts afresh.
+ * qemu_plugin_devio_work_for() says for which doorbell (0: for none known) the
+ * device's work on this thread is from here, and returns what to say to put
+ * back what was said before; qemu_plugin_devio_publisher() returns for which
+ * doorbell it is, 0 where nothing was said.
+ * qemu_plugin_devio_issue() as @dev hands the block backend a request, which
+ * is that doorbell's, and qemu_plugin_devio_complete() at its end, with the id
+ * the issue returned (0: a request no plugin was told of).
+ */
+bool qemu_plugin_devio_watched(void);
+void qemu_plugin_doorbell_rung(const void *token, uint16_t upto);
+uint64_t qemu_plugin_doorbell_take(const void *token, uint16_t item);
+void qemu_plugin_doorbell_forget(const void *token);
+uint64_t qemu_plugin_devio_work_for(uint64_t publisher);
+uint64_t qemu_plugin_devio_publisher(void);
+uint64_t qemu_plugin_devio_issue(DeviceState *dev, DevioDir dir,
+                                 int64_t offset, int64_t bytes);
+void qemu_plugin_devio_complete(uint64_t id);
 
 /*
  * P5 -- the session (03 P5, 04 §2.5)
@@ -942,6 +995,60 @@ static inline bool cpu_plugin_spec_defer_line(CPUState *cpu,
 {
     return false;
 }
+
+/*
+ * PLAN 04 §2.7: "`qemu_plugin_register_vm_shutdown_cb`/`vm_reset_cb`
+ * dispatched on a vCPU thread before teardown"
+ * Without plugins nobody is told, and no request has an id.
+ */
+static inline void qemu_plugin_vm_event_asked(enum qemu_plugin_event ev)
+{ }
+
+static inline void qemu_plugin_vm_event_settle(enum qemu_plugin_event ev)
+{ }
+
+static inline void qemu_plugin_vm_exits(void)
+{ }
+
+/*
+ * PLAN 04 §2.7: "from the block backend with the per-vCPU doorbell FIFO
+ * matched by device token, owner absent when no doorbell was observed."
+ */
+static inline bool qemu_plugin_devio_watched(void)
+{
+    return false;
+}
+
+static inline void qemu_plugin_doorbell_rung(const void *token, uint16_t upto)
+{ }
+
+static inline uint64_t qemu_plugin_doorbell_take(const void *token,
+                                                 uint16_t item)
+{
+    return 0;
+}
+
+static inline void qemu_plugin_doorbell_forget(const void *token)
+{ }
+
+static inline uint64_t qemu_plugin_devio_work_for(uint64_t publisher)
+{
+    return 0;
+}
+
+static inline uint64_t qemu_plugin_devio_publisher(void)
+{
+    return 0;
+}
+
+static inline uint64_t qemu_plugin_devio_issue(DeviceState *dev, DevioDir dir,
+                                               int64_t offset, int64_t bytes)
+{
+    return 0;
+}
+
+static inline void qemu_plugin_devio_complete(uint64_t id)
+{ }
 
 #endif /* !CONFIG_PLUGIN */
 

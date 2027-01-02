@@ -566,6 +566,88 @@ void qemu_plugin_vcpu_resume_cb(CPUState *cpu)
     }
 }
 
+/*
+ * PLAN 04 §1.2: "the event queue, the state view, the session entry points,
+ * the lifecycle hooks"
+ */
+bool plugin_event_wanted(enum qemu_plugin_event ev)
+{
+    return !QLIST_EMPTY_RCU(&plugin.cb_lists[ev]);
+}
+
+/*
+ * PLAN 02a §8: "before teardown, stating whether an instruction was in flight
+ * (02 §8.5). A reset never arrives as"
+ * An instruction is in flight while its `after` is owed.
+ * PLAN 04 §2.6: "the virtual clock's *value* stands still around every
+ * plugin callback dispatch (translation, `after`, memory, event drain)
+ * and across a session"
+ * Disable CFI checks: the callback has been loaded from an external library.
+ */
+QEMU_DISABLE_CFI
+void plugin_vm_event_cb(CPUState *cpu, enum qemu_plugin_event ev)
+{
+    struct qemu_plugin_cb *cb, *next;
+    bool in_guest_insn = cpu->plugin_after != NULL;
+
+    cpu_plugin_vclock_pause(cpu);
+    QLIST_FOREACH_SAFE_RCU(cb, &plugin.cb_lists[ev], entry, next) {
+        qemu_plugin_vm_event_cb_t func = cb->f.vm_event;
+
+        func(cpu->cpu_index, in_guest_insn);
+    }
+    cpu_plugin_vclock_resume(cpu);
+}
+
+/*
+ * PLAN 02a §8: "a block-device request's issue (direction, length, block, id)
+ * and completion,"
+ * Disable CFI checks: the callback has been loaded from an external library.
+ */
+QEMU_DISABLE_CFI
+void plugin_devio_issue_cb(const DevioRequest *req)
+{
+    struct qemu_plugin_cb *cb, *next;
+    enum qemu_plugin_event ev = QEMU_PLUGIN_EV_DEVIO_ISSUE;
+
+    QLIST_FOREACH_SAFE_RCU(cb, &plugin.cb_lists[ev], entry, next) {
+        qemu_plugin_devio_issue_cb_t func = cb->f.devio_issue;
+
+        func(req);
+    }
+}
+
+QEMU_DISABLE_CFI
+void plugin_devio_complete_cb(uint64_t id)
+{
+    struct qemu_plugin_cb *cb, *next;
+    enum qemu_plugin_event ev = QEMU_PLUGIN_EV_DEVIO_COMPLETE;
+
+    QLIST_FOREACH_SAFE_RCU(cb, &plugin.cb_lists[ev], entry, next) {
+        qemu_plugin_devio_complete_cb_t func = cb->f.devio_complete;
+
+        func(id);
+    }
+}
+
+/*
+ * PLAN 02a §8: "and the vCPU-context doorbell store that published it, so the
+ * plugin attributes the request to the"
+ * Disable CFI checks: the callback has been loaded from an external library.
+ */
+QEMU_DISABLE_CFI
+void plugin_devio_doorbell_cb(CPUState *cpu, uint64_t doorbell)
+{
+    struct qemu_plugin_cb *cb, *next;
+    enum qemu_plugin_event ev = QEMU_PLUGIN_EV_DEVIO_DOORBELL;
+
+    QLIST_FOREACH_SAFE_RCU(cb, &plugin.cb_lists[ev], entry, next) {
+        qemu_plugin_devio_doorbell_cb_t func = cb->f.devio_doorbell;
+
+        func(cpu->cpu_index, doorbell);
+    }
+}
+
 void qemu_plugin_register_vcpu_idle_cb(qemu_plugin_id_t id,
                                        qemu_plugin_vcpu_simple_cb_t cb)
 {

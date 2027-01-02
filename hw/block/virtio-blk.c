@@ -18,6 +18,11 @@
 #include "qemu/module.h"
 #include "qemu/error-report.h"
 #include "qemu/main-loop.h"
+/*
+ * PLAN 04 §2.7: "from the block backend with the per-vCPU doorbell FIFO
+ * matched by device token, owner absent when no doorbell was observed."
+ */
+#include "qemu/plugin.h"
 #include "block/block_int.h"
 #include "trace.h"
 #include "hw/block/block.h"
@@ -221,6 +226,21 @@ static inline void submit_requests(VirtIOBlock *s, MultiReqBuffer *mrb,
     int64_t sector_num = mrb->reqs[start]->sector_num;
     bool is_write = mrb->is_write;
     BdrvRequestFlags flags = 0;
+    /*
+     * PLAN 02 §5.5: "owner is never guessed from stream position `[01 §4.7]`.
+     * The data moved is not recorded"
+     * The driver's requests joined into one of the disk's have an owner when
+     * one doorbell published them all.  Where two did, or one of them was
+     * taken before its doorbell was seen, to name either would be a guess.
+     */
+    uint64_t publisher = mrb->reqs[start]->elem.publisher;
+
+    for (int i = start + 1; i < start + num_reqs; i++) {
+        if (mrb->reqs[i]->elem.publisher != publisher) {
+            publisher = 0;
+        }
+    }
+    publisher = qemu_plugin_devio_work_for(publisher);
 
     if (num_reqs > 1) {
         int i;
@@ -264,6 +284,7 @@ static inline void submit_requests(VirtIOBlock *s, MultiReqBuffer *mrb,
                        flags, virtio_blk_rw_complete,
                        mrb->reqs[start]);
     }
+    qemu_plugin_devio_work_for(publisher);
 }
 
 static int multireq_compare(const void *a, const void *b)
@@ -992,7 +1013,16 @@ void virtio_blk_handle_vq(VirtIOBlock *s, VirtQueue *vq)
         }
 
         while ((req = virtio_blk_get_request(s, vq))) {
-            if (virtio_blk_handle_request(req, &mrb)) {
+            /*
+             * PLAN 02 §5.5: "and at its completion, attributed to the thread
+             * whose store published it."
+             */
+            uint64_t publisher =
+                qemu_plugin_devio_work_for(req->elem.publisher);
+            int broken = virtio_blk_handle_request(req, &mrb);
+
+            qemu_plugin_devio_work_for(publisher);
+            if (broken) {
                 virtqueue_detach_element(req->vq, &req->elem, 0);
                 g_free(req);
                 break;
@@ -1037,7 +1067,15 @@ static void virtio_blk_dma_restart_bh(void *opaque)
 
     while (req) {
         VirtIOBlockReq *next = req->next;
-        if (virtio_blk_handle_request(req, &mrb)) {
+        /*
+         * PLAN 02 §5.5: "and at its completion, attributed to the thread
+         * whose store published it."
+         */
+        uint64_t publisher = qemu_plugin_devio_work_for(req->elem.publisher);
+        int broken = virtio_blk_handle_request(req, &mrb);
+
+        qemu_plugin_devio_work_for(publisher);
+        if (broken) {
             /* Device is now broken and won't do any processing until it gets
              * reset. Already queued requests will be lost: let's purge them.
              */

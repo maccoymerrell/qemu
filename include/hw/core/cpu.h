@@ -706,6 +706,13 @@ struct CPUState {
     uint16_t plugin_spec_loads;
     uint64_t plugin_spec_absent[4];
     bool plugin_spec_flush_owed;
+    /*
+     * PLAN 04 §2.7: "from the block backend with the per-vCPU doorbell FIFO
+     * matched by device token, owner absent when no doorbell was observed."
+     * The rings of this vCPU's stores whose work the device has not yet taken
+     * from the queue rung, the oldest first (plugins/api-system.c).
+     */
+    GQueue plugin_doorbells;
 #endif
 
     /* TODO Move common fields from CPUArchState here. */

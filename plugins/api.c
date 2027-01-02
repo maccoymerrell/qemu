@@ -841,6 +841,36 @@ const uint8_t *plugin_nosplit_sequences(size_t *n, size_t *len)
 }
 
 /*
+ * PLAN 04 §2.7: "`qemu_plugin_register_vm_shutdown_cb`/`vm_reset_cb`
+ * dispatched on a vCPU thread before teardown"
+ * PLAN 04 §2.7: "`qemu_plugin_register_devio_cb` from the block backend with
+ * the per-vCPU"
+ * A user-mode process is no machine: it neither shuts down nor resets, and
+ * has no device, so there none of these is ever called.
+ */
+void qemu_plugin_register_vm_shutdown_cb(qemu_plugin_id_t id,
+                                         qemu_plugin_vm_event_cb_t cb)
+{
+    plugin_register_cb(id, QEMU_PLUGIN_EV_VM_SHUTDOWN, cb);
+}
+
+void qemu_plugin_register_vm_reset_cb(qemu_plugin_id_t id,
+                                      qemu_plugin_vm_event_cb_t cb)
+{
+    plugin_register_cb(id, QEMU_PLUGIN_EV_VM_RESET, cb);
+}
+
+void qemu_plugin_register_devio_cb(qemu_plugin_id_t id,
+                                   qemu_plugin_devio_issue_cb_t issue_cb,
+                                   qemu_plugin_devio_complete_cb_t complete_cb,
+                                   qemu_plugin_devio_doorbell_cb_t doorbell_cb)
+{
+    plugin_register_cb(id, QEMU_PLUGIN_EV_DEVIO_ISSUE, issue_cb);
+    plugin_register_cb(id, QEMU_PLUGIN_EV_DEVIO_COMPLETE, complete_cb);
+    plugin_register_cb(id, QEMU_PLUGIN_EV_DEVIO_DOORBELL, doorbell_cb);
+}
+
+/*
  * PLAN 04 §2.3: "a drain hands out the array and resets its length"
  * Two arrays take turns: the one handed out stays as it is until the next
  * drain, and pushes meanwhile go to the other.

@@ -21,6 +21,17 @@ enum qemu_plugin_event {
     QEMU_PLUGIN_EV_FLUSH,
     QEMU_PLUGIN_EV_ATEXIT,
     /*
+     * PLAN 04 §2.7: "`qemu_plugin_register_vm_shutdown_cb`/`vm_reset_cb`
+     * dispatched on a vCPU thread before teardown"
+     * PLAN 03 §P8: "issue_cb(req { id, dir, bytes, block, doorbell_vcpu? }),
+     * complete_cb(id), doorbell_cb(vcpu)"
+     */
+    QEMU_PLUGIN_EV_VM_SHUTDOWN,
+    QEMU_PLUGIN_EV_VM_RESET,
+    QEMU_PLUGIN_EV_DEVIO_ISSUE,
+    QEMU_PLUGIN_EV_DEVIO_COMPLETE,
+    QEMU_PLUGIN_EV_DEVIO_DOORBELL,
+    /*
      * PLAN 03 §P3: "The queue never drops. The plugin drains at the start of
      * every `after` callback"
      */

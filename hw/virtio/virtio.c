@@ -20,6 +20,11 @@
 #include "qemu/log.h"
 #include "qemu/main-loop.h"
 #include "qemu/module.h"
+/*
+ * PLAN 04 §2.7: "from the block backend with the per-vCPU doorbell FIFO
+ * matched by device token, owner absent when no doorbell was observed."
+ */
+#include "qemu/plugin.h"
 #include "exec/tswap.h"
 #include "qom/object_interfaces.h"
 #include "hw/core/cpu.h"
@@ -145,6 +150,16 @@ struct VirtQueue
     uint16_t queue_index;
 
     unsigned int inuse;
+
+    /*
+     * PLAN 04 §2.7: "from the block backend with the per-vCPU doorbell FIFO
+     * matched by device token, owner absent when no doorbell was observed."
+     * Where a packed ring's next element is popped from, for a vCPU that rings
+     * while another thread pops: last_avail_idx, in bit 15 its wrap counter,
+     * and in the upper half how many elements have been popped, which the ring
+     * itself does not count.
+     */
+    uint32_t packed_place;
 
     uint16_t vector;
     VirtIOHandleOutput handle_output;
@@ -589,6 +604,16 @@ static void vring_packed_desc_read_flags(VirtIODevice *vdev,
     hwaddr off = i * sizeof(VRingPackedDesc) + offsetof(VRingPackedDesc, flags);
 
     *flags = virtio_lduw_phys_cached(vdev, cache, off);
+}
+
+/*
+ * PLAN 04 §2.7: "from the block backend with the per-vCPU doorbell FIFO
+ * matched by device token, owner absent when no doorbell was observed."
+ */
+static void virtio_queue_packed_place(VirtQueue *vq, uint16_t popped)
+{
+    qatomic_set(&vq->packed_place, (uint32_t)popped << 16 |
+                vq->last_avail_wrap_counter << 15 | vq->last_avail_idx);
 }
 
 static void vring_packed_desc_read(VirtIODevice *vdev,
@@ -1677,6 +1702,11 @@ static void *virtqueue_alloc_element(size_t sz, unsigned out_num, unsigned in_nu
     elem->out_addr = (void *)elem + out_addr_ofs;
     elem->in_sg = (void *)elem + in_sg_ofs;
     elem->out_sg = (void *)elem + out_sg_ofs;
+    /*
+     * PLAN 02 §5.5: "publishing store was not observed (a device path that
+     * bypasses the vCPU) has an absent owner; an"
+     */
+    elem->publisher = 0;
     return elem;
 }
 
@@ -1797,6 +1827,11 @@ static void *virtqueue_split_pop(VirtQueue *vq, size_t sz)
     elem = virtqueue_alloc_element(sz, out_num, in_num);
     elem->index = head;
     elem->ndescs = 1;
+    /*
+     * PLAN 02 §5.5: "and at its completion, attributed to the thread whose
+     * store published it."
+     */
+    elem->publisher = qemu_plugin_doorbell_take(vq, vq->last_avail_idx - 1);
     for (i = 0; i < out_num; i++) {
         elem->out_addr[i] = addr[i];
         elem->out_sg[i] = iov[i];
@@ -1963,6 +1998,12 @@ static void *virtqueue_packed_pop(VirtQueue *vq, size_t sz)
 
     vq->shadow_avail_idx = vq->last_avail_idx;
     vq->shadow_avail_wrap_counter = vq->last_avail_wrap_counter;
+    /*
+     * PLAN 02 §5.5: "and at its completion, attributed to the thread whose
+     * store published it."
+     */
+    elem->publisher = qemu_plugin_doorbell_take(vq, vq->packed_place >> 16);
+    virtio_queue_packed_place(vq, (vq->packed_place >> 16) + 1);
 
     trace_virtqueue_pop(vq, elem, elem->in_num, elem->out_num);
 done:
@@ -2292,6 +2333,13 @@ static void __virtio_queue_reset(VirtIODevice *vdev, uint32_t i)
     vdev->vq[i].vring.num = vdev->vq[i].vring.num_default;
     vdev->vq[i].inuse = 0;
     virtio_virtqueue_reset_region_cache(&vdev->vq[i]);
+    /*
+     * PLAN 02 §5.5: "publishing store was not observed (a device path that
+     * bypasses the vCPU) has an absent owner; an"
+     * The places in the ring count from 0 again.
+     */
+    qemu_plugin_doorbell_forget(&vdev->vq[i]);
+    virtio_queue_packed_place(&vdev->vq[i], 0);
 }
 
 void virtio_queue_reset(VirtIODevice *vdev, uint32_t queue_index)
@@ -2501,6 +2549,71 @@ static void virtio_queue_notify_vq(VirtQueue *vq)
     }
 }
 
+/*
+ * PLAN 02a §8: "and the vCPU-context doorbell store that published it, so the
+ * plugin attributes the request to the"
+ * The place up to which a packed ring holds elements: those from the next to
+ * be popped on are counted.  An element is one descriptor or a chain of them.
+ */
+static uint16_t virtio_queue_packed_upto(VirtQueue *vq,
+                                         VRingMemoryRegionCaches *caches)
+{
+    uint32_t place = qatomic_read(&vq->packed_place);
+    uint16_t upto = place >> 16;
+    unsigned int i = place & 0x7fff;
+    bool wrap = place & 0x8000;
+    bool head = true;
+
+    for (unsigned int n = 0; n < vq->vring.num; n++) {
+        uint16_t flags;
+
+        vring_packed_desc_read_flags(vq->vdev, &flags, &caches->desc, i);
+        if (head && !is_desc_avail(flags, wrap)) {
+            break;
+        }
+        head = !(flags & VRING_DESC_F_NEXT);
+        upto += head;
+        if (++i == vq->vring.num) {
+            i = 0;
+            wrap = !wrap;
+        }
+    }
+    return upto;
+}
+
+/*
+ * PLAN 02a §8: "and the vCPU-context doorbell store that published it, so the
+ * plugin attributes the request to the"
+ * A disk's queue is rung.  The store publishes what the driver has made
+ * available by now.  One that the transport's ioeventfd takes never comes
+ * here, and a vhost backend takes the queue outside this process.
+ */
+static void virtio_queue_rung(VirtQueue *vq)
+{
+    VirtIODevice *vdev = vq->vdev;
+    VRingMemoryRegionCaches *caches;
+    uint16_t upto;
+
+    if (!qemu_plugin_devio_watched() || vdev->vhost_started ||
+        !test_bit(DEVICE_CATEGORY_STORAGE,
+                  DEVICE_GET_CLASS(vdev)->categories)) {
+        return;
+    }
+    WITH_RCU_READ_LOCK_GUARD() {
+        caches = vring_get_region_caches(vq);
+        if (!caches) {
+            return;
+        }
+        if (virtio_vdev_has_feature(vdev, VIRTIO_F_RING_PACKED)) {
+            upto = virtio_queue_packed_upto(vq, caches);
+        } else {
+            upto = virtio_lduw_phys_cached(vdev, &caches->avail,
+                                           offsetof(VRingAvail, idx));
+        }
+    }
+    qemu_plugin_doorbell_rung(vq, upto);
+}
+
 void virtio_queue_notify(VirtIODevice *vdev, int n)
 {
     VirtQueue *vq = &vdev->vq[n];
@@ -2510,6 +2623,7 @@ void virtio_queue_notify(VirtIODevice *vdev, int n)
     }
 
     trace_virtio_queue_notify(vdev, vq - vdev->vq, vq);
+    virtio_queue_rung(vq);
     if (vq->host_notifier_enabled) {
         event_notifier_set(&vq->host_notifier);
     } else if (vq->handle_output) {
@@ -3378,6 +3492,11 @@ virtio_load(VirtIODevice *vdev, QEMUFile *f, int version_id)
                 vdev->vq[i].shadow_avail_idx = vdev->vq[i].last_avail_idx;
                 vdev->vq[i].shadow_avail_wrap_counter =
                                         vdev->vq[i].last_avail_wrap_counter;
+                /*
+                 * PLAN 04 §2.7: "from the block backend with the per-vCPU
+                 * doorbell FIFO matched by device token, owner absent when no"
+                 */
+                virtio_queue_packed_place(&vdev->vq[i], 0);
                 continue;
             }
 

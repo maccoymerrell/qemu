@@ -548,6 +548,12 @@ plugin, which also needs ``pkg-config`` and GLib's headers.
    * - ``devio_system``
      - the owner of every disk request, or that it has none
      - the requests each thread of the program makes, on blocks of its own
+   * - ``threads_system``
+     - that each thread of a five-thread program is one id of the
+       system-mode trace, holding every instruction the thread ran at user
+       privilege, in order, and no other thread's; on one processor and on
+       two (``mipsel``: on one)
+     - the user-mode trace of the same program, thread for thread
 
 .. code-block:: console
 
@@ -658,7 +664,8 @@ those rows (:doc:`decoder`) has these readers to change:
    * - ``tables.py``
      - ``tables`` and ``tables_mipsel``
    * - ``bare.py``, ``closes_system.py``, ``devio_system.py``,
-       ``system_attach.py``, ``system_worlds.py``, ``traps.py``
+       ``system_attach.py``, ``system_worlds.py``, ``threads_system.py``,
+       ``traps.py``
      - each its own module
 
 The ``audit`` cell reads two phrases of ``cst_audit``'s report, and

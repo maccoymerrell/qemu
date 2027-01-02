@@ -23,6 +23,11 @@
 #include "exec/cputlb.h"
 #include "exec/page-protection.h"
 #include "tcg/helper-tcg.h"
+/*
+ * PLAN 02a §2: "An instruction that raises reports the attempt it made
+ * (the faulting access) and that it did not retire"
+ */
+#include "qemu/plugin.h"
 
 typedef struct TranslateParams {
     target_ulong addr;
@@ -635,6 +640,11 @@ bool x86_cpu_tlb_fill(CPUState *cs, vaddr addr, int size,
         return false;
     }
 
+    /*
+     * PLAN 02a §2: "An instruction that raises reports the attempt it made
+     * (the faulting access) and that it did not retire"
+     */
+    plugin_attempt(cs, addr, access_type == MMU_DATA_STORE);
     if (err.stage2 != S2_NONE) {
         raise_stage2(env, &err, retaddr);
     }
@@ -655,5 +665,11 @@ G_NORETURN void x86_cpu_do_unaligned_access(CPUState *cs, vaddr vaddr,
                                             int mmu_idx, uintptr_t retaddr)
 {
     X86CPU *cpu = X86_CPU(cs);
+
+    /*
+     * PLAN 02a §2: "An instruction that raises reports the attempt it made
+     * (the faulting access) and that it did not retire"
+     */
+    plugin_attempt(cs, vaddr, access_type == MMU_DATA_STORE);
     handle_unaligned_access(&cpu->env, vaddr, access_type, retaddr);
 }

@@ -2001,6 +2001,17 @@ typedef struct CPUArchState {
     int error_code;
     int exception_is_int;
     target_ulong exception_next_eip;
+    /*
+     * Of a debug exception: whether it is a trap, which reports what has
+     * completed and resumes after it, or a fault, whose instruction executes
+     * again.  Its conditions share one vector, and DR6 keeps what earlier
+     * ones left there, so each place that raises one says which it is.  Of a
+     * #VMEXIT: whether it is the call into the host VMMCALL makes, or the
+     * interception of an instruction, which executes again.
+     * PLAN 02a §3: "**Synchronous exception entry**, with its kind
+     * (re-executing fault or advance-past trap) and the PC it will resume at"
+     */
+    bool exception_is_trap;
     target_ulong dr[8]; /* debug registers; note dr4 and dr5 are unused */
     union {
         struct CPUBreakpoint *cpu_breakpoint[4];

@@ -28,6 +28,11 @@
 #include "helper-tcg.h"
 #include "seg_helper.h"
 #include "access.h"
+/*
+ * PLAN 02a §2: "Nothing an instruction's implementation does beyond the
+ * architecture is reported: no merge reads, no temporaries"
+ */
+#include "qemu/plugin.h"
 
 #ifdef TARGET_X86_64
 #define SET_ESP(val, sp_mask)                                   \
@@ -308,9 +313,18 @@ static void tss_set_busy(CPUX86State *env, int tss_selector, bool value,
                          uintptr_t retaddr)
 {
     target_ulong ptr = env->gdt.base + (tss_selector & ~7);
+    /*
+     * The descriptor of the task entered was read where its selector was
+     * looked up: reading its word again to set the bit is the emulator's.
+     * The one of the task left is read here alone.
+     * PLAN 02a §2: "Nothing an instruction's implementation does beyond the
+     * architecture is reported: no merge reads, no temporaries"
+     */
+    void *held = value ? qemu_plugin_mem_hold(env_cpu(env)) : NULL;
     uint32_t e2 = cpu_ldl_kernel_ra(env, ptr + 4, retaddr);
 
     if (value) {
+        qemu_plugin_mem_release(env_cpu(env), held);
         e2 |= DESC_TSS_BUSY_MASK;
     } else {
         e2 &= ~DESC_TSS_BUSY_MASK;
@@ -392,6 +406,13 @@ static int switch_tss_ra(CPUX86State *env, int tss_selector,
 
     /* X86Access avoids memory exceptions during the task switch */
     mmu_index = cpu_mmu_index_kernel(env);
+    /*
+     * The words of the two task state segments are the instruction's own
+     * accesses, each moved by itself where the switch has it: the prepares
+     * leave none of them to fault, and move nothing.
+     * PLAN 02a §2: "**Each memory access as it happens**: address, size,
+     * direction, and the value moved"
+     */
     access_prepare_mmu(&old, env, env->tr.base, old_tss_limit_max + 1,
                        MMU_DATA_STORE, mmu_index, retaddr);
 
@@ -406,66 +427,76 @@ static int switch_tss_ra(CPUX86State *env, int tss_selector,
 
     /* save the current state in the old TSS */
     old_eflags = cpu_compute_eflags(env);
+    if (source == SWITCH_TSS_IRET) {
+        /*
+         * The flags an IRET saves have NT clear: one store of the word.
+         * PLAN 02a §2: "an access the emulator performs in pieces is
+         * reported as the one access the architecture performs"
+         */
+        old_eflags &= ~NT_MASK;
+    }
+    ptr = env->tr.base;
     if (old_type & 8) {
         /* 32 bit */
-        access_stl(&old, env->tr.base + 0x20, next_eip);
-        access_stl(&old, env->tr.base + 0x24, old_eflags);
-        access_stl(&old, env->tr.base + (0x28 + 0 * 4), env->regs[R_EAX]);
-        access_stl(&old, env->tr.base + (0x28 + 1 * 4), env->regs[R_ECX]);
-        access_stl(&old, env->tr.base + (0x28 + 2 * 4), env->regs[R_EDX]);
-        access_stl(&old, env->tr.base + (0x28 + 3 * 4), env->regs[R_EBX]);
-        access_stl(&old, env->tr.base + (0x28 + 4 * 4), env->regs[R_ESP]);
-        access_stl(&old, env->tr.base + (0x28 + 5 * 4), env->regs[R_EBP]);
-        access_stl(&old, env->tr.base + (0x28 + 6 * 4), env->regs[R_ESI]);
-        access_stl(&old, env->tr.base + (0x28 + 7 * 4), env->regs[R_EDI]);
+        cpu_stl_kernel_ra(env, ptr + 0x20, next_eip, retaddr);
+        cpu_stl_kernel_ra(env, ptr + 0x24, old_eflags, retaddr);
+        for (i = 0; i < 8; i++) {
+            cpu_stl_kernel_ra(env, ptr + (0x28 + i * 4), env->regs[i],
+                              retaddr);
+        }
         for (i = 0; i < 6; i++) {
-            access_stw(&old, env->tr.base + (0x48 + i * 4),
-                       env->segs[i].selector);
+            cpu_stw_kernel_ra(env, ptr + (0x48 + i * 4),
+                              env->segs[i].selector, retaddr);
         }
     } else {
         /* 16 bit */
-        access_stw(&old, env->tr.base + 0x0e, next_eip);
-        access_stw(&old, env->tr.base + 0x10, old_eflags);
-        access_stw(&old, env->tr.base + (0x12 + 0 * 2), env->regs[R_EAX]);
-        access_stw(&old, env->tr.base + (0x12 + 1 * 2), env->regs[R_ECX]);
-        access_stw(&old, env->tr.base + (0x12 + 2 * 2), env->regs[R_EDX]);
-        access_stw(&old, env->tr.base + (0x12 + 3 * 2), env->regs[R_EBX]);
-        access_stw(&old, env->tr.base + (0x12 + 4 * 2), env->regs[R_ESP]);
-        access_stw(&old, env->tr.base + (0x12 + 5 * 2), env->regs[R_EBP]);
-        access_stw(&old, env->tr.base + (0x12 + 6 * 2), env->regs[R_ESI]);
-        access_stw(&old, env->tr.base + (0x12 + 7 * 2), env->regs[R_EDI]);
+        cpu_stw_kernel_ra(env, ptr + 0x0e, next_eip, retaddr);
+        cpu_stw_kernel_ra(env, ptr + 0x10, old_eflags, retaddr);
+        for (i = 0; i < 8; i++) {
+            cpu_stw_kernel_ra(env, ptr + (0x12 + i * 2), env->regs[i],
+                              retaddr);
+        }
         for (i = 0; i < 4; i++) {
-            access_stw(&old, env->tr.base + (0x22 + i * 2),
-                       env->segs[i].selector);
+            cpu_stw_kernel_ra(env, ptr + (0x22 + i * 2),
+                              env->segs[i].selector, retaddr);
         }
     }
 
-    /* read all the registers from the new TSS */
+    /*
+     * read all the registers from the new TSS
+     * PLAN 02a §2: "**Each memory access as it happens**: address, size,
+     * direction, and the value moved"
+     */
+    ptr = tss_base;
     if (type & 8) {
         /* 32 bit */
-        new_cr3 = access_ldl(&new, tss_base + 0x1c);
-        new_eip = access_ldl(&new, tss_base + 0x20);
-        new_eflags = access_ldl(&new, tss_base + 0x24);
+        new_cr3 = cpu_ldl_kernel_ra(env, ptr + 0x1c, retaddr);
+        new_eip = cpu_ldl_kernel_ra(env, ptr + 0x20, retaddr);
+        new_eflags = cpu_ldl_kernel_ra(env, ptr + 0x24, retaddr);
         for (i = 0; i < 8; i++) {
-            new_regs[i] = access_ldl(&new, tss_base + (0x28 + i * 4));
+            new_regs[i] = cpu_ldl_kernel_ra(env, ptr + (0x28 + i * 4),
+                                            retaddr);
         }
         for (i = 0; i < 6; i++) {
-            new_segs[i] = access_ldw(&new, tss_base + (0x48 + i * 4));
+            new_segs[i] = cpu_lduw_kernel_ra(env, ptr + (0x48 + i * 4),
+                                             retaddr);
         }
-        new_ldt = access_ldw(&new, tss_base + 0x60);
-        new_trap = access_ldl(&new, tss_base + 0x64);
+        new_ldt = cpu_lduw_kernel_ra(env, ptr + 0x60, retaddr);
+        new_trap = cpu_ldl_kernel_ra(env, ptr + 0x64, retaddr);
     } else {
         /* 16 bit */
         new_cr3 = 0;
-        new_eip = access_ldw(&new, tss_base + 0x0e);
-        new_eflags = access_ldw(&new, tss_base + 0x10);
+        new_eip = cpu_lduw_kernel_ra(env, ptr + 0x0e, retaddr);
+        new_eflags = cpu_lduw_kernel_ra(env, ptr + 0x10, retaddr);
         for (i = 0; i < 8; i++) {
-            new_regs[i] = access_ldw(&new, tss_base + (0x12 + i * 2));
+            new_regs[i] = cpu_lduw_kernel_ra(env, ptr + (0x12 + i * 2),
+                                             retaddr);
         }
         for (i = 0; i < 4; i++) {
-            new_segs[i] = access_ldw(&new, tss_base + (0x22 + i * 2));
+            new_segs[i] = cpu_lduw_kernel_ra(env, ptr + (0x22 + i * 2),
+                                             retaddr);
         }
-        new_ldt = access_ldw(&new, tss_base + 0x2a);
+        new_ldt = cpu_lduw_kernel_ra(env, ptr + 0x2a, retaddr);
         new_segs[R_FS] = 0;
         new_segs[R_GS] = 0;
         new_trap = 0;
@@ -480,21 +511,14 @@ static int switch_tss_ra(CPUX86State *env, int tss_selector,
         tss_set_busy(env, env->tr.selector, 0, retaddr);
     }
 
-    if (source == SWITCH_TSS_IRET) {
-        old_eflags &= ~NT_MASK;
-        if (old_type & 8) {
-            access_stl(&old, env->tr.base + 0x24, old_eflags);
-        } else {
-            access_stw(&old, env->tr.base + 0x10, old_eflags);
-	}
-    }
-
     if (source == SWITCH_TSS_CALL) {
         /*
          * Thanks to the probe_access above, we know the first two
          * bytes addressed by &new are writable too.
+         * PLAN 02a §2: "**Each memory access as it happens**: address, size,
+         * direction, and the value moved"
          */
-        access_stw(&new, tss_base, env->tr.selector);
+        cpu_stw_kernel_ra(env, tss_base, env->tr.selector, retaddr);
         new_eflags |= NT_MASK;
     }
 

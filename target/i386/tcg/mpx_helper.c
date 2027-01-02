@@ -23,6 +23,11 @@
 #include "exec/cpu_ldst.h"
 #include "exec/exec-all.h"
 #include "helper-tcg.h"
+/*
+ * PLAN 02a §2: "Nothing an instruction's implementation does beyond the
+ * architecture is reported: no merge reads, no temporaries"
+ */
+#include "qemu/plugin.h"
 
 
 void helper_bndck(CPUX86State *env, uint32_t fail)

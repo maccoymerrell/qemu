@@ -206,6 +206,13 @@ bool check_hw_breakpoints(CPUX86State *env, bool force_dr6_update)
     return hit_enabled;
 }
 
+/*
+ * PLAN 02a §3: "**Synchronous exception entry**, with its kind (re-executing
+ * fault or advance-past trap) and the PC it will resume at"
+ * A data breakpoint is a trap behind the access it matches, and an I/O
+ * breakpoint behind its IN or OUT; an instruction breakpoint is a fault, and
+ * so is the access of a debug register that DR7.GD guards.
+ */
 void breakpoint_handler(CPUState *cs)
 {
     X86CPU *cpu = X86_CPU(cs);
@@ -221,7 +228,7 @@ void breakpoint_handler(CPUState *cs)
                  * The delayed #DB should also fuse with one generated
                  * by ICEBP (aka INT1).
                  */
-                raise_exception(env, EXCP01_DB);
+                raise_debug_exception_ra(env, true, 0);
             } else {
                 cpu_loop_exit_noexc(cs);
             }
@@ -229,7 +236,7 @@ void breakpoint_handler(CPUState *cs)
     } else {
         if (cpu_breakpoint_test(cs, env->eip, BP_CPU)) {
             check_hw_breakpoints(env, true);
-            raise_exception(env, EXCP01_DB);
+            raise_debug_exception_ra(env, false, 0);
         }
     }
 }
@@ -247,7 +254,7 @@ target_ulong helper_get_dr(CPUX86State *env, int reg)
     if (env->dr[7] & DR7_GD) {
         env->dr[7] &= ~DR7_GD;
         env->dr[6] |= DR6_BD;
-        raise_exception_ra(env, EXCP01_DB, GETPC());
+        raise_debug_exception_ra(env, false, GETPC());
     }
 
     return env->dr[reg];
@@ -266,7 +273,12 @@ void helper_set_dr(CPUX86State *env, int reg, target_ulong t0)
     if (env->dr[7] & DR7_GD) {
         env->dr[7] &= ~DR7_GD;
         env->dr[6] |= DR6_BD;
-        raise_exception_ra(env, EXCP01_DB, GETPC());
+        /*
+         * PLAN 02a §3: "**Synchronous exception entry**, with its kind
+         * (re-executing fault or advance-past trap)"
+         * General detect is a fault: the MOV has not been made.
+         */
+        raise_debug_exception_ra(env, false, GETPC());
     }
 
     if (reg < 4) {
@@ -290,7 +302,11 @@ void helper_set_dr(CPUX86State *env, int reg, target_ulong t0)
     }
 }
 
-/* Check if Port I/O is trapped by a breakpoint.  */
+/*
+ * Check if Port I/O is trapped by a breakpoint.
+ * PLAN 02a §3: "**Synchronous exception entry**, with its kind (re-executing
+ * fault or advance-past trap) and the PC it will resume at"
+ */
 void helper_bpt_io(CPUX86State *env, uint32_t port,
                    uint32_t size, target_ulong next_eip)
 {
@@ -311,6 +327,6 @@ void helper_bpt_io(CPUX86State *env, uint32_t port,
     if (hit) {
         env->dr[6] = (env->dr[6] & ~0xf) | hit;
         env->eip = next_eip;
-        raise_exception(env, EXCP01_DB);
+        raise_debug_exception_ra(env, true, 0);
     }
 }

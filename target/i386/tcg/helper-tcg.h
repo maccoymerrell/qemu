@@ -70,6 +70,13 @@ G_NORETURN void raise_exception_err(CPUX86State *env, int exception_index,
                                     int error_code);
 G_NORETURN void raise_exception_err_ra(CPUX86State *env, int exception_index,
                                        int error_code, uintptr_t retaddr);
+/*
+ * A debug exception, of the class its condition has.
+ * PLAN 02a §3: "**Synchronous exception entry**, with its kind (re-executing
+ * fault or advance-past trap) and the PC it will resume at"
+ */
+G_NORETURN void raise_debug_exception_ra(CPUX86State *env, bool is_trap,
+                                         uintptr_t retaddr);
 G_NORETURN void raise_interrupt(CPUX86State *nenv, int intno, int next_eip_addend);
 G_NORETURN void handle_unaligned_access(CPUX86State *env, vaddr vaddr,
                                         MMUAccessType access_type,
@@ -129,4 +136,33 @@ static inline void do_end_instruction(CPUX86State *env)
     env->hflags &= ~HF_INHIBIT_IRQ_MASK;
     env->eflags &= ~HF_RF_MASK;
 }
+
+/*
+ * Where the lanes of a vector operand that take part in an execution are
+ * read.  The encoding fixes most of them, and the translator states those
+ * itself (plugin_gen_lanes()).  What an execution adds is a mask register's
+ * value, which x86_active_lanes() reads by this rule: of the lanes the
+ * translator stated, those whose element of vector register @reg, 1 << @log
+ * bytes wide, has its top bit set; or those the mask spares, which are what
+ * a gather leaves of its destination.
+ * PLAN 02 §1.3: "computed from the active-lane state at this execution
+ * (predicate, mask, `vl`); the opcode kind only says where to read them"
+ */
+#define X86_LANES_MASKED(reg, log)      (0x8000 | (reg) << 2 | (log))
+#define X86_LANES_BY_MMX                0x2000  /* @reg is an MMX register */
+#define X86_LANES_SPARED                0x1000  /* those with the bit clear */
+
+/*
+ * The same of an x87 register, @reg, which has one lane: it takes part where
+ * it is one of those the instruction names, bit i of @set the register i
+ * below the stack top the instruction finds.  FPTAN, FSIN, FCOS and FSINCOS
+ * write none where the value at the top is out of their range.
+ * PLAN 01 §3.4: "a false dependency edge costs a consumer as much as a
+ * missing one"
+ */
+#define X86_LANES_STACK(reg, set)       (0x4000 | (reg) << 8 | (set))
+#define X86_LANES_RANGED                0x0800  /* where ST0 is in range */
+
+/* fpu_helper.c */
+bool x87_angle_in_range(CPUX86State *env);
 #endif /* I386_HELPER_TCG_H */

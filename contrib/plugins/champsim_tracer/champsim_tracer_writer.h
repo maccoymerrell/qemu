@@ -50,8 +50,14 @@ bool outfile_seekable(const std::string &path);
 // buf)` blocks when full"
 class Writer {
 public:
-    // Create `<name>.cst` and start the writer thread.  `compress` is the user's compressor
-    // command, empty for none.
+    // Create `<name>.cst`, open every member's sink and start the writer thread.  `compress`
+    // is the user's compressor command, empty for none.  What the writer holds open while the
+    // guest runs is opened here, by the thread that opens the segment, and held at the top of
+    // the process's descriptor numbers: in user mode a guest's descriptors are the emulator's
+    // own, and none of the writer's takes a number a guest would be given.
+    // PLAN 02 §9.5: "The only channels through which the host reaches the trace are the measured
+    // time shift (§7.2), the interleaving of parallel vCPUs, and the opt-in wall-clock dead latch
+    // (§8.5)."
     // PLAN 03 §T9: "the compressor command is applied per member"
     // PLAN 04 §3.11: "one `popen` per member; the command's exit status is checked at `finish`"
     Writer(const std::string &name, const std::string &compress);

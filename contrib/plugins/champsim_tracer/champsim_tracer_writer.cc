@@ -10,9 +10,24 @@
  */
 
 // The writer takes members' bytes off the vCPU threads and lays them into the segment's
-// container.  Every file operation runs on the writer thread; the producers only queue.
+// container.  Every write runs on the writer thread; the producers only queue.
 // PLAN 04 §3.11: "One writer thread per segment; a bounded SPSC queue of buffers;
 // `write(member, buf)` blocks when full"
+//
+// What the writer holds open, it holds from the moment it is made and out of the guest's way.
+// In user mode a guest's descriptors are the emulator's own, each the lowest number free: a
+// number the writer took while the guest ran would be a number the guest was not given, and
+// which one would be the writer thread's timing; and what sits among the guest's numbers the
+// guest can close, or put its own in the place of.  So the container, the spools and the
+// compressors' pipes are opened where the writer is made (on the thread that opens the
+// segment, which runs no guest code meanwhile) and handed at once to the emulator to hold,
+// at the top of the process's numbers and out of the guest's reach.  The writer thread opens
+// nothing: at the close a spool is read back through the descriptor it was made with.  A
+// compressor is no child of this process, so a guest's wait() never finds one.
+// PLAN 02 §9.5: "The only channels through which the host reaches the trace are the measured
+// time shift (§7.2), the interleaving of parallel vCPUs, and the opt-in wall-clock dead latch
+// (§8.5)."
+// PLAN 01 §3.7: "A region's trace is byte-identical whether traced alone or as one of N."
 //
 // The body streams straight into the container from its first byte.  Every other member's
 // bytes arrive while the body is still open, so each goes to a spool file beside the
@@ -29,6 +44,7 @@
 #include <condition_variable>
 #include <csignal>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <mutex>
@@ -36,6 +52,7 @@
 
 #include <fcntl.h>
 #include <pthread.h>
+#include <sched.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -97,13 +114,66 @@ std::string quoted(const std::string &path)
     return out + "'";
 }
 
-// One member while it receives bytes.  A member exists in the container exactly when it
-// received a write.
+// `fd` handed to the emulator to hold: in user mode it is moved to the highest descriptor
+// number free, which is from then on none of the guest's; in system mode it stays.  -1 with
+// errno when `fd` is none or cannot be held: it is not kept where it was, and the caller
+// reports it as it does a file that could not be opened.  A held descriptor is closed by
+// qemu_plugin_release_fd.
+// PLAN 02 §9.5: "The only channels through which the host reaches the trace are the measured
+// time shift (§7.2), the interleaving of parallel vCPUs, and the opt-in wall-clock dead latch
+// (§8.5)."
+// PLAN 02a §10: "the environment the guest sees is the user's, not the harness's"
+int aside(int fd)
+{
+    return fd < 0 ? -1 : qemu_plugin_hold_fd(fd);
+}
+
+// The descriptor a compressor's shell writes the command's exit status to.
+const int STATUS_FD = 3;
+
+// What starts a compressor: a go-between, which starts the shell and ends.  Both run in the
+// writer's memory, the caller held meanwhile as by vfork, so they call only what a signal
+// handler may.
+struct Spawn {
+    const char *script;
+    int input;                  // the pipe's end the compressor reads
+    int status;                 // the pipe's end the shell writes the status to
+    char *shell_stack;          // the top of the stack the shell's process starts on
+};
+
+int shell_child(void *arg)
+{
+    const Spawn *spawn = static_cast<const Spawn *>(arg);
+    const char *const argv[] = { "sh", "-c", spawn->script, nullptr };
+
+    // The input first: its end may sit at the status's number.  A status end that sits
+    // there already only has to outlive the exec.
+    if (dup2(spawn->input, STDIN_FILENO) >= 0 &&
+        (spawn->status == STATUS_FD ? fcntl(STATUS_FD, F_SETFD, 0) == 0
+                                    : dup2(spawn->status, STATUS_FD) >= 0)) {
+        execve("/bin/sh", const_cast<char *const *>(argv), environ);
+    }
+    _exit(127);
+}
+
+int go_between(void *arg)
+{
+    const Spawn *spawn = static_cast<const Spawn *>(arg);
+    pid_t shell = clone(shell_child, spawn->shell_stack, CLONE_VM | CLONE_VFORK | SIGCHLD, arg);
+
+    _exit(shell < 0 ? 1 : 0);
+}
+
+// One member while it receives bytes.  The body is the container's first member always; each
+// other member exists in the container exactly when it received a write.
+// PLAN format §1: "The body is always written first so that header finalisation can include
+// the final template count."
 struct Sink {
-    bool open = false;
-    FILE *pipe = nullptr;       // the compressor's input, when compressing
-    int fd = -1;                // where the bytes go, when not compressing
+    bool written = false;
+    int status_fd = -1;         // where a compressor's exit status arrives, when compressing
+    int fd = -1;                // where the writer puts the bytes
     std::string spool;          // every member but the body
+    int spool_fd = -1;          // the spool itself: read back at the close
     uint64_t header_at = 0;     // the body: offset of its reserved header
 };
 
@@ -177,6 +247,7 @@ struct Writer::Impl {
     Item pop();
     void put(Member member, const Buffer &buf);
     bool open_sink(Member member);
+    bool start_compressor(Sink &sink, const std::string &command, const char *what);
     void put_bytes(int fd, const uint8_t *bytes, size_t n, const char *what);
     bool close_sink(Member member);
     void close_body();
@@ -251,14 +322,57 @@ void Writer::Impl::put_bytes(int fd, const uint8_t *bytes, size_t n, const char 
     }
 }
 
+// The compressor is started as popen starts one (the shell, the command, a pipe to its
+// input), by hand, for two things popen does not do.  The writer's ends of the pipes are
+// handed to the emulator to hold.  And the compressor is no child of this process: a child is
+// what a guest's wait() finds (a guest with none of its own would wait for the compressors,
+// which end when the trace is closed) and what sends the guest SIGCHLD when it ends.  A child
+// whose end raises no signal is passed over by a wait that does not ask for such children,
+// but the kernel makes a child that execs an ordinary one again; so a go-between that never
+// execs starts the shell and ends, here, before the guest runs again, the shell is left to
+// the system's reaper, and the command's exit status comes back through a pipe the shell
+// writes it to.
 // PLAN 04 §3.11: "one `popen` per member; the command's exit status is checked at `finish`"
+// PLAN 02a §10: "the environment the guest sees is the user's, not the harness's"
+bool Writer::Impl::start_compressor(Sink &sink, const std::string &command, const char *what)
+{
+    // the two processes' stacks until the shell execs, which the caller is held for
+    std::vector<char> stacks(2 << 16);
+    std::string script = command + "\necho $? >&" + std::to_string(STATUS_FD) + "\n";
+    Spawn spawn = { script.c_str(), -1, -1, stacks.data() + stacks.size() / 2 };
+    int input[2] = { -1, -1 };
+    int status[2] = { -1, -1 };
+    int ended = -1;
+    pid_t between = -1;
+
+    if (pipe2(input, O_CLOEXEC) == 0 && pipe2(status, O_CLOEXEC) == 0) {
+        spawn.input = input[0];
+        spawn.status = status[1];
+        between = clone(go_between, stacks.data() + stacks.size(), CLONE_VM | CLONE_VFORK,
+                        &spawn);
+    }
+    while (between > 0 && waitpid(between, &ended, __WCLONE) < 0 && errno == EINTR) {
+    }
+    close(input[0]);
+    close(status[1]);
+    sink.fd = aside(input[1]);
+    sink.status_fd = aside(status[0]);
+    if (ended != 0 || sink.fd < 0 || sink.status_fd < 0) {
+        fail(std::string("cannot start the compressor of the ") + what);
+        return false;
+    }
+    return true;
+}
+
+// A member's sink: the container itself for the body, a spool beside it for every other
+// member, and in front of either the user's compressor when there is one.
+// PLAN 03 §T9: "the compressor command is applied per member"
 bool Writer::Impl::open_sink(Member member)
 {
     Sink &sink = sinks[unsigned(member)];
     const char *what = MEMBER_NAMES[unsigned(member)];
     std::string target = path;
 
-    sink.open = true;
     if (member == Member::BODY) {
         uint8_t zero[BLOCK] = {};
 
@@ -266,45 +380,36 @@ bool Writer::Impl::open_sink(Member member)
         put_bytes(archive, zero, BLOCK, "body's reserved header");
         sink.fd = archive;
     } else {
+        // The spool is made here and held: written through where there is no compressor, and
+        // read back through this descriptor at the close either way.
         sink.spool = path + "." + what + ".part";
         target = sink.spool;
+        sink.spool_fd =
+            aside(open(sink.spool.c_str(), O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0644));
+        if (sink.spool_fd < 0) {
+            fail("cannot create " + sink.spool + ": " + std::strerror(errno));
+            return false;
+        }
     }
     if (!compress.empty()) {
         std::string redirect = member == Member::BODY ? " >> " : " > ";
 
-        sink.pipe = popen((compress + redirect + quoted(target)).c_str(), "w");
-        if (sink.pipe == nullptr) {
-            fail(std::string("cannot start the compressor of the ") + what + ": " +
-                 std::strerror(errno));
-        }
-        return sink.pipe != nullptr;
+        return start_compressor(sink, compress + redirect + quoted(target), what);
     }
     if (member != Member::BODY) {
-        sink.fd = open(sink.spool.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-        if (sink.fd < 0) {
-            fail("cannot create " + sink.spool + ": " + std::strerror(errno));
-        }
+        sink.fd = sink.spool_fd;
     }
     return sink.fd >= 0;
 }
 
+// PLAN 04 §3.11: "for each member the writer reserves the 512-byte header, streams the
+// (compressed) bytes, and at `finish` seeks back to patch the size and checksum"
 void Writer::Impl::put(Member member, const Buffer &buf)
 {
     Sink &sink = sinks[unsigned(member)];
-    const char *what = MEMBER_NAMES[unsigned(member)];
 
-    if (!sink.open && !open_sink(member)) {
-        return;
-    }
-    if (sink.pipe == nullptr) {
-        put_bytes(sink.fd, buf.data(), buf.size(), what);
-        return;
-    }
-    if (std::fwrite(buf.data(), 1, buf.size(), sink.pipe) != buf.size() ||
-        std::fflush(sink.pipe) != 0) {
-        fail(std::string("short write to the compressor of the ") + what + ": " +
-             std::strerror(errno));
-    }
+    sink.written = true;
+    put_bytes(sink.fd, buf.data(), buf.size(), MEMBER_NAMES[unsigned(member)]);
 }
 
 // PLAN 04 §3.11: "a non-zero status or a short write closes the segment with the write error
@@ -313,22 +418,38 @@ bool Writer::Impl::close_sink(Member member)
 {
     Sink &sink = sinks[unsigned(member)];
     std::string what = std::string("the compressor of the ") + MEMBER_NAMES[unsigned(member)];
+    char status[16] = {};
+    size_t got = 0;
+    ssize_t n = 1;
+    int why = 0;
 
-    if (sink.pipe != nullptr) {
-        int status = pclose(sink.pipe);
-
-        sink.pipe = nullptr;
-        if (status == -1) {
-            fail(what + ": " + std::strerror(errno));
-        } else if (WIFSIGNALED(status)) {
-            fail(what + " was killed by signal " + std::to_string(WTERMSIG(status)));
-        } else if (WEXITSTATUS(status) != 0) {
-            fail(what + " exited with status " + std::to_string(WEXITSTATUS(status)));
-        }
-    } else if (sink.fd >= 0 && sink.fd != archive && close(sink.fd) != 0) {
-        fail("closing " + sink.spool + ": " + std::strerror(errno));
+    // The pipe to a compressor is closed here; the container and a spool, at the end.
+    if (sink.fd >= 0 && sink.fd != archive && sink.fd != sink.spool_fd &&
+        qemu_plugin_release_fd(sink.fd) != 0) {
+        fail(std::string("closing the ") + MEMBER_NAMES[unsigned(member)] + ": " +
+             std::strerror(errno));
     }
     sink.fd = -1;
+    if (sink.status_fd < 0) {
+        return !failed();
+    }
+    // Its input is closed: the compressor reads to the end, writes what it has and ends; the
+    // shell writes the status it ended with and ends too, which is the end of this pipe.  A
+    // command killed by a signal has the shell's status for that, 128 and the signal.
+    while (n != 0 && got < sizeof(status) - 1 && (n > 0 || errno == EINTR)) {
+        n = read(sink.status_fd, status + got, sizeof(status) - 1 - got);
+        got += n > 0 ? size_t(n) : 0;
+    }
+    why = errno;
+    qemu_plugin_release_fd(sink.status_fd);
+    sink.status_fd = -1;
+    if (n < 0) {
+        fail(what + ": " + std::strerror(why));
+    } else if (got == 0) {
+        fail(what + " ended without a status");
+    } else if (std::atoi(status) != 0) {
+        fail(what + " exited with status " + std::to_string(std::atoi(status)));
+    }
     return !failed();
 }
 
@@ -364,7 +485,10 @@ void Writer::Impl::close_body()
     Sink &sink = sinks[unsigned(Member::BODY)];
     off_t end;
 
-    if (!sink.open || !close_sink(Member::BODY)) {
+    // The body's header was reserved when the writer was made: the body is always a member.
+    // PLAN format §1: "The body is always written first so that header finalisation can include
+    // the final template count."
+    if (!close_sink(Member::BODY)) {
         return;
     }
     end = lseek(archive, 0, SEEK_END);
@@ -383,27 +507,25 @@ void Writer::Impl::place(Member member)
     uint8_t buf[1 << 16] = {};
     uint64_t at;
     uint64_t size = 0;
-    int spool;
-    ssize_t n;
+    ssize_t n = 0;
 
-    if (!sink.open || !close_sink(member)) {
+    if (!close_sink(member) || !sink.written) {
         return;
     }
     at = pad_to_block();
     put_bytes(archive, buf, BLOCK, "reserved header");
-    spool = open(sink.spool.c_str(), O_RDONLY | O_CLOEXEC);
-    if (spool < 0) {
-        fail("cannot reopen " + sink.spool + ": " + std::strerror(errno));
+    // The spool is read back through the descriptor it was made with: nothing is opened here.
+    if (lseek(sink.spool_fd, 0, SEEK_SET) != 0) {
+        fail("rewinding " + sink.spool + ": " + std::strerror(errno));
         return;
     }
-    while (!failed() && (n = read(spool, buf, sizeof(buf))) > 0) {
+    while (!failed() && (n = read(sink.spool_fd, buf, sizeof(buf))) > 0) {
         put_bytes(archive, buf, size_t(n), MEMBER_NAMES[unsigned(member)]);
         size += uint64_t(n);
     }
     if (n < 0) {
         fail("reading " + sink.spool + ": " + std::strerror(errno));
     }
-    close(spool);
     pad_to_block();
     patch(at, member, size);
 }
@@ -426,11 +548,15 @@ void Writer::Impl::close_all()
     if (!failed()) {
         put_bytes(archive, zero, sizeof(zero), "end-of-archive blocks");
     }
-    if (archive >= 0 && close(archive) != 0) {
+    if (archive >= 0 && qemu_plugin_release_fd(archive) != 0) {
         fail(std::string("closing the container: ") + std::strerror(errno));
     }
     archive = -1;
-    for (const Sink &sink : sinks) {
+    for (Sink &sink : sinks) {
+        if (sink.spool_fd >= 0 && qemu_plugin_release_fd(sink.spool_fd) != 0) {
+            fail("closing " + sink.spool + ": " + std::strerror(errno));
+        }
+        sink.spool_fd = -1;
         if (!sink.spool.empty() && unlink(sink.spool.c_str()) != 0 && errno != ENOENT) {
             fail("removing " + sink.spool + ": " + std::strerror(errno));
         }
@@ -457,16 +583,22 @@ Writer::Writer(const std::string &name, const std::string &compress)
     impl_->path = name + ".cst";
     impl_->compress = compress;
     impl_->suffix = suffix_of(compress);
-    impl_->archive = open(impl_->path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-    if (impl_->archive < 0) {
-        impl_->fail(std::string("cannot create the container: ") + std::strerror(errno));
-    }
-    // The writer thread is created with every signal blocked, so no signal handler ever runs
-    // on it: the guest's signals stay the guest threads' to take, as without the tracer.
+    // The compressors are started and the writer thread created with every signal blocked,
+    // so no signal handler ever runs on that thread and a signal sent to the guest's process
+    // group ends no compressor: the guest's signals stay the guest threads' to take, as
+    // without the tracer.
     // PLAN 02 §9.5: "turning the wrong path on, `wpdepth`, host code size and host load change
     // nothing on the correct path"
     sigfillset(&all);
     pthread_sigmask(SIG_SETMASK, &all, &was);
+    impl_->archive =
+        aside(open(impl_->path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644));
+    if (impl_->archive < 0) {
+        impl_->fail(std::string("cannot create the container: ") + std::strerror(errno));
+    }
+    for (unsigned int member = 0; member < MEMBER_COUNT && !impl_->failed(); member++) {
+        impl_->open_sink(Member(member));
+    }
     impl_->thread = std::thread([this] { impl_->run(); });
     pthread_sigmask(SIG_SETMASK, &was, nullptr);
 }

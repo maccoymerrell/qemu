@@ -19,6 +19,8 @@
 #include <mutex>
 
 #include "champsim_tracer_emit.h"
+// PLAN 04 §1.1: "`champsim_tracer_static.{h,cc}` | T8 | the static-template minter"
+#include "champsim_tracer_static.h"
 #include "champsim_tracer_window.h"
 // PLAN 03 §T3: "on the correct path update the history (T5) and run the wrong-path driver
 // (T6), which sets `open.wrong_path`; seal `open` and hand it to T9."
@@ -385,9 +387,23 @@ void speculated(unsigned int vcpu, const Insn *insn, const InsnExec *exec)
     }
     build.open->outcome = outcome_of(insn, exec);
 
-    std::lock_guard<std::mutex> hold(tracer().lock);
+    // T8 at a seal of a wrong path.  The block is its template's, read while the lock is held;
+    // the minter takes the lock itself.
+    // PLAN 03 §T8: "At every terminator seal, correct path or wrong path: `u = untaken side`"
+    const bool minting = tracer().options.static_templates && exec->has_outcome;
+    const size_t had = build.wrong_path->blocks.size();
+    std::vector<const Insn *> block;
+    {
+        std::lock_guard<std::mutex> hold(tracer().lock);
 
-    seal(vcpu, exec->has_outcome ? SealHow::TERMINATOR : SealHow::CUT);
+        seal(vcpu, exec->has_outcome ? SealHow::TERMINATOR : SealHow::CUT);
+        if (minting && build.wrong_path->blocks.size() != had) {
+            block = build.wrong_path->blocks.back().tmpl->insns;
+        }
+    }
+    if (!block.empty()) {
+        mint_untaken(vcpu, build.wrong_path->blocks.back(), block);
+    }
 }
 
 // An instruction of a context that is not traced makes no entry; the position goes on.  An entry
@@ -449,6 +465,19 @@ Segment *excursion(std::unique_lock<std::mutex> &hold, unsigned int vcpu, Entry 
     return recorded_in(build);
 }
 
+// T8 at a seal of the correct path, in the segment the builder names.  The minter takes the
+// lock itself, and lets it go for each decode.
+// PLAN 03 §T8: "At every terminator seal, correct path or wrong path: `u = untaken side`"
+void mint(std::unique_lock<std::mutex> &hold, unsigned int vcpu, const Entry &entry,
+          const std::vector<const Insn *> &block)
+{
+    if (tracer().options.static_templates) {
+        hold.unlock();
+        mint_untaken(vcpu, entry, block);
+        hold.lock();
+    }
+}
+
 // T3.5 at a correct-path terminator.  The entry leaves the builder, which is between blocks for
 // the excursion.  In each open segment the block is named, this execution joins its branch's
 // history, the wrong path is chosen from that history and run, and the entry goes to T9 with
@@ -502,6 +531,7 @@ void seal_terminator(std::unique_lock<std::mutex> &hold, unsigned int vcpu,
                                (self.spends && segment->close == Close::BUDGET &&
                                 segment->closer == nullptr);
             emit::push(*segment, entry);
+            mint(hold, vcpu, entry, named.block);
         }
     }
 }

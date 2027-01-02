@@ -19,14 +19,15 @@
 // no entry and no flag."
 // PLAN 02 §9.2: "Its id comes from above the executed blocks', so the body is byte-identical
 // with the option on or off, and one template exists per start PC."
-//
-// SKELETON: declarations only.  Part T8 writes champsim_tracer_static.cc behind them.
 
 #ifndef CHAMPSIM_TRACER_STATIC_H
 #define CHAMPSIM_TRACER_STATIC_H
 
+#include <vector>
+
 #include "champsim_tracer_common.h"
 #include "champsim_tracer_entry.h"
+#include "champsim_tracer_template.h"
 
 namespace champsim_tracer {
 
@@ -37,6 +38,17 @@ namespace champsim_tracer {
 // other kind.  From each block minted, the fall-through and, for a DIRECT terminator, the
 // static target are followed.
 // PLAN 03 §T8: "If no template at `u` exists in `by_start` and `fetchable(u, ctx.priv)`"
+//
+// `block` is the block `entry` is of, as the seal has it.  The segment is the one the vCPU's
+// builder names (VcpuBuild::recorded).  The caller is the vCPU's own thread, inside a session or
+// not, and does not hold the Tracer's lock: a decode is made with the lock let go.
+// PLAN 03 §T8: "At every terminator seal, correct path or wrong path: `u = untaken side`"
+//
+// The fetch is judged, and the bytes decoded, at the privilege the machine is at.  At a seal of
+// the correct path that is the context's, which the terminator's own events have been applied
+// to; inside a session it is the privilege the session runs at.
+// PLAN 03 §T6: "Inside the session the context does not change (02 §6.3): `ctx` is read, never
+// written, by wrong-path callbacks"
 // PLAN 02 §9.2: "Only bytes a fetch could reach are decoded (§6.4); an address that would fault
 // is skipped and counted."
 // PLAN 04 §3.8: "`decode_at` through P4; recursion to `static_depth` with a visited set per
@@ -46,7 +58,7 @@ namespace champsim_tracer {
 // close.
 // PLAN 03 §T8: "STATIC templates are written at finalize; an executed template at the same
 // `start_pc` is written in its place."
-void mint_untaken(unsigned int vcpu, const Entry &entry);
+void mint_untaken(unsigned int vcpu, const Entry &entry, const std::vector<const Insn *> &block);
 
 } // namespace champsim_tracer
 

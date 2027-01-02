@@ -1,1482 +1,1151 @@
 Quickstart
 ==========
 
-This page covers building the plugin, running it against a guest, and
-reading the trace it produces.
+This page takes a program from source to a trace that has been read:
+building the emulator and the tracer, tracing in user mode and in
+system mode, choosing the part of a run that is traced, ending a run,
+reading what it wrote, and making a run repeatable.  The words the
+page uses (template, entry, wrong path, window) are explained in
+:doc:`concepts`; every option, with its default, is in the table at
+:ref:`plugin-args`.
 
 Building
 --------
 
-Prerequisites
-~~~~~~~~~~~~~
-
-The tracer is a C++17 QEMU TCG plugin.  It was developed and tested on linux,
-with the following toolchain and library version(s); other environments may work but are untested.:
-
-* **OS:** Ubuntu 22.04 / 24.04.  Other
-  Linuxes likely work; macOS is untested; Windows builds via the
-  meson plumbing but is not exercised in CI.
-* **Compiler:** gcc 11+  C++17 is required.
-* **glib:** 2.66 or newer (Ubuntu 22.04 default is fine).
-* **Capstone:** not used.  The repository carries no Capstone source,
-  no wrap and no vendored copy, and nothing it builds links the
-  library.  The reference decoder the acceptance comparison scores
-  against runs offline, through the Python Capstone bindings —
-  ``contrib/plugins/champsim_tracer/tools/cst_referee.py``.
-* **QEMU base:** the repository is a fork of QEMU.  The plugin
-  expects the base modifications described in
-  :doc:`qemu_modifications`; building against an unmodified
-  upstream QEMU will not work because the plugin uses
-  ``qemu_plugin_insn_branch_target_pc`` and the dataflow statement
-  ABI, which this fork provides and
-  upstream QEMU does not.
-
-Build invocation
-~~~~~~~~~~~~~~~~
-
-A reduced-target configure that builds only the user-mode targets
-the tracer supports:
-
-.. code-block:: console
-
-   $ ./configure --enable-plugins \
-                 --target-list=x86_64-linux-user,aarch64-linux-user,riscv64-linux-user,mipsel-linux-user
-   $ ninja -C build contrib-plugins
-
-``contrib-plugins`` is the alias target that builds the plugin
-shared object and the offline tools (``cst_decode``, ``cst_audit``)
-in one shot.  Output lands under ``build/contrib/plugins/``.
-
-A full configure (system mode included) also works; the user-mode
-restriction above just trims build time.
-
-Capstone is not involved.  Earlier revisions of this page said the
-build downloaded and built a pinned Capstone through a meson wrap,
-and that the plugin linked the wrap copy in preference to any
-system one.  Both sentences described a tree that no longer exists:
-there is no ``subprojects/capstone.wrap``, the plugin links no
-disassembler, and the shipped object names no Capstone symbol.  The
-offline referee still consults Capstone, through the Python
-bindings, over encodings a trace already recorded — but that is a
-separate program run after the fact and it is not part of building
-or running the tracer.
-
-``ninja`` is the build command, not ``make``
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-Both invocations above drive ``ninja`` directly, and that is
-deliberate.  ``make`` in a configured build directory is a thin
-wrapper that first rebuilds ``config-host.mak``, and that rule
-requires a Rust toolchain to be present even for a configuration
-that enables nothing written in Rust — so on a host without
-``rustc`` it fails before reaching any target the tracer needs.
-``ninja -C build <targets>`` has no such step and builds the same
-things.  Prefer it; if you see ``make`` fail complaining about
-``rustc``, that is this, and it says nothing about the tracer.
-
-Running the tracer
-------------------
-
-Attach the plugin to a user-mode QEMU invocation with ``-plugin``:
-
-.. code-block:: console
-
-   $ qemu-x86_64 -plugin ./libchampsim_tracer.so,outfile=run,wpdepth=64 \
-                 ./your_program
-
-The plugin name before the comma is followed by ``key=value`` pairs
-parsed by ``parse_plugin_options`` in
-``champsim_tracer_plugin_config.cc``.  Unknown keys cause the plugin
-to refuse to install (the entire QEMU run aborts before the guest
-starts).  Numeric values are parsed with ``atoi`` (decimal) for the
-small-int options and with ``g_ascii_strtoull`` (decimal,
-arbitrary-precision) for the icount-shaped options.
-
-The options are grouped by responsibility below.  Defaults come from
-the ``PluginConfig`` struct in
-``champsim_tracer_plugin_config.h``; the "applied default" line for
-each option says what the global ends up holding when you don't pass
-the flag.
-
-Output destination
+What a build needs
 ~~~~~~~~~~~~~~~~~~
 
-.. index::
-   single: outfile
-   single: compress
-
-``outfile=<basename>``
-   Basename for the trace files.  Default ``champsim_tracer_out``.
-   The plugin writes:
-
-   * ``<basename>.cst`` — the binary trace, a POSIX ustar archive
-     carrying a ``body.cst[.<codec>]`` member and a
-     ``header.cst[.<codec>]`` member.  A trailing ``.cst`` in the
-     user-supplied basename is stripped before the suffix is appended,
-     so ``outfile=run`` and ``outfile=run.cst`` both produce
-     ``run.cst``.  In simpoint mode the per-segment files are named
-     ``<basename>-<positionB>.cst``, where ``<positionB>`` is the
-     simpoint position expressed in billions of instructions with the
-     decimal point rendered as ``_`` (so the only ``.`` is the ``.cst``
-     extension).  For example, ``outfile=mcf`` yields ``mcf-42B.cst``
-     for a simpoint at 42 billion instructions and ``mcf-73_4B.cst``
-     for one at 73.4 billion.  The trailing ``.cst`` on the user
-     basename is also stripped for these.
-   * ``<basename>.unknown_warnings.log`` — sidecar with one line per
-     Capstone-emitted instruction the per-ISA classifier didn't
-     recognize.  Empty when the classification table covers your
-     workload.
-
-``compress=<shell command>``
-   Per-member compressor command.  Default unset (each member is
-   written uncompressed).  The tracer spawns the command via
-   ``popen()`` once for the body member and once for the header
-   member; the resulting payload is bundled into the outer ``.cst``
-   archive under e.g. ``body.cst.zst`` / ``header.cst.zst``.  Typical
-   values: ``compress="zstd -T0 -3 -q -c"``, ``compress="xz -T0 -2
-   -c"``, ``compress="gzip -c"``.  The member suffix is inferred from
-   the first word of the command.
-
-   Writes to the command are blocking.  An asynchronous writer thread
-   absorbs up to 64 MiB of backlog; beyond that the producing vCPU
-   thread waits for the sink, so a compressor that reads slowly slows
-   the run rather than losing bytes, and a command that never reads
-   its stdin stops the tracer for as long as it never reads.  At
-   segment close the tracer likewise waits for the command to take
-   every byte and exit.  A full output *filesystem* is a different
-   failure and does not block: the compressor's own write fails, it
-   exits, and the tracer reports the short write on stderr
-   (``writer fwrite short``).
-
-Segmentation
-~~~~~~~~~~~~
-
-These options carve up the run into one or more *segments*.  A
-segment is one bounded window of guest execution captured into
-its own stand-alone ``.cst`` file — independently decodable,
-with its own header / templates dictionary / body stream and its
-own per-segment statistics summary on stderr.  The three modes
-below differ in how many segments a single QEMU run emits and
-how the segment boundaries are picked:
-
-* ``icount``, ``symbol``, and ``marker`` modes each produce exactly
-  **one** segment per run and write a single ``<basename>.cst``.
-* ``simpoint`` mode produces **one segment per simpoint** listed
-  in the input file and writes **one ``.cst`` file per segment**,
-  named ``<basename>-<positionB>.cst`` (see the ``outfile=``
-  description above for the position-encoding rule).
-
-Segments never share a body stream: when simpoint mode emits N
-segments, you get N independent traces a decoder can process in
-any order.  Each segment opens at its window's start icount,
-writes its own header at finish, and the next segment begins
-fresh.
-
-.. index::
-   single: trace_window
-   single: trace_window; icount mode
-   single: trace_window; simpoint mode
-   single: trace_window; symbol mode
-   single: trace_window; marker mode
-   single: segmentation
-   single: simpoint mode
-   single: symbol mode
-   single: marker mode
-   single: warmup_insns
-   single: simulation_insns
-
-The single config option that controls segmentation is
-``trace_window=MODE:KEY=VALUE+KEY=VALUE+...``: it forces the user to
-pick exactly one mode and rejects keys that don't apply to it (so
-``warmup=`` under ``icount`` is an error rather than a silent
-no-op).  The inner KEY=VALUE list uses **``+``** as the separator —
-``+`` is not a shell metacharacter, so the whole plugin argument
-needs no quoting.  ``;`` is also accepted for back-compat but
-requires shell-quoting the ``-plugin`` value (unquoted ``;`` is a
-command separator).  Commas can never appear inside the value
-because QEMU's plugin-argument parser splits on commas before the
-plugin sees its argv.
-
-``trace_window=icount:start=<lo>+stop=<hi>``
-   Single contiguous window in instruction-count space.  The
-   only legal keys are ``start`` and ``stop``.
-
-``trace_window=simpoint:file=<path>+interval=<insns>+warmup=<insns>+simulation=<insns>``
-   One segment per simpoint listed in ``file``.  ``interval``
-   defaults to ``100000000`` and must match the granularity used to
-   *generate* the simpoint file.  ``warmup`` (default ``0``) traces
-   that many insns *before* each simpoint position so cache /
-   branch-predictor warm-up data is captured.  A simpoint closer to
-   the start of the program than ``warmup`` cannot have that much
-   behind it: its segment opens at instruction 0 and its warm-up is
-   clamped to the simpoint's own position (``warmup=300000`` before a
-   simpoint at instruction 100000 traces 100000 warm-up insns).  The
-   header's ``warmup_insns`` carries the clamped length, and the
-   warm-up/measure boundary (``warmup_end_trace_insn_idx``) is placed
-   at the simpoint, exactly where an unclamped warm-up ends.
-   ``simulation``
-   (default ``0`` traces one ``interval`` length) traces that many
-   insns *at and after* the simpoint position.  ``warmup`` is only
-   meaningful here (you can't warm up before an arbitrary icount or
-   symbol occurrence — see ``symbol`` mode below) and is rejected
-   under the other two modes.
-
-   This mode is a **user-mode** window.  A simpoint schedule states
-   *which* intervals to capture and nothing about *whose* — so on its
-   own it cannot open a system-mode window, and ``*-softmmu`` refuses
-   it at install exactly as it refuses ``icount`` and ``symbol``.  To
-   capture SimPoint intervals inside a full-system guest, compose the
-   schedule onto a marker window (:ref:`composing SimPoints onto the
-   marker window <marker-simpoints>`, below): the marker supplies the
-   anchor, the schedule supplies the offsets.
-
-   **Simpoints file format.**  ``file`` is consumed verbatim in the
-   `SimPoint <https://cseweb.ucsd.edu/~calder/simpoint/>`_ tool's own
-   output format, so the file ``SimPoint`` writes with
-   ``-saveSimpoints`` can be passed straight through:
-
-   * Each non-empty line is ``<interval_id> [<cluster_id>]``,
-     whitespace-separated, one line per selected simpoint.
-     ``interval_id`` is the 0-based interval index; the chosen
-     interval covers instructions
-     ``[interval_id * interval, interval_id * interval + interval)``.
-     ``cluster_id`` (the phase id ``SimPoint`` assigns) is optional;
-     when omitted, the line's ordinal is used.
-   * Lines beginning with ``#`` and blank lines are ignored.  Line
-     order does not matter — segments are emitted in ascending
-     instruction-count order.
-   * An optional sibling weights file (``SimPoint``'s
-     ``-saveSimpointWeights`` output) is loaded automatically if
-     present: it is the path with a trailing ``.simpoints`` replaced
-     by ``.weights`` (or, for any other name, ``<file>.weights``).
-     Each line is ``<weight> <cluster_id>``; the weight is recorded
-     on the matching simpoint for downstream aggregation and does not
-     affect what is traced.
-
-   Example ``mcf.simpoints`` / ``mcf.weights`` pair::
-
-      # mcf.simpoints          # mcf.weights
-      42 0                     0.5123 0
-      178 1                    0.3001 1
-      933 2                    0.1876 2
-
-``trace_window=symbol:name=<sym>+occurrence=<N>+simulation=<insns>``
-   Trace begins on the *N*-th time the named symbol appears as a
-   basic-block entry, then runs for ``simulation`` architectural
-   instructions before the process is exited (or for the rest of
-   the run when ``simulation=0``).  ``occurrence`` defaults to
-   ``1`` (the first time the symbol is hit).  No ``warmup`` —
-   we can't predict what executes before an arbitrary symbol's
-   *N*-th occurrence, so this mode opens the segment at the
-   matching TB's first instruction.  Symbol matching uses
-   ``qemu_plugin_insn_symbol`` on the TB's first instruction; the
-   symbol name must match exactly (no demangling, no fnmatch).
-
-.. _marker-window:
-
-``trace_window=marker:simulation=<insns>+policy=latch|trace-all``
-   Guest-driven window for **system-mode** tracing
-   (``qemu-system-<isa>``).  The workload carries a magic marker
-   instruction sequence at its entry point; when it executes, the
-   segment opens there, pins to the executing process's address
-   space, and traces ``simulation`` of that process's *user-space*
-   instructions (its synchronous kernel calls are traced but not
-   counted against the budget).  A matching end-marker in the
-   workload closes the window early when the program finishes under
-   budget.  ``simulation`` and ``policy`` are the only legal keys;
-   ``simulation`` must be positive when given, and with no key list
-   the window spans 1 million user instructions.  See the
-   *System-mode tracing* section of :doc:`architecture` for the
-   marker contract, the address-space pin, and what a system-mode
-   trace contains.
-
-   A marker window is the **only** window a system-mode capture has.
-   ``icount``, ``symbol`` and ``simpoint`` position a clock, and a
-   position on a clock cannot say whose instructions it is counting;
-   under ``*-softmmu`` all three — and the default no-``trace_window``
-   run — are refused at plugin install, before the machine is built.
-   The refusal names the composition below.
-
-   .. _marker-simpoints:
-
-   **Composing SimPoints onto the marker window.**  A marker anchor and
-   a SimPoint schedule are two separate inputs, and neither implies the
-   other.  Written together they read::
-
-      trace_window=marker:simulation=<insns>+simpoints=<path>+interval=<insns>+warmup=<insns>
-
-   ``simpoints``, ``interval`` and ``warmup`` mean exactly what they
-   mean under ``simpoint`` mode (same file format, same interval
-   granularity, same pre-position warm-up); what the marker changes is
-   the *clock they position on*.  The START marker latches the traced
-   process's address space and zeroes that process's user-instruction
-   clock, and the offsets then position the capture on that clock —
-   which is what makes offsets computed from a user-mode BBV run of the
-   same binary valid inside a full-system guest, since kernel work is
-   traced but never advances the clock.  One scheduled cluster per
-   window; the run ends like any marker run, at the workload's END
-   marker.
-
-   Three half-compositions are refused at install rather than being
-   quietly reinterpreted: ``policy=trace-all`` with a schedule (there is
-   no single latched clock to position on), ``interval=``/``warmup=``
-   with no ``simpoints=`` (schedule keys with no schedule position
-   nothing), and a composed window under ``qemu-user`` (there is nothing
-   for an anchor to disambiguate when the emulator runs one program —
-   use ``simpoint`` mode there).
-
-   ``policy`` governs what happens once more than one process is
-   running the marker sequence concurrently:
-
-   * ``latch`` (default) — each process that runs the *start* marker
-     joins the traced set on its own; the segment closes once every
-     joined process has run its *end* marker (or the icount budget is
-     met), whichever comes first.  See the ``latch_timeout=`` bullet
-     below for the backstop that closes a joined process's window if
-     it dies without reaching its end marker.
-   * ``trace-all`` — the *first* start marker widens capture to every
-     context/ASID in the system (no foreign-process filtering) until
-     that first process runs its end marker or the icount budget is
-     met.  Only the capture gate widens: the icount clock and
-     end-of-window detection still ride that first marker process's
-     user instructions, so the owned set stays the single clock pin.
-
-   .. important::
-
-      **The marker page must stay resident.**  In system mode the
-      tracer decides *which* contexts are traced by content: at every
-      committed address-space switch it re-reads the *start*-marker
-      bytes at the latched virtual address through the live address
-      space.  A page that is swapped out (or unmapped) at that moment
-      reads as "not traced" — the run gates off, honestly and visibly
-      (the ``gated context lost marker page residency`` counter is the
-      witness and must stay 0: it fires exactly when a context that
-      *was* the marked process — same live root as its last gated
-      refresh — no longer reads its marker bytes; a foreign address
-      space that never mapped them is counted only as
-      ``gate refresh evaluated NOT traced``).  A marked workload should ``mlock(2)``
-      the page holding its start-marker sequence before executing it;
-      the ops fallback is ``swapoff`` in the guest.
-
-   To trace an **unmodified binary** (no compiled-in marker), run it
-   inside the guest under :program:`cst_attach`, which injects the
-   marker at the target's entry point via ``ptrace``::
-
-      cst_attach ./workload arg1 arg2
-
-   .. _attach-after-execve:
-
-   .. note::
-
-      **The injection happens after** ``execve``\ **, and that is the
-      point of using** ``ptrace`` **rather than a launcher.**
-      :program:`cst_attach` forks, the child calls ``PTRACE_TRACEME``
-      and then ``execvp``, and the parent waits for the *exec-stop* —
-      at which the target is already mapped and halted on its first
-      userspace instruction — before poking the marker sequence into
-      the entry point.  The alternative shape, a launcher that runs the
-      marker and then ``exec``\ s the target, cannot work: ``execve``
-      replaces the address space, so the window would be pinned to an
-      address space that ceases to exist.
-
-   :program:`cst_attach` runs *inside the guest*, on the guest's own
-   binary, so it is a guest-architecture program: the copy built by
-   ``ninja -C build contrib-plugins`` is a host binary and only serves a
-   guest of the host's architecture.  For any other guest, cross-build
-   it against that guest's toolchain and stage it into the rootfs::
-
-      aarch64-linux-gnu-gcc -std=gnu11 -O2 -static \
-          contrib/plugins/champsim_tracer/tools/cst_attach.c \
-          -o sysroot/bin/cst_trace
-
-   Static linking matters: a busybox rootfs has no dynamic loader for a
-   foreign toolchain's libc.  Injector backends exist for the four ISAs
-   the tracer targets — x86/x86-64, AArch64, RV64, and little-endian
-   32-bit MIPS.  A big-endian MIPS guest is *not* covered, because the
-   marker encoder emits a little-endian instruction stream; on any other
-   host/arch pair :program:`cst_attach` refuses to run rather than
-   mis-inject.  The validator cross-builds and stages the injector for
-   you under ``--system --attach`` (:doc:`validator`).
-
-   Because the tracer is single-address-space and kernel-code
-   per-thread attribution is only clean while the process stays on one
-   vCPU, ``cst_attach`` confines the target to a single guest CPU by
-   default (``--pin-cpu N`` selects the CPU, ``--no-pin`` disables the
-   confinement).  A compiled-in marker gets the same guarantee from
-   ``taskset``/``isolcpus`` — pin it to a core for clean per-thread
-   attribution.
-
-   .. important::
-
-      System-mode tracing assumes a specific guest and device
-      configuration: kernel page-table isolation off (``nopti``), the
-      traced process pinned to one vCPU, and — for disk-I/O records — a
-      ``virtio-blk`` disk with ``ioeventfd=off`` and no dedicated
-      iothread.  These knobs and why each one matters are collected in
-      :ref:`canonical-system-config`.
-
-``latch_timeout=<ms>``
-   Dead-latch detector for the marker *latch* policy
-   (``trace_window=marker:policy=latch``, the default marker policy),
-   where each process that runs the start marker joins an owned set and
-   is traced concurrently until it runs its **end** marker.  A process
-   that instead *dies* — killed, or exits without ever reaching its end
-   marker — would otherwise leave its window open forever: "all windows
-   closed" never fires and only the icount budget closes the segment.
-
-   When ``latch_timeout`` is non-zero the tracer stamps each owned
-   process's last schedule-in (wall time) and, off the hot path, closes
-   any window that has gone idle — never scheduled — for longer than the
-   given number of milliseconds, exactly as that window's end marker
-   would.  A live dominant process ages out a dead peer through its own
-   user-clock progress; when the *last* window closes this way the whole
-   segment shuts down (the backstop for a set of processes all killed at
-   once).
-
-   Default ``0`` disables it.  The signal is wall-clock idleness, which
-   cannot tell a dead process from a merely long-idle live one — a
-   process blocked on I/O, sleeping, or (for a system pin) starved by
-   heavy foreign scheduling churn all look idle.  So the detector is
-   opt-in: enable it for latch traces where processes may die without
-   their end marker, and choose a timeout comfortably larger than the
-   longest idle any *live* process in the workload legitimately exhibits
-   (seconds, typically), trading detection latency against the risk of
-   closing a slow-but-alive window early.
-
-``latch_idle_insns=<arch insns>``
-   The same dead-latch detector as ``latch_timeout``, measured on the
-   guest's own instruction stream instead of the host's wall clock.  An
-   owned window is closed once the guest as a whole has retired this many
-   architectural instructions — in any context, on any vCPU — since that
-   window's process was last scheduled in.
-
-   Prefer this denominator.  Wall-clock idleness rides on host load, so
-   the same guest running the same workload ages a window out at two
-   different points of *its own execution* on a quiet host and on a
-   loaded one; where a trace ends must not depend on what else the host
-   happens to be doing.  An architectural count is state the host
-   scheduler cannot move, so the close point is reproducible across an
-   idle and a loaded host.
-
-   Default ``0`` disables it, for the reason ``latch_timeout`` is
-   disabled: idleness alone cannot tell a dead process from a merely
-   long-idle live one, only how much of it there is can, and only the
-   operator knows how much their workload legitimately exhibits.  The two
-   detectors are independent — give either alone or both together, and a
-   window is closed as soon as **either** threshold is crossed.  A window
-   closed on this denominator says so: the ``dead-latch close`` line
-   reports ``idle=<N> insns`` with the threshold that fired, the segment
-   close line ends in ``IDLE`` rather than ``END``, and the statistics
-   report carries ``dead-latch closes (idle insns)``.
-
-   It is **not** a duplicate of ``stall_ceiling`` (:doc:`reference`),
-   which covers the opposite shape: there the pinned process is alive and
-   retiring kernel instructions in an owned context but never returns to
-   user space, so its user clock is frozen and *owned* instructions are
-   what advance.  Here the process is killed or never scheduled again, so
-   no owned instruction retires at all and ``stall_ceiling`` can never
-   advance.  ``stall_ceiling_any`` (below) bounds the same not-running
-   shape, but at whole-segment granularity and by truncating the capture;
-   ``latch_idle_insns`` is the per-window close that leaves surviving
-   windows tracing.
-
-``stall_ceiling_any=<arch insns>``
-   How a system-mode capture is guaranteed to END.
-
-   A marker window's budget is counted in the **traced process's own
-   user-space instructions**, and the window closes at that process's
-   **end marker**.  Both require the traced process to run.  A process
-   that is killed after its window opened, blocks in a syscall it never
-   leaves, or is never scheduled again satisfies neither: the user clock
-   is frozen, the end marker can never execute, and nothing would close
-   the segment.
-
-   This ceiling is the bound that holds in exactly that state.  It counts
-   the instructions the guest retires in **any** context since the pinned
-   user clock last advanced — kernel work, other processes, the idle task
-   — sampled before the gates that drop foreign and asynchronous blocks,
-   because a guest whose traced process is gone executes nothing else.
-   When it is crossed the segment is closed where the guest stands —
-   there is no block boundary coming, which is the very condition the
-   ceiling names, so unlike the end marker's close this one cannot
-   defer: the trace is **finalised and truncated**, never abandoned, and
-   the close says so — the segment's own close line ends in ``CEILING``,
-   the statistics report carries ``any-context stall closes``, and a
-   banner names the ceiling and the option that changes it.
-
-   It counts **architectural instructions, never wall-clock time**, so
-   the bound does not move with host load.  The consequence is the other
-   way round: how long it takes in *wall-clock* is whatever the guest
-   makes of it.  Measured with a busy guest and the traced process
-   asleep, the counter advances 5.8-21.5 M instructions per second of
-   guest time (so the default is roughly a minute and a half of guest
-   time); on an otherwise **idle** guest the same default is hours.  A
-   capture on an idle guest should lower it, or use ``latch_timeout``,
-   or — best — end the run with a guest shutdown (below).
-
-   Default ``2000000000``.  ``0`` disables it, and a system-mode marker
-   or simpoint capture with the ceiling disabled **and** neither dead
-   latch (``latch_idle_insns``, ``latch_timeout``) given is *refused at
-   startup*: that configuration has no terminator at all, and a run that
-   cannot end is not started.
-
-Ending a run without the workload's cooperation
------------------------------------------------
-
-Four things can end a system-mode capture that the traced process
-cannot end itself, and the first is the one to design a run around:
-
-1. **The guest shuts down.**  The tracer closes any open segment when the
-   machine goes down — a guest ``poweroff``, a reset under ``-no-reboot``,
-   a monitor/QMP request, or ``SIGINT``/``SIGTERM`` to QEMU.  The close
-   happens while the machine is still assembled and on a vCPU thread, so
-   the trace is finalised and complete rather than abandoned — though,
-   unlike the end marker's close, it stops the guest wherever the
-   shutdown found it rather than at a block boundary; the
-   close line ends in ``SHUTDOWN`` and the statistics report carries
-   ``closed by machine shutdown``.  This is always armed and needs no
-   option.
-
-   It is what makes the ordinary real-world flow bounded by
-   construction.  Run the target inside the guest and follow it with a
-   shutdown::
-
-      # guest-side run script
-      /path/to/target ; poweroff -f
-
-   Whatever the target does — finishes, crashes, is killed, hangs — the
-   guest reaches ``poweroff`` and the trace closes there.
-
-2. **The guest resets.**  A machine reset without ``-no-reboot`` tears
-   the machine down and boots it again *inside the same QEMU process*:
-   no shutdown happens, and every address-space name the tracer pinned
-   is recycled by the new world.  The tracer therefore treats the reset
-   request itself as a close: the segment is finalised while the
-   pre-reset machine still exists, the close line ends in ``RESET``,
-   the statistics report carries ``closed by machine reset``, and the
-   run then ends — the rebooted world is never recorded.  Always armed,
-   like the shutdown close, and it covers every delivery path (guest
-   reset device writes, the x86 triple fault, a watchdog's reset
-   action, monitor/QMP ``system_reset``).  A reset with no window open
-   closes nothing: a boot-chain reset before the workload runs is
-   legitimate, and a marker in the booted world can still open its
-   window.
-
-3. **The any-context ceiling** (``stall_ceiling_any``, above) — the
-   architectural bound for a guest that keeps running and never shuts
-   down.
-
-4. **The dead latch** (``latch_idle_insns`` / ``latch_timeout``,
-   above) — opt-in, and the only one of the four that can close a
-   window whose process is merely slow.  A stamp that would mark the
-   pinned process as recently alive is only accepted with proof: the
-   refreshing context must still map the marker's own code page to the
-   physical page the marker executed from.  Without that proof a
-   page-table root that Linux recycled into a *successor* process
-   would keep refreshing the dead window's stamp forever — measured
-   doing exactly that under a fork storm — and the latch could never
-   fire in the very situation it exists for.
-
-Examples::
-
-   trace_window=icount:start=0+stop=20000000
-   trace_window=simpoint:file=mcf.sp+interval=100000000+warmup=2000000+simulation=20000000
-   trace_window=symbol:name=main+occurrence=3+simulation=20000000
-   trace_window=marker:simulation=20000000
-   trace_window=marker:policy=latch+simulation=20000000 latch_timeout=2000
-   trace_window=marker:policy=trace-all+simulation=20000000
-   trace_window=marker:simulation=20000000+simpoints=mcf.sp+interval=100000000+warmup=2000000
-
-Without ``trace_window=`` the segment opens at process start and runs
-until the guest exits — equivalent to ``trace_window=icount:start=0``
-with no upper bound.
-
-Wrong-path simulation
+The tracer is a TCG plugin of the QEMU this repository holds.  It uses
+plugin interfaces that this QEMU adds (:doc:`qemu_modifications`), so
+it loads into the emulators built from this tree and into no other.
+Beside QEMU's own requirements it needs:
+
+* a C++17 compiler;
+* GLib 2.66 or later;
+* Python 3.8 or later, which the build runs for two checks of the
+  tracer's tables;
+* a command-line compressor for traces that are compressed as they are
+  written: ``zstd``, ``xz``, ``gzip``, ``bzip2`` or ``lz4``.
+
+The tracer and its build use no second instruction decoder.
+
+Configure and compile
 ~~~~~~~~~~~~~~~~~~~~~
 
-.. index::
-   single: wrong-path simulation
-   single: wp
-   single: wpdepth
-   single: wp_memdata
-   single: wp_regdata
+From the root of the repository:
 
-**What "wrong-path" means here.**  At every CP branch the tracer
-runs an extra side-trip: it picks the *other* target the branch
-predictor might have chosen and runs basic blocks down that path
-until ``wpdepth`` instructions have been speculatively fetched.
-The simulator drives QEMU's TCG to actually execute those
-instructions, mutating registers and attempting stores, so the
-recorded WP chain reflects the architectural state a real
-mispredicting machine would have produced.  Stores route through
-a per-vCPU speculative store buffer rather than touching guest
-memory; loads see that buffer overlaid on the real address space.
-At the end of each WP chain the saved CPU state is restored — the
-correct path resumes from exactly where the branch was first
-observed, mirroring how a real machine squashes the wrong-path
-work when the misprediction is resolved.
+.. code-block:: console
 
-This is the right shape for cache-pollution and prefetcher-
-training research: the recorded WP entries carry the same memops
-and register snapshots a real machine's speculative window would
-generate.  It is *not* a cycle-accurate model — branch-mispredict
-penalty timing lives in the consumer simulator, not the trace —
-and it does not nest mispredicts: branches *inside* the
-speculative window follow their statically-resolved direction
-rather than spawning further wrong-path chains.
+   $ mkdir build && cd build
+   $ ../configure --enable-plugins --disable-capstone \
+         --target-list=x86_64-linux-user,aarch64-linux-user,riscv64-linux-user,mipsel-linux-user,x86_64-softmmu,aarch64-softmmu,riscv64-softmmu,mipsel-softmmu
+   $ make -j12
 
-``wp=0`` / ``wp=1``
-   ``1`` (default) enables wrong-path simulation: every CP branch
-   gets a speculative chain of WP basic blocks attached to its body
-   record.  ``0`` disables WP entirely — the trace records only the
-   correct path, the WP chain count is always zero, and the run is
-   roughly an order of magnitude faster (measured ~16× on
-   ``mcf_r``: see :doc:`architecture` for the full table).
-   Useful when you only want a CP trace for a non-speculative
-   simulator.
+The ``-linux-user`` targets are the user-mode emulators
+(``qemu-x86_64`` and so on), the ``-softmmu`` targets the system-mode
+ones (``qemu-system-x86_64``).  A shorter target list builds only what
+is needed.  After a change to the tracer or its tools:
 
-``wpdepth=<insns>``
-   Wrong-path *budget* in speculative instructions per branch.
-   Default ``64``.  The WP simulator stops the speculative chain as
-   soon as ``sim_insns >= wpdepth`` *and* the in-flight WP basic
-   block has finished (i.e., the loop won't truncate a BB mid-flight).
-   Bigger values give a longer speculative shadow per branch but
-   linearly increase runtime — doubling ``wpdepth`` roughly doubles
-   the WP work.  Setter rejects non-positive values.
+.. code-block:: console
 
-``wpprune=<level>``
-   Prune the wrong path for *cold* branches, trading WP coverage for
-   speed and a smaller trace.  A degree, default ``0``:
+   $ ninja -C build contrib-plugins
 
-   * ``0`` — no pruning (every mispredictable branch gets a WP walk).
-   * ``1`` — skip the WP walk for a branch never seen taken on the
-     correct path; for an indirect branch (or return), skip it while
-     it is monomorphic (fewer than two distinct observed targets — no
-     alternative target to mispredict toward).
-   * ``2`` — additionally skip conditionals seen going only one way
-     (require both a taken and a not-taken observation).
+What the build leaves
+~~~~~~~~~~~~~~~~~~~~~
 
-   Pruning only suppresses the speculative walk; correct-path
-   recording, branch directions, and observed targets are unchanged.
-   The decision uses each branch's accumulated correct-path history, so
-   a branch that is cold early and warms up later starts getting WP
-   walks once it warms.
-
-Capture flags
-~~~~~~~~~~~~~
-
-.. index::
-   single: memdata
-   single: regdata
-
-These control how much *dynamic* per-execution data is captured
-beyond the static templates.  Templates are mandatory; everything
-below is opt-in because it can substantially grow the trace.
-
-``memdata=0`` / ``memdata=1``
-   ``0`` (default) records only memory access *addresses* (load and
-   store vaddrs).  ``1`` additionally captures the *value* loaded or
-   stored, up to 64 bytes per access — the wire format encodes them
-   under ``CST_FID_LOAD_DATA*`` / ``CST_FID_STORE_DATA*``.  Needed
-   by data-aware consumers (correctness simulators, value-prediction
-   research); typical cache-and-prefetcher work doesn't use it.
-
-.. _regdata-semantics:
-
-``regdata=0`` / ``regdata=1``
-   ``0`` (default) records no register values.  ``1`` snapshots each
-   instruction's *destination* register values immediately after it
-   executes, encoded under ``CST_FID_DST_REG*``.  Source values are
-   not captured — destinations strictly dominate (they cover every
-   architectural write, so consumers can derive any register's value
-   at any point from the most recent post-write observation, and
-   there are typically fewer destinations than sources per insn).
-
-   Both CP and WP capture the same set of registers (destinations
-   only) using the same per-insn callback machinery: when canonical
-   insn ``ci``'s pre-exec hook fires, it reads canonical insn
-   ``ci-1``'s destination registers from live state (the regfile
-   holds ``ci-1``'s post-write values, since ``ci`` hasn't run yet).
-   Result: **per-instruction-accurate** destination snapshots for
-   every insn whose successor canonical insn pre-execs in the same
-   TB / WP fragment.
-
-   The capture point of the *tail* canonical insn of each
-   TB / fragment differs by path, because there is no in-flight
-   successor inside the same TB to trigger its capture:
-
-   * **CP** captures the tail insn at the *next* TB's first
-     ``vcpu_tb_exec`` (between the two TBs, the regfile still
-     holds the tail's post-write state).  Per-instruction-accurate
-     for every CP insn.
-   * **WP** captures the tail insn of each fragment with a live
-     post-fragment read.  For a **single-fragment** ``exec_tb``
-     this read still lands on the tail's post-write state and is
-     per-instruction-accurate.  For a **multi-fragment**
-     ``exec_tb`` (mid-TB-branch splits, e.g. MIPS ``teq``), the
-     trailing insn of every fragment except the very last one
-     reads from a regfile that has already been mutated by later
-     fragments in the same ``exec_tb`` — those tail snapshots
-     reflect post-everything-in-``exec_tb`` state.  The number
-     of WP insns with the post-everything caveat is bounded by
-     ``(fragments_per_exec_tb − 1) ≤ 1`` for typical TBs and a
-     small multiple for mid-TB-branch ISAs.
-
-   A **delay-slot tail** (``[branch, delay-slot]``, MIPS) is the one
-   shape whose branch is not the fragment's tail, and the two paths
-   capture that branch differently.  The CP skips the hook on the
-   delay slot that would capture the branch and takes the branch at
-   the next TB's ``vcpu_tb_exec`` instead, together with the delay
-   slot, so that the branch's ``REG_PC`` destination can take the
-   ``goto_tb`` successor (a chained TB leaves the guest PC stale).
-   The WP has no next-dispatch capture, so a wrong-path translation
-   arms that hook: the branch's destinations (the link register of a
-   linking branch) are read at the delay slot's pre-exec, before the
-   delay slot can overwrite them.  Its ``REG_PC`` destination is the
-   one value no register holds at that point — a TB writes the guest
-   PC back only when it exits — and is taken from the post-``exec_tb``
-   read instead, which on the wrong path (``CF_NO_GOTO_TB``, so every
-   exit syncs the PC) is the branch's successor, exactly as for the
-   delay slot after it.  Without this arming every wrong-path
-   delay-slot branch published its destinations as zero-width zeros:
-   on a small static mipsel program (``qemu-mipsel`` under ``env -i``,
-   ``wpdepth=64,regdata=1,wp_regdata=1``) 24,218 of 24,482 WP
-   ``REG_PC`` destinations and 3,759 of 4,927 WP ``REG_LR``
-   destinations, every zero-width WP destination in the trace; the
-   fix leaves none.  Of the 24,218 branch ``REG_PC`` values it now
-   publishes, 23,928 equal the entry's recorded successor and 284 sit
-   in entries that record no successor to compare against.  The other
-   6 are wrong-path garbage: 5 jumps whose target carries the MIPS16
-   ISA bit (the value is the target ``| 1``, the PC as the guest reads
-   it), and 1 block decoded from data whose earlier instruction
-   faulted, where the post-``exec_tb`` PC is the delay slot's own.
-   The multi-fragment caveat above is the residual that remains.
-
-``wp_memdata=0`` / ``wp_memdata=1``
-   WP-side override for ``memdata``.  Default *inherits* the value
-   of ``memdata`` (i.e., the wire-format flag mirrors CP).  Setting
-   this to ``0`` regardless of ``memdata`` keeps the WP memop
-   *addresses* but drops the per-access *values*; addresses are
-   typically what cache and prefetcher simulators need from WP, and
-   on speculation-heavy workloads dropping WP data values is one of
-   the larger trace-size knobs.  Measured impact on the
-   architecture page's mcf table: full data → WP-addresses-only
-   takes the trace from 623 MiB to 281 MiB on a 20 M-insn run.
-   Setting ``wp_memdata=1`` while ``memdata=0`` is permitted but
-   unusual — you'd record values on WP only.
-
-``wp_regdata=0`` / ``wp_regdata=1``
-   WP-side override for ``regdata``.  Default inherits from
-   ``regdata``.  Skips the per-fragment wide-regfile dump on WP when
-   off; in practice this saves substantial runtime on WP-heavy
-   workloads since the dump touches every architectural register
-   the ISA exposes.
-
-Observability
-~~~~~~~~~~~~~
-
-.. index::
-   single: histogram
-   single: iframe_rate
-   single: IFRAME
-
-``histogram=<N>``
-   Default ``0`` — disabled.  When ``N > 0``, ``start_trace_segment``
-   allocates ``N`` zero-initialized ``Stats`` buckets and
-   ``finish_trace_segment`` walks them after printing the segment
-   summary.  Each bucket holds the same counters as ``g_stats``
-   (CP / WP opcode, branch type, register attribution, memop
-   counts) but scoped to one icount slice of width
-   ``ceil(span / N)``.  The buckets are mirrored into in
-   ``vcpu_tb_exec`` from ``g_current_hist_bucket``.
-
-   The output is a headline table with one row per interval plus
-   transposed top-K tables for opcodes / branch types / source
-   registers / destination registers (rows are top items; columns
-   are intervals).  Use to spot phase shifts within a long
-   simpoint segment.
-
-``iframe_rate=<N>``
-   Default ``100000`` — IFRAMEs are emitted by default.  When
-   ``N > 0``, every Nth observation of a CP template is followed by a
-   redundant ``BODY_TAG_IFRAME`` body record encoded against fresh
-   template-default baselines (i.e., absolute values).  Decoders use
-   these to cross-check that their delta-replay reconstructed the same
-   view the writer had — a mismatch raises an error in ``cst_decode``.
-   The IFRAME covers the *entire* body record (CP + WP chain + WP
-   events), so flagging the CP also IFRAMEs every WP entry attached
-   to it.  Setting ``iframe_rate=0`` disables IFRAMEs entirely: the
-   resulting trace contains no IFRAME records and loses the
-   delta-replay self-check.  Each IFRAME costs roughly the
-   absolute-encoded size of the body record it's snapshotting —
-   ``cst_audit`` reports the total IFRAME byte count under "IFRAME
-   records (validation redundancy)".
-
-Trace metadata
-~~~~~~~~~~~~~~
-
-.. index::
-   single: program
-   single: comment
-
-These don't affect what's captured; they get stamped into the trace
-header for downstream tools to identify the run.
-
-``program=<string>``
-   Free-form program identifier written into the header.  Defaults
-   to none.  The QEMU command line is also recorded automatically
-   in the header's ``command`` field — ``program`` is for friendly
-   names like ``"mcf_r refrate run0"``.
-
-``comment=<string>``
-   Free-form note recorded in the header's ``comment`` field.
-   Defaults to none.
-
-.. _canonical-system-config:
-
-Canonical system-mode configuration
------------------------------------
-
-System-mode tracing — ``qemu-system-<isa>`` driven by
-``trace_window=marker:...`` — assumes a specific guest and device
-configuration that the tracer's address-space model and owner
-attribution depend on.  The knobs are collected here.  Every one is a
-no-op for a user-mode (``qemu-<isa>``) run, so nothing in this section
-changes a user-mode trace.
-
-.. _system-cpu-support:
-
-**Supported CPU models.**  A system capture names the process it is
-following by the page-table root the architecture itself translates from
-— x86-64 ``CR3``, AArch64 ``TTBR0_EL1``, RISC-V ``SATP``, MIPS CP0
-``PWBase`` — so the supported models are the models that implement that
-register.  The table lists the cores system mode is validated against:
-each is exercised end to end by the system-mode validator (see
-:doc:`validator`), on the machine shown.
+Under ``build/contrib/plugins/``:
 
 .. list-table::
    :header-rows: 1
-   :widths: 12 26 20 42
+   :widths: 32 68
 
-   * - ISA
-     - Validated cores
-     - Machine
-     - Notes
-   * - ``x86_64``
-     - ``qemu64`` — the ``pc`` default, so no ``-cpu`` is needed;
-       ``-cpu max`` is also validated, and is what an AVX workload
-       wants
-     - ``-M pc`` (the default machine)
-     - ``CR3`` is architectural, so every x86-64 model names an address
-       space.  Boot with ``nopti`` (below).
-   * - ``aarch64``
-     - ``-cpu max,pauth-impdef=on``
-     - ``-M virt``
-     - ``TTBR0_EL1`` is architectural, so every AArch64 model names an
-       address space.  ``max`` reports ``ID_AA64PFR0_EL1.CSV3``, which
-       is what keeps the canonical isolation-off configuration below in
-       force without a command-line switch.
-   * - ``riscv64``
-     - ``-cpu max``
-     - ``-M virt`` (boots through the bundled OpenSBI)
-     - ``SATP`` is architectural, so every RISC-V model names an
-       address space.  ``max`` exposes the ``V`` extension, so a vector
-       workload executes instead of trapping.
-   * - ``mipsel``
-     - ``-cpu P5600``
-     - ``-M malta``
-     - P5600 implements ``Config3.PW`` and CP0 ``PWBase``, the hardware
-       page-table walker's base register, and ``Config3.ULRI``, so
-       guest threads are named too.  ``-M malta`` defaults to 24Kf, so
-       pass ``-cpu P5600`` explicitly.  ``-smp > 1`` additionally needs
-       ``CONFIG_MIPS_CPS=y`` in the guest kernel — P5600 has no MT ASE
-       and brings secondaries up through CPS; the validated mipsel
-       configuration is a single vCPU.
+   * - File
+     - What it is
+   * - ``libchampsim_tracer.so``
+     - The tracer.  One file serves all four guest architectures, in
+       both modes.
+   * - ``cst_decode``
+     - Prints a trace as text and checks it while reading it.
+   * - ``cst_audit``
+     - Accounts for every byte of a trace.
+   * - ``cst_attach``
+     - Marks a program that has no marker of its own.  This one is
+       built for the host; a guest of another architecture needs one
+       built for it (`Marking a program from outside`_).
+   * - ``libbbv.so``
+     - QEMU's basic-block-vector plugin, whose counts position a
+       SimPoint schedule.
 
-A mipsel run therefore looks like this::
+The commands below are run from the directory that holds ``build``.
 
-   qemu-system-mipsel -M malta -cpu P5600 -kernel vmlinux \
-       -initrd rootfs.cpio.gz -append "console=ttyS0 panic=-1" \
-       -plugin ./libchampsim_tracer.so,outfile=run,\
-       trace_window=marker:simulation=20000000 ...
+A first trace
+-------------
 
-and the guest kernel enables the walker with ``CONFIG_MIPS_HTW=y`` and
-no ``nohtw`` on the kernel command line, so that ``dmesg`` prints
-``Hardware Page Table Walker enabled`` — the one line that confirms the
-kernel programmed ``PWBase`` rather than declining the walker after
-probing it.
+The program of this page's examples calls a function ``work`` a
+thousand times and prints a total:
 
-Both conditions — a model that supplies the root, and a guest that
-programmed it — are checked rather than assumed, and neither is
-silently tolerated.  A model that names no address space is refused at
-``qemu_plugin_install``, before the machine is built, so QEMU exits
-non-zero before the first vCPU exists and before any block is
-translated.  A model that supplies the register while the guest left it
-at zero is refused at the START marker, before the window opens, and
-the process exits ``89``; a window that has already emitted bytes is
-never retired by this path.
+.. code-block:: c
 
-**User mode needs none of this.**  ``qemu-<isa>`` runs one guest
-process in one address space, so there is nothing to name and no
-identity machinery to feed: the model requirements above simply do not
-apply.  User-mode support is whatever QEMU's ``linux-user`` supports
-for the ISA, across the tracer's four targets — ``qemu-x86_64``,
-``qemu-aarch64``, ``qemu-riscv64`` and ``qemu-mipsel``.  A ``-cpu``
-argument there selects the feature set QEMU emulates for the workload;
-the tracer records whatever executes under it.
+   #include <stdio.h>
 
-That includes threads, without a core-model caveat on any target.
-``linux-user`` runs every guest thread on its own host thread with its
-own CPU state, so a multithreaded workload executes with real
-parallelism on every ISA — including ``qemu-mipsel``, whose
-*system-mode* entry above is single-vCPU.  Multithreaded user-mode
-capture is validated per ISA: the thread and multi-thread content
-batteries (``thread_test``, ``mt_test``, and the ``thread_chain``
-check inside every ISA's ``all`` battery) run their per-ISA guest
-implementations, mipsel included.
+   static int table[256];
 
-**Pin the traced process to one vCPU.**  A trace is scoped to a single
-guest address space, and kernel-code per-thread attribution stays
-clean only while the traced process remains on one vCPU.  A
-compiled-in marker gets this from ``taskset`` / ``isolcpus`` on the
-guest workload; :program:`cst_attach` confines an unmodified binary to
-one guest CPU by default (``--pin-cpu N`` selects the CPU, ``--no-pin``
-disables the confinement).
+   __attribute__((noinline)) int work(int n)
+   {
+       int sum = 0;
 
-**Boot with kernel page-table isolation off.**  Add ``nopti``
-(equivalently ``pti=off``) to the guest kernel command line for x86,
-and the analogous switch on other ISAs::
+       for (int i = 0; i < 64; i++) {
+           table[(n + i) & 255] += i ^ n;
+           if (table[(n * i) & 255] & 4) {
+               sum += table[i];
+           }
+       }
+       return sum;
+   }
 
-   qemu-system-x86_64 -kernel vmlinuz -initrd rootfs.cpio.gz \
-       -append "console=ttyS0 panic=-1 nopti" \
-       -plugin ./libchampsim_tracer.so,outfile=run,\
-       trace_window=marker:simulation=20000000 ...
+   int main(void)
+   {
+       long total = 0;
 
-With KPTI off the kernel shares each process's address space, so a
-kernel basic block is tagged with the owning process's ASID (told
-apart from user code by the per-insn ``SYSTEM`` bit) and shared kernel
-code deduplicates to a single template instead of one copy per
-process.  OS isolation is then modeled *by the consumer* from the
-``SYSTEM`` bit rather than baked into the trace — see the *System-mode
-traces* discussion in :doc:`concepts`.  A kernel that runs in a
-private address space on entry (a PTI-style page-table base) executes
-its excursions in a context that maps no marker bytes, so its kernel
-coverage is simply not captured — KPTI off is the canonical
-configuration; see :doc:`concepts`.
+       for (int n = 0; n < 1000; n++) {
+           total += work(n);
+       }
+       printf("total %ld\n", total);
+       return 0;
+   }
 
-**Disk-I/O records: virtio-blk with ioeventfd=off and no iothread.**
-With ``devio`` on (the default), the tracer brackets each disk request
-in the body stream with a ``DEVIO_START`` at issue and a
-``DEVIO_STOP`` at completion.  Attach a real disk to exercise it::
-
-   qemu-system-x86_64 -kernel vmlinuz -initrd rootfs.cpio.gz \
-       -append "console=ttyS0 panic=-1 nopti" -smp 2 \
-       -drive file=scratch.raw,format=raw,if=none,id=d0 \
-       -device virtio-blk-pci,drive=d0,ioeventfd=off \
-       -plugin ./libchampsim_tracer.so,outfile=run,\
-       trace_window=marker:simulation=20000000,devio=1 ...
-
-Each ``DEVIO_START`` is attributed to the process/thread that issued
-it.  The guest's virtqueue kick runs in the issuing vCPU's context,
-where the tracer queues the owner on that vCPU's bounded kick FIFO; the
-block backend's later issue matches the oldest queued kick on that SAME
-vCPU's FIFO and stamps its owner (the decoder shows ``attr=exact``).
-This is what keeps attribution correct on a multi-vCPU / multi-process
-guest, where two processes' disk I/O interleaves in one body stream.
-The default virtio *ioeventfd* fast path services the kick without
-entering the vCPU context the tracer hooks, so with it on the records
-fall back to **positional** attribution (``attr=pos`` — correct for a
-single marked process, a guess otherwise).  ``ioeventfd=off`` together
-with no dedicated iothread keeps the whole ``kick → blk_aio`` path
-observable on the issuing vCPU.  Non-virtio disks (IDE/AHCI) and
-kernel-internal I/O always use the positional fallback.  An
-initramfs-only guest with no ``-drive`` produces no disk traffic and
-therefore no ``DEVIO`` records — the trace is otherwise identical.  See
-the ``devio`` option in :doc:`reference` and the record layout in
-:doc:`format` (§4.1b).
-
-**Multi-process exact attribution also needs each traced process pinned
-to its own vCPU.**  The doorbell's captured owner comes from the same
-per-vCPU kernel-mode ownership model every kernel basic block uses (see
-:ref:`single-address-space` and the ``--pin-cpu`` guidance above): a
-process the guest scheduler migrates mid-syscall leaves its in-flight
-block-layer submission on the vCPU it left with no clean owner,
-independent of how the doorbell is correlated.  Two
-CONCURRENT marked processes issuing disk I/O therefore want the same
-``taskset``/``isolcpus`` (or ``sched_setaffinity`` inside the workload)
-confinement a single pinned process already needs — not merely
-``ioeventfd=off`` — to stay inside the clean-attribution envelope.
-
-**Physical-page records (optional).**  ``physaddr=1`` adds the physical
-**page** base of every load and store via the ``CST_FID_LOAD_PPAGE`` /
-``CST_FID_STORE_PPAGE`` families, letting a consumer rebuild the full
-physical address as ``ppage | (vaddr & 0xFFF)``.  It is off by default,
-forced off in user mode (no virtual-to-physical translation exists
-there), and records a page's mapping only on first touch, so a
-physaddr-free or user-mode trace is byte-identical regardless.  See the
-``physaddr`` option in :doc:`reference`.
-
-**x86-64 kernel-thread identity (optional).**  ``curtask_off=0x<off>``
-declares the traced kernel build's per-CPU offset of ``current_task``,
-letting the x86-64 target name the running task at kernel privilege
-for tasks with no TLS base — kernel threads, the per-CPU idle tasks, a
-TLS-less workload's kernel excursions — so those split into per-task
-strands instead of collapsing onto the id minted for the value 0.  The
-offset is decided at kernel link time and **differs per build**:
-derive it from the image you boot (percpu symbol ``current_task``, or
-``pcpu_hot`` — ``current_task`` is its first member — on
-``6.2 <= v < 6.14``) via the kernel's ``System.map``, ``nm`` on an
-unstripped ``vmlinux``, or the guest's own ``/proc/kallsyms``; the
-validator's ``derive_curtask`` module automates all three.  Without
-the option kernel identity is unchanged (the collapse is the
-documented degraded contract — see :ref:`the kernel-strand
-contract <limits-kernel-strand>`);
-x86-64 system mode only, ignored elsewhere with a warning.
-
-**Determinism.**  The reproducibility flags in
-:ref:`reproducibility-flags` (host CPU pin, host-ASLR disable,
-environment scrub) apply to the ``qemu-system`` process itself the same
-way they apply to user-mode QEMU; system-mode runs additionally benefit
-from QEMU's record/replay machinery (``docs/system/replay.rst``), which
-is system-mode only.
-
-Common configurations
----------------------
-
-Recipes for the typical research targets.  Each line is a single
-``-plugin`` invocation; replace ``./prog`` with your workload.
-
-**Cache + prefetcher trace for ChampSim-style consumers**
+Built with ``gcc -O1 -static -o prog prog.c``, it is traced by loading
+the plugin into the user-mode emulator:
 
 .. code-block:: console
 
-   $ qemu-x86_64 -plugin ./libchampsim_tracer.so,outfile=run,wp=1,memdata=0,wp_memdata=0 \
-                 ./prog
+   $ build/qemu-x86_64 -plugin build/contrib/plugins/libchampsim_tracer.so,outfile=run ./prog
+   total 427302426
 
-Captures CP and WP load / store *addresses* (no values).  WP
-memops are kept (cache-pollution stream) but their values are
-dropped — the dominant trace-size knob on speculation-heavy code.
-
-**Branch-prediction trace**
-
-.. code-block:: console
-
-   $ qemu-x86_64 -plugin ./libchampsim_tracer.so,outfile=run,wp=1,wpdepth=128,memdata=0,regdata=0 \
-                 ./prog
-
-Smaller still: no memory data, no register data, but every branch
-in the trace has both its actual outcome and the wrong-path
-shadow used by mispredict-penalty studies.  ``wpdepth=128``
-lengthens the speculative window when you want to see further
-into the alternate path.
-
-**Value-prediction / data-aware trace**
+The plugin's options follow its path as ``key=value`` pairs separated
+by commas.  ``outfile`` names the output; with no ``outfile`` the name
+is ``champsim_tracer_out``.  With no window chosen, a user-mode run is
+traced whole, from the first instruction of the process to its exit,
+wrong paths included.  The run writes two files:
 
 .. code-block:: console
 
-   $ qemu-x86_64 -plugin ./libchampsim_tracer.so,outfile=run,wp=1,memdata=1,regdata=1 \
-                 ./prog
+   $ ls run.*
+   run.cst
+   run.stats.log
 
-Most expensive configuration: every memop value and every
-destination-register write is recorded.  Trace size grows with
-the workload's data footprint; enable per-member compression
-(see the ``compress=`` flag above) when running long workloads.
+The tracer prints nothing of its own on a run that goes well.  What it
+does print goes to standard error and begins ``champsim_tracer:``;
+:doc:`troubleshooting` has every line.
 
-**Long-workload simpoint capture**
+A program for another architecture is traced by that architecture's
+emulator, with the same plugin and the same options.
 
-.. code-block:: console
-
-   $ qemu-x86_64 -plugin ./libchampsim_tracer.so,outfile=run,wp=1,\
-   trace_window=simpoint:file=run.simpts+interval=100000000+\
-   warmup=100000000+simulation=100000000 \
-                 ./prog
-
-One per-simpoint ``.cst`` file with 100 M warmup + 100 M evaluation
-instructions per segment.  Drives ChampSim-style sampled simulation
-on multi-billion-instruction workloads in tractable trace volume.
-
-**Symbol-triggered capture (skip startup, trace from main)**
-
-.. code-block:: console
-
-   $ qemu-x86_64 -plugin ./libchampsim_tracer.so,outfile=run,wp=1,\
-   trace_window=symbol:name=main+occurrence=1+simulation=20000000 \
-                 ./prog
-
-Trace opens the first time ``main`` is entered as a TB and captures
-20 M architectural instructions.  Useful when the run's startup
-icount is workload-dependent and a fixed ``start=<icount>`` would
-miss the steady-state region.
-
-**CP-only trace for a non-speculative simulator**
-
-.. code-block:: console
-
-   $ qemu-x86_64 -plugin ./libchampsim_tracer.so,outfile=run,wp=0,memdata=0 \
-                 ./prog
-
-Smallest, fastest configuration.  No WP chain, no memory data —
-just the architectural correct path with addresses.
-
-Output files and stderr
------------------------
-
-Three files land beside the basename:
-
-* ``<outfile>.cst`` — the binary trace.
-* ``<outfile>.unknown_warnings.log`` — Capstone-flagged instructions the
-  generic-opcode mapper didn't recognize.  Empty on a clean run.
-* ``stderr`` — segment lifecycle (``starting segment``, 10 % progress
-  ticks, ``finished segment``) plus a final statistics summary
-  containing CP/WP totals, branch-type breakdown, opcode usage, and
-  register attribution.
-
-Reading the trace
+What a run writes
 -----------------
 
-``cst_decode`` (built next to the plugin) emits a greppable,
-``objdump``-style dump:
+The trace file
+~~~~~~~~~~~~~~
+
+A ``.cst`` file is a tar archive of four members:
 
 .. code-block:: console
 
-   $ build/contrib/plugins/cst_decode run.cst | head
-   ; cst_decode disassembly
-   ; version=0x1D545343
-   ; isa=x86_64
-   ; flags=MEM_DATA REG_DATA
-   ; templates=7979
+   $ tar -tf run.cst
+   body.cst
+   templates.cst
+   header.cst
+   mappings.cst
+
+``body`` is the stream of what executed, ``templates`` the dictionary
+of the blocks it refers to, ``header`` describes the run and names
+every number the other members use, and ``mappings`` lists the pages
+the guest had mapped when the trace opened.  :doc:`format` defines
+each of them.
+
+The body is written as the program runs.  The other three members are
+held in files named ``<outfile>.cst.<member>.part`` beside the trace
+and moved into it when it closes, so a trace is whole only once its
+run has ended.  The archive's sizes are filled in at the close too:
+the output has to be a regular file, not a pipe.
+
+Compression
+~~~~~~~~~~~
+
+``compress=`` takes a command that reads bytes on standard input and
+writes them compressed on standard output.  Each member goes through a
+run of the command of its own, and takes the suffix of its codec:
+
+.. code-block:: console
+
+   $ build/qemu-x86_64 -plugin "build/contrib/plugins/libchampsim_tracer.so,outfile=small,compress=zstd -T0 -3 -q -c" ./prog
+   total 427302426
+   $ tar -tf small.cst
+   body.cst.zst
+   templates.cst.zst
+   header.cst.zst
+   mappings.cst.zst
+
+The program named must be ``zstd``, ``xz``, ``gzip``, ``bzip2`` or
+``lz4``, by name or by path, because those are the ones a reader
+undoes.  The quotes keep the command's spaces inside the plugin's
+option.  A comma ends an option, so one inside a value is written
+twice, as ``,,``.  Compressing as the trace is made is the usual way to
+run.
+
+A compressor or a disk slower than the guest slows the run down and
+loses nothing.  A write that fails ends the run
+(:ref:`troubleshooting-write-error`).
+
+The stats sidecar
+~~~~~~~~~~~~~~~~~
+
+``<outfile>.stats.log`` holds one ``name value`` pair a line and says
+how the trace closed, how long it took, what the tracer met on the way
+and what executed.  It begins:
+
+.. code-block:: console
+
+   $ cat run.stats.log
+   close EXIT
+   complete yes
    ...
-   ; ----- BB 3 entry pc=0x734e6b076540 insns=2 seq=1 tid=0 asid=0 branch=taken target=0x734e6b0771d0 -----
-   0x734e6b076540: 48 89 e7                 mov     %sp -> %gp5[0x734e595feca0/w8]
-   0x734e6b076543: e8 88 0c 00 00           call    %sp, $0x734e6b0771d0 -> %sp[0x734e595fec98/w8]  ...
 
-Each line is self-contained — pipe it through ``grep`` by PC,
-mnemonic, register reference (``%gp1`` etc.), memop pattern
-(``ld[`` / ``st[``), branch-target comment (``# 0x``), or the
-``; ----- BB`` boundary markers.  See :doc:`decoder` for the
-full column reference, the ``--templates-only`` flag, and the
-block-formatted ``--format=legacy`` output.
+The first two lines are the ones to read after every run.
 
-A byte-budget audit (helpful when tuning trace size) is one command:
+.. list-table::
+   :header-rows: 1
+   :widths: 30 70
+
+   * - Line
+     - Meaning
+   * - ``close``
+     - Why the trace closed (`How a run ends`_).
+   * - ``complete``
+     - ``yes`` where the trace ends where its window does; ``no``
+       after a shutdown, a reset, the stall ceiling or a write error.
+   * - ``write_error``
+     - The first write that failed.  Present only with
+       ``close WRITE_ERROR``.
+   * - ``run_ns``
+     - Host nanoseconds from the open of the trace to its close.  At
+       an END marker this includes the time the emulator takes to
+       stop.
+   * - ``close_ns``
+     - Host nanoseconds the close itself took: the last members and
+       the compressors' end.
+   * - ``time_shift_ns``
+     - System mode: how long the tracer held the guest's clock still
+       while it worked, wrong paths included.  0 under ``-icount``,
+       where guest time is a count of instructions.
+   * - ``access_overflows``
+     - Accesses made past the 512 of one direction that a record holds.
+   * - ``excluded_handlers``
+     - Handlers left out of the trace: interrupts, unless
+       ``interrupts=1``, and fault handlers under ``faults=0``.
+   * - ``returns_without_level``
+     - Exception returns that ended a handler the tracer had not seen
+       begin, as one already running when the window opened.
+   * - ``entries_held``, ``entries_released``, ``closes_awaited``
+     - The tracer's own bookkeeping of entries held back while their
+       wrong path runs (:doc:`architecture`).
+   * - ``unopened_regions``
+     - Regions of a SimPoint schedule the run ended before reaching.
+   * - ``static_skips``
+     - Addresses ``static_templates=1`` did not decode because a fetch
+       there would fault.
+   * - ``rerun_sessions``
+     - Wrong paths walked again from their start because the emulator's
+       translation buffer filled up under them.
+   * - ``templates_wp_bytes``
+     - Memory held for blocks only wrong paths have reached, the
+       figure ``wp_template_limit`` bounds.
+   * - ``templates_wp_freed``, ``templates_wp_restored``
+     - Blocks whose memory the limit gave back, and those of them that
+       were met again.  The limit acts when the emulator flushes its
+       translation cache.
+   * - ``decoded_insns``, ``decoded_insns_freed``
+     - Decoded instructions the emulator holds for the tracer, and
+       those it has given back.
+   * - ``devio_requests``, ``devio_unowned``
+     - Disk requests recorded, and those of them whose thread is not
+       known (`Disk requests`_).
+   * - ``resume_without_switch``, ``thread_on_two_vcpus``
+     - The alerts of :ref:`troubleshooting-alerts`, counted.
+
+After these come the summary lines.  Those that begin ``cp_`` count
+the correct path and those that begin ``wp_`` the wrong paths:
+instructions, loads and stores, then one line for each branch type,
+opcode, source register and destination register that occurred, under
+the names the trace itself uses:
+
+.. code-block:: console
+
+   $ cat run.stats.log
+   ...
+   cp_insns 1001386
+   cp_loads 171209
+   cp_stores 75627
+   cp_branch_BRANCH_DIRECT 188279
+   cp_branch_BRANCH_INDIRECT 5607
+   cp_branch_BRANCH_SYSCALL 16
+   cp_branch_BRANCH_REP 131
+   cp_opcode_GEN_OP_INT_ADD 221906
+   ...
+
+``histogram=N`` adds the same table cut along the run, one count for
+each of at most *N* slices of equal length; *N* is at most 4096:
+
+.. code-block:: console
+
+   $ build/qemu-x86_64 -plugin "build/contrib/plugins/libchampsim_tracer.so,outfile=hist,histogram=8,compress=zstd -T0 -3 -q -c" ./prog
+   total 427302426
+   $ grep -A3 ^histogram_ hist.stats.log
+   histogram_interval 131072
+   histogram_slices 8
+   histogram_cp_insns 131072 131074 131075 131071 131073 131067 131073 83881
+   histogram_cp_loads 21952 20830 22784 22720 22657 22838 22639 14789
+   histogram_cp_stores 5598 10016 10587 10602 10618 10572 10622 7012
+   ...
+
+A slice is ``histogram_interval`` correct-path instructions long, to
+within a block.  A run whose length is not known ahead starts with
+short slices and joins them in pairs each time they run out.
+
+Reading a trace
+---------------
+
+As text
+~~~~~~~
+
+.. code-block:: console
+
+   $ build/contrib/plugins/cst_decode run.cst | head -60
+   ; cst_decode disassembly
+   ; magic=0x1e545343
+   ; isa=1
+   ; flags=0xc
+   ; flag_names=CST_FLAG_PROFILE,CST_FLAG_WP
+   ; start_insn=0
+   ; warmup_insns=0
+   ; total_target_insns=0
+   ; simpoint_weight=0
+   ; command=build/qemu-x86_64 -plugin build/contrib/plugins/libchampsim_tracer.so,outfile=run ./prog
+   ; datetime=2026-12-26T00:26:54Z
+   ; comment=
+   ; target_name=
+   ; warmup_end_trace_insn_idx=0
+   ; num_templates=2906
+   ; mappings page_shift=12 leaves=9
+   ;   vaddr=0x400000 pages=1 perms=r--u
+   ;   vaddr=0x401000 pages=126 perms=r-xu
+   ...
+
+The header comes first, with the command line that made the trace,
+then the mappings, then the body in the order it executed.  An entry
+is a line that begins ``; -----``, followed by the instructions that
+ran.  A wrong path follows the entry whose last branch it leaves, one
+``; .....`` line for each of its blocks:
+
+.. code-block:: console
+
+   ; ----- BB 3 entry pc=0x403d90 insns=22 seq=2 tid=0 space=0 branch=taken target=0x403dd0 -----
+   ; profile: exec_cp=1 exec_wp=1
+   ; target[0]: pc=0x403dd0 taken_cp=1 nottaken_cp=0 taken_wp=1 nottaken_wp=0
+   0x000000403d90 <__libc_start_main>: f3 0f 1e fa             NOP   ->
+   ...
+   ; ..... wp[0] BB 4 n_insns=1 -----
+   0x000000403ddb <__libc_start_main>: e8 60 66 01 00          BRANCH  %sp, %pc, $91744 -> %sp  st(0x2aaaab2aa5f8)  # 0x41a440 taken  ...
+   ; ..... wp[1] BB 5 n_insns=11 -----
+   0x00000041a440 <_dl_aux_init>: f3 0f 1e fa             NOP   ->
+   ...
+
+``--templates-only`` prints the dictionary and leaves the body out,
+``--format=tsv`` prints one fact a line for a script, and
+``--verify-branch`` checks every branch's recorded outcome against
+where its thread went next:
+
+.. code-block:: console
+
+   $ build/contrib/plugins/cst_decode --verify-branch run.cst > /dev/null
+   ; verify-branch: checked=194032 mismatches=0 deferred=0 resumed=0 never_resumed=0 wp_checked=2425031
+
+The decoder checks the whole file as it reads it, so an exit status of
+0 says the trace is well formed to its last byte.  :doc:`decoder`
+describes the output and the exit statuses.
+
+Where the bytes went
+~~~~~~~~~~~~~~~~~~~~
+
+``cst_audit`` puts every byte of every member in one named slot:
 
 .. code-block:: console
 
    $ build/contrib/plugins/cst_audit run.cst
-     profile: exec_cp=213099 exec_wp=2473849  mem-insns=14631 addr-insns=5306  pat[none/reg/irr/rand]=32999/6530/160/77
-   === ON DISK ===
-     container (.cst)                               105.69 MiB
+   member body.cst: 23397440 bytes decompressed, 23397440 in the archive
+     slot                                bytes  % member % payload
+     magic                                   8     0.00%     0.00%
+     space_switch                           18     0.00%     0.00%
+     thread_switch                           2     0.00%     0.00%
+     regfile                              1113     0.00%     0.00%
+     entry_head                         413478     1.76%     1.71%
+     section_framing                   5629412    24.05%    23.37%
+   ...
+   container payload 24078291 bytes, 24078291 accounted for (100.00 %)
+   every byte of every member accounted for: yes
 
-   === MEMBER SIZES (uncompressed) ===
-     TOTAL uncompressed                             105.68 MiB  100.00%
-     HEADER member                                    1.31 MiB    1.24%  [     7,979 tmpl, avg  172.6 B]
-     BODY member (records)                          104.37 MiB   98.76%
+Choosing what is recorded
+-------------------------
 
-   === HEADER BREAKDOWN (1.31 MiB) ===
-     preamble + encoding maps                        23.70 KiB    1.76%
-     BB info (id/pc/n/ft/targets/sym)               200.59 KiB   14.92%
-     instruction descriptors                        659.84 KiB   49.07%
-     dependency sub-blocks                          103.22 KiB    7.68%
-     template profile block                         345.52 KiB   25.70%
+Every memory access is recorded with its address and size, always.
+The rest is chosen by options:
 
-   === BODY BREAKDOWN (104.37 MiB) ===
-     CP field-delta section                          63.71 MiB   61.04%
-     WP chain envelope (incl. inner)                 39.75 MiB   38.08%
-     WP events                                      470.77 KiB    0.44%
-     ...
+.. list-table::
+   :header-rows: 1
+   :widths: 40 60
 
-The report distinguishes the on-disk ``.cst`` container size (the
-tar-of-compressed-members blob) from the post-decompression
-``TOTAL uncompressed`` figure that the breakdowns sum to.
+   * - To record
+     - Options
+   * - Addresses, branches and wrong paths, for cache, prefetcher and
+       branch-predictor studies
+     - The defaults
+   * - The correct path alone
+     - ``wp=0``
+   * - Longer or shorter wrong paths
+     - ``wpdepth=N``, in instructions
+   * - No wrong path for branches that have shown nothing to
+       mispredict
+     - ``wpprune=1`` leaves out a direct branch never seen taken and an
+       indirect branch or return with fewer than two targets seen;
+       ``wpprune=2`` also a conditional branch seen going only one way
+   * - The values loaded and stored
+     - ``memdata=1``
+   * - The value each destination register holds after the instruction
+     - ``regdata=1``
+   * - Values on the correct path but not on wrong paths
+     - ``memdata=1,regdata=1,wp_memdata=0,wp_regdata=0``
+   * - Blocks next to the executed ones that never ran themselves, for
+       a simulator that walks wrong paths of its own
+     - ``static_templates=1``, ``static_depth=N`` blocks deep
+   * - Interrupt handlers (system mode)
+     - ``interrupts=1``
+   * - No page-fault and system-call handlers (system mode)
+     - ``faults=0``
+   * - The physical page of each access (system mode)
+     - ``physaddr=1``
+   * - No disk requests (system mode)
+     - ``devio=0``
 
-For both tools' full surface see :doc:`decoder`.  For the
-self-checking workload harness that exercises the plugin under
-controlled inputs and verifies the resulting trace, see
-:doc:`validator`.
+``wp_memdata`` and ``wp_regdata`` follow ``memdata`` and ``regdata``
+unless they are given.  ``program=`` and ``comment=`` put a name and a
+note of the user's into the header, as ``target_name`` and
+``comment``.
+
+.. _regdata-semantics:
+
+What ``regdata=1`` records
+~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Each destination register is recorded with the value it holds when its
+instruction has finished, up to 64 bytes of it, on the instruction's
+own record; the last instruction of a block is no exception.  Where an
+instruction writes the flags register, the record also carries the
+common condition flags in one form for all architectures.  With
+``regdata=1,memdata=1`` the decoder prints the values behind the
+registers and the accesses:
+
+.. code-block:: console
+
+   0x000000401897 <work>: 41 31 c0                XOR  %gpr8, %gpr0 -> %flags[0x246/w8], %gpr8[0x0/w8], %mflags[ZP]
+   0x00000040189a <work>: 44 01 04 91             INT_ADD  %gpr1, %gpr2, %gpr8 -> %flags[0x246/w8], %mflags[ZP]  ld(0x4abb40)=0x0/w4  st(0x4abb40)=0x0/w4  ...
+
+In user mode the operating system is outside the trace.  What a system
+call changed in the registers follows the call's entry as a register
+record of its thread; the memory it wrote is not recorded.
+
+With or without ``regdata``, each thread's whole register file is
+recorded before the thread's first entry.
+
+Choosing the part that is traced
+--------------------------------
+
+``trace_window=MODE:KEY=VALUE+KEY=VALUE`` picks one of four windows,
+with ``+`` between the window's own keys.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 14 46 40
+
+   * - Mode
+     - Traced
+     - Used in
+   * - none given
+     - The whole run
+     - User mode
+   * - ``icount``
+     - From one instruction count to another
+     - User mode
+   * - ``symbol``
+     - From the Nth entry of a function
+     - User mode
+   * - ``simpoint``
+     - Each region of a SimPoint schedule, in a trace of its own
+     - User mode
+   * - ``marker``
+     - From a START marker the program executes
+     - Both modes; the only mode of a system-mode run
+
+A window opens at the beginning of a block and closes at the end of
+one, so its length is the configured one to within a block.  A run
+ends when its last window closes: the emulator exits there, and the
+program does not run on to its own end.
+
+By instruction count
+~~~~~~~~~~~~~~~~~~~~
+
+.. code-block:: console
+
+   $ build/qemu-x86_64 -plugin "build/contrib/plugins/libchampsim_tracer.so,outfile=slice,trace_window=icount:start=100000+stop=300000,compress=zstd -T0 -3 -q -c" ./prog
+   $ grep -E '^(close|complete|cp_insns) ' slice.stats.log
+   close BUDGET
+   complete yes
+   cp_insns 200007
+
+``start`` defaults to 0, and without ``stop`` the window runs to the
+program's exit.  The count is the one QEMU's basic-block-vector plugin
+keeps, correct-path instructions of each thread by itself, and the
+window opens and closes when a thread's own count crosses its bounds.
+
+By function
+~~~~~~~~~~~
+
+.. code-block:: console
+
+   $ build/qemu-x86_64 -plugin "build/contrib/plugins/libchampsim_tracer.so,outfile=sym,trace_window=symbol:name=work+occurrence=10+simulation=50000,compress=zstd -T0 -3 -q -c" ./prog
+
+The window opens at the ``occurrence``-th entry of the function
+(default 1) and holds ``simulation`` instructions, or the rest of the
+run where ``simulation`` is not given.  The name is looked up in the
+program's symbol table, so a stripped program has none.
+
+By SimPoint
+~~~~~~~~~~~
+
+A SimPoint schedule says which intervals of a run stand for the whole
+of it.  The vectors SimPoint clusters come from ``libbbv.so``, run over
+the same program with the same inputs:
+
+.. code-block:: console
+
+   $ build/qemu-x86_64 -plugin build/contrib/plugins/libbbv.so,interval=100000,outfile=vectors ./prog
+   total 427302426
+   $ ls vectors*
+   vectors.0.bb
+
+SimPoint writes two files.  Each line of the schedule is an interval's
+number and its cluster's; each line of the weights is a weight and a
+cluster.  The weights file stands beside the schedule under the same
+name, with ``.weights`` in place of ``.simpoints``.  Here interval 2
+stands for six tenths of the run and interval 5 for the rest:
+
+.. code-block:: console
+
+   $ cat prog.simpoints
+   2 0
+   5 1
+   $ cat prog.weights
+   0.6 0
+   0.4 1
+   $ build/qemu-x86_64 -plugin "build/contrib/plugins/libchampsim_tracer.so,outfile=sp,trace_window=simpoint:file=prog.simpoints+interval=100000+warmup=50000+simulation=100000,compress=zstd -T0 -3 -q -c" ./prog
+   $ ls sp*
+   sp-0_0002B.cst
+   sp-0_0002B.stats.log
+   sp-0_0005B.cst
+   sp-0_0005B.stats.log
+
+One pass over the program writes one trace for each interval.  Each is
+complete by itself, with its own templates, header and sidecar, and
+carries its weight in its header.  The number in the file name is the
+position in billions of instructions, with ``_`` for the decimal
+point.  ``interval`` has to be the interval the vectors were cut with.
+``simulation`` is the length traced, one interval unless given, and
+``warmup`` opens the trace that much earlier; the header's
+``warmup_end_trace_insn_idx`` says where the warmup ends.  In both
+files blank lines and lines that begin with ``#`` are passed over, a
+line with no cluster takes its line's number, counted from 0, and an
+interval with no weight gets 0.
+
+.. _marker-window:
+
+By marker
+~~~~~~~~~
+
+A marker is a short run of instructions that does nothing a program
+notices.  A program executes the START marker where tracing is to begin
+and the END marker where it is to stop:
+
+.. code-block:: console
+
+   $ build/qemu-x86_64 -plugin "build/contrib/plugins/libchampsim_tracer.so,outfile=marked,trace_window=marker:simulation=20000000,compress=zstd -T0 -3 -q -c" ./marked
+   $ head -2 marked.stats.log
+   close END
+   complete yes
+
+``simulation`` is the most the window holds, 1000000 instructions
+unless given.  END ends the run, whatever is left of the budget, so
+nothing the program would print after END appears.  In a run with any
+other window the marker's bytes are ordinary instructions.
+
+Marking a program
+-----------------
+
+The marker's instructions
+~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The marker loads one 32-bit value into one register, three times in a
+row.  START loads ``0x43535453`` and END ``0x43535445``, and each
+changes nothing but that register:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 18 62 20
+
+   * - Architecture
+     - One load of START's value (END's differs in the last part)
+     - Register
+   * - x86-64
+     - ``mov $0x43535453, %eax``
+     - ``rax``
+   * - AArch64
+     - ``movz w9, #0x5453`` then ``movk w9, #0x4353, lsl #16``
+     - ``x9``
+   * - RV64
+     - ``lui t1, 0x43535`` then ``addi t1, t1, 0x453``, both four
+       bytes long
+     - ``t1``
+   * - MIPS
+     - ``lui $t0, 0x4353`` then ``ori $t0, $t0, 0x5453``
+     - ``$t0``
+
+The bytes are written out in ``champsim_tracer_marker.h``, a header a C
+program can include.  This program marks itself on any of the four:
+
+.. code-block:: c
+
+   #include <stdio.h>
+   #include <stdint.h>
+   #include <sys/mman.h>
+
+   /* The two sequences differ in the last three digits of the value they load. */
+   #if defined(__x86_64__)
+   #define LOAD(end) "movl $0x43535" end ", %%eax\n"
+   #define CLOBBER "eax"
+   #elif defined(__aarch64__)
+   #define LOAD(end) "movz w9, #0x5" end "\n movk w9, #0x4353, lsl #16\n"
+   #define CLOBBER "x9"
+   #elif defined(__riscv)
+   #define LOAD(end) "lui t1, 0x43535\n addi t1, t1, 0x" end "\n"
+   #define CLOBBER "t1"
+   #elif defined(__mips__)
+   #define LOAD(end) "lui $8, 0x4353\n ori $8, $8, 0x5" end "\n"
+   #define CLOBBER "$8"
+   #endif
+
+   #if defined(__riscv)
+   #define MARKER(end) asm volatile(".option push\n .option norvc\n" \
+       LOAD(end) LOAD(end) LOAD(end) ".option pop" ::: CLOBBER, "memory")
+   #elif defined(__mips__)
+   #define MARKER(end) asm volatile(".set push\n .set noreorder\n" \
+       LOAD(end) LOAD(end) LOAD(end) ".set pop" ::: CLOBBER, "memory")
+   #else
+   #define MARKER(end) asm volatile(LOAD(end) LOAD(end) LOAD(end) ::: CLOBBER, "memory")
+   #endif
+
+   __attribute__((noinline)) void trace_start(void) { MARKER("453"); }
+   __attribute__((noinline)) void trace_end(void) { MARKER("445"); }
+
+   /* table and work() as in the first program */
+
+   int main(void)
+   {
+       uintptr_t page = (uintptr_t)trace_start & ~(uintptr_t)4095;
+       long total = 0;
+
+       if (mlock((void *)page, 8192) != 0) {
+           perror("mlock");
+       }
+       trace_start();
+       for (int n = 0; n < 1000; n++) {
+           total += work(n);
+       }
+       trace_end();
+       printf("total %ld\n", total);
+       return 0;
+   }
+
+The assembler must leave the instructions as they are written.
+``.option norvc`` keeps the RISC-V ones four bytes long, and
+``.set noreorder`` keeps the MIPS assembler from moving the last one
+into the delay slot of the return that follows it, which would put a
+jump inside the marker.
+
+``mlock`` matters in system mode.  There the tracer recognises the
+program by reading START's bytes at START's address, and a page the
+guest has reclaimed cannot be read: the program would drop out of the
+trace until the kernel next switches address spaces with the page back
+in place.
+
+Where a marker is seen whole
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+A marker counts when all its instructions run in order from the first.
+A jump into the middle of one is not a marker, and a wrong path that
+runs over one is not one either.
+
+The emulator runs code in pieces of its own choosing and never lets a
+piece end inside a marker: it carries the piece on to the marker's end,
+or ends it ahead of the marker's first instruction.  It cannot do so,
+and a marker there may be missed, in these placements:
+
+* the marker is executed while the guest single-steps itself with its
+  architecture's own debug facility (AArch64 software step, a RISC-V
+  instruction-count trigger);
+* the code lies outside the machine's RAM, in a device's memory;
+* the marker opens a piece whose length is fixed from outside: an
+  instruction the emulator executes again by itself, a debugger's
+  single step, or a page that holds a breakpoint, a debugger's or the
+  guest's own, or that lies directly ahead of one that does;
+* the marker opens a piece and the emulator's own buffer for that
+  piece is full;
+* on MIPS, the marker's first instruction is in the delay slot of a
+  branch.  The slot is the last instruction of the branch's basic block
+  and the rest of the marker begins the next one, so the marker lies in
+  two blocks and is never seen.  A START placed so does not open the
+  window, and the END behind it stops the run as an END with no START.
+  An END placed so does not close the window, which stays open to the
+  program's exit.  In assembly written by hand, a branch that a marker
+  follows needs a ``nop`` in its slot.
+
+A marker in ordinary code, in a function of its own as above, is in
+none of them.  Crossing from one page to the next does no harm, and
+neither does ``-one-insn-per-tb``.
+
+What is traced once START has run
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+START's address is remembered, and from then on whatever has START's
+bytes at that address is traced.  Nothing else identifies the program:
+no process id, no page-table address.  This is what lets one program
+be followed through a whole operating system, and it has consequences
+to plan for.
+
+.. warning::
+
+   Trace one marked program at a time, and do not trace a program that
+   starts other processes.
+
+   Fork is not supported.  A child is a separate process, not another
+   thread, and tracing children is not what the tracer is for.  But a
+   child has its parent's bytes at its parent's addresses, so inside a
+   guest it is picked up all the same, and its instructions go into
+   the parent's trace.  Two programs that hold the marker at the same
+   address, or two runs of one program at once, are picked up in the
+   same way.  In user mode a fork copies the whole emulator, the
+   tracer and its open trace included.
+
+   In either mode, do not run programs with markers simultaneously, and
+   avoid every system call that may produce a second process with the
+   marker's bytes at the same address.
+
+   Starting another program with ``exec`` is not supported either.  In
+   system mode a marked program is itself started that way, by the
+   guest's shell; that is as far as it goes.
+
+Threads are another matter: the threads of the marked program are all
+traced, each under its own thread number.
+
+With ``policy=latch``, the default, a program that executes START while
+another's window is open adds its address to those remembered.  END
+closes the addresses that the context it runs in has mapped, and the
+trace closes when none is left.  With ``policy=trace-all`` the first
+START opens the window for everything the machine runs, the kernel's
+idle work and other processes included, and only the first marked
+program's instructions count toward ``simulation``.
+
+.. _attach-after-execve:
+
+Marking a program from outside
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+``cst_attach`` starts a program with a START marker placed ahead of its
+first instruction, for a program that cannot be rebuilt.  It is a guest
+program: it runs inside a system-mode Linux guest, and is built for the
+guest's architecture.
+
+.. code-block:: console
+
+   $ aarch64-linux-gnu-g++ -std=c++17 -O2 -static contrib/plugins/champsim_tracer/tools/cst_attach.cc -o cst_attach
+
+In the guest:
+
+.. code-block:: console
+
+   # cst_attach /prog
+
+The program gets one locked page of its own, which holds the marker and
+a jump to the program's entry point; none of the program's own bytes
+change.  ``cst_attach`` keeps the program on one processor, the first it
+may use, ``--pin-cpu N`` another, and ``--no-pin`` leaves it free.  It
+waits for the program and ends as the program did: with its exit
+status, or 128 and the signal's number.
+
+It places no END.  The window closes when its ``simulation``
+instructions are spent; for a program that may be shorter, set
+``latch_idle_insns`` (`How a run ends`_), so that the trace closes after
+the program has ended rather than when the machine powers off.
+
+.. _canonical-system-config:
+
+System mode
+-----------
+
+In system mode the tracer follows one marked program inside a whole
+guest: its own instructions, and the kernel's work on its behalf, the
+system calls and page faults, as entries one level deeper.  Interrupt
+handlers are left out unless ``interrupts=1`` asks for them.
+
+A run needs a kernel, a root file system with the marked program in it
+and a start-up script.  A RAM disk is the simplest form.  With a
+directory ``root`` that holds a statically linked BusyBox and its
+``sh`` and ``mount``, the program is added with a script that runs it
+and powers the machine off:
+
+.. code-block:: console
+
+   $ cat root/start
+   #!/bin/sh
+   /bin/mount -t proc proc /proc
+   /bin/mount -t devtmpfs devtmpfs /dev
+   exec < /dev/console > /dev/console 2>&1
+   /marked
+   /bin/busybox poweroff -f
+   $ cp marked root/marked
+   $ (cd root && find . | cpio -o -H newc --quiet | gzip -1) > rootfs.cpio.gz
+
+and the machine is started with the plugin beside its other options:
+
+.. code-block:: console
+
+   $ build/qemu-system-x86_64 -M pc -cpu max -m 512M -nographic \
+         -kernel vmlinuz -initrd rootfs.cpio.gz \
+         -append "console=ttyS0 nokaslr nopti rdinit=/start panic=-1" \
+         -plugin "build/contrib/plugins/libchampsim_tracer.so,outfile=guest,trace_window=marker:simulation=20000000,compress=zstd -T0 -3 -q -c"
+   ...
+   $ grep -E '^(close|complete|time_shift_ns|excluded_handlers|cp_insns) ' guest.stats.log
+   close END
+   complete yes
+   time_shift_ns 6825891019
+   excluded_handlers 13
+   cp_insns 812120
+
+The guest boots untraced, the trace opens at START, and the emulator
+exits at END without waiting for the guest to power off.
+
+The rules of a system-mode run:
+
+* **A marker window is required.**  An instruction count cannot say
+  whose instructions it counts, so the other windows are refused.
+  ``simulation`` counts the marked program's own user-level
+  instructions; the kernel's work for it is traced and does not count.
+* **The kernel shares the program's page tables.**  This is
+  ``nopti`` on x86-64.  With page-table isolation on, kernel work is
+  traced as well, with the changes of page tables at each crossing
+  recorded among it.
+* **The kernel is where its symbols say**, with ``nokaslr``, when kernel
+  addresses are to be looked up in its ``System.map`` or compared
+  between boots.
+* **START runs with address translation on.**  A record's address space
+  is its page-table root, and START is refused where the guest has not
+  set one.
+
+.. _system-cpu-support:
+
+Machines
+~~~~~~~~
+
+These are the machines the validator boots, with the options to give
+the kernel:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 16 44 40
+
+   * - Architecture
+     - Machine
+     - Kernel command line
+   * - x86-64
+     - ``-M pc -cpu max -m 512M``
+     - ``console=ttyS0 nokaslr nopti``
+   * - AArch64
+     - ``-M virt -cpu max -m 512M``
+     - ``console=ttyAMA0 nokaslr``
+   * - RV64
+     - ``-M virt -m 512M``
+     - ``console=ttyS0``
+   * - MIPS
+     - ``-M malta -cpu P5600 -m 256M``
+     - ``console=ttyS0 ieee754=relaxed``
+
+A MIPS core needs the hardware page walker, whose base register is the
+address-space root a record carries.  The P5600 has it; the Malta
+board's default core does not and is refused.  The kernel has to use
+the walker.  The P5600 is one processor whatever ``-smp`` says.
+
+.. _marker-simpoints:
+
+A SimPoint schedule in system mode
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+A schedule is added to the marker window with ``simpoints=``:
+
+.. code-block:: none
+
+   trace_window=marker:simulation=50000+simpoints=prog.simpoints+interval=100000+warmup=20000
+
+START starts the count and each region opens at its position on it,
+into a trace of its own as in user mode.  The positions count the
+marked program's user-level instructions, so vectors gathered in user
+mode fit as far as the program does the same there; the marker has to
+stand where the vectors' count began.  An END ends the run even with
+regions left to trace.  A schedule cannot be combined with
+``policy=trace-all``, and user mode takes it as
+``trace_window=simpoint``.
+
+Disk requests
+~~~~~~~~~~~~~
+
+With ``devio=1``, the default, each request to a disk is recorded where
+it is made and where it completes, with its direction, length and block
+number, and the thread that made it where that is known.  It is known
+when the store that hands the request to the device is carried out on
+the guest's own processor.  For a virtio disk that takes
+``ioeventfd=off`` and no iothread:
+
+.. code-block:: none
+
+   -drive file=disk.raw,format=raw,if=none,id=d0 -device virtio-blk-pci,drive=d0,ioeventfd=off
+
+The decoder then prints the owner:
+
+.. code-block:: console
+
+   ; DEVIO START req=1 read bytes=4096 block=0 (thread=176 space=10 attr=exact)
+   ; DEVIO STOP req=1
+
+A virtio disk's default, ``ioeventfd=on``, passes that store to another
+host thread, and the same program's requests have no owner:
+
+.. code-block:: console
+
+   ; DEVIO START req=1 read bytes=4096 block=0 (owner unknown)
+   ; DEVIO STOP req=1
+
+Time in the guest
+~~~~~~~~~~~~~~~~~
+
+The trace says what executed, never when.  Time still matters to a
+guest, because its kernel's timers decide what runs.
+
+By default guest time follows the host's clock.  The clock stands still
+while the tracer works and while a processor runs traced code, where it
+turns once at each block, and ``time_shift_ns`` says for how long.  The
+emulator itself is far slower than a real machine, so a traced window
+covers more guest time than the same instructions would on hardware.
+Timers that are due are served at the end of a
+processor's slice of 65535 instructions, so a timer is served at most
+that many instructions late, and a guest whose tick is shorter than a
+slice takes one timer interrupt a slice.
+
+``-icount`` makes guest time a count of instructions.  The tick then
+comes at a realistic rate for the instructions executed, and the tracer
+takes no guest time at all.
+
+.. _marker-window-ends:
+
+How a run ends
+--------------
+
+The ``close`` line of the sidecar is one of these:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 18 52 14 16
+
+   * - ``close``
+     - What happened
+     - ``complete``
+     - Exit status
+   * - ``EXIT``
+     - User mode: the program ended with the window open.
+     - ``yes``
+     - The program's
+   * - ``BUDGET``
+     - The window's length was traced.  The run ends here once no
+       region of a schedule is left.
+     - ``yes``
+     - 0
+   * - ``END``
+     - An END marker closed the last open window.
+     - ``yes``
+     - 0
+   * - ``IDLE``
+     - System mode: nothing traced ran for ``latch_idle_insns``
+       instructions of the machine, or for ``latch_timeout``
+       milliseconds of the host's clock.
+     - ``yes``
+     - 0
+   * - ``SHUTDOWN``, ``RESET``
+     - System mode: the machine was shut down or reset with the window
+       open.
+     - ``no``
+     - 1
+   * - ``CEILING``
+     - System mode: the marked program executed nothing at user level
+       while the machine executed ``stall_ceiling_any`` instructions.
+     - ``no``
+     - 1
+   * - ``WRITE_ERROR``
+     - The trace could not be written.
+     - ``no``
+     - 1
+
+A system-mode run that nothing ends would go on for ever, so
+``stall_ceiling_any`` is on by default, at 2000000000 instructions, and
+may be turned off (0) only when ``latch_idle_insns`` or
+``latch_timeout`` is set.  For a program that may finish without
+executing END, ``latch_idle_insns`` is the one to set:
+
+.. code-block:: none
+
+   trace_window=marker,latch_idle_insns=30000000
+
+Both of its clocks are off by default.  ``latch_idle_insns`` counts
+instructions and does not depend on the host's load;
+``latch_timeout`` reads the host's clock and does.
+
+A bare-metal program that marks itself and then powers the machine off
+has to leave END's block first: the window closes when that block ends,
+so there must be a branch, any branch, between END and the store that
+turns the power off.  Without one the machine shuts down with the
+window open, and the trace closes as ``SHUTDOWN``.
 
 .. _reproducibility:
 
 Reproducibility
 ---------------
 
-The trace is deterministic in the following sense: given the same
-guest binary, the same QEMU command line, the same plugin flags,
-and the same plugin build, two runs produce body streams that are
-*architecturally identical* — every basic block invoked matches across runs.
-In practice two ``.cst`` files from back-to-back runs differ due to 
-non-determinism in the guest's address space layout, random bytes,
-host scheduling, and other factors. The flags below reduce this non-determinism
-and make runs more closely match each other, but they don't eliminate all sources of divergence.
+A user-mode run of a program with one thread can be repeated so that
+the trace comes out the same byte for byte, wrong paths included.  Two
+runs do that when the program is given the same input, and a program
+has more input than its files and arguments.
 
 .. _reproducibility-flags:
 
-Flags that reduce non-determinism
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+The pins
+~~~~~~~~
 
-Non-determinism enters a user-mode QEMU run through three layers,
-each with its own knob.  Set all of them when you want runs that
-match each other.
+.. code-block:: console
+
+   $ setarch -R taskset -c 26 env -i build/qemu-x86_64 -seed 1 -pid 4242 -plugin "build/contrib/plugins/libchampsim_tracer.so,outfile=one,regdata=1,memdata=1,compress=zstd -T0 -3 -q -c" ./prog > /dev/null
 
 .. list-table::
    :header-rows: 1
-   :widths: 18 30 52
+   :widths: 20 80
 
-   * - Layer
-     - Knob
-     - What it pins / what's left unpinned without it
-   * - Guest randomness
-     - ``-seed N`` on the QEMU binary (env ``QEMU_RAND_SEED``)
-     - Switches ``qemu_guest_getrandom`` to a deterministic
-       Mersenne Twister seeded by ``N``.  Backs the ``AT_RANDOM``
-       16-byte auxv entry that glibc reads for the stack canary,
-       the pointer-mangling key (``__pointer_chk_guard``), and
-       several internal hash-table seeds.  ``getrandom(2)`` is
-       served from that same PRNG rather than forwarded to the
-       host, which matters more than ``AT_RANDOM`` on a current
-       glibc: a static binary seeds its pointer guard through the
-       syscall, stores the result in ``.bss``, and every value
-       derived from it afterwards carries the difference.  Without
-       ``-seed`` both sources hand out fresh host entropy.
-   * - Guest process identity
-     - ``-pid N`` on the QEMU binary (env ``QEMU_PID``)
-     - Renames the guest's thread group into a private space: the
-       initial thread is ``N`` and each further guest thread takes
-       the next number in the order the guest created it, with
-       ``getppid`` reading 0 and the process leading its own group
-       and session.  Without it the guest reads the host's own
-       pid and tid, which differ every run — and they do not stay
-       in a register: glibc's ``__tls_init_tp`` stores the
-       ``set_tid_address`` result into the TCB during start-up on
-       every run, so the number is in guest memory from the first
-       few thousand instructions onward.  ``-pid`` refuses a guest
-       that starts a second process (see :ref:`repro-identity`).
-   * - Guest base address
-     - ``-B address`` (env ``QEMU_GUEST_BASE``)
-     - Fixes the host↔guest virtual-address offset so PIE
-       binaries and the dynamic linker land at the same guest
-       VAs every run.  Without it, ``probe_guest_base`` /
-       ``pgb_dynamic`` derives the base from the host's
-       ``sbrk(0)`` and ``/proc/self/maps`` — both subject to
-       host ASLR — so every guest pointer that survives a
-       run-to-run comparison shifts.
-   * - Guest mmap layout
-     - ``-R size`` (env ``QEMU_RESERVED_VA``)
-     - Pre-allocates a reserved guest-VA window of ``size``
-       bytes and places every guest ``mmap`` with a linear
-       walker over QEMU's own page table
-       (``mmap_find_vma_reserved``).  Without it the placement
-       is still QEMU's (``mmap_find_vma``, walking up from the
-       guest's ``TASK_UNMAPPED_BASE`` with a host hint), so the
-       guest layout no longer depends on host mapping order
-       either way; ``-R`` additionally confines the guest to the
-       window.  ``-R 8G`` is enough for typical SPEC-class
-       workloads on a 64-bit guest.  ``qemu-x86_64`` refuses
-       ``-R`` (``Cannot allocate vsyscall page``: the vsyscall
-       page lies above any reservation), so leave it off there.
-   * - Host scheduling
-     - ``taskset -c 0`` on the QEMU command
-     - Pins the QEMU process to one host CPU.  Removes a class
-       of TCG-translation-cache timing variance.  Does not
-       affect what the guest sees of itself.
-   * - Host ASLR
-     - ``setarch -R`` on the QEMU command
-     - Disables host-side ASLR for the QEMU process itself.
-       Belt-and-braces complement to ``-B`` / ``-R``: even when
-       the guest layout is fully pinned, host-side ASLR can
-       shift where QEMU's own libraries land, which can affect
-       ``pgb_dynamic``'s fallback search when ``-B`` is *not*
-       set.  With ``-B`` set this knob has no observable effect
-       on the trace, but it costs nothing to leave on.
-   * - Inherited environment
-     - ``env -i HOME=/tmp PATH=/usr/bin LANG=C``
-     - Strips inherited environment variables.  Different shell
-       environments leave different bytes in the guest's
-       startup stack via ``envp`` and ``auxv``, which feeds back
-       into glibc-initialised data structures the workload may
-       later touch.
+   * - Pin
+     - What it fixes
+   * - ``-seed N``
+     - The random bytes the guest is given: ``getrandom`` and the
+       sixteen every process receives at its start, from which the C
+       library makes its stack guard.
+   * - ``-pid N``
+     - The process and thread numbers.  Every program sees one: the C
+       library asks for its thread number as it starts.  The emulator
+       refuses a second process under this option.
+   * - ``env -i``
+     - The environment.  Its strings lie at the top of the guest's
+       stack, so their length moves every stack address and their
+       content is guest memory.  A variable the program needs is set
+       after ``env -i``, the same in every run.
+   * - ``taskset -c N``
+     - The host processor.  x86 ``RDTSCP`` and ``RDPID`` and the system
+       call ``getcpu`` answer with the host's processor number.  A
+       wrong path can run over such a read in a program that never
+       executes one.
+   * - ``setarch -R``
+     - The host's address randomisation.  The emulator places the
+       guest's mappings by the guest's own requests, and the run above
+       gives the same trace without this pin; it takes one more thing
+       that varies out of a comparison.
 
-Knobs that exist but do *not* belong here:
+The program's path and arguments are on the guest's stack as well:
+``./prog`` and ``/home/user/prog`` are different inputs.  So is what
+the program's standard output is, because a C program asks for its
+file's status before it prints: send both runs to the same file or to
+``/dev/null``.  The emulator's own options, the plugin's among them, do
+not reach the guest.
 
-* ``-d ...`` (logging) and ``--icount`` (system-mode only) do
-  not change what the user-mode plugin observes.
-* QEMU's full record/replay machinery
-  (``-record`` / ``-replay``, documented in the upstream
-  ``docs/system/replay.rst``) is **system-mode only** and cannot
-  be combined with user-mode emulation.
-
-Residual sources after all knobs are set
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-Even with the full flag set above, four sources are not
-controlled by any QEMU flag:
-
-* **Host-passthrough syscalls.**  ``gettimeofday``,
-  ``clock_gettime`` and ``time`` go straight to the host, so a
-  workload that reads wall-clock time diverges.  ``getpid`` /
-  ``gettid`` / ``getppid`` / ``getpgrp`` and ``getrandom`` no
-  longer belong on this list — ``-pid`` and ``-seed`` pin them.
-  Note also that a syscall which *writes* host state into guest
-  memory counts here even when it looks inert: ``fstat(1)`` puts
-  stdout's inode and timestamps in the guest's buffer, so a run
-  whose stdout is redirected to a different file is running on
-  different input.  Point the two runs being compared at the
-  same destination.  The tracer records whatever the guest was
-  given, faithfully; it is the input that has to be held still.
-* **Pre-segment icount drift.**  When a segment opens at a
-  fixed ``icount=N``, every guest instruction *before* the
-  segment counts toward ``N`` — including the dynamic linker
-  and glibc startup.  Glibc init's instruction count is
-  sensitive to ``AT_RANDOM``, library load addresses, and heap
-  layout, so without all three of ``-seed`` / ``-B`` / ``-R``,
-  the pre-segment count drifts by a few thousand instructions
-  per run, and the segment ends up covering a slightly
-  different *slice* of the workload's user code.  The window
-  length stays exact; the slice it covers does not.  Observed
-  manifestation: ``exec_cp`` differs by ~0.01 % across re-runs
-  of the same SPEC binary at the same icount window.  Setting
-  all three layer-1 knobs pins glibc init byte-for-byte and
-  removes the drift.
-* **Multi-vCPU interleaving.**  Multi-threaded guest workloads
-  can interleave vCPUs differently across runs.  See
-  :ref:`multi-vcpu` in the architecture doc.
-* **The wrong path amplifies whatever is left unpinned.**  The
-  wrong path dereferences values the program never would, so a
-  single guest-visible byte that differs between two runs
-  reappears as an address, then as the load at that address,
-  then as the branch that load decides — thousands of differing
-  body lines from one differing input.  This is amplification,
-  not a separate source: with every input above pinned, the
-  wrong path is byte-identical run to run (measured: 12 of 12
-  repeat traces of a full-libc x86_64 binary hash the same,
-  against 12 of 12 distinct with ``-pid`` or ``-seed`` dropped).
-  The practical consequence is diagnostic: when a wrong-path
-  A/B shows a large diff, look for the *first* divergence and
-  expect it to be one value on the correct path, not many on
-  the wrong one.
-
-Cross-host reproducibility holds when the above-listed
-controllable sources are pinned — the same guest binary
-produces the same trace on two different hosts running the
-same QEMU+plugin build.  Cross-QEMU-version reproducibility is
-*not* guaranteed: if the QEMU base moves to a different
-upstream commit, the TB carving heuristics may shift, which
-renumbers ``template_id`` in the dictionary.  The body's
-architectural content stays the same.
-
-Recommended invocation for maximum reproducibility
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-.. code-block:: console
-
-   $ env -i HOME=/tmp PATH=/usr/bin LANG=C \
-     taskset -c 0 setarch -R \
-     qemu-x86_64 -seed 42 -pid 4242 -B 0x40000000 \
-       -plugin ./libchampsim_tracer.so,outfile=run,wp=1,memdata=1,regdata=1,\
-                trace_window=icount:start=0+stop=20000000 \
-       ./your_workload
-
-On ``qemu-aarch64`` / ``qemu-riscv64`` add ``-R 8G``; ``qemu-x86_64``
-refuses it (see the table above).  With all the knobs in place on the
-same host and same QEMU +
-plugin build, and the two runs given the same stdin/stdout, a
-single-vCPU workload that reads no clock is reproducible
-byte-for-byte — the wrong path included.  Drop any of the
-layer-1 knobs (``-seed`` / ``-pid`` / ``-B``) and the
-*content* of any windowed segment shifts via the
-pre-segment-icount-drift mechanism — even when the workload
-itself reads no clocks and uses no randomness.
+The guest's cycle counters (``RDTSC``, the AArch64 virtual counter,
+``rdcycle`` and ``rdtime``) need no pin.  While the tracer is loaded
+they read one counter that starts at the same value in every run and
+moves on by the same step at every read.  The time of day does not:
+``clock_gettime`` answers with the host's clock, and a program that
+acts on it differs from run to run.
 
 .. _repro-identity:
 
-Scope of ``-pid``
-~~~~~~~~~~~~~~~~~
+Comparing two traces
+~~~~~~~~~~~~~~~~~~~~
 
-``-pid`` names one thread group.  A guest that starts a second
-process leaves the space it can number deterministically — the
-child's allocations interleave with the parent's under host
-scheduling — so QEMU refuses the ``fork`` with a message naming
-the option rather than pinning the parent and leaving the child
-on host-allocated numbers, which would be irreproducibility that
-does not show up anywhere in the result.  Threads are fully
-supported: ``clone`` does not return to the guest until the new
-thread has registered its name, so the numbering follows the
-guest's own creation order.  Every syscall that takes a pid or
-tid maps back to the host value, so signalling, scheduling and
-``pthread_kill`` behave normally; a positive pid the guest never
-received from us is answered ``ESRCH`` instead of being handed
-to the host kernel, where it would name an unrelated process.
+Two ``.cst`` files of identical runs still differ, because the header
+holds the time of the run and its command line.  Compare the other
+members instead:
 
-Feeding ChampSim
+.. code-block:: console
+
+   $ for t in one two; do tar -xOf $t.cst body.cst.zst | zstd -dc | sha256sum; done
+   e7394d04ac9f6f200fb8ac04e778ad81ffa02b8623c43964e714e2604f5267d7  -
+   e7394d04ac9f6f200fb8ac04e778ad81ffa02b8623c43964e714e2604f5267d7  -
+
+What does not repeat
+~~~~~~~~~~~~~~~~~~~~
+
+A program with several threads is interleaved by the host, and its
+trace differs from run to run.  In system mode the guest's clock
+follows the host's.  One boot repeats another instruction for
+instruction under ``-icount`` with a seed and a clock that starts at a
+fixed date and counts guest time:
+
+.. code-block:: none
+
+   -icount shift=1,sleep=off -rtc base=2026-01-01T00:00:00,clock=vm -seed 4242
+
+``-seed`` fixes the random numbers the machine gives the guest, and
+``-rtc`` with ``clock=vm`` takes the time of day from guest time; without
+either, what the guest is given depends on the host.
+
+The validator
+-------------
+
+:doc:`validator` describes the test suite.  Where traces are to be
+decoded by a build other than the default one, name its decoder with
+the flag ``--cst-decode``: an environment variable would reach a
+user-mode guest and change its trace.
+
+Where to go next
 ----------------
 
-ChampSim does not consume the ``.cst`` format directly —
-ChampSim's stock trace path takes its own ``instr_t``-shaped binary.
-A ``.cst`` → ChampSim adapter is the consumer's responsibility:
-the trace exposes everything ChampSim needs (per-instruction
-PC, branch type and outcome, load/store addresses, optional values,
-wrong-path chain), but the marshalling of those fields into
-ChampSim's expected layout lives outside this repository.
-
-The recommended consumer pattern is:
-
-1. Iterate body entries with ``cst_decode --format=disasm`` (one
-   line per architectural instruction, easy to grep) or via a
-   custom C++ consumer linked against ``libcst_tools_common`` — the
-   compiled static library the offline tools share, built from
-   ``cst_format.cc`` and ``cst_decode.cc`` with its headers in
-   ``contrib/plugins/champsim_tracer/tools/``.
-2. Convert per-record fields into the simulator's expected
-   structure on the fly.  Templates are loaded once at the start
-   of the trace and kept in memory; body entries stream past one
-   at a time so memory stays bounded regardless of trace length.
-
-Building this documentation
----------------------------
-
-The site you are reading is a Sphinx project under
-``contrib/plugins/champsim_tracer/docs/``.  Two output formats are
-supported.
-
-HTML (the default)
-~~~~~~~~~~~~~~~~~~
-
-.. code-block:: console
-
-   $ pip install sphinx furo myst-parser
-   $ make -C contrib/plugins/champsim_tracer/docs html
-   # open _build/html/index.html
-
-Output lands in
-``contrib/plugins/champsim_tracer/docs/_build/html/``.  No TeX
-install is required.
-
-PDF (offline / portable)
-~~~~~~~~~~~~~~~~~~~~~~~~
-
-.. code-block:: console
-
-   $ # Same Python deps as HTML, plus a TeX install with FreeSerif:
-   $ sudo apt install texlive-xetex texlive-latex-recommended \
-                      texlive-fonts-recommended fonts-freefont-otf \
-                      latexmk
-   $ make -C contrib/plugins/champsim_tracer/docs latexpdf
-   # PDF: contrib/plugins/champsim_tracer/docs/_build/latex/champsim_tracer.pdf
-
-.. note::
-
-   ``fonts-freefont-otf`` is required separately on
-   Debian/Ubuntu — Sphinx's ``xelatex`` template selects FreeSerif
-   as the default body face, and ``texlive-fonts-recommended``
-   alone does not include it.  Without it the build aborts at
-   ``fontspec Error: The font "FreeSerif" cannot be found``.
-
-``make pdf`` is an alias.  The build uses XeLaTeX (driven by
-``latexmk``) so the output handles UTF-8 in code blocks and the
-encoding-map names without surprise.  Paper size is letter; flip
-``latex_elements["papersize"]`` in ``conf.py`` to ``"a4paper"`` for
-A4.
-
-The GitHub Actions workflow at
-``.github/workflows/champsim-tracer-docs.yml`` builds the HTML on
-each push to ``champsim-trace`` that touches the docs and deploys
-it to Pages.  PDF is *not* built in CI; run ``make pdf`` locally
-when a PDF is needed.
+* :doc:`decoder` — the decoder's output, line by line.
+* :doc:`reference` — options, opcodes, register numbers and flags.
+* :doc:`limitations` — what a trace does not say.
+* :doc:`troubleshooting` — every message, and what to do about it.

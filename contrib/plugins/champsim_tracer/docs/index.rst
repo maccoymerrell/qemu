@@ -1,76 +1,59 @@
 ChampSim Tracer
 ===============
 
-ChampSim Tracer is a QEMU TCG plugin that records execution traces
-for micro-architectural research.  It runs the workload under
-QEMU's user-mode emulator — or pins a chosen process inside a
-full-system guest via a marker-driven window — and writes a
-``.cst`` binary file containing both the architectural correct-path
-execution and a per-branch *wrong-path* shadow that models what a
-mispredicting CPU would have done.
+ChampSim Tracer is a QEMU plugin that records what a program executes,
+for simulators of processors.  It runs with QEMU's user-mode emulators,
+which run one program, and with its system-mode emulators, where it
+follows one marked program through a whole operating system.  It writes
+a ``.cst`` file.
 
-The trace's structure has two halves: a deduplicated dictionary of
-every static basic block the program executed (the *templates*
-section), and a per-invocation stream of dynamic events keyed back
-into that dictionary (the *body*).  Per-invocation events include
-every load/store virtual address, optional load/store values,
-optional post-execution destination-register snapshots, each
-branch's taken/target outcome, and the bounded speculative chain
-attached at each branch.  See
-:doc:`concepts` for the qualitative picture and :doc:`format` for
-the byte-level wire format.
+For every instruction a trace holds what a model of a machine needs in
+order to execute it again:
 
-**What it's good for:**
+* its opcode, in one vocabulary for all architectures, and its kind of
+  branch;
+* the registers it reads and writes, and which of its results depend on
+  which of its inputs;
+* every memory access, with address and size, and with the value if
+  asked;
+* the value each destination register ends with, if asked;
+* for vector instructions, the lanes that were active and the lane each
+  access fills or drains.
 
-* **Cache simulation** — drop the address stream into a cache model
-  to measure miss rates, study replacement policies, evaluate
-  prefetchers.  The wrong-path stream lets you quantify cache
-  pollution from speculation.
-* **Branch prediction** — every branch in the trace has its actual
-  outcome plus the alternate path a mispredict would have entered,
-  bounded by ``wpdepth`` instructions.
-* **Prefetcher evaluation** — software prefetch hints, addressed
-  cache-line ops, and TLB-shootdown ops all surface as synthetic
-  loads with computed effective addresses, alongside the workload's
-  real demand stream.
-* **Value prediction** — pass ``regdata=1,memdata=1`` and the trace
-  records destination-register and memory values post-execution.
-* **Microarchitectural design-space exploration** — ChampSim and
-  comparable simulators consume the trace to drive out-of-order
-  issue, BTB, branch predictor, and prefetcher models.
+It holds this for two streams.  The **correct path** is what the program
+executed.  The **wrong path** is what a processor would have fetched and
+executed after each branch had it predicted the branch wrongly; the
+tracer obtains it by running the guest's own code down the other side
+and then undoing all of it.
 
-The tracer contains no timing information — it captures *what*
-executed (*commit-order*), not when the hardware would issue it
-(*timing*).  User-mode traces stop at the system-call boundary;
-system-mode traces additionally carry the marker-owned processes'
-synchronous kernel excursions (syscalls and fault handlers) under a
-per-entry ``(thread, asid)`` context, tagged so consumers can model
-or filter them, and optionally block-device I/O records and
-per-access physical-page addresses.  See :doc:`limitations` for the
-full list of out-of-scope categories.
+A trace has a dictionary of the program's basic blocks and a stream of
+their executions that refers to it.  :doc:`concepts` explains the parts,
+and :doc:`format` defines every byte.
 
-Supported guest ISAs: x86_64, aarch64, riscv64, mipsel.  Per-ISA
-extension coverage is summarized in :doc:`reference`.
+What a trace is for:
 
-The companion C++ tools, built next to the plugin shared object, read
-the binary trace directly: ``cst_decode`` emits a disassembly-style
-text dump, ``cst_audit`` prints a byte-budget breakdown of where bytes
-go, and ``cst_visualize`` renders a metric over the run as an SVG chart
-(branch behaviour, memory-access patterns, instruction mix, dependency
-depth, speculative-pollution cost), with an aggregate mode that composes
-a SimPoint sweep into one weighted whole-program view.
+* **Caches and prefetchers.**  The address of every access, software
+  prefetches and cache maintenance among them, with the accesses of the
+  wrong path that pollute a real cache.
+* **Branch prediction.**  The outcome and target of every branch, and
+  what a misprediction would have fetched.
+* **Value prediction.**  The values loaded, stored and computed.
+* **Out-of-order cores.**  Registers, dependencies and vector lanes for
+  a simulator, such as ChampSim, to schedule.
 
-A Python harness, :doc:`validator`, generates self-checking
-workloads, runs them through the plugin, and validates the resulting
-trace against roughly forty named correctness checks (encoding-map
-completeness, IFRAME / REGFILE / sync-hint / WP-event consistency,
-metaflags / regdata semantic reconstruction, branch-direction and
-call/return taxonomy, system-mode privilege and fault-excursion
-invariants, multi-thread and multi-segment isolation, …).  It is the
-primary regression suite for tracer changes.
+A trace says what executed and in which order, never when.  It has no
+cycle counts and no pipeline state: time belongs to the simulator that
+reads it.  :doc:`limitations` lists what else is outside it.
 
-If you use the tracer in published research, please cite the QEMU project
-as well as the tracer itself (an upcoming publication).
+The guest architectures are x86-64, AArch64, RV64 and 32-bit
+little-endian MIPS.
+
+Three programs are built beside the plugin.  ``cst_decode`` prints a
+trace as text, ``cst_audit`` accounts for its bytes, and ``cst_attach``
+marks a program that cannot be rebuilt.  :doc:`validator` describes the
+test suite.
+
+ChampSim Tracer is written by Maccoy Merrell.
 
 .. toctree::
    :maxdepth: 2
@@ -99,21 +82,11 @@ as well as the tracer itself (an upcoming publication).
    format
    reference
 
-.. toctree::
-   :maxdepth: 1
-   :caption: Appendices
-
-
 .. only:: html
 
    Indices and tables
-   ==================
+   ------------------
 
-   * :ref:`genindex` — alphabetical index of config flags, wire-format
-     tags, and other terms cross-referenced from the prose.
-   * :ref:`search` — full-text search across the rendered docs.
-
-.. only:: latex
-
-   The alphabetical index follows this chapter — see the back of the
-   document for it.  Full-text search is HTML-only.
+   * :ref:`genindex` — configuration options, wire-format names and
+     other terms.
+   * :ref:`search` — the text of every page.

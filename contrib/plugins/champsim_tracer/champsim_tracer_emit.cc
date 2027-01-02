@@ -21,23 +21,20 @@ namespace champsim_tracer {
 
 namespace {
 
-// Whether the entry can be encoded: its block, and each block of its wrong path, is decoded to
-// its end, so its length on the wire is the one it will keep.
+// Whether the entry can be encoded: its block is decoded to its end, or is on the wire already,
+// so its length there is the one it will keep.
 // PLAN format §4.2a: "with baseline defaults ``0`` and the template's ``num_insns``, so an
 // entry that ran the whole block declares nothing and costs nothing"
+// A block of a wrong path is waited for by nothing: the path is not gone on with, so one a
+// fetch that would fault ended short of its terminator has all of the block it will ever
+// have, and its template is written as far as it was decoded.  A template so written keeps
+// that length (T2), and an entry of it can be encoded.
+// PLAN format §6: "is a block whose continuation was never translated, which leaves what was
+// translated as a template of its own"
+// PLAN 02 §9.5: "The body streams to disk as records are produced and is never buffered whole."
 bool encodable(const Entry &entry)
 {
-    if (!entry.tmpl->complete()) {
-        return false;
-    }
-    if (entry.wrong_path) {
-        for (const Entry &block : entry.wrong_path->blocks) {
-            if (!block.tmpl->complete()) {
-                return false;
-            }
-        }
-    }
-    return true;
+    return entry.tmpl->complete() || entry.tmpl->written;
 }
 
 // PLAN 04 §3.9: "if `!entry.template.written` → `encoder.template(t)`, mark written (and for

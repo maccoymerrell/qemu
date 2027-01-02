@@ -88,9 +88,10 @@ namespace emit {
 // In this order: the template of the entry and of each wrong-path block where it has not been
 // written yet; a space switch and a thread switch where the context differs from the previous
 // record's; the entry; an IFRAME when the template's observation count calls for one.  The
-// entry waits instead where its block, or a block of its wrong path, is not decoded to its
-// end, or where its thread already has a record waiting; whatever can be written once this
-// entry is in is then written.
+// entry waits instead where its block is neither decoded to its end nor on the wire yet, or
+// where its thread already has a record waiting; whatever can be written once this entry is in
+// is then written.  A block of its wrong path is waited for by nothing: the path is not gone
+// on with, and its template is written as far as it was decoded.
 // PLAN 03 §T9: "with the template of any entry whose template is not yet `written` ahead of it
 // (planned change (f))"
 void push(Segment &segment, const Entry &entry);

@@ -215,17 +215,23 @@ def outcomes(ctx, report):
 
 # PLAN 02 §0: "the instructions from a branch target up to and including the next instruction
 # with a branch type"
+# PLAN 02 §0: "with a branch type (§2), plus, on MIPS, that branch's delay slot"
+# PLAN 02 §2: "A not-taken branch-likely annuls its slot: the slot is never recorded."
 def blocks(ctx, report):
     bad, ends, before = collections.Counter(), collections.Counter(), {}
     for thread, step, x in aligned(ctx):
-        was, y = before.get(thread, (None, None))       # the thread's pair before this one
-        before[thread] = (step, x)
+        # the thread's pair before this one, and the slot of the step before that
+        was, y, behind = before.get(thread, (None, None, None))
+        before[thread] = (step, x, was is not None and was.slot)
         if was is None:
             continue
         closes = x.entry.seq != y.entry.seq
         ends[thread] += closes
-        whole = (y.entry.start, y.entry.stop) == (0, y.entry.size)
-        bad[thread] += closes != (was.outcome is not None) or (closes and not whole)
+        # the instruction that decides where control goes ends its block, or the delay
+        # slot behind it does; an annulled slot is in the block and does not execute
+        last = (was.outcome is not None and not was.slot) or behind
+        whole = (y.entry.start, y.entry.stop) == (0, y.entry.size - (was.slot is False))
+        bad[thread] += closes != bool(last) or (closes and not whole)
     for thread in range(len(ctx.model.threads)):
         report.hold('blocks', ends[thread] and not bad[thread],
                     'thread %d: %d entries, each a whole block ending where the program '

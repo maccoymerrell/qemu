@@ -286,16 +286,14 @@ void name_block(std::unique_lock<std::mutex> &hold, unsigned int vcpu, const Ins
     insn->whole_at = log.changes.load();
 }
 
-// The segment the vCPU's excursion is recorded in, where it is still open.  The caller holds
-// the Tracer's lock.
+// The segment the vCPU's excursion is recorded in, where it takes entries still: open, or closed
+// by its budget and waiting for the entries held for it, this excursion's among them.  The
+// caller holds the Tracer's lock.
+// PLAN 03 §T7: "overlapping regions are open at once, each receiving every entry and excursion
+// independently"
 Segment *recorded_in(const VcpuBuild &build)
 {
-    for (const std::unique_ptr<Segment> &segment : tracer().segments) {
-        if (segment->ordinal == build.recorded) {
-            return segment.get();
-        }
-    }
-    return nullptr;
+    return taking(build.recorded);
 }
 
 // Seal for a session: the block goes to the wrong path the session fills, under its template in
@@ -439,6 +437,16 @@ struct Named {
     std::vector<const Insn *> block;
 };
 
+// What a block's end gave beside the entry: its terminator, the vector of a trap that raised,
+// and what a call it completed changed beside its stated destinations, none where it did not.
+// PLAN 02 §3.2: "return value and whatever else it wrote) are recorded as the syscall's
+// destinations"
+struct Sealed {
+    const Insn *terminator = nullptr;
+    std::optional<uint64_t> vector;
+    RegFile changed;
+};
+
 // The wrong path of the block `entry` retired the terminator of, where it has one, run with the
 // vCPU's builder between blocks and without the Tracer's lock, and recorded in the segment of
 // ordinal `ordinal`.  `next` is the PC after the block.  Returns that segment, or null where it
@@ -478,61 +486,76 @@ void mint(std::unique_lock<std::mutex> &hold, unsigned int vcpu, const Entry &en
     }
 }
 
-// T3.5 at a correct-path terminator.  The entry leaves the builder, which is between blocks for
-// the excursion.  In each open segment the block is named, this execution joins its branch's
-// history, the wrong path is chosen from that history and run, and the entry goes to T9 with
-// it: each segment has a history, and so a wrong path, of its own.
-// PLAN 03 §T7: "overlapping regions are open at once, each receiving every entry and excursion
-// independently (their histories differ, so their wrong paths may differ: each gets its own)"
+// A sealed terminator's entry in the segment of ordinal `ordinal`, one of those it was sealed
+// in: the block is named there, this execution joins its branch's history, the wrong path is
+// chosen from that history and run, and the entry goes to T9 with it.  Then the segment holds
+// the entry, and nothing is held for it on the entry's account.  What a call the block completed
+// changed follows the entry there, as its thread's update.
 // PLAN 03 §T5: "At every correct-path terminator seal, on the entry's template: `runs++`;
 // `targets[outcome.target]++`"
-void seal_terminator(std::unique_lock<std::mutex> &hold, unsigned int vcpu,
-                     const Insn *terminator, std::optional<uint64_t> vector)
+// PLAN 02 §3.2: "return value and whatever else it wrote) are recorded as the syscall's
+// destinations"
+void record_terminator(std::unique_lock<std::mutex> &hold, unsigned int vcpu, Entry &entry,
+                       const Named &named, const Sealed &sealed, uint64_t ordinal)
 {
-    Vcpu &self = vcpu_of(vcpu);
-    VcpuBuild &build = self.build;
-    std::vector<uint64_t> ordinals;
+    VcpuBuild &build = vcpu_of(vcpu).build;
 
-    if (!hold.owns_lock()) {
-        hold.lock();
+    build.recorded = ordinal;
+    Segment *segment = recorded_in(build);
+
+    entry.wrong_path.reset();
+    // No segment where the run ended meanwhile, by another thread's exit.
+    if (segment == nullptr) {
+        return;
     }
+    entry.tmpl = segment->store.find_or_create(named.start_pc, named.block, Origin::CP,
+                                               named.system);
+    history_update(entry);
+    segment = excursion(hold, vcpu, entry, sealed.terminator, sealed.vector,
+                        named.block.back()->next_pc(), ordinal);
+    if (segment != nullptr) {
+        // Where the block completed the segment's budget it is its thread's last there.
+        // PLAN 03 §T7: "this block is the last; after its terminator seals, close with `BUDGET`"
+        entry.thread_end = build.thread_ends || segment->sealing == vcpu;
+        emit::push(*segment, entry);
+        emit::update(*segment, *entry.ctx.thread, sealed.changed);
+        mint(hold, vcpu, entry, named.block);
+        segment = recorded_in(build);
+    }
+    if (segment != nullptr) {
+        entry_released(*segment);
+    }
+}
+
+// T3.5 at a correct-path terminator.  The entry leaves the builder, which is between blocks for
+// the excursion, and is sealed in each open segment: each has a history, and so a wrong path, of
+// its own.
+// PLAN 03 §T7: "overlapping regions are open at once, each receiving every entry and excursion
+// independently (their histories differ, so their wrong paths may differ: each gets its own)"
+void seal_terminator(std::unique_lock<std::mutex> &hold, unsigned int vcpu, const Sealed &sealed)
+{
+    VcpuBuild &build = vcpu_of(vcpu).build;
+    std::vector<uint64_t> ordinals;
     Entry entry = std::move(*build.open);
     Named named{ build.start_pc, build.system, std::move(build.block) };
 
     build.open.reset();
     build.block.clear();
     entry.thread_end = build.thread_ends;
-    // A segment opened since the vCPU began the block takes nothing of it.
+    // The entry is sealed here in each segment that takes the block, and written behind its
+    // excursion, for which the lock is let go: it is held meanwhile, so that a budget met in
+    // between waits for it (close_segment).  A segment opened since the vCPU began the block
+    // takes nothing of it.
     // PLAN 02 §0: "A window opens at the block entry at which the position (§8.2) crosses its
     // start, so a window's first entry is a whole block (§8.5)."
     for (const std::unique_ptr<Segment> &segment : tracer().segments) {
         if (segment->ordinal <= build.joined) {
             ordinals.push_back(segment->ordinal);
+            segment->counters.entries_held++;
         }
     }
     for (uint64_t ordinal : ordinals) {
-        build.recorded = ordinal;
-        Segment *segment = recorded_in(build);
-
-        entry.wrong_path.reset();
-        if (segment == nullptr) {
-            continue;
-        }
-        entry.tmpl = segment->store.find_or_create(named.start_pc, named.block, Origin::CP,
-                                                   named.system);
-        history_update(entry);
-        segment = excursion(hold, vcpu, entry, terminator, vector,
-                            named.block.back()->next_pc(), ordinal);
-        if (segment != nullptr) {
-            // Where the block completed the segment's budget it is its thread's last there.
-            // PLAN 03 §T7: "this block is the last; after its terminator seals, close with
-            // `BUDGET`"
-            entry.thread_end = build.thread_ends ||
-                               (self.spends && segment->close == Close::BUDGET &&
-                                segment->closer == nullptr);
-            emit::push(*segment, entry);
-            mint(hold, vcpu, entry, named.block);
-        }
+        record_terminator(hold, vcpu, entry, named, sealed, ordinal);
     }
 }
 
@@ -563,30 +586,37 @@ void traced(std::unique_lock<std::mutex> &hold, unsigned int vcpu, const Insn *i
         return;
     }
     self.build.open->outcome = outcome_of(insn, exec);
+    // The block's end is made under the lock: what it closes and where it is sealed are the
+    // Tracer's.
+    // PLAN 03 §4: "guarded by one lock held for the duration of a mutation, never across a session"
+    if (!hold.owns_lock()) {
+        hold.lock();
+    }
     // Where an END in the block closes the last window, the entry is its thread's last.
     // PLAN 03 §T7: "every thread still live ends here (`thread_end` on its final entry)"
     // Where the block completes a segment's budget it is its thread's last in that segment.
     // PLAN 03 §T7: "this block is the last; after its terminator seals, close with `BUDGET`"
     const bool closes = end_closes(hold, vcpu);
+    const bool spends = budget_ends(vcpu, insn, exec);
+    Sealed sealed{ terminator, std::nullopt, {} };
 
-    self.build.thread_ends = self.build.thread_ends || closes;
-    self.spends = budget_ends(vcpu, insn, exec);
-    seal_terminator(hold, vcpu, terminator,
-                    exec->has_vector ? std::optional<uint64_t>(exec->vector) : std::nullopt);
+    if (exec->has_vector) {
+        sealed.vector = exec->vector;
+    }
     // What a completed system call changed beside its stated destinations has no place in the
-    // block's template: it follows the call's entry as its thread's update, in the segments
-    // that hold the thread's file.
+    // block's template: it follows the call's entry as its thread's update.
     // PLAN 02 §3.2: "return value and whatever else it wrote) are recorded as the syscall's
     // destinations"
     if (exec->n_changed != 0 && regdata) {
-        emit::update(*self.ctx.thread,
-                     register_rows(exec->changed, exec->changed_values, exec->n_changed));
+        sealed.changed = register_rows(exec->changed, exec->changed_values, exec->n_changed);
     }
+    self.build.thread_ends = self.build.thread_ends || closes;
+    seal_terminator(hold, vcpu, sealed);
     // PLAN 02 §8.5: "on the whole block that completes its budget, so it lands exactly where a
     // BBV-cut schedule put it (§8.2); END closes on the whole block it fired in."
     if (closes) {
         close_at_end(hold, vcpu);
-    } else if (self.spends) {
+    } else if (spends) {
         close_at_budget(hold, vcpu);
     }
 }

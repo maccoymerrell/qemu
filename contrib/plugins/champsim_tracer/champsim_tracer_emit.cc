@@ -187,12 +187,18 @@ void regfile(const Thread &thread, const RegFile &regs, uint64_t after, uint64_t
 // An update is for the segments that hold the thread's file.  One opened since is owed the whole
 // file (`Thread::stated`), which states what changed: an update ahead of it there would be the
 // thread's first record in the segment, and no full file.
+void update(Segment &segment, const Thread &thread, const RegFile &rows)
+{
+    if (!rows.empty() && segment.ordinal <= thread.stated) {
+        place_regfile(segment, thread, rows);
+    }
+}
+
+// PLAN 02 §9.4: "wherever its registers change with no instruction to show it (§3.4, §4)"
 void update(const Thread &thread, const RegFile &rows)
 {
     for (const std::unique_ptr<Segment> &segment : tracer().segments) {
-        if (segment->ordinal <= thread.stated) {
-            place_regfile(*segment, thread, rows);
-        }
+        update(*segment, thread, rows);
     }
 }
 
@@ -205,12 +211,12 @@ void devio_start(Segment &segment, const DevioRequest &req, const Thread *owner)
     segment.encoder->devio_start(req, owner);
 }
 
-void devio_start(const DevioRequest &req, const Thread *owner, uint64_t upto)
+// PLAN 04 §3.9: "`regfile(thread, regs)`, `devio_start(req, owner?)`, `devio_stop(id)`: straight
+// through."
+void devio_start(const DevioRequest &req, const Thread *owner)
 {
     for (const std::unique_ptr<Segment> &segment : tracer().segments) {
-        if (segment->ordinal <= upto) {
-            devio_start(*segment, req, owner);
-        }
+        devio_start(*segment, req, owner);
     }
 }
 

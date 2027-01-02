@@ -262,6 +262,19 @@ void finalize(Segment &segment)
     write_stats(segment.name, segment.counters, *segment.close, segment.writer->error(), times);
 }
 
+namespace {
+
+// How many entries sealed in the segment are held back from it still: terminators' entries,
+// each behind its wrong path.
+// PLAN 02 §8.3: "its complete trace, and a region's trace is the same whether traced alone or as
+// one of N"
+uint64_t held_still(const Segment &segment)
+{
+    return segment.counters.entries_held - segment.counters.entries_released;
+}
+
+} // namespace
+
 // PLAN 02 §8.5: "A segment closes by exactly one of: its budget; END; program exit (user mode);"
 // BUDGET closes the segments marked for it whose last block has sealed and leaves the others
 // open; every other reason closes every open segment.
@@ -270,25 +283,78 @@ void close_segment(Close reason)
     Tracer &state = tracer();
     std::vector<std::unique_ptr<Segment>> open;
     std::string error;
+    // PLAN 04 §3.11: "a non-zero status or a short write closes the segment with the write error
+    // as its reason and the run exits non-zero"
+    auto finish = [&error](Segment &segment) {
+        finalize(segment);
+        if (error.empty()) {
+            error = segment.writer->error();
+        }
+    };
 
     for (std::unique_ptr<Segment> &segment : state.segments) {
         // PLAN 03 §T7: "this block is the last; after its terminator seals, close with `BUDGET`"
-        if (reason == Close::BUDGET &&
-            (segment->close != Close::BUDGET || segment->closer != nullptr)) {
+        if (reason == Close::BUDGET && !segment->sealing) {
             open.push_back(std::move(segment));
             continue;
         }
         segment->close = reason;
-        finalize(*segment);
-        if (error.empty()) {
-            error = segment->writer->error();
+        // A budget met while entries sealed in the segment are held: the segment takes nothing
+        // more but those, and is finalized behind the last of them (entry_released).
+        // PLAN 02 §8.3: "its complete trace, and a region's trace is the same whether traced alone
+        // or as one of N"
+        if (reason == Close::BUDGET && held_still(*segment) != 0) {
+            segment->counters.closes_awaited++;
+            state.awaited.push_back(std::move(segment));
+            continue;
         }
+        finish(*segment);
     }
     state.segments = std::move(open);
     state.live = state.segments.size();
     set_due();
     if (!error.empty()) {
         fail_run(error);
+    }
+}
+
+// PLAN 03 §T7: "overlapping regions are open at once, each receiving every entry and excursion
+// independently"
+Segment *taking(uint64_t ordinal)
+{
+    Tracer &state = tracer();
+
+    for (const std::vector<std::unique_ptr<Segment>> *some : { &state.segments, &state.awaited }) {
+        for (const std::unique_ptr<Segment> &segment : *some) {
+            if (segment->ordinal == ordinal) {
+                return segment.get();
+            }
+        }
+    }
+    return nullptr;
+}
+
+// PLAN 02 §8.3: "its complete trace, and a region's trace is the same whether traced alone or as
+// one of N"
+void entry_released(Segment &segment)
+{
+    Tracer &state = tracer();
+    const auto same = [&segment](const std::unique_ptr<Segment> &other) {
+        return other.get() == &segment;
+    };
+
+    segment.counters.entries_released++;
+    auto waits = std::find_if(state.awaited.begin(), state.awaited.end(), same);
+
+    if (waits == state.awaited.end() || held_still(segment) != 0) {
+        return;
+    }
+    std::unique_ptr<Segment> last = std::move(*waits);
+
+    state.awaited.erase(waits);
+    finalize(*last);
+    if (!last->writer->error().empty()) {
+        fail_run(last->writer->error());
     }
 }
 
@@ -461,14 +527,14 @@ bool budget_ends(unsigned int vcpu, const Insn *insn, const InsnExec *exec)
     bool ends = false;
 
     for (const std::unique_ptr<Segment> &segment : tracer().segments) {
-        if (segment->close != Close::BUDGET || segment->closer != self.ctx.thread ||
-            segment->last_block != self.build.start_pc) {
+        if (segment->close != Close::BUDGET || segment->sealing ||
+            segment->closer != self.ctx.thread || segment->last_block != self.build.start_pc) {
             continue;
         }
         if (insn->kind == KIND_SELFLOOP && exec->taken) {
             segment->last_block = insn->pc;
         } else {
-            segment->closer = nullptr;
+            segment->sealing = vcpu;
             ends = true;
         }
     }
@@ -482,10 +548,9 @@ void close_at_budget(std::unique_lock<std::mutex> &hold, unsigned int vcpu)
 {
     Tracer &state = tracer();
     auto done = [](const std::unique_ptr<Segment> &segment) {
-        return segment->close == Close::BUDGET && segment->closer == nullptr;
+        return segment->sealing.has_value();
     };
 
-    vcpu_of(vcpu).spends = false;
     if (state.schedule.next < state.schedule.regions.size() ||
         !std::all_of(state.segments.begin(), state.segments.end(), done)) {
         close_segment(Close::BUDGET);
@@ -525,6 +590,8 @@ void alarm_unopened()
 }
 
 // PLAN 03 §T7: "every thread still live ends here (`thread_end` on its final entry)"
+// No segment waits past it: with the vCPUs stopped outside the tracer no wrong path runs with
+// an entry held behind it.
 void end_run(Close reason)
 {
     alarm_unopened();
@@ -587,7 +654,8 @@ void machine_ends(Close reason)
     {
         std::lock_guard<std::mutex> hold(state.lock);
 
-        if (state.segments.empty() && state.latches.vaddrs.empty()) {
+        // A segment that waits for a held entry is a window open still.
+        if (state.segments.empty() && state.awaited.empty() && state.latches.vaddrs.empty()) {
             return;
         }
         if (state.closing.exchange(true)) {

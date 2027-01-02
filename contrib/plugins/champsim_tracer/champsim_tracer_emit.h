@@ -106,15 +106,17 @@ void push(Segment &segment, const Entry &entry);
 void regfile(const Thread &thread, const RegFile &regs, uint64_t after,
              uint64_t upto = UINT64_MAX);
 // The registers of a thread that changed with no instruction to show it, for the segments that
-// hold the thread's file: one opened since is owed the whole file instead.
+// hold the thread's file: one opened since is owed the whole file instead.  What a call changed
+// follows the call's entry in each segment that took the entry, one at a time; with no row
+// there is nothing to write.
 // PLAN 02 §9.4: "wherever its registers change with no instruction to show it (§3.4, §4)"
 void update(const Thread &thread, const RegFile &rows);
-// A device request's start, with the thread whose store published it or none, in the segments
-// opened up to the `upto`-th of the run, those open as the request started, or in one segment;
-// and its completion, in the segments that hold its start.
+void update(Segment &segment, const Thread &thread, const RegFile &rows);
+// A device request's start, with the thread whose store published it or none, in every open
+// segment or in one segment; and its completion, in the segments that hold its start.
 // PLAN 02 §5.5: "Each disk request is recorded at its start (id, direction, length, block number)
 // and at its completion, attributed to the thread whose store published it."
-void devio_start(const DevioRequest &req, const Thread *owner, uint64_t upto = UINT64_MAX);
+void devio_start(const DevioRequest &req, const Thread *owner);
 void devio_start(Segment &segment, const DevioRequest &req, const Thread *owner);
 void devio_stop(uint64_t id);
 

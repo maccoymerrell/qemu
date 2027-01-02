@@ -73,6 +73,11 @@ std::string stats_text(const Counters &counters, Close close, const std::string 
     line("access_overflows", std::to_string(counters.access_overflows));
     line("excluded_handlers", std::to_string(counters.excluded_handlers));
     line("returns_without_level", std::to_string(counters.returns_without_level));
+    // PLAN 04 §3.12: "written to `<name>.stats.log` at finalize with the segment's `close`, run
+    // time and close time reported separately (01 §3.12)."
+    line("entries_held", std::to_string(counters.entries_held));
+    line("entries_released", std::to_string(counters.entries_released));
+    line("closes_awaited", std::to_string(counters.closes_awaited));
     line("unopened_regions", std::to_string(counters.unopened_regions));
     line("static_skips", std::to_string(counters.static_skips));
     line("rerun_sessions", std::to_string(counters.rerun_sessions));

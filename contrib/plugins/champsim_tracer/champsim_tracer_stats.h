@@ -92,7 +92,15 @@ struct Counters {
     Counter access_overflows{0};
     Counter excluded_handlers{0};           // handler excursions excluded (02 §4)
     Counter returns_without_level{0};       // an exception return with no open level (03 T4)
-    Counter spans_bounded{0};               // kernel spans named at their holding bound (03 T4)
+    // The entries sealed in the segment and held back from it (a terminator's while its wrong
+    // path runs), and those of them written since; and whether its budget closed while one was
+    // held still.
+    // No entry was lost where the first two agree.
+    // PLAN 02 §8.3: "its complete trace, and a region's trace is the same whether traced alone or
+    // as one of N"
+    Counter entries_held{0};
+    Counter entries_released{0};
+    Counter closes_awaited{0};
     // PLAN 03 §T4: "Each: one line per segment, a counter, a flag in the segment-close record."
     Counter alerts[ALERT_COUNT]{};
     // PLAN 02 §8.3: "If the run ends before the last scheduled region is traced, the tracer

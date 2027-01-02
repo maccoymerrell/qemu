@@ -320,7 +320,6 @@ struct Context {
     bool entered_gated = false;
 };
 
-// there; an entry that was cut has none in any.
 // The doorbells the emulator told, each under the number it gave it, and whose store each was:
 // a thread's, or no traced work's (an ungated context, a handler left out).  The last KEPT are
 // kept: a request that names an older doorbell has no owner.
@@ -332,7 +331,6 @@ struct Doorbells {
     struct Rung {
         uint64_t number = 0;                // the emulator's, which is never 0
         const Thread *thread = nullptr;
-        uint64_t upto = 0;                  // the last segment opened as it was issued
     };
     std::array<Rung, KEPT> rung{};
 };

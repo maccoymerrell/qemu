@@ -110,10 +110,13 @@ struct Segment {
     // PLAN 03 §T9: "segment finalize | `END` with the entry count"
     EmitState emit;
     std::optional<Close> close;             // the reason, once the segment is to close
-    // Under BUDGET, the thread whose block is the segment's last and where that block starts,
-    // until the block's terminator has sealed.
+    // Under BUDGET, the thread whose block is the segment's last and where that block starts;
+    // then, from that block's end to the close, the vCPU that seals it: its entry of the block
+    // is the thread's last in the segment, and the close that follows its seal is the
+    // segment's.  What another vCPU seals up to that close is the segment's as well.
     // PLAN 03 §T7: "this block is the last; after its terminator seals, close with `BUDGET`"
     const Thread *closer = nullptr;
+    std::optional<unsigned int> sealing;
     uint64_t last_block = 0;
     bool warmed = false;                    // the position has crossed the end of the warmup
     std::string name;                       // the trace's file, less its `.cst`
@@ -239,8 +242,6 @@ struct Vcpu {
     uint64_t seen = 0;
     uint64_t restarts = 0;
     uint64_t awaited = 0;
-    // The entry about to be sealed is the last of the segments whose budget its block completed.
-    bool spends = false;
 };
 
 // The record of vCPU `vcpu`.  The table is champsim_tracer.cc's, which allocates a record in
@@ -347,6 +348,12 @@ struct Tracer {
     // PLAN 03 §T7: "overlapping regions are open at once, each receiving every entry and
     // excursion independently"
     std::vector<std::unique_ptr<Segment>> segments;
+    // The segments whose budget closed while entries sealed in them were held (a terminator's
+    // during its excursion): closed to everything but those entries, and finalized behind the
+    // last of them.
+    // PLAN 02 §8.3: "its complete trace, and a region's trace is the same whether traced alone or
+    // as one of N"
+    std::vector<std::unique_ptr<Segment>> awaited;
     // The segments opened so far.  It changes under the lock and is read at every tick without
     // it.
     std::atomic<uint64_t> opened{ 0 };
@@ -589,6 +596,18 @@ void record_mappings(unsigned int vcpu);
 // PLAN 02 §8.5: "A close that stops a thread where no block boundary is coming (the ceiling, a
 // shutdown or a reset with a window open) is a hard error"
 void close_segment(Close reason);
+
+// A segment holds every entry sealed while it was open, and an entry is not always written
+// where it is sealed: a terminator's entry waits for its wrong path, which runs without the
+// lock.  A budget met while such an entry is held does not finalize the segment: the segment
+// leaves the open ones and waits.  It is found by its ordinal as an open one is (taking); and
+// where an entry held for `segment` has been written or left out (entry_released) one that
+// waits is finalized once nothing is held for it.  `segment` may be gone on return.  The caller
+// holds the Tracer's lock.
+// PLAN 02 §8.3: "its complete trace, and a region's trace is the same whether traced alone or as
+// one of N"
+Segment *taking(uint64_t ordinal);
+void entry_released(Segment &segment);
 
 // PLAN 03 §T7: "every thread still live ends here (`thread_end` on its final entry)"
 // Then the encoder writes the end of the body, the templates not yet written and the header.

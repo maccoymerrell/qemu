@@ -51,18 +51,13 @@ struct Minting {
     std::unique_lock<std::mutex> hold;
 };
 
-// The segment of that ordinal, while it is open.  It may close while the lock is let go for a
-// decode, so it is looked up again each time the lock is taken.  The caller holds the lock.
+// The segment of that ordinal, while it takes entries.  The run may end while the lock is let go
+// for a decode, so it is looked up again each time the lock is taken.  The caller holds the lock.
 // PLAN 03 §T7: "overlapping regions are open at once, each receiving every entry and excursion
 // independently"
 Segment *segment_of(uint64_t ordinal)
 {
-    for (const std::unique_ptr<Segment> &segment : tracer().segments) {
-        if (segment->ordinal == ordinal) {
-            return segment.get();
-        }
-    }
-    return nullptr;
+    return taking(ordinal);
 }
 
 // Whether the segment, if it is still open, has neither a template at `pc` nor the knowledge

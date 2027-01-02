@@ -141,10 +141,8 @@ void count_rerun(const Vcpu &self)
 {
     std::lock_guard<std::mutex> hold(tracer().lock);
 
-    for (const std::unique_ptr<Segment> &segment : tracer().segments) {
-        if (segment->ordinal == self.build.recorded) {
-            segment->counters.rerun_sessions++;
-        }
+    if (Segment *segment = taking(self.build.recorded)) {
+        segment->counters.rerun_sessions++;
     }
 }
 

@@ -346,8 +346,13 @@ Template *TemplateStore::find_or_create(uint64_t start_pc, const std::vector<con
     // walks at another privilege.  A template made for one is not the other's, or the path
     // that came first would say what the other's block is.
     // PLAN 02 §6.3: "Turning the wrong path on, or changing `wpdepth`, changes nothing"
+    // A template minted for the PC is no revision of a block that executes: the block gets the
+    // template, and the id, it would have had with nothing minted.
+    // PLAN 02 §9.2: "Nothing is executed: a minted template is exactly a block that never ran,
+    // with no entry and no flag."
     for (Template *known : revisions) {
-        if (known->system == system && is_block(*known, block)) {
+        if (known->origin != Origin::STATIC && known->system == system &&
+            is_block(*known, block)) {
             complete_with(*known, block);
             return known;
         }
@@ -367,6 +372,39 @@ Template *TemplateStore::find_or_create(uint64_t start_pc, const std::vector<con
     revisions.insert(revisions.begin(), tmpl);
     complete_with(*tmpl, block);
     return tmpl;
+}
+
+// PLAN 03 §T8: "If no template at `u` exists in `by_start` and `fetchable(u, ctx.priv)`"
+bool TemplateStore::covers(uint64_t pc) const
+{
+    const auto found = by_start.find(pc);
+
+    return found != by_start.end() && !found->second.empty();
+}
+
+// PLAN 03 §T8: "`decode_at(u)` to the terminator → `Template{ id = next_static_id++, origin =
+// STATIC }`"
+Template *TemplateStore::mint(uint64_t start_pc, std::vector<Insn> &&decoded, bool system)
+{
+    std::vector<const Insn *> block;
+
+    for (Insn &insn : decoded) {
+        minted.push_back(std::move(insn));
+        block.push_back(&minted.back());
+    }
+    return find_or_create(start_pc, block, Origin::STATIC, system);
+}
+
+// PLAN 03 §T8: "STATIC templates are written at finalize; an executed template at the same
+// `start_pc` is written in its place."
+bool TemplateStore::shadowed(const Template &tmpl) const
+{
+    const std::vector<Template *> &revisions = by_start.at(tmpl.start_pc);
+
+    return tmpl.origin == Origin::STATIC &&
+           std::any_of(revisions.begin(), revisions.end(), [](const Template *revision) {
+               return revision->origin != Origin::STATIC;
+           });
 }
 
 namespace {
@@ -541,6 +579,12 @@ void decoded_at(const InsnFacts *facts, size_t n)
     for (size_t i = 0; i < n; i++) {
         tracer().decoded.put(decoded_insn(reg_map(), facts[i], nullptr));
     }
+}
+
+// PLAN 03 §T2: "Append `f` as an `Insn` (`opcode = Vocab[f.word]`) to the template"
+Insn minted_insn(const InsnFacts &facts)
+{
+    return decoded_insn(reg_map(), facts, nullptr);
 }
 
 namespace {

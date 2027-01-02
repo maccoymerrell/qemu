@@ -228,8 +228,10 @@ void finalize(Segment &segment)
     // PLAN 03 §T9: "segment finalize | `END` with the entry count"
     emit::flush(segment);
     segment.encoder->end(segment.emit.entries);
+    // PLAN 03 §T8: "STATIC templates are written at finalize; an executed template at the same
+    // `start_pc` is written in its place."
     for (const auto &held : segment.store.by_id) {
-        if (!held.second->written) {
+        if (!held.second->written && !segment.store.shadowed(*held.second)) {
             unwritten.push_back(held.second.get());
         }
     }

@@ -31,6 +31,9 @@
 #include <memory>
 #include <string>
 #include <unordered_map>
+// PLAN 02 §9.2: "Only bytes a fetch could reach are decoded (§6.4); an address that would fault
+// is skipped and counted."
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -233,6 +236,16 @@ struct TemplateStore {
     uint32_t next_static_id = STATIC_ID_BASE;
     uint64_t wp_bytes = 0;                  // size of the wrong-path-minted templates held
     uint64_t wp_limit = 0;                  // the memory limit on them (02 §8.6)
+    // The instructions of the blocks that never executed.  A decode made for one enters no log
+    // of the run's, so what the run decodes, and what it records, is the same with or without.
+    // PLAN 02 §9.2: "Its id comes from above the executed blocks', so the body is byte-identical
+    // with the option on or off, and one template exists per start PC."
+    std::deque<Insn> minted;
+    // The PCs a block was decoded at for minting and did not end at any byte a fetch reaches:
+    // the decode is made once in the segment.
+    // PLAN 02 §9.2: "Only bytes a fetch could reach are decoded (§6.4); an address that would
+    // fault is skipped and counted."
+    std::unordered_set<uint64_t> unended;
 
     // 03 T2.2: the revision at start_pc that is the block `block`, the instructions an
     // execution's context has from start_pc on (Decoded::block); a new template with the next
@@ -249,6 +262,22 @@ struct TemplateStore {
     // PLAN 03 §T2: "`by_terminator[terminator pc] += template`; `system`, `symbol` from P4"
     Template *find_or_create(uint64_t start_pc, const std::vector<const Insn *> &block,
                              Origin origin, bool system);
+
+    // Whether a template starts at `pc`: an executed block's, or one minted there.
+    // PLAN 03 §T8: "If no template at `u` exists in `by_start` and `fetchable(u, ctx.priv)`"
+    bool covers(uint64_t pc) const;
+    // The block `decoded`, which starts at `start_pc`, never executed, and no template covers
+    // it: its instructions are the store's from here, and its template takes the next id above
+    // the executed blocks'.  No execution selects that template: a block that executes at its
+    // PC later has a template of its own, with the id it would have had without this one.
+    // PLAN 03 §T8: "`decode_at(u)` to the terminator → `Template{ id = next_static_id++, origin =
+    // STATIC }`"
+    Template *mint(uint64_t start_pc, std::vector<Insn> &&decoded, bool system);
+    // Whether `tmpl` was minted for a PC a block has executed at since: the executed block's
+    // template is the one at that PC, and the minted one is not written.
+    // PLAN 03 §T8: "STATIC templates are written at finalize; an executed template at the same
+    // `start_pc` is written in its place."
+    bool shadowed(const Template &tmpl) const;
 
 private:
     bool is_block(Template &tmpl, const std::vector<const Insn *> &block) const;
@@ -269,6 +298,11 @@ void translate(qemu_plugin_id_t id, struct qemu_plugin_tb *tb);
 // PLAN 04 §2.1: "runs the same translator in decode-only mode (`CF_NO_GOTO_TB`, no code
 // generation retained, no execution)"
 void decoded_at(const InsnFacts *facts, size_t n);
+
+// One instruction of a decode made for a block that never executed, as the plugin keeps it.  It
+// enters no log: the caller gives the whole block to a store (TemplateStore::mint).
+// PLAN 03 §T2: "Append `f` as an `Insn` (`opcode = Vocab[f.word]`) to the template"
+Insn minted_insn(const InsnFacts &facts);
 
 // T5, at a correct-path terminator seal: one more run of the entry's template, one more visit of
 // the target its outcome names.

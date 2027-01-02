@@ -37,7 +37,7 @@ namespace champsim_tracer {
 enum class Member : uint8_t { BODY, TEMPLATES, HEADER, MAPPINGS };
 constexpr unsigned int MEMBER_COUNT = 4;
 
-// One run of a member's bytes, handed over whole.
+// Bytes of a member, handed over whole: a record, or a run of them.
 using Buffer = std::vector<uint8_t>;
 
 // Whether `path` can be the container: the writer seeks back into it, so it must be a file a
@@ -66,9 +66,11 @@ public:
     Writer(const Writer &) = delete;
     Writer &operator=(const Writer &) = delete;
 
-    // Queue `buf` as the next bytes of `member`; blocks while the queue is full.  The producers
-    // are serialised by the emitter's lock, so the queue has one producer at a time.  False
-    // once a write has failed: the bytes are dropped, and the caller closes the segment.
+    // Take `buf` as the next bytes of `member`.  A member's bytes are gathered and queued for
+    // the writer thread a run at a time; a call that completes a run blocks while the queue is
+    // full.  The producers are serialised by the emitter's lock, so the queue has one producer
+    // at a time.  False once a write has failed: the bytes are dropped, and the caller closes
+    // the segment.
     bool write(Member member, Buffer buf);
 
     // The first write error, empty while there has been none.

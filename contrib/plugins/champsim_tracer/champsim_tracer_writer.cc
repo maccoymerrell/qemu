@@ -67,6 +67,10 @@ namespace {
 // header per member, zero-padded to 512-byte boundaries, two trailing zero blocks at end)."
 const size_t BLOCK = 512;
 const size_t QUEUE_DEPTH = 64;
+// A member's bytes go to the writer thread a run of this many at a time: a record handed over
+// on its own costs the thread a wake and the sink a write of its own.
+// PLAN 01 §3.12: "A tracer that takes hours for a meaningful region is unusable"
+const size_t RUN_BYTES = 64 * 1024;
 
 const char *const MEMBER_NAMES[MEMBER_COUNT] = { "body", "templates", "header", "mappings" };
 
@@ -237,6 +241,7 @@ struct Writer::Impl {
     std::condition_variable not_full;
     std::condition_variable not_empty;
     std::deque<Item> queue;
+    Buffer gathered[MEMBER_COUNT];  // each member's bytes not queued yet: the run in the making
     std::string first_error;
     bool finished = false;
     std::thread thread;
@@ -245,6 +250,7 @@ struct Writer::Impl {
     void fail(const std::string &what);
     void run();
     Item pop();
+    bool queue_run(std::unique_lock<std::mutex> &guard, Member member);
     void put(Member member, const Buffer &buf);
     bool open_sink(Member member);
     bool start_compressor(Sink &sink, const std::string &command, const char *what);
@@ -608,18 +614,35 @@ Writer::~Writer()
     finish();
 }
 
+// Queue what is gathered of `member` as one run, waiting while the queue is full.  False once
+// a write has failed: the run is dropped.
+// PLAN 04 §3.11: "a bounded SPSC queue of buffers; `write(member, buf)` blocks when full"
+bool Writer::Impl::queue_run(std::unique_lock<std::mutex> &guard, Member member)
+{
+    Buffer &run = gathered[unsigned(member)];
+
+    not_full.wait(guard, [this] { return queue.size() < QUEUE_DEPTH; });
+    if (!first_error.empty()) {
+        run.clear();
+        return false;
+    }
+    queue.push_back(Item{ false, member, std::move(run) });
+    run.clear();
+    not_empty.notify_one();
+    return true;
+}
+
 // PLAN 04 §3.11: "`write(member, buf)` blocks when full (02 §8.6: a slow sink slows the run)"
 bool Writer::write(Member member, Buffer buf)
 {
     std::unique_lock<std::mutex> guard(impl_->lock);
+    Buffer &run = impl_->gathered[unsigned(member)];
 
-    impl_->not_full.wait(guard, [this] { return impl_->queue.size() < QUEUE_DEPTH; });
     if (!impl_->first_error.empty() || impl_->finished) {
         return false;
     }
-    impl_->queue.push_back(Item{ false, member, std::move(buf) });
-    impl_->not_empty.notify_one();
-    return true;
+    run.insert(run.end(), buf.begin(), buf.end());
+    return run.size() < RUN_BYTES || impl_->queue_run(guard, member);
 }
 
 std::string Writer::error() const
@@ -632,12 +655,18 @@ std::string Writer::error() const
 std::string Writer::finish()
 {
     {
-        std::lock_guard<std::mutex> guard(impl_->lock);
+        std::unique_lock<std::mutex> guard(impl_->lock);
 
         if (impl_->finished) {
             return impl_->first_error;
         }
         impl_->finished = true;
+        // PLAN 02 §8.6: "a trace that lost bytes never presents as complete"
+        for (unsigned int member = 0; member < MEMBER_COUNT; member++) {
+            if (!impl_->gathered[member].empty()) {
+                impl_->queue_run(guard, Member(member));
+            }
+        }
         impl_->queue.push_back(Item{ true, Member::BODY, {} });
         impl_->not_empty.notify_one();
     }

@@ -765,6 +765,11 @@ bool x86_cpu_tlb_fill(CPUState *cs, vaddr addr, int size,
                      offsetof(struct vmcb, control.exit_info_2),
                      err.cr2);
     } else {
+        /*
+         * PLAN 02 §4: "every register that differs from the departure
+         * state is recorded as a register-file update"
+         */
+        plugin_raise_writes(cs, &env->cr[2], sizeof(env->cr[2]));
         env->cr[2] = err.cr2;
     }
     raise_exception_err_ra(env, err.exception_index, err.error_code, retaddr);

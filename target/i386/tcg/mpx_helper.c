@@ -33,6 +33,14 @@
 void helper_bndck(CPUX86State *env, uint32_t fail)
 {
     if (unlikely(fail)) {
+        /*
+         * PLAN 02 §4: "every register that differs from the departure
+         * state is recorded as a register-file update"
+         * BNDSTATUS is written where #BR is raised, here and at the two
+         * table lookups below.
+         */
+        plugin_raise_writes(env_cpu(env), &env->bndcs_regs.sts,
+                            sizeof(env->bndcs_regs.sts));
         env->bndcs_regs.sts = 1;
         raise_exception_ra(env, EXCP05_BOUND, GETPC());
     }
@@ -56,6 +64,8 @@ static uint64_t lookup_bte64(CPUX86State *env, uint64_t base, uintptr_t ra)
     bde = (extract64(base, 20, 28) << 3) + (bndcsr & TARGET_PAGE_MASK);
     bt = cpu_ldq_data_ra(env, bde, ra);
     if ((bt & 1) == 0) {
+        plugin_raise_writes(env_cpu(env), &env->bndcs_regs.sts,
+                            sizeof(env->bndcs_regs.sts));
         env->bndcs_regs.sts = bde | 2;
         raise_exception_ra(env, EXCP05_BOUND, ra);
     }
@@ -76,6 +86,8 @@ static uint32_t lookup_bte32(CPUX86State *env, uint32_t base, uintptr_t ra)
     bde = (extract32(base, 12, 20) << 2) + (bndcsr & TARGET_PAGE_MASK);
     bt = cpu_ldl_data_ra(env, bde, ra);
     if ((bt & 1) == 0) {
+        plugin_raise_writes(env_cpu(env), &env->bndcs_regs.sts,
+                            sizeof(env->bndcs_regs.sts));
         env->bndcs_regs.sts = bde | 2;
         raise_exception_ra(env, EXCP05_BOUND, ra);
     }

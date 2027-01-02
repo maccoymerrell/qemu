@@ -269,9 +269,22 @@ void cpu_loop(CPUX86State *env)
                 env->regs[R_EAX] = ret;
             }
             break;
-        case EXCP_VSYSCALL:
+        case EXCP_VSYSCALL: {
+            /*
+             * PLAN 02 §9.4: "register file at its first appearance in a
+             * segment and wherever its registers change with no"
+             * No instruction of the vsyscall page runs: the OS answers the
+             * fetch with the call's result and a return to the caller.  It
+             * is queued as the transfer a sigreturn is, the registers the
+             * OS left changed and the PC it leaves the thread at.  A call
+             * it refuses changes none, and the signal says so.
+             */
+            GByteArray *before = plugin_regfile_snapshot(cs);
+
             emulate_vsyscall(env);
+            plugin_os_transfer(cs, EVENT_SIGRETURN, env->eip, before);
             break;
+        }
 #endif
         case EXCP0B_NOSEG:
         case EXCP0C_STACK:

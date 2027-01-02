@@ -29,10 +29,23 @@
 #include "seg_helper.h"
 #include "access.h"
 /*
- * PLAN 02a §2: "Nothing an instruction's implementation does beyond the
- * architecture is reported: no merge reads, no temporaries"
+ * PLAN 04 §2.3: "each target's exception-return instruction helper
+ * (`helper_iret_protected`/`helper_sysret`/`helper_sysexit`,"
  */
 #include "qemu/plugin.h"
+
+/*
+ * PLAN 04 §2.3: "after the new state is in place; `user_sp` when the new
+ * privilege is `PRIV_USER`"
+ * The state an exception return put in place leaves the processor at CS's
+ * base plus EIP.
+ */
+static void x86_exc_returned(CPUX86State *env)
+{
+#ifndef CONFIG_USER_ONLY
+    plugin_exc_return(env_cpu(env), env->segs[R_CS].base + env->eip);
+#endif
+}
 
 #ifdef TARGET_X86_64
 #define SET_ESP(val, sp_mask)                                   \
@@ -1154,6 +1167,11 @@ void helper_sysret(CPUX86State *env, int dflag)
                                DESC_S_MASK | (3 << DESC_DPL_SHIFT) |
                                DESC_W_MASK | DESC_A_MASK);
     }
+    /*
+     * PLAN 04 §2.3: "each target's exception-return instruction helper
+     * (`helper_iret_protected`/`helper_sysret`/`helper_sysexit`,"
+     */
+    x86_exc_returned(env);
 }
 
 /* real mode interrupt */
@@ -2018,6 +2036,11 @@ void helper_iret_real(CPUX86State *env, int shift)
     }
     cpu_load_eflags(env, new_eflags, eflags_mask);
     env->hflags2 &= ~HF2_NMI_MASK;
+    /*
+     * PLAN 04 §2.3: "each target's exception-return instruction helper
+     * (`helper_iret_protected`/`helper_sysret`/`helper_sysexit`,"
+     */
+    x86_exc_returned(env);
 }
 
 static inline void validate_seg(CPUX86State *env, X86Seg seg_reg, int cpl)
@@ -2298,6 +2321,11 @@ void helper_iret_protected(CPUX86State *env, int shift, int next_eip)
         helper_ret_protected(env, shift, 1, 0, GETPC());
     }
     env->hflags2 &= ~HF2_NMI_MASK;
+    /*
+     * PLAN 04 §2.3: "each target's exception-return instruction helper
+     * (`helper_iret_protected`/`helper_sysret`/`helper_sysexit`,"
+     */
+    x86_exc_returned(env);
 }
 
 void helper_lret_protected(CPUX86State *env, int shift, int addend)
@@ -2310,6 +2338,15 @@ void helper_sysenter(CPUX86State *env)
     if (env->sysenter_cs == 0) {
         raise_exception_err_ra(env, EXCP0D_GPF, 0, GETPC());
     }
+#ifndef CONFIG_USER_ONLY
+    /*
+     * PLAN 04 §2.3: "each target's synchronous exception delivery (x86
+     * `do_interrupt_all` for faults/traps,"
+     * SYSENTER enters the kernel itself, with no exception: its entry is
+     * made here, and the instruction retires into it.
+     */
+    plugin_exc_departs(env_cpu(env));
+#endif
     env->eflags &= ~(VM_MASK | IF_MASK | RF_MASK);
 
 #ifdef TARGET_X86_64
@@ -2336,6 +2373,9 @@ void helper_sysenter(CPUX86State *env)
                            DESC_W_MASK | DESC_A_MASK);
     env->regs[R_ESP] = env->sysenter_esp;
     env->eip = env->sysenter_eip;
+#ifndef CONFIG_USER_ONLY
+    plugin_exc_entered(env_cpu(env), false);
+#endif
 }
 
 void helper_sysexit(CPUX86State *env, int dflag)
@@ -2375,6 +2415,11 @@ void helper_sysexit(CPUX86State *env, int dflag)
     }
     env->regs[R_ESP] = env->regs[R_ECX];
     env->eip = env->regs[R_EDX];
+    /*
+     * PLAN 04 §2.3: "each target's exception-return instruction helper
+     * (`helper_iret_protected`/`helper_sysret`/`helper_sysexit`,"
+     */
+    x86_exc_returned(env);
 }
 
 target_ulong helper_lsl(CPUX86State *env, target_ulong selector1)

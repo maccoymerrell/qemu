@@ -6884,6 +6884,22 @@ static void i386_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
      * Detect entry into the vsyscall page and invoke the syscall.
      */
     if ((dc->base.pc_next & TARGET_PAGE_MASK) == TARGET_VSYSCALL_PAGE) {
+        /*
+         * PLAN 02 §3.1: "An **instruction-fetch fault** inside a block has
+         * no instruction"
+         * The page has no memory behind it, and nothing is fetched from
+         * it: the OS answers the fetch.  Under a plugin there is therefore
+         * no instruction here to state, whose bytes would be read where
+         * there are none, and the exception leaves the translation as a
+         * fetch fault does.  The page is entered by a branch alone, so
+         * this is a block's first instruction and nothing before it is
+         * owed its execution.
+         */
+        insn_facts_no_fetch(dc->base.num_insns - 1);
+        if (dc->base.plugin_enabled) {
+            assert(dc->base.num_insns == 1);
+            raise_exception(cpu_env(cpu), EXCP_VSYSCALL);
+        }
         gen_exception(dc, EXCP_VSYSCALL);
         dc->base.pc_next = dc->pc + 1;
         return;

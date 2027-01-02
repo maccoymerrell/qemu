@@ -2002,6 +2002,14 @@ typedef struct CPUArchState {
     int exception_is_int;
     target_ulong exception_next_eip;
     /*
+     * Of an exception an instruction makes to call through the interrupt
+     * table: what a plugin was being told the instruction's accesses with
+     * when it raised, which its delivery's are told with too.
+     * PLAN 02a §2: "**Each memory access as it happens**: address, size,
+     * direction, and the value moved"
+     */
+    void *exception_mem;
+    /*
      * Of a debug exception: whether it is a trap, which reports what has
      * completed and resumes after it, or a fault, whose instruction executes
      * again.  Its conditions share one vector, and DR6 keeps what earlier
@@ -2566,9 +2574,14 @@ void cpu_x86_update_cr3(CPUX86State *env, target_ulong new_cr3);
 /*
  * PLAN 02 §5.4: "An address space is a set of page tables. The ASID tags its
  * TLB entries"
- * x86_cr3_root(): the base of the page tables CR3 names.
+ * x86_cr3_root(): the base of the page tables CR3 names.  A place that
+ * loads CR3 beside the registers that say how it is read (cpu_x86_load_cr3())
+ * reads the root before it begins and gives it to x86_root_was() once its
+ * state is in place.
  */
 uint64_t x86_cr3_root(CPUX86State *env);
+void cpu_x86_load_cr3(CPUX86State *env, target_ulong new_cr3);
+void x86_root_was(CPUX86State *env, uint64_t was);
 void cpu_x86_update_cr4(CPUX86State *env, uint32_t new_cr4);
 void cpu_x86_update_dr7(CPUX86State *env, uint32_t new_dr7);
 

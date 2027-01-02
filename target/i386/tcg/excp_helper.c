@@ -24,6 +24,11 @@
 #include "system/runstate.h"
 #include "exec/helper-proto.h"
 #include "helper-tcg.h"
+/*
+ * PLAN 02a §2: "**Each memory access as it happens**: address, size,
+ * direction, and the value moved"
+ */
+#include "qemu/plugin.h"
 
 G_NORETURN void helper_raise_interrupt(CPUX86State *env, int intno,
                                           int next_eip_addend)
@@ -107,6 +112,13 @@ void raise_interrupt2(CPUX86State *env, int intno,
     env->error_code = error_code;
     env->exception_is_int = is_int;
     env->exception_next_eip = env->eip + next_eip_addend;
+    /*
+     * INT n's delivery is the instruction's own work, as a far call's is;
+     * a fault's is not the faulting instruction's.
+     * PLAN 02a §2: "**Each memory access as it happens**: address, size,
+     * direction, and the value moved"
+     */
+    env->exception_mem = is_int ? qemu_plugin_mem_hold(cs) : NULL;
     cpu_loop_exit_restore(cs, retaddr);
 }
 
@@ -169,6 +181,12 @@ G_NORETURN void helper_icebp(CPUX86State *env)
     env->error_code = 0;
     env->exception_is_int = 0;
     env->exception_next_eip = env->eip;
+    /*
+     * Its delivery is the instruction's, as INT n's is (raise_interrupt2()).
+     * PLAN 02a §2: "**Each memory access as it happens**: address, size,
+     * direction, and the value moved"
+     */
+    env->exception_mem = qemu_plugin_mem_hold(cs);
     cpu_loop_exit(cs);
 }
 

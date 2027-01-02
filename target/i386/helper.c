@@ -29,6 +29,11 @@
 #include "kvm/kvm_i386.h"
 #endif
 #include "qemu/log.h"
+/*
+ * PLAN 04 §2.3: "the committed root write: x86 `cpu_x86_update_cr3`; Arm
+ * `TTBR0_EL1` write"
+ */
+#include "qemu/plugin.h"
 #ifdef CONFIG_TCG
 #include "tcg/insn-start-words.h"
 /*
@@ -192,9 +197,30 @@ uint64_t x86_cr3_root(CPUX86State *env)
     return env->cr[3] & 0xfffff000;
 }
 
-/* XXX: in legacy PAE mode, generate a GPF if reserved bits are set in
-   the PDPT */
-void cpu_x86_update_cr3(CPUX86State *env, target_ulong new_cr3)
+/*
+ * PLAN 02a §3: "**A committed change of the address space governing
+ * execution** (the root register write that takes effect), with the new value"
+ * The root that governed was @was, and the one that governs now is told if
+ * it is another.  A write of the PCID alone, or of the root CR3 holds,
+ * changes no root.
+ */
+void x86_root_was(CPUX86State *env, uint64_t was)
+{
+#ifndef CONFIG_USER_ONLY
+    if (x86_cr3_root(env) != was) {
+        plugin_as_change(env_cpu(env));
+    }
+#endif
+}
+
+/*
+ * CR3 loaded among the registers that say how it is read: a world switch
+ * (VMRUN, a #VMEXIT, the return from system management mode) writes CR0, CR4
+ * and EFER beside it, and the root that governs is the one they give
+ * together.  Such a place reads the root before it begins (x86_cr3_root())
+ * and gives it to x86_root_was() once its state is in place.
+ */
+void cpu_x86_load_cr3(CPUX86State *env, target_ulong new_cr3)
 {
     env->cr[3] = new_cr3;
     if (env->cr[0] & CR0_PG_MASK) {
@@ -202,6 +228,20 @@ void cpu_x86_update_cr3(CPUX86State *env, target_ulong new_cr3)
                         "CR3 update: CR3=" TARGET_FMT_lx "\n", new_cr3);
         tlb_flush(env_cpu(env));
     }
+}
+
+/* XXX: in legacy PAE mode, generate a GPF if reserved bits are set in
+   the PDPT */
+void cpu_x86_update_cr3(CPUX86State *env, target_ulong new_cr3)
+{
+    /*
+     * PLAN 04 §2.3: "the committed root write: x86 `cpu_x86_update_cr3`; Arm
+     * `TTBR0_EL1` write"
+     */
+    uint64_t was = x86_cr3_root(env);
+
+    cpu_x86_load_cr3(env, new_cr3);
+    x86_root_was(env, was);
 }
 
 void cpu_x86_update_cr4(CPUX86State *env, uint32_t new_cr4)

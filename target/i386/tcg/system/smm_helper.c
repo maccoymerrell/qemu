@@ -22,6 +22,11 @@
 #include "exec/helper-proto.h"
 #include "exec/log.h"
 #include "tcg/helper-tcg.h"
+/*
+ * PLAN 04 §2.3: "each target's exception-return instruction helper
+ * (`helper_iret_protected`/`helper_sysret`/`helper_sysexit`,"
+ */
+#include "qemu/plugin.h"
 
 
 /* SMM support */
@@ -198,6 +203,14 @@ void helper_rsm(CPUX86State *env)
     target_ulong sm_state;
     int i, offset;
     uint32_t val;
+    /*
+     * PLAN 02a §3: "**A committed change of the address space governing
+     * execution** (the root register write that takes effect), with the new
+     * value"
+     * The root that governs after the return is the one the restored CR0,
+     * CR3, CR4 and EFER give together.
+     */
+    uint64_t root_was = x86_cr3_root(env);
 
     sm_state = env->smbase + 0x8000;
 #ifdef TARGET_X86_64
@@ -237,7 +250,7 @@ void helper_rsm(CPUX86State *env)
     helper_set_dr(env, 7, x86_ldl_phys(cs, sm_state + 0x7f60));
 
     cpu_x86_update_cr4(env, x86_ldl_phys(cs, sm_state + 0x7f48));
-    cpu_x86_update_cr3(env, x86_ldq_phys(cs, sm_state + 0x7f50));
+    cpu_x86_load_cr3(env, x86_ldq_phys(cs, sm_state + 0x7f50));
     cpu_x86_update_cr0(env, x86_ldl_phys(cs, sm_state + 0x7f58));
 
     for (i = 0; i < 6; i++) {
@@ -256,7 +269,11 @@ void helper_rsm(CPUX86State *env)
     }
 #else
     cpu_x86_update_cr0(env, x86_ldl_phys(cs, sm_state + 0x7ffc));
-    cpu_x86_update_cr3(env, x86_ldl_phys(cs, sm_state + 0x7ff8));
+    /*
+     * PLAN 04 §2.3: "the committed root write: x86 `cpu_x86_update_cr3`"
+     * The root is told once all of the state is back (x86_root_was()).
+     */
+    cpu_x86_load_cr3(env, x86_ldl_phys(cs, sm_state + 0x7ff8));
     cpu_load_eflags(env, x86_ldl_phys(cs, sm_state + 0x7ff4),
                     ~(CC_O | CC_S | CC_Z | CC_A | CC_P | CC_C | DF_MASK));
     env->eip = x86_ldl_phys(cs, sm_state + 0x7ff0);
@@ -313,6 +330,13 @@ void helper_rsm(CPUX86State *env)
     }
     env->hflags2 &= ~HF2_SMM_INSIDE_NMI_MASK;
     env->hflags &= ~HF_SMM_MASK;
+    x86_root_was(env, root_was);
+    /*
+     * PLAN 04 §2.3: "each target's exception-return instruction helper"
+     * RSM is the return from the handler a system-management interrupt
+     * entered; the PC it returns to is the code segment's base and EIP.
+     */
+    plugin_exc_return(cs, env->segs[R_CS].base + env->eip);
 
     qemu_log_mask(CPU_LOG_INT, "SMM: after RSM\n");
     log_cpu_state_mask(CPU_LOG_INT, CPU(cpu), CPU_DUMP_CCOP);

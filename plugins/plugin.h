@@ -152,4 +152,11 @@ CPUState *plugin_asking_cpu(unsigned int vcpu_index);
  */
 bool plugin_read_guest(CPUState *cpu, vaddr addr, void *buf, size_t len);
 
+/*
+ * PLAN 04 §2.3: "single producer and single consumer, both the owning
+ * vCPU thread; never drops"
+ * The queue of a vCPU that is going, and what it still holds, let go.
+ */
+void plugin_events_free(CPUState *cpu);
+
 #endif /* PLUGIN_H */

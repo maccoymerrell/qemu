@@ -92,6 +92,11 @@ static void plugin_vcpu_cb__simple(CPUState *cpu, enum qemu_plugin_event ev)
     case QEMU_PLUGIN_EV_VCPU_EXIT:
     case QEMU_PLUGIN_EV_VCPU_IDLE:
     case QEMU_PLUGIN_EV_VCPU_RESUME:
+    /*
+     * PLAN 03 §P3: "returns, in order, every event since the last drain. The
+     * queue never drops"
+     */
+    case QEMU_PLUGIN_EV_VCPU_EVENTS_WAITING:
         /* iterate safely; plugins might uninstall themselves at any time */
         QLIST_FOREACH_SAFE_RCU(cb, &plugin.cb_lists[ev], entry, next) {
             qemu_plugin_vcpu_simple_cb_t func = cb->f.vcpu_simple;
@@ -286,6 +291,11 @@ void qemu_plugin_vcpu_exit_hook(CPUState *cpu)
     success = g_hash_table_remove(plugin.cpu_ht, &cpu->cpu_index);
     g_assert(success);
     qemu_rec_mutex_unlock(&plugin.lock);
+    /*
+     * PLAN 04 §2.3: "single producer and single consumer, both the owning
+     * vCPU thread; never drops"
+     */
+    plugin_events_free(cpu);
 }
 
 struct plugin_for_each_args {
@@ -538,6 +548,17 @@ void qemu_plugin_vcpu_idle_cb(CPUState *cpu)
     }
 }
 
+/*
+ * PLAN 03 §P3: "The queue never drops. The plugin drains at the start of
+ * every `after` callback"
+ * Where no `after` is coming for what @cpu's queue holds, its own thread
+ * says so, and a plugin drains there.
+ */
+void qemu_plugin_vcpu_events_waiting_cb(CPUState *cpu)
+{
+    plugin_vcpu_cb__simple(cpu, QEMU_PLUGIN_EV_VCPU_EVENTS_WAITING);
+}
+
 void qemu_plugin_vcpu_resume_cb(CPUState *cpu)
 {
     if (cpu->cpu_index < plugin.num_vcpus) {
@@ -555,6 +576,13 @@ void qemu_plugin_register_vcpu_resume_cb(qemu_plugin_id_t id,
                                          qemu_plugin_vcpu_simple_cb_t cb)
 {
     plugin_register_cb(id, QEMU_PLUGIN_EV_VCPU_RESUME, cb);
+}
+
+void
+qemu_plugin_register_vcpu_events_waiting_cb(qemu_plugin_id_t id,
+                                            qemu_plugin_vcpu_simple_cb_t cb)
+{
+    plugin_register_cb(id, QEMU_PLUGIN_EV_VCPU_EVENTS_WAITING, cb);
 }
 
 void qemu_plugin_register_flush_cb(qemu_plugin_id_t id,

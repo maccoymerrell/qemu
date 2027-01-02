@@ -1416,10 +1416,30 @@ typedef struct Event {
     uint64_t user_sp;
     /* AS_CHANGE: new_root; THREAD_*: thread_handle */
     uint64_t value;
-    /* SIGNAL, SIGRETURN: every register the OS changed, with its value */
+    /*
+     * PLAN 02 §9.4: "wherever its registers change with no instruction to
+     * show it (§3.4, §4)"
+     * SIGNAL, SIGRETURN: every register the OS changed, with its value;
+     * EXC_ENTER, INT_ENTER: every register the delivery changed
+     */
     uint16_t n_changed;
     const RegRef *changed;
     const uint8_t (*changed_values)[QEMU_PLUGIN_VALUE_MAX];
+    /*
+     * PLAN 02 §4: "every register that differs from the departure state is
+     * recorded as a register-file update"
+     * PLAN 02 §5.3: "A thread first seen at a return to user with no
+     * matching entry (exec, clone, a reused stack) is recorded with its full
+     * register file."
+     * Every declared register at the event's instant, in the order declared:
+     * EXC_ENTER and INT_ENTER the state departed, EXC_RETURN the state
+     * returned to, THREAD_CREATE the state the new thread starts in.  The
+     * plugin applies an event at the callback after it, when an instruction
+     * may already have run, so the file of the instant travels with it.
+     */
+    uint16_t n_regs;
+    const RegRef *regs;
+    const uint8_t (*reg_values)[QEMU_PLUGIN_VALUE_MAX];
 } Event;
 
 QEMU_PLUGIN_API
@@ -1429,6 +1449,20 @@ void qemu_plugin_cpu_events_set(unsigned int vcpu_index, bool on);
 QEMU_PLUGIN_API
 const Event *qemu_plugin_drain_cpu_events(unsigned int vcpu_index,
                                           size_t *n);
+
+/*
+ * PLAN 03 §P3: "The queue never drops. The plugin drains at the start of
+ * every `after` callback"
+ * @cb is called on a vCPU's own thread, outside a session, where the fetch
+ * of an exception's or interrupt's handler has raised in turn: the
+ * delivery is the last event queued, no instruction has run since it, and
+ * no `after` or block entry is coming at which it would be drained.  The
+ * vCPU's registers are as that delivery left them.  A plugin that queues
+ * events on drains them there.
+ */
+QEMU_PLUGIN_API
+void qemu_plugin_register_vcpu_events_waiting_cb(
+    qemu_plugin_id_t id, qemu_plugin_vcpu_simple_cb_t cb);
 
 /*
  * P4 -- state view (03 P4, 04 §2.4)

@@ -20,6 +20,11 @@ enum qemu_plugin_event {
     QEMU_PLUGIN_EV_VCPU_SYSCALL_RET,
     QEMU_PLUGIN_EV_FLUSH,
     QEMU_PLUGIN_EV_ATEXIT,
+    /*
+     * PLAN 03 §P3: "The queue never drops. The plugin drains at the start of
+     * every `after` callback"
+     */
+    QEMU_PLUGIN_EV_VCPU_EVENTS_WAITING,
     QEMU_PLUGIN_EV_MAX, /* total number of plugin events we support */
 };
 

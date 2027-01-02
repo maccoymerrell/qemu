@@ -30,8 +30,16 @@
 /***********************************************************/
 /* CPUX86 core interface */
 
+/*
+ * PLAN 04 §2.6: "strictly increasing, advancing on every read, served by
+ * `RDTSC`/`RDTSCP`"
+ * With no plugin loaded the counter is the host's, as upstream has it.
+ */
 uint64_t cpu_get_tsc(CPUX86State *env)
 {
+    if (qemu_plugin_loaded()) {
+        return cpu_plugin_user_det_ticks(env_cpu(env));
+    }
     return cpu_get_host_ticks();
 }
 

@@ -109,6 +109,14 @@ public:
     // The opcode of the word an InsnFacts carries (InsnFacts.word, or
     // QEMU_PLUGIN_WORD_UNDEFINED for bytes that decode to nothing).
     static GenericOpcode lookup(const char *word);
+
+    // Whether the word's instructions carry the atomic flag: the atomic forms, each a word of
+    // its own under the opcode its operation has, and the opcodes that always carry it.
+    // PLAN 04 §3.10: "`RETURN`, `HAS_IMM`, `ATOMIC` from the opcode class, `VEC`, `LANE_PARALLEL`"
+    // PLAN 02 §1.5: "an atomic read-modify-write is its arithmetic operation, an exchange or
+    // compare-and-swap is an exchange, a load- or store-exclusive is a load or a store, each
+    // flagged atomic"
+    static bool atomic(const char *word);
 };
 
 // The register map of one target.

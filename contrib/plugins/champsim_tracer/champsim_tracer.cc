@@ -411,16 +411,12 @@ void check_install(const Tracer &state)
     bool composed = marker && options.window->keys.count("simpoints") != 0;
     bool endless = options.stall_ceiling_any == 0 && options.latch_idle_insns == 0 &&
                    options.latch_timeout == 0;
-    struct CstMarkerSeq sequence;
 
     // PLAN 04 §3.1: "Build `Vocab` and `RegMap` for `info->target_name` (T1); refuse an unknown
     // target."
-    // The targets the tracer covers are the ones the marker header has a sequence for.  T1's
-    // commit builds `Vocab` and `RegMap` here, and their refusal takes this one's place.
-    if (!cst_marker_seq(state.target_name.c_str(), CST_MARKER_MAGIC, &sequence)) {
-        refuse("unknown target `%s`: the tracer covers x86_64, aarch64, riscv64 and mipsel",
-               state.target_name.c_str());
-    }
+    // `Vocab` is one static table with nothing to build; the target's `RegMap` refuses a target
+    // it has no rows for.
+    static_cast<void>(RegMap(state.target_name.c_str()));
     if (state.system && !marker) {
         refuse("a system-mode capture needs a marker window: a clock cannot say whose "
                "instructions it counts.  Use trace_window=marker:simulation=<insns>, and "

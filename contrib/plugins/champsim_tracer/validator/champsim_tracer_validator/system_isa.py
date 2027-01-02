@@ -1,0 +1,281 @@
+#
+# ChampSim Tracer validator: what the system-mode cells know of each target
+#
+# Copyright (c) 2026 Maccoy Merrell
+#
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# One row a target (TARGETS), and the functions its row names, each written from the target's
+# architecture manual: which side of the kernel/user split an address is on, where the processor
+# enters the kernel, what a system call leaves in the registers it writes, and what the plain
+# loads and stores address.  Nothing here is read from a trace.
+# PLAN 04 §4.2: "a marked guest process under each `*-softmmu` target: content gate, thread naming
+# across `clone`/`exec`/signals, fault continuations, `interrupts=0/1`"
+
+import bisect
+import collections
+import re
+
+MASK = (1 << 64) - 1
+
+# What the kernel is entered by at a vector: an exception of the instruction, an interrupt, or
+# either (the handler says which).
+SYNC, ASYNC, EITHER = 'exception', 'interrupt', 'either'
+
+# A plain access of an instruction: whether it stores, its base register, what is added to it,
+# and how many accesses the instruction makes.
+Plain = collections.namedtuple('Plain', 'store base offset count')
+
+# machine:    qemu-system and its machine options, the processors aside
+# console:    the kernel's console; append: the rest of its command line
+# tool:       the guest toolchain's prefix; clobber: the register the markers write
+# irq:        the kernel's functions an interrupt alone runs
+# stack:      the bits of the stack the kernel gives each task
+# privileged: whether an address is on the kernel's side
+# vector:     (kernel symbols, address, where the processor was or None) -> how the processor
+#             enters the kernel there, or None
+# registers:  the generic names of the general registers, by number
+# plain:      instruction bytes -> Plain, or None
+# call:       a program's call of the system by its bytes, and what it leaves in the registers
+#             it writes: the generic name, the bits looked at, and what they hold for a call at pc
+# restrict:   the instructions by which the kernel permits itself the program's pages or refuses
+#             them, as system_witness.cc takes them; none where the architecture has no such
+#             restriction
+# cause:      the bytes of the instructions that read why a vector shared by exceptions and
+#             interrupts was entered, whose result's top bit says an interrupt
+# firmware:   the range of the firmware the kernel calls, or none
+# apart:      the command line under which the kernel keeps page tables of its own apart from the
+#             program's, and the bit of the root the trace carries that tells the two (none where
+#             the kernel's are behind another register, and that root stays); or none
+# processors: how many processors a guest can be given
+# file:       the generic names of a whole register file, the general registers and the PC aside
+# kept:       the register the guest gives KEPT ahead of START: its generic name, the bits looked
+#             at, and what they hold then
+# epc:        where the address an exception was taken at is read, as system_witness.cc takes it:
+#             system registers by their numbers (each with the privilege whose exceptions it
+#             records and where that privilege's handler begins, where the processor keeps one
+#             a privilege: a function of the kernel then), the stack, or the register the
+#             kernel's own instruction puts it in
+# taken:      kernel symbols -> the addresses an interrupt taken runs once
+# shown:      the kernel's pages a program may use, by the kernel's own interface
+# unmapped:   the addresses the architecture gives the kernel through no page table, and so with
+#             no permissions of the kernel's making
+Target = collections.namedtuple('Target', 'qemu machine console append tool clobber irq stack '
+                                'privileged vector registers plain call restrict '
+                                'cause firmware apart processors file kept epc taken shown '
+                                'unmapped', defaults=((), (0, 0)))
+
+# What the guest leaves in a floating-point or vector register ahead of START.
+KEPT = 0x5ca1ab1e0ddba115
+
+# The time a kernel puts ahead of each message of its own on the console.
+KERNEL_SAYS = re.compile(r'\[ *\d+\.\d{6}\] ')
+
+
+# PLAN 04 §4.2: "a marked guest process under each `*-softmmu` target: content gate, thread naming"
+def console(path):
+    """The program's own lines of the console a boot left at path.  The kernel and the program
+    write one console, and a message of the kernel's goes out whole wherever the program's line
+    then stands: it is taken out, and the program's line goes on behind it.  What stands ahead
+    of the kernel's first message is the firmware's, which ends no line of its own before the
+    kernel speaks, and is no part of a program's line."""
+    cut, booted = '', False
+    with open(path, errors='replace') as lines:
+        for line in lines:
+            said = KERNEL_SAYS.search(line)
+            if said:
+                cut = cut + line[:said.start()] if booted else ''
+                booted = True
+            else:
+                yield cut + line
+                cut = ''
+    if cut:
+        yield cut
+
+
+# PLAN 02 §9.4: "each thread's full register file at its first appearance in a segment"
+def bank(name, n):
+    return tuple('%s%d' % (name, k) for k in range(n))
+
+
+class Kernel:
+    """The kernel's System.map: every symbol's addresses, and the function an address is in."""
+
+    def __init__(self, path):
+        self.at = collections.defaultdict(list)
+        with open(path) as f:
+            for line in f:
+                row = line.split()
+                if len(row) >= 3:
+                    self.at[row[2]].append(int(row[0], 16))
+        self.starts = sorted({a for addresses in self.at.values() for a in addresses})
+        self.names = {a: symbol.split('.')[0] for symbol, addresses in self.at.items()
+                      for a in addresses}
+
+    def function(self, pc):
+        """The name of the function the address is in, a specialised copy's suffix aside."""
+        at = bisect.bisect_right(self.starts, pc) - 1
+        return self.names[self.starts[at]] if at >= 0 else None
+
+    def named(self, name):
+        """The addresses of every function of the name; a copy the compiler specialised keeps
+        the name before a suffix of its own."""
+        return {a for symbol, addresses in self.at.items() if symbol.split('.')[0] == name
+                for a in addresses}
+
+
+def signed(value, bits):
+    return value - (1 << bits) if value >> (bits - 1) & 1 else value
+
+
+def names(special):
+    return tuple(special.get(n, 'REG_GPR%d' % n) for n in range(32))
+
+
+# ---- RISC-V ----
+
+RISCV_REGISTERS = names({0: 'REG_ZERO', 1: 'REG_LR', 2: 'REG_SP', 8: 'REG_FP_REG'})
+
+
+def riscv_privileged(pc):
+    """The kernel's half (the sign of the address) and the firmware below the kernel's image."""
+    return pc >> 63 == 1 or 0x80000000 <= pc < 0x80200000
+
+
+# PLAN 03 §1: "an exception or interrupt vector, an exception return's target"
+def riscv_vector(kernel, pc, _was):
+    """stvec in its direct mode: one entry for every cause."""
+    return EITHER if pc in kernel.at['handle_exception'] else None
+
+
+# PLAN 02 §3.3: "a level is entered where one is saved and left at the return that consumes it"
+def riscv_epc(kernel):
+    """mepc is the record of an exception taken to M-mode and sepc of one taken to S-mode, whose
+    handler begins at the kernel's one entry."""
+    entry, = kernel.at['handle_exception']
+    return 'regs:%d@3:%d@1@%x' % (0x341, 0x141, entry)
+
+
+def riscv_csr(csr, funct3, rd, rs1):
+    """The bytes of a CSR instruction, as a trace writes them."""
+    return (csr << 20 | rs1 << 15 | funct3 << 12 | rd << 7 | 0x73).to_bytes(4, 'little').hex()
+
+
+# csrs and csrc of sstatus with a register that holds SUM, and the same by which the kernel's
+# entry keeps the old value in s1.
+RISCV_SUM = tuple('%d:%s:%d:%x' % (funct3 == 2, riscv_csr(0x100, funct3, rd, rs1), rs1, 1 << 18)
+                  for funct3, rd in ((2, 0), (3, 0), (3, 9)) for rs1 in range(1, 32))
+# csrr of scause and of mcause.
+RISCV_CAUSE = frozenset(riscv_csr(csr, 2, rd, 0) for csr in (0x142, 0x342) for rd in range(1, 32))
+
+
+def riscv_plain(raw):
+    word = int.from_bytes(raw, 'little')
+    reg = RISCV_REGISTERS
+    if len(raw) == 4:
+        op, funct3, base = word & 0x7f, word >> 12 & 7, reg[word >> 15 & 31]
+        if op == 0x03 or (op == 0x07 and funct3 in (2, 3)):
+            return Plain(False, base, signed(word >> 20, 12), 1)
+        if op == 0x23 or (op == 0x27 and funct3 in (2, 3)):
+            return Plain(True, base, signed(word >> 25 << 5 | word >> 7 & 31, 12), 1)
+        return None
+    quadrant, funct3 = word & 3, word >> 13
+    if quadrant == 0 and funct3 & 3:
+        wide = funct3 & 3 != 2
+        offset = (word >> 10 & 7) << 3 | ((word >> 5 & 3) << 6 if wide else
+                                          (word >> 6 & 1) << 2 | (word >> 5 & 1) << 6)
+        return Plain(funct3 >= 5, reg[8 + (word >> 7 & 7)], offset, 1) if funct3 != 4 else None
+    if quadrant == 2 and funct3 in (1, 2, 3):
+        low = word >> 2 & 31
+        offset = (word >> 12 & 1) << 5 | ((low & 0x18) | (low & 7) << 6 if funct3 != 2 else
+                                          (low & 0x1c) | (low & 3) << 6)
+        return Plain(False, 'REG_SP', offset, 1)
+    if quadrant == 2 and funct3 in (5, 6, 7):
+        field = word >> 7 & 63
+        offset = (field & 0x38) | (field & 7) << 6 if funct3 != 6 else \
+            (field & 0x3c) | (field & 3) << 6
+        return Plain(True, 'REG_SP', offset, 1)
+    return None
+
+
+# ---- AArch64 ----
+
+AARCH64_REGISTERS = names({29: 'REG_FP_REG', 30: 'REG_LR', 31: 'REG_SP'})
+
+
+def aarch64_privileged(pc):
+    """The upper range, the one TTBR1 translates."""
+    return (pc >> 55) & 1 == 1
+
+
+# PLAN 02 §5.1: "With KPTI on, the kernel's own tables still map the process's user pages, so
+# kernel work is traced"
+def aarch64_vector(kernel, pc, was):
+    """The table VBAR_EL1 names: sixteen entries of 0x80 bytes, in each group of four a
+    synchronous exception, an IRQ, an FIQ and an SError.  The kernel's own is `vectors`.  With
+    its tables apart from the program's it names another while the program runs, a copy of
+    `tramp_vectors` at an address the map does not say; that one is told by the architecture:
+    the processor leaves the program's privilege at an entry of the table's upper half, and
+    nowhere else."""
+    left = kernel.at['tramp_vectors'] and was is not None and pc & 0x400 and \
+        aarch64_privileged(pc) and not aarch64_privileged(was)
+    if pc % 0x80 == 0 and (left or any(0 <= pc - base < 0x800 for base in kernel.at['vectors'])):
+        return ASYNC if pc >> 7 & 3 else SYNC
+    return None
+
+
+# PLAN 02 §1: "each memory access with effective address, size, direction"
+def aarch64_plain(raw):
+    """The general registers' loads and stores of an immediate offset: LDR and STR of a scaled
+    or an unscaled one, and pairs of a signed one."""
+    word = int.from_bytes(raw, 'little')
+    base, size = AARCH64_REGISTERS[word >> 5 & 31], word >> 30
+    if word & 0x3f000000 == 0x39000000 and word & 0xffc00000 != 0xf9800000:
+        return Plain(word >> 22 & 3 == 0, base, (word >> 10 & 0xfff) << size, 1)
+    if word & 0x3f200c00 == 0x38000000 and word & 0xffe00c00 != 0xf8800000:
+        return Plain(word >> 22 & 3 == 0, base, signed(word >> 12 & 0x1ff, 9), 1)
+    if word & 0x3e000000 == 0x28000000 and word >> 23 & 3 in (1, 2, 3) and size in (0, 2):
+        after = word >> 23 & 3 == 1             # post-indexed: the access is at the base
+        offset = signed(word >> 15 & 0x7f, 7) << (3 if size == 2 else 2)
+        return Plain(word >> 22 & 1 == 0, base, 0 if after else offset, None)
+    return None
+
+
+# Where each kernel is once for an interrupt taken.  RISC-V's and MIPS's have one function every
+# interrupt goes to; AArch64's table has entries of an interrupt's alone, and x86-64's kernel a
+# function for the device interrupts and a gate for each other.
+# PLAN 02 §4: "No interrupt or event is ever fabricated or lost `[01 §3.8]`."
+def function_taken(name):
+    return lambda kernel: kernel.named(name)
+
+
+def aarch64_taken(kernel):
+    return {base + (n << 7) for base in kernel.at['vectors'] for n in range(16) if n & 3}
+
+
+# A kernel that places itself at random is told not to: its functions are found where System.map
+# has them.
+TARGETS = {
+    'riscv64': Target(
+        'qemu-system-riscv64', ['-M', 'virt', '-m', '512M'], 'ttyS0', '', 'riscv64-linux-gnu-',
+        't1', ('handle_riscv_irq', 'do_irq'), 14, riscv_privileged, riscv_vector,
+        RISCV_REGISTERS, riscv_plain,
+        ('73000000', (('REG_SYS', MASK, lambda pc: pc), ('REG_SYS', MASK, lambda pc: 8))),
+        RISCV_SUM, RISCV_CAUSE, (0x80000000, 0x80200000), None, 2,
+        bank('REG_FPR', 32) + ('REG_FCSR',), ('REG_FPR27', MASK, KEPT),
+        riscv_epc, function_taken('do_irq')),
+    'aarch64': Target(
+        'qemu-system-aarch64', ['-M', 'virt', '-cpu', 'max', '-m', '512M'], 'ttyAMA0',
+        'nokaslr', 'aarch64-linux-gnu-', 'x9', ('gic_handle_irq',), 14, aarch64_privileged,
+        aarch64_vector, AARCH64_REGISTERS, aarch64_plain,
+        ('010000d4', (('REG_SYS', MASK, lambda pc: pc + 4),
+                      ('REG_SYS', 0x3f << 26, lambda pc: 0x15 << 26))),
+        # msr pan, #0; msr pan, #1.  With its tables apart the kernel swaps TTBR1_EL1 and the
+        # address-space tag there at every entry and return; TTBR0_EL1 stays the program's.
+        # PLAN 02a §3: "A transient write that does not change what governs execution is not an
+        # event."
+        ('1:9f4000d5', '0:9f4100d5'), (), None, ('nokaslr kpti=on', 0), 2,
+        bank('REG_VEC', 32) + bank('REG_PRED', 16) + ('REG_FLAGS', 'REG_FCSR', 'REG_TLS'),
+        ('REG_VEC31', (1 << 128) - 1, KEPT << 64 | KEPT),
+        'insn:d5384020:ffffffe0:0', aarch64_taken),         # mrs xN, elr_el1
+}

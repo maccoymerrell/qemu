@@ -229,12 +229,41 @@ int get_physical_address(CPUMIPSState *env, hwaddr *physical,
     return ret;
 }
 
+/*
+ * PLAN 02 §5.1: "bytes at that address are read through the live context, as the
+ * tracer's own read and not the"
+ * A debugger's look, the tracer's read among them, finds a page where the
+ * machine's translation would, the walker's tables included (upstream found
+ * only what the TLB held), and no permission stops it: a segment the
+ * vCPU's mode may not address is looked at as the kernel would, and an
+ * entry whose V bit is clear is looked through to the frame it names.  V
+ * is the bit the architecture gives a kernel to withhold a page with, and a
+ * kernel withholds pages that stay where they are: Linux ages a page by
+ * clearing V and flushing its TLB entry, and sets V again at the fault the
+ * next access takes.  The look takes no fault, so it does not wait for one.
+ * An entry that maps nothing names a frame too (frame 0 where it is empty),
+ * whose bytes are not the page's: what the look finds there is for its
+ * caller to judge, as the tracer does by comparing them.
+ * PLAN 02 §5.1: "guest's (so the guest's access restrictions, PAN or SMAP,
+ * never apply to it)"
+ */
 hwaddr mips_cpu_get_phys_page_debug(CPUState *cs, vaddr addr)
 {
     CPUMIPSState *env = cpu_env(cs);
     hwaddr phys_addr;
     int prot;
 
+#ifdef CONFIG_TCG
+    int ret = mips_translate_query(env, &phys_addr, &prot, addr,
+                                   MMU_DATA_LOAD, mips_env_mmu_index(env));
+
+    if (ret == TLBRET_BADADDR) {
+        ret = mips_translate_query(env, &phys_addr, &prot, addr,
+                                   MMU_DATA_LOAD, MMU_KERNEL_IDX);
+    }
+    return ret == TLBRET_MATCH || ret == TLBRET_RI || ret == TLBRET_INVALID
+           ? phys_addr : -1;
+#endif
     if (get_physical_address(env, &phys_addr, &prot, addr, MMU_DATA_LOAD,
                              mips_env_mmu_index(env)) != 0) {
         return -1;

@@ -40,6 +40,7 @@ import concurrent.futures
 import ctypes
 import itertools
 import re
+import struct
 import subprocess
 import sys
 import tempfile
@@ -1399,7 +1400,573 @@ X86 = Isa(
     workarounds=X86_WORKAROUNDS)
 
 
-RULES = {'riscv64': RISCV, 'x86_64': X86}
+# --- aarch64: registers --------------------------------------------------------------------------
+
+# An AArch64 register is named by the register it is part of: w<n> is x<n>; b, h, s, d, q and
+# v<n> are the low part of z<n>; pn<n> is p<n>.  Register 31 of an encoding is the zero
+# register or the stack pointer, and the decoders say which.  The frame pointer is x29 and the
+# link register x30.  FPCR and FPSR are the FP control register; FFR and the vector length are
+# the vector control register.  ZA, which the trace does not state (01 §3.10), is one name here.
+# PLAN 02 §1.1: "A narrow write (`AL`, a `W` register, one lane) is the same register as the
+# wide one, with the extent written recorded"
+# PLAN 04 §3.2: "`GPR n → REG_GPR{n}` (RISC-V `x0`, MIPS `$zero`, AArch64 `xzr` → `REG_ZERO`; the
+# architected `SP`, `LR`, frame pointer → their singletons)"
+# PLAN 04 §3.2: "`FPCTRL → REG_FCSR`, `VECCTRL → REG_VCTRL`, `THREADPTR → REG_TLS`"
+A64_NAMED = {
+    'sp': 'REG_SP', 'wsp': 'REG_SP', 'xzr': 'REG_ZERO', 'wzr': 'REG_ZERO',
+    'x29': 'REG_FP_REG', 'w29': 'REG_FP_REG', 'fp': 'REG_FP_REG',
+    'x30': 'REG_LR', 'w30': 'REG_LR', 'lr': 'REG_LR',
+    'nzcv': 'REG_FLAGS', 'fpcr': 'REG_FCSR', 'fpsr': 'REG_FCSR', 'ffr': 'REG_VCTRL',
+    'vg': 'REG_VCTRL', 'zt0': 'ZA',
+}
+A64_BANKS = [(re.compile(pattern), bank) for pattern, bank in [
+    (r'[xw](\d+)', 'REG_GPR'), (r'[bhsdqvz](\d+)', 'REG_VEC'), (r'pn?(\d+)', 'REG_PRED')]]
+
+
+def a64_generic(name):
+    """The generic register of an architectural name such as w3, q7, pn9 or za1h; of names
+    joined by `+` (a register list), theirs joined by `+`."""
+    if '+' in name:
+        return '+'.join(a64_generic(part) for part in name.split('+'))
+    if name in A64_NAMED:
+        return A64_NAMED[name]
+    for pattern, bank in A64_BANKS:
+        m = pattern.fullmatch(name)
+        if m:
+            return bank + m.group(1)
+    if name.startswith('za'):       # the array, a tile of it, a slice of one
+        return 'ZA'
+    raise Failure('the referee has no generic register for `%s`' % name)
+
+
+def a64_witnesses():
+    """[(register names joined by +, an encoding whose first register operand it is)].  LLVM
+    numbers a register once per width, a list of consecutive vector registers and a pair of
+    consecutive general registers apart from their first, and every tile of ZA."""
+    words = []
+    for n in range(32):
+        x, w = ('xzr', 'wzr') if n == 31 else ('x%d' % n, 'w%d' % n)
+        words += [(x, 0xaa0003e0 | n), (w, 0x2a0003e0 | n),             # orr <r>N, <r>zr, <r>0
+                  ('b%d' % n, 0x5e200c00 | n), ('h%d' % n, 0x5e600c00 | n),     # sqadd
+                  ('s%d' % n, 0x1e204000 | n), ('d%d' % n, 0x1e604000 | n),     # fmov
+                  ('q%d' % n, 0x3dc00000 | n),                                  # ldr qN, [x0]
+                  ('z%d' % n, 0x04200000 | n)]                                  # add zN.b
+        for count, q, z in ((2, 0x4c40a000, 0xa420e000), (3, 0x4c406000, 0xa440e000),
+                            (4, 0x4c402000, 0xa460e000)):
+            regs = [(n + k) % 32 for k in range(count)]
+            words += [('+'.join('q%d' % r for r in regs), q | n),           # ld1 {vN.16b, ..}
+                      ('+'.join('d%d' % r for r in regs), q & ~0x40000000 | n),     # .8b
+                      ('+'.join('z%d' % r for r in regs), z | n)]           # ld<count>b
+    for n in range(16):
+        words += [('p%d' % n, 0x2518e3e0 | n)]                              # ptrue pN.b
+    for n in range(8, 16):
+        words += [('pn%d' % n, 0x25207810 | n - 8)]                         # ptrue pnN.b
+    for n in range(0, 31, 2):                                               # casp
+        words += [('x%d+%s' % (n, 'xzr' if n == 30 else 'x%d' % (n + 1)), 0x48207c00 | n << 16),
+                  ('w%d+%s' % (n, 'wzr' if n == 30 else 'w%d' % (n + 1)), 0x08207c00 | n << 16)]
+    words += [('sp', 0x9100001f), ('wsp', 0x1100001f)]                      # add sp, x0, #0
+    words += [('za', 0xe1000000), ('za', 0xe0000000)]           # ldr za[w12, 0]; ld1b za0h.b
+    words += [('za', 0xc0d00000 | n) for n in range(8)]         # addha za<n>.d
+    words += [('za', 0xc0900000 | n) for n in range(4)]         # addha za<n>.s
+    words += [('za', 0xe0400000 | n << 3) for n in range(2)]    # ld1h za<n>h.h
+    words += [('za', 0xe1c00000 | n) for n in range(16)]        # ld1q za<n>h.q
+    return [(name, word.to_bytes(4, 'little').hex()) for name, word in words]
+
+
+# The registers no operand names: the flags, the FP control register, the first-fault register.
+A64_IMPLICIT = [('ADDSXri', 'defs', ['nzcv']), ('FADDDrr', 'uses', ['fpcr']),
+                ('SETFFR', 'defs', ['ffr'])]
+
+
+# PLAN 03 §P1: "bits index src[], then load positions, then imm"
+def a64_operand(cs, op):
+    """The registers a Capstone operand carries beside its own register or address: the
+    register it is shifted by, a predicate with the register that selects its element, a ZA
+    tile with the register that selects its slice.  Its numbers: a constant in its place, or
+    the constant a register is shifted by.  ([(register, access; None: the operand's)], [n])"""
+    k = cs.aarch64_const
+    shift = op.shift
+    regs, numbers = [], []
+    if k.AARCH64_SFT_LSL_REG <= shift.type <= k.AARCH64_SFT_ROR_REG:
+        regs.append((shift.value, 'r'))
+    elif op.type == k.AARCH64_OP_REG and shift.type != k.AARCH64_SFT_INVALID:
+        numbers.append(shift.value)
+    if op.type in (k.AARCH64_OP_IMM, k.AARCH64_OP_FP):
+        ones = (1 << shift.value) - 1 if shift.type == k.AARCH64_SFT_MSL else 0
+        place = shift.value if shift.type in (k.AARCH64_SFT_LSL, k.AARCH64_SFT_MSL) else 0
+        numbers.append(op.fp if op.type == k.AARCH64_OP_FP else (op.imm << place) + ones)
+    if op.type == k.AARCH64_OP_PRED:
+        regs += [(op.value.pred.reg, None), (op.value.pred.vec_select, 'r')]
+    elif op.type == k.AARCH64_OP_SME:
+        regs += [(op.sme.tile, None), (op.sme.slice_reg, 'r')]
+    return [(reg, access) for reg, access in regs if reg], numbers
+
+
+# --- aarch64: mnemonics, classes, kinds ----------------------------------------------------------
+
+# HINT's numbers (Arm ARM C6.2, HINT): llvm-mc prints the number, Capstone the name.
+A64_HINTS = {0: 'nop', 1: 'yield', 2: 'wfe', 3: 'wfi', 4: 'sev', 5: 'sevl', 6: 'dgh',
+             16: 'esb', 17: 'psb', 18: 'tsb', 20: 'csdb', 22: 'clrbhb',
+             32: 'bti', 34: 'bti', 36: 'bti', 38: 'bti'}
+A64_LLVM_ALIASED = ('UBFM', 'SBFM', 'BFM', 'MOVZ', 'MOVN')     # printed by an alias regardless
+A64_OPERATIONS = ('dc', 'ic', 'at', 'tlbi', 'cfp', 'dvp', 'cpp', 'cosp')    # of the SYS space
+A64_CONDITIONAL = r'ccm[pn]|cs(el|inc|inv|neg)|fcsel|fccmpe?'
+A64_FORMS = [(re.compile(pattern), form) for pattern, form in [
+    (r'\b(z\d+|pn?\d+|za\w*|zt0)\b', '.z'), (r'\bv\d+\b', '.v'), (r'\b[bhsdq]\d+\b', '.s')]]
+# The address is the last operand and its base is written back: `[x1, #8]!` (pre-index), or
+# `[x1], #8` and `[sp], x2` (post-index: the base alone, then what is added to it).
+A64_WRITEBACK = re.compile(r'\[(x\d+|sp)[^\]]*\]!$|\[(x\d+|sp)\],\s*[#x]\S*$')
+
+
+def a64_mnemonic(who, name, text):
+    """The instruction's own name, not an alias of it, as the rows below are written:
+    `dc.zva` for an operation of the SYS space, `b.cond` for a conditional branch, `.al` after
+    an instruction whose condition is always, and last the registers it works on: `.z` scalable
+    registers, `.v` AdvSIMD vectors, `.s` scalar FP and SIMD registers; then `.wb` where a
+    load or a store writes its base back.
+
+    llvm-mc is run without aliases and still prints the bit-field moves, the wide moves and
+    the SYS operations by an alias and a hint by its number; LLVM's opcode name tells the
+    first two.  Capstone prints the alias and names the instruction beside it, except a hint
+    and a SYS operation, which the alias alone names."""
+    words = text.replace('\t', ' ').split(None, 1)
+    word, operands = words[0].lower(), (words[1].lower() if len(words) > 1 else '')
+    if who == 'llvm':
+        real = word
+        for prefix in A64_LLVM_ALIASED:
+            if re.fullmatch(prefix + r'[WX]r?i', name):
+                real = prefix.lower()
+        if word == 'hint':
+            number = re.match(r'#(\d+)', operands)
+            real = (name.lower() if name != 'HINT' else
+                    A64_HINTS.get(int(number.group(1)), 'hint') if number else 'hint')
+    else:
+        real = word if name in ('hint', 'sys') else name
+    if real in A64_OPERATIONS:
+        return real + '.' + operands.split(',')[0].strip()
+    if real in ('sys', 'sysl', 'mrs', 'msr'):
+        return real
+    always = re.search(r'\b(al|nv)$', operands) or word in ('b.al', 'b.nv', 'bc.al', 'bc.nv')
+    if word.startswith('b.') or word.startswith('bc.'):
+        return word.split('.')[0] + ('.al' if always else '.cond')
+    # scalable registers anywhere; else what the first operand is, where it is an FP or SIMD
+    # register (a scalar multiplied by an element of a vector is a scalar operation); else
+    # what any operand is
+    first = operands.split(',')[0]
+    form = next((form for pattern, form in A64_FORMS[:1] if pattern.search(operands)), None)
+    form = form or next((form for pattern, form in A64_FORMS if pattern.search(first)), None)
+    form = form or next((form for pattern, form in A64_FORMS if pattern.search(operands)), '')
+    if A64_WRITEBACK.search(operands.strip()):
+        form += '.wb'
+    return real + form + ('.al' if always and re.fullmatch(A64_CONDITIONAL, real) else '')
+
+
+def a64_base(name):
+    """The mnemonic without the mark of an always condition."""
+    return name[:-3] if name.endswith('.al') else name
+
+
+A64_LSE = r'(a|l|al)?[bh]?'
+# reference.rst (Generic opcodes), by the instruction's own name.  The class is the
+# instruction's: an alias (cmp, mov, mul, lsl #n) is what its operands make of it, and the
+# trace records the operands, the zero register among them.  A name the reference gives no
+# class by name or by plain definition has none here.
+# PLAN 04 §4.2: "scoring opcode class, register sets and access rows against the trace (01
+# §3.11)"
+A64_CLASSES = [(re.compile(pattern), opcode) for pattern, opcode in [
+    (r'adds?|adcs?', 'GEN_OP_INT_ADD'), (r'subs?|sbcs?', 'GEN_OP_INT_SUB'),
+    (r'[su]mulh', 'GEN_OP_INT_MUL'), (r'[su]div', 'GEN_OP_INT_DIV'),
+    (r'madd|[su]maddl', 'GEN_OP_INT_MADD'), (r'msub|[su]msubl', 'GEN_OP_INT_MSUB'),
+    (r'ands?|bics?', 'GEN_OP_AND'), (r'orr|orn', 'GEN_OP_OR'), (r'eor|eon', 'GEN_OP_XOR'),
+    (r'lsl', 'GEN_OP_SHL'), (r'lsr|asr', 'GEN_OP_SHR'), (r'ror', 'GEN_OP_ROR'),
+    (r'[us]?bfm|cl[sz]|rbit|rev(16|32)?', 'GEN_OP_BITMANIP'),
+    (r'movz|movn|movk|mrs|msr', 'GEN_OP_MOV'), (r'adrp?', 'GEN_OP_LEA'),
+    (r'csel|csinc|csinv|csneg|fcsel\.s', 'GEN_OP_CMOV'), (r'ccmp|ccmn', 'GEN_OP_CMP'),
+    (r'b|bl|br|blr|b\.cond|b\.al|bc\.cond|bc\.al|cbn?z|tbn?z|bl?ra[ab]z?', 'GEN_OP_BRANCH'),
+    (r'ret|reta[ab]', 'GEN_OP_RET'), (r'svc|hvc|smc|brk|hlt', 'GEN_OP_SYSCALL'),
+    (r'dmb|dsb|isb|clrex|csdb|esb', 'GEN_OP_FENCE'), (r'prfu?m', 'GEN_OP_PREFETCH'),
+    (r'nop', 'GEN_OP_NOP'),
+    # reference.rst (LOAD / STORE as fall-through classifications): a load or a store that
+    # also adds to its base is the add, as x86's string instructions are
+    (r'(ldr(s?[bhw])?|ldpsw|ldp|str[bh]?|stp)(\.s)?\.wb|(ld[1234]r?|st[1234])\.v\.wb',
+     'GEN_OP_INT_ADD'),
+    (r'(ldu?r(s?[bhw])?|ldpsw|ldn?p|lda?xr[bh]?|lda?xp|ldap?r[bh]?|ldlar[bh]?|ldapur(s?[bhw])?|'
+     r'ldtr(s?[bhw])?)(\.s)?', 'GEN_OP_LOAD'),
+    (r'(stu?r[bh]?|stn?p|stl?xr[bh]?|stl?xp|stll?r[bh]?|stlur[bh]?|sttr[bh]?)(\.s)?',
+     'GEN_OP_STORE'),
+    # DC ZVA writes a block of zeros and DC GVA and GZVA its tags: stores, not maintenance
+    (r'dc\.gz?va|dc\.zva', 'GEN_OP_STORE'),
+    (r'(dc|ic)\.\w+', 'GEN_OP_CACHE_FLUSH'), (r'tlbi\.\w+', 'GEN_OP_TLB_FLUSH'),
+    (r'casp?' + A64_LSE + r'|swp' + A64_LSE + r'|ld[su](max|min)' + A64_LSE, 'GEN_OP_XCHG'),
+    (r'ldadd' + A64_LSE, 'GEN_OP_INT_ADD'), (r'ldclr' + A64_LSE, 'GEN_OP_AND'),
+    (r'ldeor' + A64_LSE, 'GEN_OP_XOR'), (r'ldset' + A64_LSE, 'GEN_OP_OR'),
+    # FP on one scalar is an FP operation, whichever encoding space it is in
+    (r'faddp?\.s', 'GEN_OP_FP_ADD'), (r'(fsub|fabd)\.s', 'GEN_OP_FP_SUB'),
+    (r'(fn?mul|fmulx)\.s', 'GEN_OP_FP_MUL'),
+    (r'fdiv\.s', 'GEN_OP_FP_DIV'), (r'fsqrt\.s', 'GEN_OP_FP_SQRT'),
+    (r'fn?madd\.s', 'GEN_OP_FP_MADD'), (r'fn?msub\.s', 'GEN_OP_FP_MSUB'),
+    (r'(fc?cmpe?|f(cm|ac)(eq|ge|gt|le|lt))\.s', 'GEN_OP_FP_CMP'), (r'fmov\.s', 'GEN_OP_FP_MOV'),
+    (r'(b?fcvt\w*|[su]cvtf|fjcvtzs)\.s', 'GEN_OP_FP_CVT'),
+    # a SIMD-width load or store with no compute (reference.rst, GEN_OP_VEC_LOAD)
+    (r'ld[1234]r?\.v|ld(nt|ff|nf)?[1234]r?[oq]?s?[bhwdq]\.z|ldr\.z', 'GEN_OP_VEC_LOAD'),
+    (r'st[1234]\.v|st(nt)?[1234][bhwdq]\.z|str\.z', 'GEN_OP_VEC_STORE'),
+    (r'\w*add\w*\.[svz]', 'GEN_OP_VEC_ADD'), (r'\w*sub\w*\.[svz]', 'GEN_OP_VEC_SUB'),
+    (r'\w*mul\w*\.[svz]', 'GEN_OP_VEC_MUL'),
+    # divide and reciprocal approximation; square root and reciprocal-sqrt approximation
+    (r'(fdivr?|[su]divr?|[fu]recpe)\.[vz]', 'GEN_OP_VEC_DIV'),
+    (r'(fsqrt|[fu]rsqrte)\.[vz]', 'GEN_OP_VEC_SQRT'),
+    (r'(fn?mla|fn?mad)\.[vz]', 'GEN_OP_VEC_MADD'), (r'(fn?mls|fn?msb)\.[vz]', 'GEN_OP_VEC_MSUB'),
+    (r'(ands?|orrs?|eors?|bics?|orns?|nands?|nors?|nots?|eor3|bcax|bsl|bit|bif|bsl[12]n|nbsl)'
+     r'\.[vz]', 'GEN_OP_VEC_LOGIC'),
+    # permute, and the insert or the extract of an element
+    (r'(zip[12q]*|uzp[12q]*|trn[12q]*|tb[lx]q?|ext|sel|splice|compact|insr|last[ab]|clast[ab])'
+     r'\.[vz]|(ins|[su]mov)\.v|mov\.s', 'GEN_OP_VEC_SHUF'),
+    (r'(movi|mvni)\.v|movprfx\.z', 'GEN_OP_VEC_MOV'),
+    (r'prf[bhwd]\.z', 'GEN_OP_VEC_PREFETCH'),
+]]
+
+
+def a64_opcode(name):
+    for pattern, opcode in A64_CLASSES:
+        if pattern.fullmatch(a64_base(name)):
+            return opcode
+    return None
+
+
+# The exclusive pairs and every atomic read-modify-write.
+# PLAN 02 §1.5: "a load- or store-exclusive is a load or a store, each flagged atomic"
+A64_ATOMIC = re.compile(r'(casp?|swp|ld(add|clr|eor|set|[su]max|[su]min))' + A64_LSE +
+                        r'|lda?xr[bh]?|lda?xp|stl?xr[bh]?|stl?xp')
+
+
+def a64_atomic(name):
+    return bool(A64_ATOMIC.fullmatch(name))
+
+
+A64_MOPS = r'cpyf?[pme]\w*|setg?[pme]\w*'
+
+
+# PLAN 04 §2.1: "`B`, `B.cond`, `CBZ/CBNZ`, `TBZ/TBNZ` | `BL` | `BR`, `BRAA*` | `BLR`, `BLRAA*`"
+# PLAN 02 §2: "`syscall`, `sysenter`, `svc`, `ecall`, `int n`, and every **unconditional trap**"
+def a64_kind(what):
+    """(branch type, flags) of 02 §2 for what a decoder says the instruction is."""
+    name = what.name
+    if re.fullmatch(r'b\.cond|bc\.cond|cbn?z|tbn?z', name):
+        return 'BRANCH_DIRECT', {'CST_INSN_FLAG_BRANCH_COND'}
+    if name in ('b', 'bl', 'b.al', 'bc.al'):        # condition 111x is always (Arm ARM C1.2.4)
+        return 'BRANCH_DIRECT', ({'CST_INSN_FLAG_CALL'} if name == 'bl' else set())
+    if re.fullmatch(r'br|bra[ab]z?', name):
+        return 'BRANCH_INDIRECT', set()
+    if re.fullmatch(r'blr|blra[ab]z?', name):
+        return 'BRANCH_INDIRECT', {'CST_INSN_FLAG_CALL'}
+    if re.fullmatch(r'ret|reta[ab]', name):
+        return 'BRANCH_INDIRECT', {'CST_INSN_FLAG_RETURN'}
+    # HLT traps wherever it is no debug or semihosting request: an unconditional trap
+    if name in ('svc', 'hvc', 'smc', 'brk', 'hlt'):
+        return 'BRANCH_SYSCALL', set()
+    if re.fullmatch(r'eret|ereta[ab]', name):
+        return 'BRANCH_ERET', set()
+    if re.fullmatch(A64_MOPS, name):
+        return 'BRANCH_REP', set()
+    return 'BRANCH_NONE', set()
+
+
+# --- aarch64: what the architecture adds to a decoder's statement --------------------------------
+
+def a64_sys(op0, op1, crn, crm, op2):
+    return op0 << 14 | op1 << 11 | crn << 7 | crm << 3 | op2
+
+
+# A system register is named by its encoding, which the decoders carry as a number.
+# PLAN 04 §3.2: "The rule deciding a new register's home is 01 §3.4 (shared id exactly when
+# ordering one against the other"
+A64_SYSREGS = {
+    a64_sys(3, 3, 4, 2, 0): 'REG_FLAGS',                                    # NZCV
+    a64_sys(3, 3, 4, 4, 0): 'REG_FCSR', a64_sys(3, 3, 4, 4, 1): 'REG_FCSR',     # FPCR, FPSR
+    a64_sys(3, 3, 13, 0, 2): 'REG_TLS', a64_sys(3, 3, 13, 0, 3): 'REG_TLS',     # TPIDR(RO)_EL0
+    a64_sys(3, 0, 1, 0, 0): 'REG_CTRL', a64_sys(3, 4, 1, 0, 0): 'REG_CTRL',     # SCTLR_ELx
+    a64_sys(3, 6, 1, 0, 0): 'REG_CTRL', a64_sys(3, 5, 1, 0, 0): 'REG_CTRL',
+    a64_sys(2, 0, 0, 2, 2): 'REG_DEBUG',                                    # MDSCR_EL1
+}
+
+
+# A register no software write reaches has no last writer to depend on: the identification
+# registers (of the encodings with op0 3 and CRn 0, those with op1 0, 1 and 3 are nothing
+# else), the counters, the random numbers and CurrentEL.
+# PLAN 02 §1.1: "a rounding-mode register is; a read-only identification register such as"
+A64_NO_WRITER = frozenset(
+    [a64_sys(3, 3, 14, 0, op2) for op2 in (1, 2, 5, 6)] +   # CNTPCT_EL0, CNTVCT_EL0, their SS
+    [a64_sys(3, 3, 2, 4, 0), a64_sys(3, 3, 2, 4, 1),       # RNDR, RNDRRS
+     a64_sys(3, 0, 4, 2, 2)])                              # CurrentEL
+
+
+def a64_no_writer(system):
+    """Whether no software write reaches the system register of this encoding."""
+    identification = (system >> 14 == 3 and system >> 7 & 15 == 0 and
+                      system >> 11 & 7 in (0, 1, 3))
+    return identification or system in A64_NO_WRITER
+
+
+A64_FP_BITS = {16: '<e', 32: '<f', 64: '<d'}
+
+
+def a64_constant(word, number):
+    """A constant as the architecture expands it: an FP one is its bits, a modified immediate
+    (Arm ARM, AdvSIMDExpandImm) is in every element of the register, and that of a move is
+    the value moved, which MOVN and MVNI invert."""
+    modified = word & 0x9ff80400 == 0x0f000400
+    cmode, op, half = word >> 12 & 15, word >> 29 & 1, word >> 11 & 1
+    if modified:
+        bits = (64 if op and cmode >= 14 else 8 if cmode == 14 else
+                16 if half or 8 <= cmode < 12 else 32)
+    else:
+        sve = word >> 25 & 15 == 2
+        bits = ({1: 16, 2: 32, 3: 64} if sve else {0: 32, 1: 64, 3: 16}).get(word >> 22 & 3, 64)
+    if isinstance(number, float):
+        number = int.from_bytes(struct.pack(A64_FP_BITS[bits], number), 'little')
+    if modified:
+        number = sum(number % (1 << bits) << at for at in range(0, 64, bits))
+    if word & 0x7f800000 == 0x12800000:
+        number = ~number % (1 << (64 if word >> 31 else 32))
+    elif modified and op and (cmode < 12 and cmode % 2 == 0 or cmode in (12, 13)):
+        number = ~number
+    return number
+
+
+def a64_stated(raw, what):
+    """A register list is its registers; MRS reads and MSR writes the register its encoding
+    names, and a register with no writer is no source."""
+    word = int.from_bytes(bytes.fromhex(raw), 'little')
+    what = counted(what, lambda n: a64_constant(word, n))
+    reads, writes = expand(what.reads), expand(what.writes)
+    system = A64_SYSREGS.get(word >> 5 & 0xffff, 'REG_SYS')
+    if word & 0xfff00000 == 0xd5300000 and not a64_no_writer(word >> 5 & 0xffff):
+        reads |= {system}
+    elif word & 0xfff00000 == 0xd5100000:
+        writes |= {system}
+    if word & 0xfffe0000 == 0x9eae0000:
+        # FMOV between a general register and the upper half, an element by another name
+        what = what._replace(numbers=())
+    return what._replace(reads=reads, writes=writes,
+                         base=None if what.base is None else expand(what.base))
+
+
+# --- aarch64: the two tables ---------------------------------------------------------------------
+
+A64_GPRS = frozenset(['REG_GPR%d' % n for n in range(29)] + ['REG_FP_REG', 'REG_LR', 'REG_ZERO'])
+A64_VECS = frozenset('REG_VEC%d' % n for n in range(32))
+A64_PREDS = frozenset('REG_PRED%d' % n for n in range(16))
+A64_SVE_SCALAR = (r'add[ps]?[vp]l|rds?vl|cnt[bhwd]|(inc|dec)[bhwd]|[su]q(inc|dec)[bhwd]|'
+                  r'setffr|msr|zero')
+A64_BY_ADDRESS = r'dc\.(c|i)\w*va\w*|dc\.gva|ic\.ivau|tlbi\.r?va\w+|prfu?m|rprfm|prf[bhwd]\.z'
+A64_TAG_STORES = r'(stg|st2g)(\.wb)?|stgm'
+A64_PAC = r'(pac|aut)\w+|bl?ra[ab]z?|reta[ab]|ereta[ab]|ldra[ab](\.wb)?'
+# An encoding of the SYS space: a move to or from a system register, an operation
+A64_SYS_SPACE = r'mrs|msr|sysl?|(' + '|'.join(A64_OPERATIONS) + r')\.\w+'
+A64_FP = (r'(b?f(?!mov|abs|neg|csel)\w+|[su]cvtf)(\.[svz])?(\.al)?')
+# The scalar FP forms whose result FPCR.NEP merges into their destination: no operand of
+# theirs is the register merged into.
+# PLAN 02a §1: "A read-modify-write that keeps part of a register (a merge) names the old
+# value as a read"
+A64_MERGED = (r'(f(abs|neg|sqrt|rint\w+|recpe|rsqrte|recpx|cvt(xn|[nmpaz][su])?)|bfcvt|'
+              r'[su]cvtf)\.s')
+# The forms that take one element of a vector, whose number LLVM gives as an operand.
+A64_BY_ELEMENT = (r'(ins|[us]?mov|dup|b?f(mulx?|ml[as]l?2?|dot)|bfmlal[bt]|'
+                  r'sqr?dml[as][hl]2?|sqr?dmulh|sqdmull2?|[us]?ml[as]l?2?|[us]?mull?2?|'
+                  r'(us|su|[us])dot|sm3tt[12][ab])\.[sv]|'
+                  r'(dup|mul|ml[as]|b?fml[as]l?[bt]?|fmul|bfdot|(us|su|[us])dot|sqr?dmulh|'
+                  r'sqrdml[as]h|sqdmull[bt]|sqdml[as]l[bt]|[us]mull[bt]|[us]ml[as]l[bt])\.z')
+A64_EXCLUSIVE_LOAD, A64_EXCLUSIVE_STORE = r'lda?xr[bh]?|lda?xp', r'stl?xr[bh]?|stl?xp'
+A64_SIDE_EFFECTS = r'clrex|dmb|dsb|isb|hint|' + '|'.join(sorted(set(A64_HINTS.values())))
+A64_ZERO_IN_EVERY_ROW = (
+    'an instruction that states the zero register as a source names it in every row of the map '
+    'it writes: which rows it feeds is not told apart, and naming it is always right '
+    '(maintainer, 2026-11-25)')
+A64_MOPS_ADDRESS = ('a memory copy or set forms each address from its address register and its '
+                    'count register (Arm ARM, the CPY and SET algorithms)')
+A64_ZA = 'the ZA array is not stated: the SME accumulator is a stated modelling bound (01 §3.10)'
+# PLAN validation §3: "each such difference is written down once (the adjudication list below)
+# and then expected"
+A64_CHOICES = [
+    Row('*', 'immediate', r'adr\.z', only('a number'), only('none', 'another number'),
+        'the shift of the index of an SVE ADR is a number of the encoding; LLVM has it in the '
+        'opcode, and Capstone in the operand it shifts'),
+    Row('*', 'immediate', r'ptrues?\.z|prf[bhwd]\.z', only('none'), only('a number'),
+        'the pattern of a predicate and the operation of a prefetch are named by their field, '
+        'which is no immediate'),
+    Row('llvm', 'immediate',
+        r'mrs|msr|cs(el|inc|inv|neg)(\.al)?|fcsel\.s(\.al)?', only('none'),
+        only('a number'), 'a system register, a condition and the pattern of a predicate are '
+        'named by their field, which is no immediate'),
+    Row('llvm', 'immediate', r'(ld|st)r(s?[bhw])?(\.s)?|prfm', only('none'), only('a number'),
+        'how an index register is extended, and whether it is scaled by the size of the access, '
+        'are choices of the address and no immediate'),
+    Row('llvm', 'immediate', A64_BY_ELEMENT + r'|(ld|st)[1-4]\.v(\.wb)?', only('none'),
+        only('a number'), 'the number of an element is in the lane masks, not an immediate'),
+    Row('capstone', 'immediate', r'(ld|st)[1-4]r?\.v\.wb', only('none'), only('a number'),
+        'a write-back by the size of the access is implied: its encoding holds no number'),
+    Row('*', 'immediate', A64_SYS_SPACE + '|nop|' + '|'.join(sorted(set(A64_HINTS.values()))),
+        only('none'), only('a number'),
+        'the fields of a hint and of a system operation name the operation'),
+    Row('capstone', 'immediate', r'dmb|dsb|isb', only('a number'), only('none'),
+        'Capstone gives the option of a barrier by its name'),
+    Row('capstone', 'immediate', r'f(addr?|subr?|mul|maxn?m?|minn?m?)\.z|psel\.z',
+        only('a number'), only('none'), 'Capstone gives the constant of an SVE FP operation, '
+        'and the index of PSEL, as operands that are no number'),
+    # PLAN 02 §1.3: "A vector instruction reads the vector configuration (`vl`/`vtype`,
+    # `ZCR`/`FFR`) that decides how many elements it processes"
+    Row('*', 'reads', r'.*\.z|' + A64_SVE_SCALAR, only('REG_VCTRL'), only(),
+        'an instruction on the scalable registers reads the vector length, which decides how '
+        'much of them it works on; the decoders name encoded operands'),
+    Row('*', 'writes', r'msr', only('REG_VCTRL'), only(),
+        'SMSTART and SMSTOP change the streaming mode, and with it the vector length'),
+    # PLAN 02 §1.1: "Every architectural write is a destination."
+    Row('*', 'writes', r'msr', A64_VECS | A64_PREDS | only('REG_FCSR'), only(),
+        'a change of the streaming mode zeroes every Z and P register and the FFR and sets '
+        'the FPSR (Arm ARM, PSTATE.SM); the decoders name encoded operands'),
+    # PLAN 02 §1.3: "every AArch64 FP form, x86 MXCSR.RC, MIPS FCSR.RM) reads the FP control
+    # register as a source"
+    Row('*', 'reads', A64_FP, only('REG_FCSR'), only(),
+        'FP arithmetic reads the FP control register for its rounding mode, flush-to-zero and '
+        'default-NaN controls (02 §1.3); the decoders list it on part of the FP instructions'),
+    Row('*', 'reads', r'f(abs|neg|tssel)\.[svz]', only('REG_FCSR'), only(),
+        'FABS, FNEG and FTSSEL leave the sign of a NaN where FPCR.AH is set: a processor with '
+        'FEAT_AFP reads it; the decoders name encoded operands'),
+    Row('*', 'reads', A64_MERGED, A64_VECS, only(),
+        'a scalar FP result keeps the lanes above it of the register it is merged into where '
+        'FPCR.NEP is set when the instruction executes: on a processor with FEAT_AFP that '
+        'register, the destination of these forms, is a read whatever the bit is at '
+        'translation (02a §1); the decoders name encoded operands'),
+    Row('*', 'reads', A64_PAC + r'|addg|subg|irg|gmi|msr', only('REG_SYS'), only(),
+        'an instruction that signs or authenticates reads its key, the tag arithmetic reads '
+        'GCR_EL1, and an MSR that sets part of a PSTATE field keeps the rest: system registers '
+        'no operand names'),
+    Row('*', 'writes', r'at\.\w+|irg|msr', only('REG_SYS'), only(),
+        'an address translation writes PAR_EL1, IRG its seed RGSR_EL1, and an MSR of an '
+        'immediate the PSTATE field its encoding names'),
+    # PLAN 02 §1.1: "Every architectural write is a destination."
+    Row('*', 'reads', r'svc|eret', only('REG_FLAGS', 'REG_PC', 'REG_SP', 'REG_SYS'), only(),
+        'with a kernel traced, SVC saves PSTATE and the return address and moves to the stack '
+        'pointer of EL1, and ERET goes back by what is saved; the decoders name none of it'),
+    Row('*', 'writes', r'svc|eret', only('REG_FLAGS', 'REG_SP', 'REG_SYS'), only(),
+        'the same for what they leave: the syndrome, the saved state and return address of an '
+        'exception, the flags and the stack pointer of the level returned to'),
+    # PLAN 02 §3.2: "the registers it changed (the return value and whatever else it wrote)
+    # are recorded as the syscall's destinations"
+    Row('*', 'writes', r'svc', only('REG_GPR0'), only(),
+        'in user mode the register the OS answers a system call in is the call\'s '
+        'destination; the decoders name encoded operands'),
+    Row('*', 'reads', r'adrp?|bl|blr|blra[ab]z?|(ldr|ldrsw|prfm)(\.s)?', only('REG_PC'), only(),
+        'an instruction that computes from its own address reads the PC (ADR, the link value '
+        'of a call, the address of a literal); the decoders name encoded operands only'),
+    Row('*', 'load_addr', r'(ldr|ldrsw|prfm)(\.s)?', only('REG_PC'), only(),
+        'the address of a literal is the PC\'s'),
+    Row('*', 'load_addr', r'ldra[ab](\.wb)?', only('REG_SYS'), only(),
+        'LDRAA and LDRAB authenticate their address with a key'),
+    # PLAN 02 §1.6: "Bytes the CPU cannot execute raise an illegal-instruction exception at
+    # execute."
+    Row('*', 'decode', A64_SYS_SPACE, only('undecoded'), only('decoded'),
+        'an encoding of the SYS space is an instruction where the machine has the register or '
+        'the operation it names and the exception level it is executed at may use it, and '
+        'undefined otherwise; the decoders decode the space whatever it names'),
+    Row('capstone', 'load_addr', r'rprfm', A64_GPRS, only(),
+        'the addresses a range prefetch names are formed from its range register too'),
+    # PLAN 02 §1.1: "the zero register (`x0`, `$zero`, `xzr`) is a real register the
+    # architecture names, so a read or write of it is recorded"
+    Row('*', 'load_addr', r'.*', only('REG_ZERO'), only(), A64_ZERO_IN_EVERY_ROW),
+    Row('*', 'store_addr', r'.*', only('REG_ZERO'), only(), A64_ZERO_IN_EVERY_ROW),
+    Row('*', 'store_addr', A64_MOPS, A64_GPRS, only(), A64_MOPS_ADDRESS),
+    Row('*', 'load_addr', A64_MOPS, A64_GPRS, only(), A64_MOPS_ADDRESS),
+    Row('*', 'reads', r'.*\.z|ldr|str', only(), only('ZA'), A64_ZA),
+    Row('*', 'writes', r'.*\.z|ldr|str', only(), only('ZA'), A64_ZA),
+    # PLAN 02 §1.2: "A software prefetch, a cache operation by address and a TLB maintenance
+    # operation by address carry a synthesized effective address"
+    Row('*', 'load', A64_BY_ADDRESS, only(True), only(False),
+        'an operation by address names the address it acts on as a position that moves no '
+        'datum (02 §1.2)'),
+    # PLAN 02a §1: "an address-only operation (prefetch, cache or TLB maintenance by address) has
+    # an address dependency and no data"
+    Row('*', 'load', A64_TAG_STORES, only(True), only(False),
+        'an instruction that writes tags and no data names the address whose tags it writes as '
+        'a position that moves no datum, which the format counts with the loads'),
+    Row('*', 'store', A64_TAG_STORES, only(False), only(True),
+        'a tag store moves no datum to memory: it has the position by address and no store; '
+        'the decoders mark its memory operand written'),
+    # PLAN 02 §1.2: "A block zero (DC ZVA, CBO.ZERO) is one block-sized store."
+    Row('*', 'store', r'dc\.g?zva', only(True), only(False),
+        'DC ZVA and DC GZVA write a block of zeros: a store'),
+    Row('*', 'reads', r'.*\.al', only(), only('REG_FLAGS'),
+        'condition 111x is always: the instruction reads no flag (Arm ARM C1.2.4)'),
+    Row('*', 'reads', r'rmif', only(), only('REG_FLAGS'),
+        'RMIF with a full mask replaces every flag and reads none'),
+    Row('*', 'reads', r'cterm(eq|ne)', only('REG_FLAGS'), only(),
+        'CTERM forms V from the carry flag: a read of the flags'),
+    Row('*', 'reads', r'fmov\.v', A64_VECS, only(),
+        'FMOV to the upper half of a vector keeps the lower: a read of the register'),
+]
+
+# PLAN validation §1: "in the referee's workaround table for a Capstone or LLVM defect"
+A64_WORKAROUNDS = [
+    Row('capstone', 'load', r'ldr\w*(\.s)?|swp' + A64_LSE, only(True), only(False),
+        'Capstone gives no access for the memory operand of a load by a register offset and '
+        'of a swap'),
+    Row('capstone', 'store', r'str\w*(\.s)?|swp' + A64_LSE, only(True), only(False),
+        'Capstone gives no access for the memory operand of a store by a register offset and '
+        'of a swap'),
+    Row('capstone', 'load', r'setg?[pme]\w*', only(False), only(True),
+        'Capstone marks the memory a SET writes as read too'),
+    Row('*', 'load', A64_EXCLUSIVE_STORE, only(False), only(True),
+        'both decoders mark a store-exclusive as reading memory; it writes memory '
+        'conditionally and reads none'),
+    Row('*', 'store', A64_EXCLUSIVE_LOAD, only(False), only(True),
+        'both decoders mark a load-exclusive as storing; it stores nothing'),
+    Row('llvm', 'load', A64_SIDE_EFFECTS, only(False), only(True),
+        'LLVM describes a barrier and a hint as loading; they access no memory'),
+    Row('llvm', 'store', A64_SIDE_EFFECTS, only(False), only(True),
+        'LLVM describes a barrier and a hint as storing; they access no memory'),
+    Row('llvm', 'load', r'ldapurs[bhw]', only(True), only(False),
+        'LLVM does not describe LDAPURSB, LDAPURSH and LDAPURSW as loading'),
+    Row('llvm', 'load', r'mova\.z|st1[bhwdq]\.z', only(False), only(True),
+        'LLVM describes a move from ZA and a store of a ZA slice as loading'),
+    Row('llvm', 'store', r'mova\.z|prf[bhwd]\.z|setffr|wrffr\.z', only(False), only(True),
+        'LLVM describes a move of ZA, an SVE prefetch and a write of FFR as storing'),
+    Row('capstone', 'load_addr', A64_MOPS, only(), A64_GPRS,
+        'Capstone gives a memory copy one memory operand, of its destination and its source'),
+    Row('capstone', 'store_addr', A64_MOPS, only(), A64_GPRS,
+        'Capstone gives a memory copy one memory operand, of its destination and its source'),
+    Row('capstone', 'store_addr', r'stgp(\.wb)?|stlur[bh]?', only(), A64_GPRS,
+        'Capstone gives the data registers of STGP and STLUR as parts of the address'),
+    Row('capstone', 'writes', r'cas' + A64_LSE, A64_GPRS, A64_GPRS | only('REG_SP'),
+        'Capstone marks the register a compare-and-swap loads into as read only, and its base '
+        'as written'),
+    Row('capstone', 'reads', r'fcmpe?\.s', only(), only('REG_ZERO'),
+        'Capstone lists the zero register as read by a compare with #0.0, which names none'),
+    Row('*', 'reads', r'sysl', only(), A64_GPRS,
+        'both decoders mark the register SYSL writes as read'),
+    Row('*', 'writes', r'sysl', A64_GPRS, only(),
+        'both decoders mark the register SYSL writes as read'),
+    Row('llvm', 'reads', r'(ld|st)[1234]r?\.v\.wb', only(), only('REG_ZERO'),
+        'LLVM gives the zero register as the offset of a post-index by an immediate'),
+    Row('llvm', 'reads', r'bl|blr|blra[ab]z?', only(), only('REG_SP'),
+        'LLVM lists the stack pointer as used by a call, for its calling convention'),
+    Row('llvm', 'writes', r'mrs|msr', only(), only('REG_FLAGS'),
+        'LLVM describes MRS and an MSR of an immediate as defining NZCV, whatever register '
+        'they name'),
+    Row('*', 'reads', r'sqr?dmulh\.[sv]', only(), only('REG_FCSR'),
+        'both decoders list FPCR as read by the forms of SQDMULH and SQRDMULH that take an '
+        'element; they are integer operations'),
+]
+
+# PLAN validation §0: "They are run after a trace exists, over the bytes the trace recorded"
+A64 = Isa(
+    llvm=('AArch64', 'aarch64', ['-mattr=+all', '-M', 'no-aliases']), mnemonic=a64_mnemonic,
+    registers=a64_witnesses(), implicit=A64_IMPLICIT, prefixes=(),
+    capstone=('CS_ARCH_AARCH64', ('CS_MODE_ARM',), None), operand=a64_operand, address=None,
+    generic=a64_generic, stated=a64_stated, opcode=a64_opcode, atomic=a64_atomic,
+    kind=a64_kind, choices=A64_CHOICES, workarounds=A64_WORKAROUNDS)
+
+
+RULES = {'riscv64': RISCV, 'x86_64': X86, 'aarch64': A64}
 
 
 # --- LLVM ----------------------------------------------------------------------------------------

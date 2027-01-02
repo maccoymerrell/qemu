@@ -54,6 +54,20 @@ uint32_t curr_cflags(CPUState *cpu)
         cflags |= CF_NO_GOTO_TB;
     }
 
+#ifdef CONFIG_PLUGIN
+    /*
+     * PLAN 03 §T4: "an ungated context's `after` callbacks apply events and
+     * return."
+     * A quiet vCPU runs the quiet form of a block.  The form is read off
+     * the vCPU where a block is looked up, so nothing is kept in step with
+     * it.  Under `-icount` a block is made again for its I/O by a count of
+     * its own (cpu_io_recompile()), and there is the one form.
+     */
+    if (cpu->plugin_after_quiet && !(cflags & CF_USE_ICOUNT)) {
+        cflags |= CF_PLUGIN_QUIET;
+    }
+#endif
+
     return cflags;
 }
 

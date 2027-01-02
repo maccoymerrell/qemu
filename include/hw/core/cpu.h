@@ -540,6 +540,72 @@ struct CPUState {
 #ifdef CONFIG_PLUGIN
     CPUPluginState *plugin_state;
     /*
+     * PLAN 04 §2.2: "whichever runs first disarms it so it delivers once"
+     * The instruction in flight whose `after` is still owed: its record is
+     * stored here at its start and cleared at its delivery.
+     * @plugin_after_kept is the array of a record still owed where the vCPU
+     * left the loop, kept from a flush (plugin_after_keep()).
+     * @plugin_lanes holds the lanes of its vector operands that take part,
+     * read when it began (uint64_t, one per operand); @plugin_attempt is
+     * the access a faulting instruction was making.
+     */
+    const struct qemu_plugin_after *plugin_after;
+    GArray *plugin_after_kept;
+    GArray *plugin_lanes;
+    struct {
+        bool valid;
+        bool store;
+        uint64_t addr;
+    } plugin_attempt;
+    /*
+     * PLAN 04 §2.2: "every declared register whose value differs from a
+     * snapshot taken before `do_syscall`"
+     * The snapshot, held from a system call's start to its completion.
+     */
+    GByteArray *plugin_syscall_before;
+    /*
+     * PLAN 03 §T4: "an ungated context's `after` callbacks apply events and
+     * return."
+     * @plugin_after_level is which of the vCPU's instructions the plugin
+     * has delivered (enum qemu_plugin_after_level; 0: every one).
+     * @plugin_after_owed: the next one is delivered at any level, because
+     * something that precedes it waits to be told or the last did not retire.
+     * @plugin_after_slot_watched: the instruction before was a branch
+     * marked WATCH whose delay slot follows.
+     * @plugin_after_quiet: nothing is owed and the level is not ALL, so an
+     * instruction with no mark is not delivered, which the translated code
+     * tests for itself (plugin_after_requiet()); @plugin_after_quiet_watch:
+     * nor is one marked WATCH, the level being EVENTS.
+     * @plugin_skipped is what the instructions that retired since the last
+     * delivery, or since the plugin last took it, did to the vCPU's place:
+     * @n of them retired in the block the vCPU is in, which began at
+     * @block_pc where one was @entered since; @branch is the udata of the
+     * last of them where its delay slot follows it.  @fresh: the block was
+     * entered at an exit the translated code left undelivered, and begins
+     * at the translation block that runs next, which stores its PC.
+     */
+    uint8_t plugin_after_level;
+    bool plugin_after_owed;
+    bool plugin_after_slot_watched;
+    bool plugin_after_quiet;
+    bool plugin_after_quiet_watch;
+    struct {
+        uint64_t block_pc;
+        void *branch;
+        uint32_t n;
+        bool entered;
+        bool fresh;
+    } plugin_skipped;
+    /*
+     * PLAN 03 §P2: "SELFLOOP: which iteration this is (outcome.taken says
+     * whether another follows)"
+     * @plugin_loop_next is where the instruction delivered last ends,
+     * @plugin_iteration the iteration that delivery was where it was a
+     * self-loop's and taken, and 0 otherwise.
+     */
+    uint64_t plugin_loop_next;
+    uint64_t plugin_iteration;
+    /*
      * PLAN 04 §2.1: "returns the facts up to and including the first
      * `kind != NONE` instruction and, on MIPS, its slot."
      * The facts the last decode asked on this vCPU returned, which stay as

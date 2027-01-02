@@ -491,6 +491,12 @@ qemu_plugin_vcpu_syscall(CPUState *cpu, int64_t num, uint64_t a1, uint64_t a2,
     struct qemu_plugin_cb *cb, *next;
     enum qemu_plugin_event ev = QEMU_PLUGIN_EV_VCPU_SYSCALL;
 
+    /*
+     * PLAN 04 §2.2: "a snapshot taken before `do_syscall` (taken only when
+     * a plugin `after` is armed)"
+     * Every target's system call starts here, whoever else is told of it.
+     */
+    plugin_syscall_begins(cpu);
     if (!test_bit(ev, cpu->plugin_state->event_mask)) {
         return;
     }
@@ -559,7 +565,13 @@ void qemu_plugin_register_flush_cb(qemu_plugin_id_t id,
 
 static bool free_dyn_cb_arr(void *p, uint32_t h, void *userp)
 {
-    g_array_free((GArray *) p, true);
+    /*
+     * PLAN 03 §P2: "In user mode a `SYSCALL`'s `after` fires once the host
+     * has completed the call"
+     * An array a vCPU keeps for such a call (plugin_after_keep()) outlives
+     * the flush: the table lets go of its own reference and no more.
+     */
+    g_array_unref((GArray *) p);
     return true;
 }
 
@@ -608,6 +620,15 @@ void qemu_plugin_vcpu_mem_cb(CPUState *cpu, uint64_t vaddr,
     cpu->neg.plugin_mem_value_low = value_low;
     cpu->neg.plugin_mem_value_high = value_high;
 
+    /*
+     * PLAN 02a §2: "Per executed instruction, on both paths, the emulator
+     * delivers"
+     * An access is a fact of its instruction, and is delivered where the
+     * instruction is: at the level that has every instruction delivered.
+     */
+    if (cpu->plugin_after_level != QEMU_PLUGIN_AFTER_ALL) {
+        return;
+    }
     for (i = 0; i < arr->len; i++) {
         struct qemu_plugin_dyn_cb *cb =
             &g_array_index(arr, struct qemu_plugin_dyn_cb, i);

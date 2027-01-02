@@ -27,6 +27,12 @@
 #include "system/replay.h"
 #include "accel/tcg/cpu-ops.h"
 #include "hw/core/cpu.h"
+/*
+ * PLAN 04 §2.2: "attempt = last_access if the faulting access was a data
+ * access"
+ * The record of the access a faulting instruction was making.
+ */
+#include "qemu/plugin.h"
 #include "internal-common.h"
 
 /*
@@ -128,6 +134,16 @@ void cpu_check_watchpoint(CPUState *cpu, vaddr addr, vaddr len,
             /* This call also restores vCPU state */
             tb_check_watchpoint(cpu, ra);
             if (wp->flags & BP_STOP_BEFORE_ACCESS) {
+                /*
+                 * PLAN 02a §2: "An instruction that raises reports the
+                 * attempt it made (the faulting access)"
+                 * The guest's own watchpoint faults the access before it
+                 * is made, as a page fault does; a debugger's stops the
+                 * emulator, and the instruction executes again.
+                 */
+                if (wp->flags & BP_CPU) {
+                    plugin_attempt(cpu, addr, flags & BP_MEM_WRITE);
+                }
                 cpu->exception_index = EXCP_DEBUG;
                 mmap_unlock();
                 cpu_loop_exit(cpu);

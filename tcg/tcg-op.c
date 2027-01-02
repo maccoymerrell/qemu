@@ -3383,6 +3383,11 @@ void tcg_gen_exit_tb(const TranslationBlock *tb, unsigned idx)
         tcg_debug_assert(idx == TB_EXIT_REQUESTED);
     }
 
+    /*
+     * PLAN 04 §2.2: "called by the three block-exit emitters in
+     * `tcg/tcg-op.c`"
+     */
+    plugin_gen_before_exit();
     tcg_gen_op1i(INDEX_op_exit_tb, 0, val);
 }
 
@@ -3398,6 +3403,11 @@ void tcg_gen_goto_tb(unsigned idx)
     tcg_ctx->goto_tb_issue_mask |= 1 << idx;
 #endif
     plugin_gen_disable_mem_helpers();
+    /*
+     * PLAN 04 §2.2: "called by the three block-exit emitters in
+     * `tcg/tcg-op.c`"
+     */
+    plugin_gen_before_exit();
     tcg_gen_op1i(INDEX_op_goto_tb, 0, idx);
 }
 
@@ -3411,6 +3421,11 @@ void tcg_gen_lookup_and_goto_ptr(void)
     }
 
     plugin_gen_disable_mem_helpers();
+    /*
+     * PLAN 04 §2.2: "called by the three block-exit emitters in
+     * `tcg/tcg-op.c`"
+     */
+    plugin_gen_before_exit();
     ptr = tcg_temp_ebb_new_ptr();
     gen_helper_lookup_tb_ptr(ptr, tcg_env);
     tcg_gen_op1i(INDEX_op_goto_ptr, TCG_TYPE_PTR, tcgv_ptr_arg(ptr));

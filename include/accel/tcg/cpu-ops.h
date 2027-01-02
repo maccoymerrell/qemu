@@ -230,6 +230,31 @@ struct TCGCPUOps {
      */
     bool (*need_replay_interrupt)(int interrupt_request);
 #endif /* !CONFIG_USER_ONLY */
+    /**
+     * @exception_class: How the instruction in flight left by the exit
+     * @cpu holds in exception_index.  A RaiseKind when it did not retire:
+     * RAISE_REEXEC also where no exception is taken and the emulator makes
+     * the attempt again (an atomic step, a recompile), so that what the
+     * abandoned attempt reported is not taken for the execution's.  A
+     * negative value when it completed and left by one of the emulator's
+     * own exits (a halt).
+     * PLAN 04 §2.2: "`exception_class` is per target: a page fault / TLB
+     * refill /"
+     */
+    int (*exception_class)(CPUState *cpu);
+    /**
+     * @active_lanes: The lanes of each vector operand that take part in the
+     * execution @cpu is about to make, from the state it reads.  @rule is
+     * what the target's translator stated for each of the @n operands
+     * (plugin_gen_lanes()), and @lanes[i] arrives holding the lanes the
+     * encoding fixes for operand i: the hook leaves it where @rule[i] is 0
+     * and writes the active lanes where it is not.  It is called for an
+     * instruction with a rule only.  Bit j of @lanes[i] is lane j.
+     * PLAN 04 §2.2: "`TCGCPUOps::active_lanes`: SVE predicate bits, AVX-512
+     * mask, RVV `vl`"
+     */
+    void (*active_lanes)(CPUState *cpu, const uint16_t *rule, unsigned int n,
+                         uint64_t *lanes);
 };
 
 #if defined(CONFIG_USER_ONLY)

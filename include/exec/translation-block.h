@@ -80,6 +80,18 @@ struct TranslationBlock {
 #define CF_NOIRQ         0x00010000 /* Generate an uninterruptible TB */
 #define CF_PCREL         0x00020000 /* Opcodes in TB are PC-relative */
 #define CF_BP_PAGE       0x00040000 /* Breakpoint present in code page */
+/*
+ * PLAN 02 §7.2: "shifts guest-visible time as little as possible, and the
+ * remaining shift is"
+ * A block has two forms while a plugin is told of instructions.  The quiet
+ * form is the one a quiet vCPU runs (curr_cflags()): the instructions that
+ * cannot turn their vCPU loud are left undelivered in it with no test of
+ * their own.  A vCPU found loud inside one leaves it for a loud form of the
+ * instructions left, which is entered already: the callbacks of the block's
+ * entry were made where the vCPU entered it.
+ */
+#define CF_PLUGIN_QUIET  0x00100000 /* A quiet vCPU's form of the block */
+#define CF_PLUGIN_ENTERED 0x00200000 /* The rest of a block entered before */
 #define CF_CLUSTER_MASK  0xff000000 /* Top 8 bits are cluster ID */
 #define CF_CLUSTER_SHIFT 24
 

@@ -83,12 +83,25 @@ static bool tb_is_mem_only(void)
     return tb_cflags(tcg_ctx->gen_tb) & CF_MEMI_ONLY;
 }
 
+/*
+ * PLAN 04 §2.2: "instrumented emulator sees the same shape, which is what
+ * 02 §8.2 requires"
+ * A block's entry takes no callback where the entry was made already: the
+ * block is the rest of one its vCPU entered and left (CF_PLUGIN_ENTERED),
+ * or one made again for its memory operations.
+ */
+static bool tb_entry_made(void)
+{
+    return tb_is_mem_only() ||
+           (tb_cflags(tcg_ctx->gen_tb) & CF_PLUGIN_ENTERED);
+}
+
 void qemu_plugin_register_vcpu_tb_exec_cb(struct qemu_plugin_tb *tb,
                                           qemu_plugin_vcpu_udata_cb_t cb,
                                           enum qemu_plugin_cb_flags flags,
                                           void *udata)
 {
-    if (!tb_is_mem_only()) {
+    if (!tb_entry_made()) {
         plugin_register_dyn_cb__udata(&tb->cbs, cb, flags, udata);
     }
 }
@@ -101,7 +114,8 @@ void qemu_plugin_register_vcpu_tb_exec_cond_cb(struct qemu_plugin_tb *tb,
                                                uint64_t imm,
                                                void *udata)
 {
-    if (cond == QEMU_PLUGIN_COND_NEVER || tb_is_mem_only()) {
+    /* PLAN 02 §8.5: "position and thread identity are kept exactly." */
+    if (cond == QEMU_PLUGIN_COND_NEVER || tb_entry_made()) {
         return;
     }
     if (cond == QEMU_PLUGIN_COND_ALWAYS) {
@@ -118,7 +132,8 @@ void qemu_plugin_register_vcpu_tb_exec_inline_per_vcpu(
     qemu_plugin_u64 entry,
     uint64_t imm)
 {
-    if (!tb_is_mem_only()) {
+    /* PLAN 02 §8.5: "position and thread identity are kept exactly." */
+    if (!tb_entry_made()) {
         plugin_register_inline_op_on_entry(&tb->cbs, 0, op, entry, imm);
     }
 }
@@ -337,6 +352,48 @@ bool qemu_plugin_mem_is_big_endian(qemu_plugin_meminfo_t info)
 bool qemu_plugin_mem_is_store(qemu_plugin_meminfo_t info)
 {
     return get_plugin_meminfo_rw(info) & QEMU_PLUGIN_MEM_W;
+}
+
+/*
+ * PLAN 04 §2.8: "upstream, extended: the value up to 64 bytes, `size = 0`
+ * for an address-only operation"
+ */
+bool qemu_plugin_mem_is_address_only(qemu_plugin_meminfo_t info)
+{
+    return info & QEMU_PLUGIN_MEMINFO_ADDRESS_ONLY;
+}
+
+/*
+ * PLAN 02 §1.2: "One access per architectural access, with its true
+ * address and size"
+ * An access stated whole keeps its size with the vCPU.
+ */
+uint32_t qemu_plugin_mem_size(qemu_plugin_meminfo_t info)
+{
+    if (info & QEMU_PLUGIN_MEMINFO_ADDRESS_ONLY) {
+        return 0;
+    }
+    if (info & QEMU_PLUGIN_MEMINFO_AREA) {
+        return current_cpu->neg.plugin_mem_value_high;
+    }
+    return 1u << qemu_plugin_mem_size_shift(info);
+}
+
+/*
+ * PLAN 04 §2.2: "else a read-back of the bytes just transferred"
+ * An access stated whole has its bytes from memory, where memory still
+ * holds them, and no value otherwise.
+ */
+int qemu_plugin_mem_get_bytes(qemu_plugin_meminfo_t info, uint8_t *buf)
+{
+    if (!(info & QEMU_PLUGIN_MEMINFO_AREA)) {
+        return -1;
+    }
+    if (!(info & QEMU_PLUGIN_MEMINFO_HELD)) {
+        return 0;
+    }
+    return plugin_mem_read_back(current_cpu, qemu_plugin_mem_is_store(info),
+                                buf);
 }
 
 qemu_plugin_mem_value qemu_plugin_mem_get_value(qemu_plugin_meminfo_t info)

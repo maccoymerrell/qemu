@@ -33,6 +33,12 @@
 
 #include "qemu/osdep.h"
 #include "qemu/timer.h"
+/*
+ * PLAN 04 §2.2: "every declared register whose value differs from a snapshot
+ * taken before `do_syscall` (taken only when a plugin `after` is armed)"
+ * The snapshot, for a call served here.
+ */
+#include "qemu/plugin.h"
 #include "exec/gdbstub.h"
 #include "gdbstub/syscalls.h"
 #include "semihosting/semihost.h"
@@ -370,6 +376,13 @@ void do_common_semihosting(CPUState *cs)
     int nr;
     int64_t elapsed;
 
+    /*
+     * PLAN 02 §3.2: "the registers it changed (the return value and whatever
+     * else it wrote) are recorded as the syscall's destinations"
+     * The emulator serves this call itself, as the host serves a system
+     * call: what it writes is the calling instruction's.
+     */
+    plugin_syscall_begins(cs);
     nr = common_semi_arg(cs, 0) & 0xffffffffU;
     args = common_semi_arg(cs, 1);
 

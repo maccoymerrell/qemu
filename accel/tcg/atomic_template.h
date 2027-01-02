@@ -77,25 +77,33 @@
 # define END  _le
 #endif
 
+/*
+ * A swap that does not happen leaves the location what was read from it:
+ * that, and not the operand, is the datum the access leaves there, as it is
+ * where the operation is translated to a load and a store.
+ * PLAN 02a §2: "The value is the datum transferred, read at the access."
+ */
 ABI_TYPE ATOMIC_NAME(cmpxchg)(CPUArchState *env, abi_ptr addr,
                               ABI_TYPE cmpv, ABI_TYPE newv,
                               MemOpIdx oi, uintptr_t retaddr)
 {
     DATA_TYPE *haddr = atomic_mmu_lookup(env_cpu(env), addr, oi,
                                          DATA_SIZE, retaddr);
-    DATA_TYPE ret;
+    DATA_TYPE ret, left;
 
 #if DATA_SIZE == 16
     ret = atomic16_cmpxchg(haddr, cmpv, newv);
+    left = int128_eq(ret, cmpv) ? newv : ret;
 #else
     ret = qatomic_cmpxchg__nocheck(haddr, cmpv, newv);
+    left = ret == (DATA_TYPE)cmpv ? (DATA_TYPE)newv : ret;
 #endif
     ATOMIC_MMU_CLEANUP;
     atomic_trace_rmw_post(env, addr,
                           VALUE_LOW(ret),
                           VALUE_HIGH(ret),
-                          VALUE_LOW(newv),
-                          VALUE_HIGH(newv),
+                          VALUE_LOW(left),
+                          VALUE_HIGH(left),
                           oi);
     return ret;
 }
@@ -119,31 +127,39 @@ ABI_TYPE ATOMIC_NAME(xchg)(CPUArchState *env, abi_ptr addr, ABI_TYPE val,
     return ret;
 }
 
-#define GEN_ATOMIC_HELPER(X)                                        \
+/*
+ * A plugin is told the datum read and the datum stored.  Upstream hands it
+ * the operand as the datum stored and, from the helpers that return the new
+ * value, the new value as the datum read; each helper here reads the old
+ * value, so that it has both.
+ * PLAN 02a §2: "The value is the datum transferred, read at the access."
+ */
+#define GEN_ATOMIC_HELPER(X, FETCH, NEW, RET)                       \
 ABI_TYPE ATOMIC_NAME(X)(CPUArchState *env, abi_ptr addr,            \
                         ABI_TYPE val, MemOpIdx oi, uintptr_t retaddr) \
 {                                                                   \
-    DATA_TYPE *haddr, ret;                                          \
+    DATA_TYPE *haddr, old, new;                                     \
     haddr = atomic_mmu_lookup(env_cpu(env), addr, oi, DATA_SIZE, retaddr);   \
-    ret = qatomic_##X(haddr, val);                                  \
+    old = qatomic_##FETCH(haddr, val);                              \
+    new = NEW;                                                      \
     ATOMIC_MMU_CLEANUP;                                             \
     atomic_trace_rmw_post(env, addr,                                \
-                          VALUE_LOW(ret),                           \
-                          VALUE_HIGH(ret),                          \
-                          VALUE_LOW(val),                           \
-                          VALUE_HIGH(val),                          \
+                          VALUE_LOW(old),                           \
+                          VALUE_HIGH(old),                          \
+                          VALUE_LOW(new),                           \
+                          VALUE_HIGH(new),                          \
                           oi);                                      \
-    return ret;                                                     \
+    return RET;                                                     \
 }
 
-GEN_ATOMIC_HELPER(fetch_add)
-GEN_ATOMIC_HELPER(fetch_and)
-GEN_ATOMIC_HELPER(fetch_or)
-GEN_ATOMIC_HELPER(fetch_xor)
-GEN_ATOMIC_HELPER(add_fetch)
-GEN_ATOMIC_HELPER(and_fetch)
-GEN_ATOMIC_HELPER(or_fetch)
-GEN_ATOMIC_HELPER(xor_fetch)
+GEN_ATOMIC_HELPER(fetch_add, fetch_add, old + val, old)
+GEN_ATOMIC_HELPER(fetch_and, fetch_and, old & val, old)
+GEN_ATOMIC_HELPER(fetch_or, fetch_or, old | val, old)
+GEN_ATOMIC_HELPER(fetch_xor, fetch_xor, old ^ val, old)
+GEN_ATOMIC_HELPER(add_fetch, fetch_add, old + val, new)
+GEN_ATOMIC_HELPER(and_fetch, fetch_and, old & val, new)
+GEN_ATOMIC_HELPER(or_fetch, fetch_or, old | val, new)
+GEN_ATOMIC_HELPER(xor_fetch, fetch_xor, old ^ val, new)
 
 #undef GEN_ATOMIC_HELPER
 
@@ -153,7 +169,9 @@ GEN_ATOMIC_HELPER(xor_fetch)
  * cmpxchg primitive.
  *
  * Trace this load + RMW loop as a single RMW op. This way, regardless
- * of CF_PARALLEL's value, we'll trace just a read and a write.
+ * of CF_PARALLEL's value, we'll trace just a read and a write: the datum
+ * read and the datum stored.
+ * PLAN 02a §2: "The value is the datum transferred, read at the access."
  */
 #define GEN_ATOMIC_HELPER_FN(X, FN, XDATA_TYPE, RET)                \
 ABI_TYPE ATOMIC_NAME(X)(CPUArchState *env, abi_ptr addr,            \
@@ -171,8 +189,8 @@ ABI_TYPE ATOMIC_NAME(X)(CPUArchState *env, abi_ptr addr,            \
     atomic_trace_rmw_post(env, addr,                                \
                           VALUE_LOW(old),                           \
                           VALUE_HIGH(old),                          \
-                          VALUE_LOW(xval),                          \
-                          VALUE_HIGH(xval),                         \
+                          VALUE_LOW(new),                           \
+                          VALUE_HIGH(new),                          \
                           oi);                                      \
     return RET;                                                     \
 }

@@ -31,17 +31,20 @@ namespace {
 // way round.
 // PLAN 04 §2.2: "the `qemu_plugin_mem_value` for ≤ 16 bytes, else a read-back of the bytes just
 // transferred"
-void take_value(Access &a, qemu_plugin_meminfo_t info)
+// Says whether the emulator states that the access has no value: of a session's load, that the
+// session did not make it.
+// PLAN 02 §6.3: "A load from a page that is absent or unreadable has no value."
+bool take_value(Access &a, qemu_plugin_meminfo_t info)
 {
     const int whole = qemu_plugin_mem_get_bytes(info, a.value);
     uint64_t halves[2] = { 0, 0 };
 
     if (whole >= 0) {
         a.value_len = static_cast<uint8_t>(whole);
-        return;
+        return whole == 0;
     }
     if (a.size == 0 || a.size > sizeof(halves)) {
-        return;
+        return false;
     }
     const qemu_plugin_mem_value value = qemu_plugin_mem_get_value(info);
     switch (value.type) {
@@ -67,6 +70,7 @@ void take_value(Access &a, qemu_plugin_meminfo_t info)
     if (qemu_plugin_mem_is_big_endian(info)) {
         std::reverse(a.value, a.value + a.size);
     }
+    return false;
 }
 
 // T3.2: open an entry where execution is in its block: at the block's start, or at the index
@@ -271,6 +275,112 @@ void name_block(std::unique_lock<std::mutex> &hold, unsigned int vcpu, const Ins
     insn->whole_at = log.changes.load();
 }
 
+// The segment the vCPU's excursion is recorded in, where it is still open.  The caller holds
+// the Tracer's lock.
+Segment *recorded_in(const VcpuBuild &build)
+{
+    for (const std::unique_ptr<Segment> &segment : tracer().segments) {
+        if (segment->ordinal == build.recorded) {
+            return segment.get();
+        }
+    }
+    return nullptr;
+}
+
+// Seal for a session: the block goes to the wrong path the session fills, under its template in
+// the store of the segment the excursion is recorded in.  A block that executed nothing is no
+// block.  A session decodes nothing ahead: its block is what it ran from the block's start
+// (`VcpuBuild::block`), and the whole block where the log has it with those instructions first,
+// so that a block a fetch cut short is no shorter revision of one known whole.  The caller holds
+// the Tracer's lock.
+// PLAN 03 §T6: "T3's callbacks have built and sealed the block's entry `b` (templates first seen
+// here are created with `origin = WP`)"
+void seal_speculated(Vcpu &self)
+{
+    VcpuBuild &build = self.build;
+    Entry &entry = *build.open;
+    Segment *segment = recorded_in(build);
+
+    if (segment != nullptr && entry.last != entry.first) {
+        const std::vector<const Insn *> &ran = build.block;
+        const std::vector<const Insn *> whole =
+            tracer().decoded.block(build.start_pc, ran.front()->delay_slot);
+        const bool begins = whole.size() >= ran.size() &&
+                            std::equal(ran.begin(), ran.end(), whole.begin());
+
+        entry.tmpl = segment->store.find_or_create(build.start_pc, begins ? whole : ran,
+                                                   Origin::WP, build.system);
+        build.wrong_path->blocks.push_back(std::move(entry));
+    }
+    build.open.reset();
+    build.block.clear();
+}
+
+// What a session's instruction left of its destinations.  One that raised wrote none, and one
+// fed by a read the session did not make holds the emulator's stand-in, which is no value of
+// the guest's: neither is recorded.
+// PLAN 02 §6.3: "The instruction is marked, its result is absent, and the walk continues at the
+// next instruction."
+// PLAN 03 §P2: "destinations fed by a value a session did not read (02 §6.3); empty on the
+// correct path"
+void withhold(EntryInsn &ran, const InsnExec *exec)
+{
+    for (size_t d = 0; d < ran.dst_values.size(); d++) {
+        const bool fed = exec->absent != nullptr && (exec->absent[d / 64] >> (d % 64) & 1) != 0;
+
+        if (exec->raised || fed) {
+            ran.dst_values[d].len = 0;
+        }
+    }
+}
+
+// T3.2 to T3.5 for an instruction of a session.  A block of the wrong path begins where the one
+// before it ended, at its first instruction: a session takes up no block its thread was cut in,
+// and leaves it none.  An instruction that raised stays in the range, marked, with the access
+// it was making where it was making one; a fetch that raised is no instruction, and the driver
+// seals what the block has.  The block ends at the delivery that says where control went, or at
+// a terminator that raised and went nowhere.
+// PLAN 03 §T3: "a `REEXEC` or back-end raise does not seal; the instruction stays in range with
+// `raised` and execution continues (02 §6.3); an `IFETCH` raise seals as CUT and the driver stops
+// the excursion with `fetch_faulted` (T6)"
+// PLAN 03 §T6: "Inside the session the context does not change (02 §6.3): `ctx` is read, never
+// written, by wrong-path callbacks"
+void speculated(unsigned int vcpu, const Insn *insn, const InsnExec *exec)
+{
+    Vcpu &self = vcpu_of(vcpu);
+    VcpuBuild &build = self.build;
+
+    if (exec->raised && exec->raise_kind == RAISE_IFETCH) {
+        self.accesses.clear();
+        return;
+    }
+    if (build.index == 0) {
+        build.start_pc = insn->pc;
+        build.system = qemu_plugin_vaddr_is_kernel(vcpu, insn->pc);
+        build.block.clear();
+    }
+    if (!build.open) {
+        open_entry(self);
+    }
+    // PLAN 02a §2: "An instruction that raises reports the attempt it made (the faulting access)
+    // and that it did not retire (02 §3.1)."
+    if (exec->raised && exec->has_attempt) {
+        self.accesses.push_back(exec->attempt);
+    }
+    build.block.push_back(insn);
+    record(self, insn, exec, tracer().options.wp_regdata);
+    build.open->insn.back().raised = exec->raised;
+    withhold(build.open->insn.back(), exec);
+    if (!advance(build, insn, exec)) {
+        return;
+    }
+    build.open->outcome = outcome_of(insn, exec);
+
+    std::lock_guard<std::mutex> hold(tracer().lock);
+
+    seal(vcpu, exec->has_outcome ? SealHow::TERMINATOR : SealHow::CUT);
+}
+
 // An instruction of an ungated context makes no entry; the position goes on.  An entry still
 // open from while the context was gated ends where the context turned.  Execution stays in
 // the block, so no cut is kept: the position continues it.
@@ -378,7 +488,9 @@ void mem(unsigned int vcpu, qemu_plugin_meminfo_t info, uint64_t vaddr, void *)
     a.addr = vaddr;
     // PLAN 02 §1.2: "One access per architectural access, with its true address and size"
     a.size = qemu_plugin_mem_size(info);
-    take_value(a, info);
+    // PLAN 03 §T3: "an access whose read the session did not make is `absent` (02 §6.3)"
+    a.absent = take_value(a, info) && self.build.session != nullptr && a.dir == ACCESS_LOAD &&
+               a.size != 0;
     // PLAN 04 §3.4: "under `physaddr=1` and system mode, `a.phys_page =
     // qemu_plugin_phys_page(a.addr)`"
     // The page asked for is this access's own: one made as another privilege's has that
@@ -400,6 +512,14 @@ void seal(unsigned int vcpu, SealHow how)
     VcpuBuild &build = self.build;
 
     if (!build.open) {
+        return;
+    }
+    // PLAN 04 §3.4: "In session (`VcpuBuild.session` present) every step is the same with the
+    // two differences 03 states (T3.4 wrong-path raise; no history, no events, no clock)."
+    // A session's block goes to its wrong path, and reaches T9 with the entry that carries it.
+    if (build.session != nullptr) {
+        assert(how == SealHow::TERMINATOR || !build.open->outcome);
+        seal_speculated(self);
         return;
     }
     Entry &entry = *build.open;
@@ -508,7 +628,6 @@ void completed(std::unique_lock<std::mutex> &hold, unsigned int vcpu, const Insn
 // PLAN 04 §3.4: "`after(vcpu, const InsnExec *exec, udata)` — 03 T3.1–T3.5 step for step."
 void retired(unsigned int vcpu, const InsnExec *exec, void *udata)
 {
-    Tracer &state = tracer();
     Vcpu &self = vcpu_of(vcpu);
     VcpuBuild &build = self.build;
     const Insn *insn = static_cast<const Insn *>(udata);
@@ -519,8 +638,12 @@ void retired(unsigned int vcpu, const InsnExec *exec, void *udata)
     if (self.ended) {
         return;
     }
-    std::unique_lock<std::mutex> hold(state.lock, std::defer_lock);
-
+    // PLAN 04 §3.4: "In session (`VcpuBuild.session` present) every step is the same with the
+    // two differences 03 states (T3.4 wrong-path raise; no history, no events, no clock)."
+    if (build.session != nullptr) {
+        return speculated(vcpu, insn, exec);
+    }
+    std::unique_lock<std::mutex> hold(tracer().lock, std::defer_lock);
     catch_up(hold, vcpu, insn->pc);
     size_t queued = 0;
     const Event *events = qemu_plugin_drain_cpu_events(vcpu, &queued);
@@ -641,12 +764,16 @@ void after(unsigned int vcpu, const InsnExec *exec, void *udata)
     delivered(vcpu, udata);
 }
 
-// The marker is T7's only where the instruction retired: one that raised ran no sequence.
+// The marker is T7's only where the instruction retired: one that raised ran no sequence.  And
+// only on the correct path: a sequence a session runs is no marker.
 // PLAN 03 §T7: "START's `after` (correct path, `k` is the last instruction of the sequence)"
+// PLAN 03 §T6: "the position clock does not advance; a marker match on the wrong path is ignored."
 void after_start(unsigned int vcpu, const InsnExec *exec, void *udata)
 {
+    const bool session = vcpu_of(vcpu).build.session != nullptr;
+
     retired(vcpu, exec, udata);
-    if (!exec->raised) {
+    if (!exec->raised && !session) {
         marker_start(vcpu, static_cast<const Insn *>(udata));
     }
     delivered(vcpu, udata);
@@ -654,10 +781,13 @@ void after_start(unsigned int vcpu, const InsnExec *exec, void *udata)
 
 // PLAN 03 §T7: "END's `after` (correct path, `gated`): close the window at the end of the
 // block END fired in"
+// PLAN 03 §T6: "the position clock does not advance; a marker match on the wrong path is ignored."
 void after_end(unsigned int vcpu, const InsnExec *exec, void *udata)
 {
+    const bool session = vcpu_of(vcpu).build.session != nullptr;
+
     retired(vcpu, exec, udata);
-    if (!exec->raised) {
+    if (!exec->raised && !session) {
         marker_end(vcpu, static_cast<const Insn *>(udata));
     }
     delivered(vcpu, udata);

@@ -24,9 +24,11 @@
 // in every segment open then.
 // PLAN 03 §4: "Per-vCPU structures are touched only by their vCPU's thread."
 //
-// The correct path is written.  The wrong path's half (a session, a raise that is not taken)
-// lands with the wrong-path driver, and the events' half (step 1 of T3.after) with the
-// instrument's event queue.
+// The same callbacks build the blocks of a wrong path while a session runs on the vCPU.  They
+// read the context and write none of it; an instruction that raised stays in its block, marked;
+// and a sealed block goes to the wrong path the session fills, not to T9.
+// PLAN 04 §3.4: "In session (`VcpuBuild.session` present) every step is the same with the two
+// differences 03 states (T3.4 wrong-path raise; no history, no events, no clock)."
 
 #ifndef CHAMPSIM_TRACER_ENTRY_H
 #define CHAMPSIM_TRACER_ENTRY_H
@@ -156,6 +158,15 @@ struct VcpuBuild {
     // (ThreadTable.interrupted), as it may resume on another vCPU.
     // PLAN 03 §T3: "present while an excursion runs on this vCPU (wrong-path mode)"
     Session session = nullptr;
+    // T3 under a session.  The session's instructions build their blocks with this record,
+    // which the correct path's block, sealed ahead of its excursion, has left between blocks.
+    // Each block goes to `wrong_path` as it is sealed, with its template from the store of the
+    // segment the excursion is recorded in, which `recorded` names by its ordinal: the segment
+    // may close while the session runs, and is looked up again at each seal.
+    // PLAN 03 §T6: "T3's callbacks have built and sealed the block's entry `b` (templates first
+    // seen here are created with `origin = WP`)"
+    Entry::WrongPath *wrong_path = nullptr;
+    uint64_t recorded = 0;
     // PLAN 03 §T3: "`thread_end` is set when the thread's exit was reported in this `after`
     // (02 §3.5)"
     // Set where the thread's end is reported, and at a close for every thread still live:

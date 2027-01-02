@@ -111,6 +111,19 @@ void write_regfile(Segment &segment, const Thread &thread, const RegFile &regs)
     segment.encoder->regfile(thread, regs);
 }
 
+// A register file keeps its place among its thread's records: in a segment where they wait it
+// waits with them.
+void place_regfile(Segment &segment, const Thread &thread, const RegFile &regs)
+{
+    auto held = segment.emit.waiting.find(thread.id);
+
+    if (held != segment.emit.waiting.end()) {
+        held->second.push_back(Waiting{ &thread, std::nullopt, regs });
+    } else {
+        write_regfile(segment, thread, regs);
+    }
+}
+
 // Write, oldest first, the records of every thread that can go: all of a thread's up to its
 // first entry that cannot be encoded yet, or all of them at the close.
 // PLAN format §4.2a: "A block is emitted when execution leaves it, at the extent that ran, so
@@ -163,15 +176,25 @@ void push(Segment &segment, const Entry &entry)
 // through."
 // PLAN 03 §T7: "overlapping regions are open at once, each receiving every entry and excursion
 // independently"
-void regfile(const Thread &thread, const RegFile &regs)
+void regfile(const Thread &thread, const RegFile &regs, uint64_t after)
 {
     for (const std::unique_ptr<Segment> &segment : tracer().segments) {
-        auto held = segment->emit.waiting.find(thread.id);
+        if (segment->ordinal > after) {
+            place_regfile(*segment, thread, regs);
+        }
+    }
+}
 
-        if (held != segment->emit.waiting.end()) {
-            held->second.push_back(Waiting{ &thread, std::nullopt, regs });
-        } else {
-            write_regfile(*segment, thread, regs);
+// PLAN 02 §9.4: "each thread's full register file at its first appearance in a segment and
+// wherever its registers change with no instruction to show it"
+// An update is for the segments that hold the thread's file.  One opened since is owed the whole
+// file (`Thread::stated`), which states what changed: an update ahead of it there would be the
+// thread's first record in the segment, and no full file.
+void update(const Thread &thread, const RegFile &rows)
+{
+    for (const std::unique_ptr<Segment> &segment : tracer().segments) {
+        if (segment->ordinal <= thread.stated) {
+            place_regfile(*segment, thread, rows);
         }
     }
 }

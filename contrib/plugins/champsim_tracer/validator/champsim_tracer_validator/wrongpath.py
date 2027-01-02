@@ -73,23 +73,40 @@ GADGETS = {
         (UNBOUNDED, ('u6_run',), (12,)),
         (ANSWERED, ('u7_ld',), (13,)),
     ), {UNBOUNDED: ('u6_far',)}, {'u7_ld': 0xb2}),
+    'x86_64': Gadgets('wrongpath_x86_64.S', [], ['-cpu', 'max'], (
+        ('a wrong-path store reaches guest memory', ('u1_mov', 'u1_movb'), (1, 2)),
+        ('a wrong-path atomic mutates memory',
+         ('u2_xadd', 'u2_cas', 'u2_xchg', 'u2_inc', 'uE_add'), (3, 4, 5)),
+        ('a bulk helper writes through a host pointer',
+         ('u3_stos', 'u3_movs', 'u3_fxs', 'u3_fxs2'), (6, 7, 8, 9, 10)),
+        ('a wrong-path fault reaches the guest as a signal',
+         ('u4_ld', 'u4_st', 'u4_ill', 'u4_div', 'u4_hlt', 'u4_in', 'u4_int', 'u4_nxt',
+          'u4_brk'), (11,)),
+        ('a wrong-path syscall is performed', ('u5_sys', 'u5_int', 'u5_sen', 'u5_nxt'),
+         (12,)),
+        (UNBOUNDED, ('u6_run',), (13,)),
+        (ANSWERED, ('u7_ld',), (14,)),
+    ), {UNBOUNDED: ('u6_far',)}, {'u7_ld': 0xb2}),
 }
 
 FAULT = 'a wrong-path fault reaches the guest as a signal or handler'
 SURVIVES = 'a TLB entry survives the session'
-REGIME = 'privilege or the translation regime changes'
 
 # A target's gadget machine: its source and its linker script beside this file, what its build
 # needs, the emulator and the board, and its guests: a name, the macros it is built with, what
-# its board needs more, and its rows of the table.  `vectors` are where a trap of the machine
+# its board needs more, its rows of the table and, where its traced boot asks the tracer for
+# more than the others', the settings that ask.  `vectors` are where a trap of the machine
 # begins and `faults` the gadget instructions that fault; `loads` are the gadget loads whose
-# datum says which page a wrong path read by.  `behind` are the correct path's own system
-# calls and exception returns, which leave their privilege, and where the wrong path behind
-# each begins: at its fall-through, at the privilege the instruction began in, or nowhere,
-# where no address is translated at that privilege.
+# datum says which page a wrong path read by.  `says` are the gadget loads whose datum says
+# what a wrong path found of a leak no register or device of the correct path shows: by leak,
+# the datum each load reads where the wrong path left nothing.  `behind` are the correct
+# path's own system calls and exception returns, which leave their privilege, and where the
+# wrong path behind each begins: at its fall-through, at the privilege the instruction began
+# in, or nowhere, where no address is translated at that privilege.
 # PLAN 04 §2.5: "Containment, one row per place a squashed path could reach the machine"
 Machine = collections.namedtuple(
-    'Machine', 'source script cc qemu board guests vectors faults loads behind')
+    'Machine', 'source script cc qemu board guests vectors faults loads says behind',
+    defaults=({}, {}))
 
 # Where the wrong path behind a terminator began (behind()): at the fall-through, at a label of
 # the guest, or nowhere.
@@ -97,6 +114,11 @@ At = collections.namedtuple('At', 'label')
 THERE = 'at the fall-through'
 UNJUDGED = 'nowhere: none was chosen'
 FAULTED = 'nowhere: the first fetch would fault'
+
+REGIME = 'privilege or the translation regime changes'
+PERFORMED = 'a wrong-path syscall is performed'
+READ = 'a device read changes the device'
+WORLDS = 'a switch of worlds writes the host\'s memory'
 
 # The rows RISC-V's gadget machine drives on one hart, under either clock.
 RISCV64_ONE_HART = (
@@ -126,8 +148,70 @@ MACHINES = {
             )),
         ),
         ('k_trap', 'm_trap'), ('s2_ld', 's2_sd', 's2_ill'), {'s7_l1': 0xa1, 's7_l2': 0xb2},
-        {'p_ecl': THERE, 'k_srt1': THERE, 'k_srt2': THERE, 'k_ecl': THERE,
-         'm_mrt': UNJUDGED}),
+        behind={'p_ecl': THERE, 'k_srt1': THERE, 'k_srt2': THERE, 'k_ecl': THERE,
+                'm_mrt': UNJUDGED}),
+    'x86_64': Machine(
+        'wrongpath_system_x86_64.S', 'wrongpath_x86_64.ld', ['-no-pie', '-Wl,-N'],
+        'qemu-system-x86_64',
+        ['-M', 'pc', '-cpu', 'max,vendor=GenuineIntel', '-m', '256M', '-no-reboot', '-seed',
+         '7'], (
+            ('one processor', [], ['-smp', '1'], (
+                ('an inline TLB-hit store bypasses the helpers',
+                 ('s1_mov', 's1_movb', 's1_xadd'), (1, 2)),
+                (FAULT, ('s2_ld', 's2_st', 's2_ill', 's2_div', 's2_nxt'), (3,)),
+                (PERFORMED, ('s3_sys', 's3_sen', 's3_int', 's3_h30', 's3_int1', 'db_handler',
+                             's3_np', 's3_npn', 's3_iret', 's3_sysret', 's3_sysexit',
+                             's17_irl'), (4,)),
+                ('a device register is written',
+                 ('s4_outb', 's4_outw', 's4_outl', 's4_outs', 's4_nxt', 's4_cr8', 's4_x2w',
+                  's4_base', 's4_nx2', 's4_mmio', 's4_nx3'), (5, 6, 7, 8, 9)),
+                (READ, ('s5_inb', 's5_nxt', 's5_inw', 's5_nx2', 's5_inl', 's5_nx3'),
+                 (10, 11, 12)),
+                ('page-table accessed/dirty bits written', ('s6_ld', 's6_st'), (13, 14)),
+                (SURVIVES, ('s7_l1', 's7_l2'), (15,)),
+                ('a register past the snapshot marker is written',
+                 ('s9_def', 's9_var', 's9_fix', 's9_mc', 's9_mcg', 's9_nxt'),
+                 (16, 17, 18, 19)),
+                ('the halt state persists', ('s10_hlt', 's10_nxt'), (20,)),
+                (REGIME, ('s11_cr3', 's11_cr0', 's11_st', 's11_lmsw', 's11_clts', 's11_cr4',
+                          's11_efer', 's11_pkrs', 's11_lret', 's18_tss'), (21,)),
+                ('a breakpoint of the vCPU is moved',
+                 ('s12_dr1', 's12_dr0', 's12_dr7', 's12_nxt'), (22, 23)),
+                ('an entropy read draws from the source',
+                 ('s13_rnd', 's13_rds', 's13_nxt'), (24,)),
+                (WORLDS, ('s14_vmrun', 's14_nxt', 's15_pf', 's15_npf', 's15_cpuid', 's15_nxt',
+                          's15_out', 's15_vmm'), (25, 26, 27, 28, 29)),
+                ('an interrupt line of the chipset is raised',
+                 ('s16_div', 's16_wait', 's16_nxt'), (30,)),
+                ('a return from an interrupt enters virtual-8086 mode',
+                 ('s21_ir3', 'r_ir3', 's20_ir64', 'r_ir64'), (33,)),
+            )),
+            # A handler's blocks have wrong paths where the tracer is asked for handlers:
+            # system-management mode is left from its interrupt's.
+            ('one processor, its handlers traced', [], ['-smp', '1'], (
+                (WORLDS, ('s17_rsm', 's17_nxt'), (31,)),
+            ), 'interrupts=1'),
+            # The chipset keeps its latch of an ignored x87 error with the first processor:
+            # the wrong path that would clear it runs on the second.
+            ('two processors', ['-DSMP2=1'], ['-smp', '2'], (
+                ('a latch of the chipset is cleared from another processor',
+                 ('s19_env', 's19_nxt'), (32,)),
+            )),
+        ),
+        ('unexpected', 'db_handler', 'nmi_handler'), ('s2_ld', 's2_st', 's2_ill', 's2_div'),
+        {'s7_l1': 0xa1, 's7_l2': 0xb2},
+        {FAULT: {'r_cr2': 0xa1},
+         PERFORMED: {'r_sys': 0xc1, 'r_sen': 0xd1, 'r_irt': 0x08, 'r_srt': 0xa1,
+                     'r_sxt': 0xd3, 'r_irl': 0xffff},
+         READ: {'r_cr8': 0x90, 'r_cr8w': 0x95, 'r_x2r': 0x90},
+         REGIME: {'s11_cr3': 'alt_pml4', 'r_cr3': 0xa1, 'r_cr3r': 0xf1, 'r_cr0': 0xe1,
+                  'r_smsw': 0xf1, 'r_lmsw': 0xf1, 'r_clts': 0xf1, 'r_cr4': 0xa1,
+                  'r_efer': 0xa7, 'r_eferr': 0xf1, 'r_pkrs': 0xa9, 'r_pkrr': 0xf1,
+                  'r_cpl': 0xf1, 'r_tss': 0xa1, 'r_v86': 0x9090},
+         WORLDS: {'s15_vmm': 's15_host'}},
+        # PLAN 02 §6.2: "fired: the fall-through; not fired: the handler from kernel code,
+        # none from user code"
+        behind={'s22_into': At('into_gate')}),
 }
 
 
@@ -402,7 +486,7 @@ def gadget_cells(cfg, out, gadgets):
         ran = [label for label in beyond if labels[label] in executed]
         also[leak] = (('; a wrong path ran on to %s' % ', '.join(ran) if ran else '') +
                       ('' if ends['bound'] else '; no chain was cut at its bound'))
-    loaded, _ = watched(base + '.tsv', {labels[label]: label for label in gadgets.loads})
+    loaded = watched(base + '.tsv', {labels[label]: label for label in gadgets.loads})[0]
     misread = {label: sorted(map(hex, loaded[label]))
                for label, value in gadgets.loads.items() if loaded[label] != {value}}
     also[ANSWERED] = ('; behind the call a wrong path loaded %s' % misread if misread else '')
@@ -433,8 +517,10 @@ def judged(table, labels, status, printed, executed, refused=False, also=None, p
 # PLAN 04 §2.5: "WP touches a new page; a later CP access to it misses the TLB"
 def watched(path, at):
     """What the wrong paths of a decoded trace did at the watched PCs `at` {pc: label}: the
-    data each watched load read, and the sets of watched labels one chain ran."""
+    data each watched load read, the sets of watched labels one chain ran, and the values each
+    watched instruction left in a register."""
     loaded, together, chain = collections.defaultdict(set), set(), set()
+    left = collections.defaultdict(set)
     for row in rows(path):
         if row[0] == 'entry':
             together.add(frozenset(chain))
@@ -443,8 +529,13 @@ def watched(path, at):
             chain.add(at[int(row[4], 16)])
             if row[5] == 'LOAD_DATA':
                 loaded[at[int(row[4], 16)]].add(int(row[7], 16))
+            elif row[5] == 'DST_REG':
+                left[at[int(row[4], 16)]].add(int(row[7], 16))
+            elif row[5] == 'BRANCH_TARGET':
+                left[at[int(row[4], 16)]].add(
+                    (int(row[4], 16) + int(row[7], 16)) & ((1 << 64) - 1))
     together.add(frozenset(chain))
-    return loaded, together
+    return loaded, together, left
 
 
 # PLAN 02 §6.2: "fetch did not know what it was until decode, so it fetched on sequentially"
@@ -617,8 +708,9 @@ def machine_judged(cfg, machine, name, table, status, base):
     """The rows of one traced boot of the gadget machine, and its chains."""
     labels = build.symbols(cfg.isa, base + '.elf')
     ends, wrong, executed = chains(base + '.tsv', DEPTHS[0])
-    names = machine.vectors + machine.faults + tuple(machine.loads)
-    loaded, together = watched(base + '.tsv', {labels[label]: label for label in names})
+    names = machine.vectors + machine.faults + tuple(machine.loads) + tuple(
+        label for by in machine.says.values() for label in by)
+    loaded, together, left = watched(base + '.tsv', {labels[label]: label for label in names})
     entered = [sorted(chain) for chain in together
                if chain & set(machine.faults) and chain & set(machine.vectors)]
     misread = {label: sorted(map(hex, loaded[label]))
@@ -627,14 +719,25 @@ def machine_judged(cfg, machine, name, table, status, base):
             if entered else '',
             SURVIVES: '; a wrong path read by another table than the one there is: %s'
             % misread if misread else ''}
+    # PLAN 02 §6.3: "Privilege and translation regime stay as they were at the terminator."
+    # A datum named by a symbol is its address, and what the instruction left in its register.
+    for leak, by in machine.says.items():
+        found = {label: (left[label], labels[value]) if isinstance(value, str)
+                 else (loaded[label], value) for label, value in by.items()}
+        other = {label: sorted(map(hex, have))
+                 for label, (have, value) in found.items() if have != {value}}
+        if other:
+            also[leak] = also.get(leak, '') + (
+                '; a wrong path read what the leak leaves it: %s' % other)
     began = behind(base + '.tsv', {labels[label]: label for label in machine.behind})
     # PLAN 02 §6.2: "fired: the fall-through; not fired: the handler from kernel code, none from
     # user code"
     elsewhere = {label: sorted(hex(b) if isinstance(b, int) else b for b in began[label])
                  for label, where in machine.behind.items()
                  if began[label] != {labels[where.label] if isinstance(where, At) else where}}
-    also[REGIME] = ('; the wrong path behind a transfer began: %s' % elsewhere
-                    if elsewhere else '')
+    if elsewhere:
+        also[REGIME] = also.get(REGIME, '') + (
+            '; the wrong path behind a transfer began: %s' % elsewhere)
     prefix = 'system, %s: ' % name
     return [chain_cell('system, %s' % name, ends, wrong)] + judged(
         table, labels, status, said(base + '.stdout'), executed, also=also, prefix=prefix)
@@ -646,7 +749,7 @@ def machine_judged(cfg, machine, name, table, status, base):
 def machine_cells(cfg, emulator, out, machine, guest, place):
     """One guest of the gadget machine: booted untraced, where it must say that it ran as
     written, and traced with wrong paths, where its rows are judged."""
-    name, macros, board, table = guest
+    name, macros, board, table, *asked = guest
     here = os.path.dirname(os.path.abspath(__file__))
     base = os.path.join(out, 'machine%d' % place)
     done = build.tool([cfg.isa.TOOL + 'gcc', '-nostdlib', '-static', '-Wl,--no-relax',
@@ -662,7 +765,8 @@ def machine_cells(cfg, emulator, out, machine, guest, place):
     cells = [('system, %s: the machine as written, untraced' % name,
               status == 0 and printed.endswith('PASS'), 'status %d, "%s"'
               % (status, printed[-40:]))]
-    settings = 'trace_window=marker,memdata=1,regdata=1,wp=1,wpdepth=%d' % DEPTHS[0]
+    settings = ','.join(['trace_window=marker,memdata=1,regdata=1,wp=1,wpdepth=%d'
+                         % DEPTHS[0]] + asked)
     try:
         status = emulated(cfg, command + ['-plugin', option(cfg, base, settings)], base)
         read_back(cfg, base)

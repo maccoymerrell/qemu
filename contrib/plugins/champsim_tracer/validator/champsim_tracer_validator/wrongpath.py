@@ -950,6 +950,53 @@ def machine_cells(cfg, emulator, out, machine, guest, place):
     return cells
 
 
+# PLAN 02 §7.4: "While the tracer is loaded a user-mode guest's time reads come from one
+# deterministic time base per process, shared by its threads as a real machine's synchronized
+# counter is, so the trace does not depend on the host oscillator"
+# PLAN 02a §5: "**Time does not move in the session** (02 §7): the guest-visible clocks and
+# counters stand still"
+# PLAN 01 §3.9: "With the byte-stability breakers pinned (ASLR, kernel randomness, process
+# identity, host scheduling, inherited environment)"
+def timed_cells(cfg, out, gadgets):
+    """The time-base program, traced with no wrong path and twice with one.  Its readings are
+    the host's where the two wrong-path traces are other bytes; a wrong path's reading moved
+    the counter where the correct path with it is another than the correct path without; and
+    the program itself leaves with 1 where a reading did not follow the one before it.  The
+    runs keep to one host processor: x86-64's RDTSCP also reads which processor it is on."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    base = os.path.join(out, 'time')
+    done = build.tool([cfg.isa.TOOL + 'gcc', '-nostdlib', '-static'] + gadgets.cc +
+                      [os.path.join(here, 'wrongpath_time.S'), '-o', base + '.elf'])
+    if done.returncode != 0:
+        raise build.Failure('the time-base program does not build: %s'
+                            % done.stderr.decode(errors='replace')[-600:])
+    titles = ('time: a counter\'s readings follow one another',
+              'time: the readings are the same in every run',
+              'time: a wrong path\'s reading moves no counter')
+    runs = (('w0', 0), ('w1', 1), ('w2', 1))
+    allowed = os.sched_getaffinity(0)
+    try:
+        os.sched_setaffinity(0, {min(allowed)})
+        status = [traced(cfg, base + '.elf', '%s.%s' % (base, name), wrong_path, DEPTHS[0],
+                         gadgets.cpu) for name, wrong_path in runs]
+        first, second = (run.members(cfg, '%s.%s.cst' % (base, name)) for name in ('w1', 'w2'))
+    except (build.Failure, run.Failure) as problem:
+        return [(title, False, str(problem)) for title in titles]
+    finally:
+        os.sched_setaffinity(0, allowed)
+    differ = [name for name in ('body', 'templates', 'mappings')
+              if not first.get(name, (0,))[0] or first.get(name) != second.get(name)]
+    at = build.symbols(cfg.isa, base + '.elf')['t_wp']
+    ran = at in chains(base + '.w1.tsv', DEPTHS[0])[2]
+    off, on = correct_path(base + '.w0.tsv'), correct_path(base + '.w1.tsv')
+    return [(titles[0], status == [0, 0, 0], 'the three runs left with %s' % status),
+            (titles[1], not differ, 'members of other bytes in two runs: %s'
+             % (', '.join(differ) or 'none')),
+            (titles[2], ran and off == on and off[1] > 0,
+             '%d entries; wp=0 %s, wp=1 %s%s' % (off[1], off[0][:16], on[0][:16], '' if ran else
+                                                '; no wrong path made the reading'))]
+
+
 # PLAN 02 §6.3: "Turning the wrong path on, or changing `wpdepth`, changes nothing on the
 # correct path."
 # PLAN 02a §5: "**Time does not move in the session** (02 §7): the guest-visible clocks and
@@ -989,6 +1036,9 @@ def main():
         os.makedirs(args.out, exist_ok=True)
         cells = seed_cells(cfg, args.out) + tie_cells(cfg, args.out)
         cells += gadget_cells(cfg, args.out, GADGETS[args.isa])
+        # PLAN 02a §6: "In user mode, a guest cycle or time read returns one deterministic
+        # time base per process, shared by its threads (02 §7.4)."
+        cells += timed_cells(cfg, args.out, GADGETS[args.isa])
         machine = MACHINES[args.isa]
         markers(args.isa, args.out)
         for place, guest in enumerate(machine.guests):

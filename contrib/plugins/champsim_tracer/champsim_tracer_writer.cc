@@ -1,0 +1,516 @@
+/*
+ * PLAN 04 §1.1: "`champsim_tracer_writer.{h,cc}` | T9 writer | bounded queue, writer thread,
+ * container (ustar) assembly, compressor"
+ *
+ * ChampSim Tracer, part T9: the writer
+ *
+ * Copyright (c) 2026 Maccoy Merrell
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+
+// The writer takes members' bytes off the vCPU threads and lays them into the segment's
+// container.  Every file operation runs on the writer thread; the producers only queue.
+// PLAN 04 §3.11: "One writer thread per segment; a bounded SPSC queue of buffers;
+// `write(member, buf)` blocks when full"
+//
+// The body streams straight into the container from its first byte.  Every other member's
+// bytes arrive while the body is still open, so each goes to a spool file beside the
+// container and is placed after the body at finish.
+// PLAN format §1: "The body is always written first so that header finalisation can include
+// the final template count."
+// PLAN format §f: "written beside the body and placed second in the archive (body, templates,
+// header, mappings)"
+// PLAN format §f: "The memory limit on wrong-path-minted templates drops a written template's
+// content from memory and keeps only its id, so the member must already hold it."
+
+#include <algorithm>
+#include <cerrno>
+#include <condition_variable>
+#include <csignal>
+#include <cstdio>
+#include <cstring>
+#include <deque>
+#include <mutex>
+#include <thread>
+
+#include <fcntl.h>
+#include <pthread.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include "champsim_tracer_writer.h"
+
+namespace champsim_tracer {
+
+namespace {
+
+// PLAN format §1.1: "Treat the ``.cst`` file as an opaque POSIX ustar archive (512-byte
+// header per member, zero-padded to 512-byte boundaries, two trailing zero blocks at end)."
+const size_t BLOCK = 512;
+const size_t QUEUE_DEPTH = 64;
+
+const char *const MEMBER_NAMES[MEMBER_COUNT] = { "body", "templates", "header", "mappings" };
+
+// PLAN format §1: "the writer streams each member's bytes through that command and renames
+// the in-archive member to match the resulting payload"
+// The suffixes are the ones a reader knows how to undo (format Step 1.3).
+struct Codec {
+    const char *program;
+    const char *suffix;
+};
+
+const Codec CODECS[] = {
+    { "zstd", ".zst" }, { "xz", ".xz" }, { "gzip", ".gz" }, { "bzip2", ".bz2" },
+    { "lz4", ".lz4" },
+};
+
+std::string suffix_of(const std::string &compress)
+{
+    size_t begin = compress.find_first_not_of(" \t");
+    std::string program;
+
+    if (begin == std::string::npos) {
+        return "";
+    }
+    program = compress.substr(begin, compress.find_first_of(" \t", begin) - begin);
+    program = program.substr(program.rfind('/') == std::string::npos ? 0 :
+                              program.rfind('/') + 1);
+    for (const Codec &codec : CODECS) {
+        if (program == codec.program) {
+            return codec.suffix;
+        }
+    }
+    refuse("compress=`%s`: a reader undoes zstd, xz, gzip, bzip2 or lz4, not `%s`",
+           compress.c_str(), program.c_str());
+}
+
+// A path as one word of a shell command.
+std::string quoted(const std::string &path)
+{
+    std::string out = "'";
+
+    for (char c : path) {
+        out += c == '\'' ? std::string("'\\''") : std::string(1, c);
+    }
+    return out + "'";
+}
+
+// One member while it receives bytes.  A member exists in the container exactly when it
+// received a write.
+struct Sink {
+    bool open = false;
+    FILE *pipe = nullptr;       // the compressor's input, when compressing
+    int fd = -1;                // where the bytes go, when not compressing
+    std::string spool;          // every member but the body
+    uint64_t header_at = 0;     // the body: offset of its reserved header
+};
+
+struct Item {
+    bool finish = false;
+    Member member = Member::BODY;
+    Buffer buf;
+};
+
+// ustar numeric field: octal, or GNU base-256 when the value does not fit in octal.
+// PLAN 01 §3.12: "The body **streams to disk** as records are produced and is never buffered
+// whole in memory."
+void put_number(uint8_t *field, size_t width, uint64_t value)
+{
+    if (value < (uint64_t(1) << (3 * (width - 1)))) {
+        std::snprintf(reinterpret_cast<char *>(field), width, "%0*llo", int(width - 1),
+                      static_cast<unsigned long long>(value));
+        return;
+    }
+    std::memset(field, 0, width);
+    field[0] = 0x80;
+    for (size_t i = width - 1; i > 0 && value; i--, value >>= 8) {
+        field[i] = uint8_t(value);
+    }
+}
+
+void ustar_header(uint8_t *h, const std::string &name, uint64_t size)
+{
+    unsigned int sum = 0;
+
+    std::memset(h, 0, BLOCK);
+    std::memcpy(h, name.c_str(), std::min<size_t>(name.size(), 99));
+    put_number(h + 100, 8, 0644);
+    put_number(h + 108, 8, 0);
+    put_number(h + 116, 8, 0);
+    put_number(h + 124, 12, size);
+    put_number(h + 136, 12, 0);
+    std::memset(h + 148, ' ', 8);
+    h[156] = '0';
+    std::memcpy(h + 257, "ustar", 6);
+    std::memcpy(h + 263, "00", 2);
+    for (size_t i = 0; i < BLOCK; i++) {
+        sum += h[i];
+    }
+    std::snprintf(reinterpret_cast<char *>(h + 148), 8, "%06o", sum);
+    h[155] = ' ';
+}
+
+} // namespace
+
+// PLAN 04 §3.11: "for each member the writer reserves the 512-byte header, streams the
+// (compressed) bytes, and at `finish` seeks back to patch the size and checksum"
+struct Writer::Impl {
+    std::string path;           // <name>.cst
+    std::string compress;
+    std::string suffix;
+    int archive = -1;
+    Sink sinks[MEMBER_COUNT];
+
+    std::mutex lock;
+    std::condition_variable not_full;
+    std::condition_variable not_empty;
+    std::deque<Item> queue;
+    std::string first_error;
+    bool finished = false;
+    std::thread thread;
+
+    bool failed();
+    void fail(const std::string &what);
+    void run();
+    Item pop();
+    void put(Member member, const Buffer &buf);
+    bool open_sink(Member member);
+    void put_bytes(int fd, const uint8_t *bytes, size_t n, const char *what);
+    bool close_sink(Member member);
+    void close_body();
+    void place(Member member);
+    void patch(uint64_t at, Member member, uint64_t size);
+    uint64_t pad_to_block();
+    void close_all();
+};
+
+bool Writer::Impl::failed()
+{
+    std::lock_guard<std::mutex> guard(lock);
+
+    return !first_error.empty();
+}
+
+// PLAN 02 §8.6: "a write that fails (a full filesystem, a compressor that exits) is reported"
+void Writer::Impl::fail(const std::string &what)
+{
+    std::lock_guard<std::mutex> guard(lock);
+
+    if (first_error.empty()) {
+        first_error = path + ": " + what;
+        std::fprintf(stderr, "champsim_tracer: write error: %s\n", first_error.c_str());
+    }
+}
+
+Item Writer::Impl::pop()
+{
+    std::unique_lock<std::mutex> guard(lock);
+    Item item;
+
+    not_empty.wait(guard, [this] { return !queue.empty(); });
+    item = std::move(queue.front());
+    queue.pop_front();
+    not_full.notify_one();
+    return item;
+}
+
+// The thread runs with every signal blocked (see Writer::Writer), so a compressor that exits
+// or a file past its size limit comes back as a failed write, never as a signal.
+void Writer::Impl::run()
+{
+    for (;;) {
+        Item item = pop();
+
+        if (item.finish) {
+            close_all();
+            return;
+        }
+        if (!failed()) {
+            put(item.member, item.buf);
+        }
+    }
+}
+
+void Writer::Impl::put_bytes(int fd, const uint8_t *bytes, size_t n, const char *what)
+{
+    while (n > 0) {
+        ssize_t done = ::write(fd, bytes, n);
+
+        if (done < 0 && errno == EINTR) {
+            continue;
+        }
+        if (done <= 0) {
+            fail(std::string("short write of the ") + what + ": " +
+                 std::strerror(done < 0 ? errno : ENOSPC));
+            return;
+        }
+        bytes += done;
+        n -= size_t(done);
+    }
+}
+
+// PLAN 04 §3.11: "one `popen` per member; the command's exit status is checked at `finish`"
+bool Writer::Impl::open_sink(Member member)
+{
+    Sink &sink = sinks[unsigned(member)];
+    const char *what = MEMBER_NAMES[unsigned(member)];
+    std::string target = path;
+
+    sink.open = true;
+    if (member == Member::BODY) {
+        uint8_t zero[BLOCK] = {};
+
+        sink.header_at = uint64_t(lseek(archive, 0, SEEK_END));
+        put_bytes(archive, zero, BLOCK, "body's reserved header");
+        sink.fd = archive;
+    } else {
+        sink.spool = path + "." + what + ".part";
+        target = sink.spool;
+    }
+    if (!compress.empty()) {
+        std::string redirect = member == Member::BODY ? " >> " : " > ";
+
+        sink.pipe = popen((compress + redirect + quoted(target)).c_str(), "w");
+        if (sink.pipe == nullptr) {
+            fail(std::string("cannot start the compressor of the ") + what + ": " +
+                 std::strerror(errno));
+        }
+        return sink.pipe != nullptr;
+    }
+    if (member != Member::BODY) {
+        sink.fd = open(sink.spool.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        if (sink.fd < 0) {
+            fail("cannot create " + sink.spool + ": " + std::strerror(errno));
+        }
+    }
+    return sink.fd >= 0;
+}
+
+void Writer::Impl::put(Member member, const Buffer &buf)
+{
+    Sink &sink = sinks[unsigned(member)];
+    const char *what = MEMBER_NAMES[unsigned(member)];
+
+    if (!sink.open && !open_sink(member)) {
+        return;
+    }
+    if (sink.pipe == nullptr) {
+        put_bytes(sink.fd, buf.data(), buf.size(), what);
+        return;
+    }
+    if (std::fwrite(buf.data(), 1, buf.size(), sink.pipe) != buf.size() ||
+        std::fflush(sink.pipe) != 0) {
+        fail(std::string("short write to the compressor of the ") + what + ": " +
+             std::strerror(errno));
+    }
+}
+
+// PLAN 04 §3.11: "a non-zero status or a short write closes the segment with the write error
+// as its reason and the run exits non-zero"
+bool Writer::Impl::close_sink(Member member)
+{
+    Sink &sink = sinks[unsigned(member)];
+    std::string what = std::string("the compressor of the ") + MEMBER_NAMES[unsigned(member)];
+
+    if (sink.pipe != nullptr) {
+        int status = pclose(sink.pipe);
+
+        sink.pipe = nullptr;
+        if (status == -1) {
+            fail(what + ": " + std::strerror(errno));
+        } else if (WIFSIGNALED(status)) {
+            fail(what + " was killed by signal " + std::to_string(WTERMSIG(status)));
+        } else if (WEXITSTATUS(status) != 0) {
+            fail(what + " exited with status " + std::to_string(WEXITSTATUS(status)));
+        }
+    } else if (sink.fd >= 0 && sink.fd != archive && close(sink.fd) != 0) {
+        fail("closing " + sink.spool + ": " + std::strerror(errno));
+    }
+    sink.fd = -1;
+    return !failed();
+}
+
+// Zero-fill the archive to the next block; returns the new end.
+uint64_t Writer::Impl::pad_to_block()
+{
+    uint8_t zero[BLOCK] = {};
+    off_t end = lseek(archive, 0, SEEK_END);
+
+    if (end < 0) {
+        fail(std::string("seek: ") + std::strerror(errno));
+        return 0;
+    }
+    if (end % BLOCK) {
+        put_bytes(archive, zero, BLOCK - size_t(end % BLOCK), "padding");
+    }
+    return uint64_t(end) + (BLOCK - uint64_t(end) % BLOCK) % BLOCK;
+}
+
+void Writer::Impl::patch(uint64_t at, Member member, uint64_t size)
+{
+    uint8_t header[BLOCK];
+    std::string name = std::string(MEMBER_NAMES[unsigned(member)]) + ".cst" + suffix;
+
+    ustar_header(header, name, size);
+    if (pwrite(archive, header, BLOCK, off_t(at)) != ssize_t(BLOCK)) {
+        fail("patching the header of " + name + ": " + std::strerror(errno));
+    }
+}
+
+void Writer::Impl::close_body()
+{
+    Sink &sink = sinks[unsigned(Member::BODY)];
+    off_t end;
+
+    if (!sink.open || !close_sink(Member::BODY)) {
+        return;
+    }
+    end = lseek(archive, 0, SEEK_END);
+    if (end < 0) {
+        fail(std::string("seek: ") + std::strerror(errno));
+        return;
+    }
+    pad_to_block();
+    patch(sink.header_at, Member::BODY, uint64_t(end) - sink.header_at - BLOCK);
+}
+
+// PLAN 04 §3.11: "members are written in the order body, templates, header, mappings"
+void Writer::Impl::place(Member member)
+{
+    Sink &sink = sinks[unsigned(member)];
+    uint8_t buf[1 << 16] = {};
+    uint64_t at;
+    uint64_t size = 0;
+    int spool;
+    ssize_t n;
+
+    if (!sink.open || !close_sink(member)) {
+        return;
+    }
+    at = pad_to_block();
+    put_bytes(archive, buf, BLOCK, "reserved header");
+    spool = open(sink.spool.c_str(), O_RDONLY | O_CLOEXEC);
+    if (spool < 0) {
+        fail("cannot reopen " + sink.spool + ": " + std::strerror(errno));
+        return;
+    }
+    while (!failed() && (n = read(spool, buf, sizeof(buf))) > 0) {
+        put_bytes(archive, buf, size_t(n), MEMBER_NAMES[unsigned(member)]);
+        size += uint64_t(n);
+    }
+    if (n < 0) {
+        fail("reading " + sink.spool + ": " + std::strerror(errno));
+    }
+    close(spool);
+    pad_to_block();
+    patch(at, member, size);
+}
+
+// A failure leaves the reserved headers unpatched and no end-of-archive blocks, so the file
+// can never read as a complete container.
+// PLAN 02 §8.6: "a trace that lost bytes never presents as complete"
+void Writer::Impl::close_all()
+{
+    uint8_t zero[2 * BLOCK] = {};
+
+    close_body();
+    for (Member member : { Member::TEMPLATES, Member::HEADER, Member::MAPPINGS }) {
+        if (!failed()) {
+            place(member);
+        } else {
+            close_sink(member);
+        }
+    }
+    if (!failed()) {
+        put_bytes(archive, zero, sizeof(zero), "end-of-archive blocks");
+    }
+    if (archive >= 0 && close(archive) != 0) {
+        fail(std::string("closing the container: ") + std::strerror(errno));
+    }
+    archive = -1;
+    for (const Sink &sink : sinks) {
+        if (!sink.spool.empty() && unlink(sink.spool.c_str()) != 0 && errno != ENOENT) {
+            fail("removing " + sink.spool + ": " + std::strerror(errno));
+        }
+    }
+}
+
+// PLAN 04 §3.11: "`outfile` must therefore be a seekable file; a pipe is refused at install."
+bool outfile_seekable(const std::string &path)
+{
+    struct stat st;
+
+    if (stat(path.c_str(), &st) != 0) {
+        return errno == ENOENT;
+    }
+    return S_ISREG(st.st_mode);
+}
+
+Writer::Writer(const std::string &name, const std::string &compress)
+    : impl_(new Impl())
+{
+    sigset_t all;
+    sigset_t was;
+
+    impl_->path = name + ".cst";
+    impl_->compress = compress;
+    impl_->suffix = suffix_of(compress);
+    impl_->archive = open(impl_->path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (impl_->archive < 0) {
+        impl_->fail(std::string("cannot create the container: ") + std::strerror(errno));
+    }
+    // The writer thread is created with every signal blocked, so no signal handler ever runs
+    // on it: the guest's signals stay the guest threads' to take, as without the tracer.
+    // PLAN 02 §9.5: "turning the wrong path on, `wpdepth`, host code size and host load change
+    // nothing on the correct path"
+    sigfillset(&all);
+    pthread_sigmask(SIG_SETMASK, &all, &was);
+    impl_->thread = std::thread([this] { impl_->run(); });
+    pthread_sigmask(SIG_SETMASK, &was, nullptr);
+}
+
+Writer::~Writer()
+{
+    finish();
+}
+
+// PLAN 04 §3.11: "`write(member, buf)` blocks when full (02 §8.6: a slow sink slows the run)"
+bool Writer::write(Member member, Buffer buf)
+{
+    std::unique_lock<std::mutex> guard(impl_->lock);
+
+    impl_->not_full.wait(guard, [this] { return impl_->queue.size() < QUEUE_DEPTH; });
+    if (!impl_->first_error.empty() || impl_->finished) {
+        return false;
+    }
+    impl_->queue.push_back(Item{ false, member, std::move(buf) });
+    impl_->not_empty.notify_one();
+    return true;
+}
+
+std::string Writer::error() const
+{
+    std::lock_guard<std::mutex> guard(impl_->lock);
+
+    return impl_->first_error;
+}
+
+std::string Writer::finish()
+{
+    {
+        std::lock_guard<std::mutex> guard(impl_->lock);
+
+        if (impl_->finished) {
+            return impl_->first_error;
+        }
+        impl_->finished = true;
+        impl_->queue.push_back(Item{ true, Member::BODY, {} });
+        impl_->not_empty.notify_one();
+    }
+    impl_->thread.join();
+    return error();
+}
+
+} // namespace champsim_tracer

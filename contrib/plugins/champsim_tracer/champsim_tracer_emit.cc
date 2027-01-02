@@ -91,6 +91,7 @@ void write_entry(Segment &segment, const Entry &entry)
     context(segment, *entry.ctx.thread, entry.ctx.space);
     segment.encoder->entry(entry);
     state.entries++;
+    account(segment.counters, entry);
     if (rate != 0 && ++state.observations[entry.tmpl->id] % rate == 0) {
         segment.encoder->iframe(entry);
     }

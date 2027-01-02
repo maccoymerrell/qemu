@@ -103,6 +103,14 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
+// The names the encoding maps give a generic opcode, a branch kind and a generic register, for
+// a part that reports beside the trace in the trace's own words.
+// PLAN format §Stability: "A writer MUST emit a map entry for every numeric value that appears
+// anywhere in the trace; a value with no entry is malformed."
+std::string opcode_name(GenericOpcode opcode);
+std::string branch_type_name(Kind kind);
+std::string reg_name(uint8_t id);
+
 } // namespace champsim_tracer
 
 #endif // CHAMPSIM_TRACER_ENCODE_CST_H

@@ -17,8 +17,8 @@
 // whole; nothing in it is part of the trace.
 // PLAN 02 §8.6: "a trace that lost bytes never presents as complete"
 //
-// SKELETON: alert() and the sidecar's close, counters and times are written, in
-// champsim_tracer_stats.cc; the summary, the histogram and the time shift are declarations only.
+// Beside the counters the sidecar says what executed: the summary, and under `histogram=N` the
+// same account slice by slice.
 // PLAN 03 §T10: "Written to the stats sidecar with the segment's `close`."
 
 #ifndef CHAMPSIM_TRACER_STATS_H
@@ -78,13 +78,24 @@ struct Profile {
     Usage wp;                               // the wrong path
 };
 
-// `histogram=N`: the segment's span cut into N equal slices of its correct-path instruction
-// count, each with the Profile of what executed in it.  Empty when the option is off.
+// `histogram=N`: the segment's correct-path instructions, in the order the trace holds them, cut
+// into slices of one width, each with the Profile of what executed in it.  A window with a stop
+// starts with N slices of its span, and one more for what runs past them (the block that
+// completes a budget does), which is reported with the Nth.  A segment that outgrows its slices
+// has them joined in pairs, at twice the width, so that whatever its length it is reported in N
+// slices at most, each exact.  Empty when the option is off.
 // PLAN 02 §8.6: "outputs (`outfile`, `compress`, the stats log, `histogram`)"
 struct Histogram {
-    uint64_t interval = 0;                  // correct-path instructions per bucket
-    std::vector<Profile> buckets;
+    uint64_t interval = 0;                  // correct-path instructions per slice
+    std::vector<Profile> buckets;           // N + 1 slices
 };
+
+// The most slices a histogram is asked for: each holds a Profile.
+constexpr unsigned int HISTOGRAM_MOST = 4096;
+
+// Set a segment's histogram up at its open: `slices` of them over a window of `span`
+// correct-path instructions, or of one instruction each where the window has no stop (0).
+void histogram_open(Histogram &histogram, uint64_t slices, uint64_t span);
 
 // A counter any vCPU's thread may bump.
 using Counter = std::atomic<uint64_t>;
@@ -128,8 +139,10 @@ struct Counters {
 // line on stderr.
 void alert(Counters &counters, Alert which);
 
-// Add one pushed entry, with its wrong path, to the segment's summary and to the histogram
-// bucket its position falls in.  Called by the emitter under its lock.
+// Add one entry the trace holds, with its wrong path, to the segment's summary and to the
+// histogram slice its position falls in.  Called by the emitter under its lock, as the entry
+// goes to the encoder.
+// PLAN 02 §8.6: "outputs (`outfile`, `compress`, the stats log, `histogram`)"
 void account(Counters &counters, const Entry &entry);
 
 // The times a segment reports.
@@ -142,7 +155,12 @@ struct Times {
 
 // Write `<name>.stats.log`: the close reason and whether it leaves the segment incomplete, the
 // counters, one flag per alert, the times, the summary and the histogram.  `write_error` is the
-// writer's error when one closed the segment, empty otherwise.
+// writer's error when one closed the segment, empty otherwise.  The summary's lines are
+// `<path>_insns`, `_loads` and `_stores` with a count, and `<path>_branch_<name>`,
+// `_opcode_<name>`, `_src_<name>` and `_dst_<name>` with a count, `<name>` the one the trace's
+// maps give the branch type, the opcode or the register, one line for each that occurred;
+// `<path>` is `cp` or `wp`.  The histogram's are `histogram_interval`, `histogram_slices`, and
+// the summary's lines under `histogram_` with one count for each slice.
 // PLAN 03 §T10: "Written to the stats sidecar with the segment's `close`."
 // PLAN 03 §T9: "a write error is reported and closes the segment with that error as its reason"
 void write_stats(const std::string &name, const Counters &counters, Close close,

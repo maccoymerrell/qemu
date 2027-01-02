@@ -164,6 +164,11 @@ Segment *open_segment(const Window &window)
     segment->since = std::chrono::steady_clock::now();
     // PLAN 02 §7.2: "the remaining shift is measured and reported"
     segment->shift_since = qemu_plugin_time_shift_ns();
+    // PLAN 02 §8.6: "outputs (`outfile`, `compress`, the stats log, `histogram`)"
+    if (state.options.histogram != 0) {
+        histogram_open(segment->counters.histogram, state.options.histogram,
+                       window.stop == NO_STOP ? 0 : window.stop - window.start);
+    }
     segment->ordinal = ++state.opened;
     segment->writer = std::make_unique<Writer>(segment->name, state.options.compress);
     // PLAN format §4.1b: "tag names appear in the map only when the disk-I/O hook is active (the"

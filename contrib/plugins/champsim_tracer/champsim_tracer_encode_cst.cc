@@ -1224,6 +1224,38 @@ struct Sums {
 
 } // namespace
 
+// PLAN format §Stability: "A writer MUST emit a map entry for every numeric value that appears
+// anywhere in the trace; a value with no entry is malformed."
+std::string opcode_name(GenericOpcode opcode)
+{
+    for (const Name &row : OPCODES) {
+        if (row.value == uint64_t(opcode)) {
+            return row.name;
+        }
+    }
+    return std::to_string(opcode);
+}
+
+std::string branch_type_name(Kind kind)
+{
+    for (const Name &row : BRANCH_TYPES) {
+        if (row.value == uint64_t(branch_type(kind))) {
+            return row.name;
+        }
+    }
+    return std::to_string(kind);
+}
+
+std::string reg_name(uint8_t id)
+{
+    for (const RegName &reg : REG_NAMES) {
+        if (reg.count == 0 ? reg.first == id : id >= reg.first && id - reg.first < reg.count) {
+            return reg.count == 0 ? reg.stem : reg.stem + std::to_string(id - reg.first);
+        }
+    }
+    return std::to_string(id);
+}
+
 struct CstEncoder::Impl {
     Writer &writer;
     const Options &options;

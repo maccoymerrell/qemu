@@ -463,6 +463,11 @@ void check_install(const Tracer &state)
     if (options.wp && options.wpdepth == 0) {
         refuse("wpdepth must be positive when wp=1");
     }
+    // PLAN 02 §8.6: "outputs (`outfile`, `compress`, the stats log, `histogram`)"
+    if (options.histogram > HISTOGRAM_MOST) {
+        refuse("histogram=%llu is past %u slices",
+               static_cast<unsigned long long>(options.histogram), HISTOGRAM_MOST);
+    }
     if (!outfile_seekable(options.outfile + ".cst")) {
         refuse("outfile=%s: %s.cst is not a regular file; the container's member headers are "
                "patched in place at its close, so it cannot be a pipe or a device",

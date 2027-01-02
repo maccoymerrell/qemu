@@ -14,8 +14,6 @@
 // PLAN 01 §1: "The wrong path is a single, execution-resolved direction — no branch predictor,
 // no BTB, no replacement policy."
 // PLAN 02 §6.2: "Exactly one wrong path per block, at its terminator"
-//
-// SKELETON: declarations only.  Part T6 writes champsim_tracer_wrongpath.cc behind them.
 
 #ifndef CHAMPSIM_TRACER_WRONGPATH_H
 #define CHAMPSIM_TRACER_WRONGPATH_H
@@ -50,8 +48,15 @@ namespace champsim_tracer {
 // (InsnExec.vector), absent for every other terminator.
 // PLAN 03 §T6: "if `ctx.priv == PRIV_USER` → `NONE` else `exec.vector` (the handler, same
 // privilege)"
-std::optional<uint64_t> choose(unsigned int vcpu, const Entry &entry, const Insn &insn,
-                               const Outcome &outcome, std::optional<uint64_t> vector);
+// `next` is the PC after the entry's block: the fall-through of the block as the entry ran it.
+// PLAN 03 §1: "`fall_through_pc` of a template is the PC after the terminator, after the delay
+// slot where there is one."
+// The history the choice is made from is one segment's, and `store` is that segment's.
+// PLAN 03 §T7: "overlapping regions are open at once, each receiving every entry and excursion
+// independently (their histories differ, so their wrong paths may differ: each gets its own)"
+std::optional<uint64_t> choose(unsigned int vcpu, const TemplateStore &store,
+                               const Entry &entry, const Insn &insn, const Outcome &outcome,
+                               std::optional<uint64_t> vector, uint64_t next);
 
 // Run the excursion that starts at `start` and attach it to `entry` (03 T6.run).  The budget
 // `wpdepth` counts the instructions the wrong path executes, each SELFLOOP iteration as one.

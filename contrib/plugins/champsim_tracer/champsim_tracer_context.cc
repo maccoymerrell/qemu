@@ -9,9 +9,9 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
-// What is written of T4: the list of address spaces, and the minting of a thread with its
-// register file.  The gate, the events and the return to user land with the instrument's
-// event queue.
+// What is written of T4: the list of address spaces, the minting of a thread with its
+// register file, and the gate of a run with no marker window.  The content gate, the events
+// and the return to user land with the markers and the instrument's event queue.
 
 #include "champsim_tracer_context.h"
 
@@ -27,6 +27,15 @@ namespace champsim_tracer {
 
 namespace {
 
+// The target's map from a register as the instrument states it to its generic id.
+// PLAN 04 §3.2: "`RegMap::generic(RegRef) → id`: per ISA, by `role`"
+const RegMap &reg_map()
+{
+    static const RegMap map(tracer().target_name.c_str());
+
+    return map;
+}
+
 // The registers of the calling vCPU: every register its target declares that its CPU has, in
 // the order declared, each under its generic id and as wide as the CPU has it now.  Registers
 // that share a generic id each have their row.
@@ -37,7 +46,7 @@ namespace {
 // PLAN 01 §3.10: "64-byte (512-bit) value/register-snapshot width"
 RegFile register_file()
 {
-    static const RegMap map(tracer().target_name.c_str());
+    const RegMap &map = reg_map();
     GArray *declared = qemu_plugin_get_registers();
     GByteArray *bytes = g_byte_array_new();
     RegFile regs;
@@ -66,6 +75,30 @@ RegFile register_file()
 
 } // namespace
 
+// PLAN 02 §3.4: "Each is recorded as a register-file update of every register the OS changed,
+// plus the redirect to its target."
+// A register wider than a value can be has its low bytes in its row, as many as a value holds.
+// PLAN 01 §3.10: "64-byte (512-bit) value/register-snapshot width"
+RegFile register_rows(const ::RegRef *regs, const uint8_t (*values)[QEMU_PLUGIN_VALUE_MAX],
+                      unsigned int n)
+{
+    RegFile rows;
+
+    rows.reserve(n);
+    for (unsigned int i = 0; i < n; i++) {
+        const ::RegRef &stated = regs[i];
+        RegValue held;
+
+        held.reg = RegRef{ static_cast<uint8_t>(reg_map().generic(stated)), stated.width,
+                           stated.width };
+        held.value.len = static_cast<uint8_t>(std::min<unsigned>(stated.width,
+                                                                  QEMU_PLUGIN_VALUE_MAX));
+        std::memcpy(held.value.bytes, values[i], held.value.len);
+        rows.push_back(held);
+    }
+    return rows;
+}
+
 // PLAN 03 §T4: "`ctx.space = index of new_root in SpaceTable.spaces` (appended if new)"
 uint32_t space_index(uint64_t root)
 {
@@ -79,6 +112,18 @@ uint32_t space_index(uint64_t root)
         return static_cast<uint32_t>(spaces.size() - 1);
     }
     return static_cast<uint32_t>(known - spaces.begin());
+}
+
+// With no marker window there is nothing to gate on: every context of the run is the traced
+// program's.  A marker window gates by content, and until the markers land it gates
+// everything out.
+// PLAN 02 §8.4: "In a user-mode window that is not a marker window, the marker bytes are
+// ordinary instructions"
+void refresh(unsigned int vcpu)
+{
+    const Options &options = tracer().options;
+
+    vcpu_of(vcpu).ctx.gated = !(options.window && options.window->mode == WindowMode::MARKER);
 }
 
 // The registers are the calling vCPU's own and are read before the lock is taken; the thread

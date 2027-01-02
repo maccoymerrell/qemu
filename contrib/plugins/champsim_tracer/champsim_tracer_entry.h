@@ -18,7 +18,15 @@
 // arena of the vCPU that builds it.
 // PLAN 04 §0.4: "Hot-path allocation only from per-vCPU arenas."
 //
-// SKELETON: declarations only.  Part T3 writes champsim_tracer_entry.cc behind them.
+// While a block runs the builder names it by its start PC and by the instructions it has
+// taken, never by a template: each segment has its own templates, which other vCPUs extend
+// and a close lets go of, so a template is looked up when the entry is sealed, under the lock,
+// in every segment open then.
+// PLAN 03 §4: "Per-vCPU structures are touched only by their vCPU's thread."
+//
+// The correct path is written.  The wrong path's half (a session, a raise that is not taken)
+// lands with the wrong-path driver, and the events' half (step 1 of T3.after) with the
+// instrument's event queue.
 
 #ifndef CHAMPSIM_TRACER_ENTRY_H
 #define CHAMPSIM_TRACER_ENTRY_H
@@ -80,7 +88,9 @@ struct Entry {
         explicit WrongPath(Arena *arena) : blocks(arena) {}
     };
 
-    Template *tmpl = nullptr;               // 03's `template`, a keyword here
+    // 03's `template`, a keyword here: the block's template in the segment the entry is being
+    // handed to.  It is set at the seal, once for each open segment.
+    Template *tmpl = nullptr;
     // PLAN 03 §T3: "the indices that ran: [first, last); last grows as instructions complete"
     uint32_t first = 0;
     uint32_t last = 0;
@@ -96,9 +106,10 @@ struct Entry {
     explicit Entry(Arena *arena) : insn(arena) {}
 };
 
-// A cut entry awaiting its continuation: the template and the index it resumes at.
+// A cut entry awaiting its continuation: the block it is of and the index it resumes at.
+// PLAN 02 §3.4: "A `sigreturn` to the PC where an entry was cut continues that block."
 struct Cut {
-    Template *tmpl = nullptr;
+    uint64_t start_pc = 0;
     uint32_t index = 0;
 };
 
@@ -106,6 +117,22 @@ struct Cut {
 struct VcpuBuild {
     // PLAN 03 §T3: "at most one; the PC it expects next is its last insn's pc + len"
     std::optional<Entry> open;
+    // Where the vCPU's execution is in its block, kept whether its context is gated or not: it
+    // names the block of an entry that opens mid-block, as the key `(template, i)` of the
+    // callback does in 03.  `index` is 0 between blocks.
+    // PLAN 03 §T4: "the next `after` opens an entry at its index (a continuation of that block
+    // by the entry rule, `lo = i`)"
+    uint64_t start_pc = 0;                  // the start of the block execution is in
+    // Which side of the kernel/user split the code runs on.  P4 judges an address in the vCPU's
+    // state as it stands, and an instruction that leaves its privilege (an exception return)
+    // has its `after` in the state it entered, so the side is judged where a translation block
+    // begins, before any of it runs, and kept where a block starts or resumes.
+    // PLAN 03 §T2: "vaddr_is_kernel(start_pc); one value per block"
+    bool tb_system = false;                 // the running translation block's side
+    bool system = false;                    // the side of the block execution is in
+    uint32_t index = 0;                     // its instructions retired so far
+    uint64_t expect = 0;                    // the PC of the next of them
+    std::vector<const Insn *> ran;          // the instructions `open` holds, in order
     // PLAN 03 §T3: "cuts: thread → (resume_pc → (template, index)) -- cut entries awaiting their
     // continuation"
     std::unordered_map<const Thread *, std::unordered_map<uint64_t, Cut>> cuts;
@@ -113,28 +140,30 @@ struct VcpuBuild {
     Session session = nullptr;
 };
 
-// The memory callback of an instrumented instruction.
+// The memory callback of an instrumented instruction: one access, as the emulator made it.
 // PLAN 04 §3.4: "push `a` onto the vCPU's access buffer (per-vCPU vector, cleared by `after`)"
 // Under physaddr=1 in system mode it also records the physical page of the access.
-void mem(unsigned int vcpu, Access a, void *udata);
+void mem(unsigned int vcpu, qemu_plugin_meminfo_t info, uint64_t vaddr, void *udata);
 
 // The `after` callback of an instrumented instruction; `udata` is its Insn.
 // PLAN 03 §0: "Every dynamic fact of an instruction, including the last instruction of a
 // translation block and the direction and target of a branch, is delivered in that
 // instruction's `after` callback"
 //
-// 03 T3.1 to T3.5, in order: drain and apply the vCPU's events (T4); open or continue an entry;
-// append the instruction's accesses, values and lanes; handle a raise; at the terminator take
-// the outcome, update the history (T5), run the wrong-path driver (T6) and seal.  An ungated
-// context returns after the first step; inside a session there is no history, no event and no
-// clock, and a raise that is not an instruction-fetch fault does not seal.
+// 03 T3.2 to T3.5, in order: open or continue an entry; append the instruction's accesses,
+// values and lanes; at the terminator take the outcome and seal.  An instruction that raised
+// is no part of the entry, and what it attempted is dropped.  The vCPU's position in its block
+// is kept for every instruction that retires, and an ungated context returns once it is: where
+// execution leaves a block the next instruction to arrive is not the one the position expects,
+// and the entry is sealed there as cut, with the block kept as cut there for its thread.
 void after(unsigned int vcpu, const InsnExec *exec, void *udata);
 
 // How an entry is sealed.
 // PLAN 03 §T3: "a CUT entry has no `outcome` and no wrong path"
 enum class SealHow : uint8_t { TERMINATOR, CUT };
 
-// Seal the vCPU's open entry and hand it to T9, or to the pending span when one is present.
+// Seal the vCPU's open entry and hand it to T9 for every open segment.  The caller holds the
+// Tracer's lock.
 // PLAN 03 §T3: "An entry with `last == first` is discarded (nothing executed is not an event)."
 void seal(unsigned int vcpu, SealHow how);
 

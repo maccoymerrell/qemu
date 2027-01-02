@@ -71,6 +71,7 @@ if get_option('plugins') and host_os != 'windows'
                      files('champsim_tracer/champsim_tracer.cc',
                            'champsim_tracer/champsim_tracer_context.cc',
                            'champsim_tracer/champsim_tracer_emit.cc',
+                           'champsim_tracer/champsim_tracer_entry.cc',
                            'champsim_tracer/champsim_tracer_encode_cst.cc',
                            'champsim_tracer/champsim_tracer_template.cc',
                            'champsim_tracer/champsim_tracer_vocab.cc',

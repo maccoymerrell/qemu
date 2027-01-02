@@ -132,6 +132,15 @@ if get_option('plugins') and host_os != 'windows'
                           cpp_args: ['-Wall', '-Wextra'],
                           override_options: ['cpp_std=c++17'],
                           dependencies: threads)
+  # cst_attach runs inside a guest and reads no container.  This one is the host's own
+  # program, for a guest of the host's architecture; any other guest's is built with that
+  # guest's compiler, from the same file.
+  # PLAN 04 §4.2: "**`cst_attach`** (new): writes the marker sequence into a program at its
+  # entry."
+  cst_tools += executable('cst_attach',
+                          files('champsim_tracer/tools/cst_attach.cc'),
+                          cpp_args: ['-Wall', '-Wextra'],
+                          override_options: ['cpp_std=c++17'])
 endif
 
 if t.length() + cst_tools.length() > 0

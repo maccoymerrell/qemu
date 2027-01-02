@@ -17,7 +17,8 @@
 // whole; nothing in it is part of the trace.
 // PLAN 02 §8.6: "a trace that lost bytes never presents as complete"
 //
-// SKELETON: declarations only.  Part T10 writes champsim_tracer_stats.cc behind them.
+// SKELETON: alert() is written, in champsim_tracer_stats.cc; the summary, the histogram and
+// the sidecar land with the sidecar.
 
 #ifndef CHAMPSIM_TRACER_STATS_H
 #define CHAMPSIM_TRACER_STATS_H

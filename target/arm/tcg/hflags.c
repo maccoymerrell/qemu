@@ -413,6 +413,12 @@ static CPUARMTBFlags rebuild_hflags_a64(CPUARMState *env, int el, int fp_el,
         DP_TBFLAG_A64(flags, TCMA, aa64_va_parameter_tcma(tcr, mmu_idx));
     }
 
+    /*
+     * PLAN 02 §1.1: "two architectural registers share one ID exactly when a
+     * consumer ordering one against the other is right"
+     */
+    DP_TBFLAG_A64(flags, SPSEL, env->pstate & PSTATE_SP);
+
     if (env->vfp.fpcr & FPCR_AH) {
         DP_TBFLAG_A64(flags, AH, 1);
     }

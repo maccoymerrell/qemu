@@ -1511,29 +1511,38 @@ def prop_size(tree):
 # The text --help prints for the decode statements.
 INSN_FACTS_HELP = '''\
 The decode statements of a ChampSim Tracer target (--insn-facts-words,
---insn-facts-implicit, --insn-facts-scope).
+--insn-facts-implicit, --insn-facts-lanes, --insn-facts-scope).
 
 A site is the trans_* function of a pattern.  Each table row is one line
 of tab-separated fields; a blank line or one starting with '#' is no row:
 
-  insn-facts-words.tsv:     SITE <tab> WORD
+  insn-facts-words.tsv:     SITE <tab> [WORD?TEST[&TEST]...,]... WORD
   insn-facts-implicit.tsv:  SITE <tab> READS <tab> WRITES <tab> DECISIONS
+  insn-facts-lanes.tsv:     SITE <tab> SOURCE <tab> DESTINATION <tab>
+                            PARALLEL <tab> OWN [<tab> SELECTED]
+
+The word a site states is the first of its row's whose tests (TEST, below)
+hold, and the last, which has none, where none does.
 
 READS and WRITES are 'none' or a comma-separated list of cells:
 
-  ROLE:NAME[/BYTES][=const][?FIELD==VALUE[&FIELD==VALUE]... | ?STATE]
+  ROLE:NAME[/BYTES][=const|=addr][?TEST[&TEST]... | ?STATE]
 
   ROLE   one of GPR FPR VEC PRED FLAGS FPCTRL VECCTRL THREADPTR SP PC LR
          SYS (the RegRole of qemu-plugin.h without its REG_ROLE_ prefix)
   NAME   the register; it becomes the C expression INSN_FACTS_REG_NAME,
          which the target defines, so a name the target does not define
-         fails the build when the decoder is compiled
-  BYTES  the extent of the access in bytes; absent, the whole register
+         fails the build when the decoder is compiled; or @FIELD, a field
+         of the pattern's argument set: the register of the role whose
+         number the encoding holds in that field
+  BYTES  the extent of the access in bytes, an expression (below);
+         absent, the whole register
   =const the value written is no function of the instruction's operands
          (a state marked dirty): the destination is stated to depend on
          none of them, by insn_facts_dep() with empty sets; WRITES only
-  FIELD  a field of the pattern's argument set; the cell holds only when
-         the decoded field equals the integer VALUE, and where several
+  TEST   FIELD==VALUE or FIELD!=VALUE, FIELD a field of the pattern's
+         argument set and VALUE an integer; the cell holds only when the
+         decoded field equals, or does not equal, VALUE, and where several
          tests are joined by '&', only when every one of them holds
   STATE  a state of the CPU being translated for, which no field decides;
          the cell holds only when the C expression INSN_FACTS_HAS_STATE,
@@ -1559,33 +1568,135 @@ whose rows carry entries gets, once, before its decode function,
 returning 1 for a source register, 0 for a fixed one and -1 for a register
 the table does not decide.
 
-With the tables given, the row's implicit operands are stated before each
-trans_* function is called, so the translator's own statements see every
-operand; the word is stated when the function accepts the encoding, and
-when it declines, the next attempt's site drops what this one stated.
-Generation fails for a pattern with no row in either table, for a row that
-names no pattern of the scope (the input files, and every file
---insn-facts-scope adds), and for a malformed cell.  Without the tables the
-output is unchanged.
+'''
+# PLAN 04 §2.1: "the register fields of the encoding (decodetree arguments on
+# AArch64, RISC-V and MIPS; the ModRM/REX/VEX fields on x86)"
+# PLAN 02a §1: "the element width and lane count of each vector operand"
+INSN_FACTS_HELP += '''\
+READS may also hold the instruction's immediate, as the cell
+
+  IMM:VALUE[=dst|=addr][?TEST[&TEST]... | ?STATE]
+
+VALUE is an expression (below): the number the encoding holds, as the
+architecture counts it, most often a decoded field.  It is stated with
+insn_facts_imm() once the operands are: it feeds every destination the row
+states (=dst), the address of every memory position (=addr), or neither.
+
+A register of READS marked =addr only forms the address of the
+instruction's memory accesses.  It is stated as every source is and then
+named to the target, with INSN_FACTS_ADDRESS(role, register): a macro the
+target defines, which keeps the register out of what a result or a stored
+datum depends on where the instruction's own operations show no source.
+
+An expression is numbers, decoded fields (@FIELD) and functions of one
+(NAME(@FIELD), the C expression INSN_FACTS_FN_NAME of the field, which the
+target defines), joined by '<<' and '>>'.
+
+A lanes row gives the vector geometry of a site: SOURCE and DESTINATION
+are the bytes of an element of its vector sources and of its vector
+destinations, each an expression or 'x' (an operand is one element, its
+own extent); PARALLEL is an expression, not 0 when the operation works lane
+by lane (lane k of each vector register written is of lane k of every
+vector source and of no other lane, each counted in its own elements) and 0
+when it does not; OWN is 'none' or a comma-separated list FIELD=ELEMENT of
+the sources whose element is not SOURCE.  The row is stated, before the
+trans_* function is called, with INSN_FACTS_LANES(source, destination,
+parallel) and, for each entry of OWN, INSN_FACTS_SRC_EL(register,
+element): macros the target defines, to which 'x' is given as 0.  With
+--insn-facts-lanes, a pattern whose row names a VEC or PRED register must
+have a lanes row.
+
+A lanes row has a sixth field, SELECTED, where the encoding selects the
+lanes of a vector register that take part: a comma-separated list of
+FIELD=LANES for a register read and >FIELD=LANES for one written.  LANES
+is PER:FIRST:COUNT, three expressions: of each run of PER lanes of the
+register (0: all of it is one run), COUNT lanes from lane FIRST; or
+half:UPPER, the lower half of its lanes where the expression UPPER is 0
+and the half above it where it is not.  A register takes part
+where any entry for it says, a cell having as many as its lanes need, and
+where any cell that names it says, so for a side of the row that has a
+selection every VEC and PRED cell is stated: the selected ones with
+INSN_FACTS_PICK(role, register, written, bytes, element, per, first,
+count) or INSN_FACTS_HALF(role, register, written, bytes, element, upper),
+and the others with INSN_FACTS_PICK and every lane; bytes is the cell's
+extent and element the bytes of an element the row gives the cell.
+
+With the tables given, the row's operands are stated before each trans_*
+function is called, so the translator's own statements see every operand;
+the word is stated when the function accepts the encoding, and when it
+declines, the next attempt's site drops what this one stated.
+Generation fails for a pattern with no row in the words or the implicit
+table, for a row that names no pattern of the scope (the input files, and
+every file --insn-facts-scope adds), and for a malformed cell.  Without
+the tables the output is unchanged.
 '''
 
 INSN_FACTS_ROLES = ('GPR', 'FPR', 'VEC', 'PRED', 'FLAGS', 'FPCTRL',
                     'VECCTRL', 'THREADPTR', 'SP', 'PC', 'LR', 'SYS')
-INSN_FACTS_TEST = r'[A-Za-z_]\w*==-?\d+'
-INSN_FACTS_CELL = re.compile(r'(?P<role>[A-Z]+):(?P<name>[A-Za-z_]\w*)'
-                             r'(?:/(?P<bytes>\d+))?'
-                             r'(?P<const>=const)?'
+# PLAN 04 §2.1: "the register fields of the encoding (decodetree arguments on
+# AArch64, RISC-V and MIPS; the ModRM/REX/VEX fields on x86)"
+INSN_FACTS_TEST = r'[A-Za-z_]\w*[=!]=-?\d+'
+INSN_FACTS_ATOM = r'(?:\d+|@[A-Za-z_]\w*|[A-Za-z_]\w*\(@[A-Za-z_]\w*\))'
+INSN_FACTS_EXPR = INSN_FACTS_ATOM + r'(?:(?:<<|>>)' + INSN_FACTS_ATOM + r')*'
+INSN_FACTS_WORD = re.compile(r'(?P<word>[^\s?,]+)(?:\?(?P<tests>' +
+                             INSN_FACTS_TEST + r'(?:&' + INSN_FACTS_TEST +
+                             r')*))?$')
+INSN_FACTS_CELL = re.compile(r'(?P<role>[A-Z]+):(?P<name>@?[A-Za-z_]\w*|' +
+                             INSN_FACTS_EXPR + r')(?:/(?P<bytes>' + INSN_FACTS_EXPR + r'))?'
+                             r'(?:=(?P<mark>const|dst|addr))?'
                              r'(?:\?(?:(?P<tests>' + INSN_FACTS_TEST +
                              r'(?:&' + INSN_FACTS_TEST + r')*)'
                              r'|(?P<state>[A-Za-z_]\w*)))?$')
 INSN_FACTS_DECISION = re.compile(r'(?P<name>[A-Za-z_]\w*)='
                                  r'(?P<kind>source|fixed):(?P<reason>.*)$')
+INSN_FACTS_ELEMENT = re.compile(INSN_FACTS_EXPR + r'$')
+# PLAN 02 §1.3: "computed from the active-lane state at this execution
+# (predicate, mask, `vl`); the opcode kind only says where to read them"
+INSN_FACTS_PICK = re.compile(r'(?P<write>>)?(?P<field>[A-Za-z_]\w*)=(?:'
+                             r'half:(?P<half>' + INSN_FACTS_EXPR +
+                             r')|(?P<per>' + INSN_FACTS_EXPR +
+                             r'):(?P<first>' + INSN_FACTS_EXPR +
+                             r'):(?P<count>' + INSN_FACTS_EXPR + r'))$')
 
 
 def insn_facts_tests(cell):
-    """The (field, value) pairs a cell is conditional on, every one."""
+    """The (field, operator, value) tests a cell is conditional on."""
     tests = cell.group('tests')
-    return [t.split('==') for t in tests.split('&')] if tests else []
+    return [re.match(r'(\w+)([=!]=)(.+)$', t).groups()
+            for t in tests.split('&')] if tests else []
+
+
+def insn_facts_cond(cell, arg):
+    """The C condition that every test of a cell holds, over the decoded
+    fields of argument set `arg`."""
+    return ' && '.join(f'u.f_{arg}.{field} {op} {value}'
+                       for field, op, value in insn_facts_tests(cell))
+
+
+def insn_facts_fields(cell):
+    """Every field of the argument set a cell names."""
+    fields = [field for field, _, _ in insn_facts_tests(cell)]
+    named = cell.group('name') + ' ' + (cell.group('bytes') or '')
+    return fields + re.findall(r'@(\w+)', named)
+
+
+def insn_facts_expr(text, arg):
+    """`text` as C: @FIELD is the decoded field of argument set `arg`,
+    and NAME(...) the target's INSN_FACTS_FN_NAME(...).
+
+    PLAN 04 §2.1: "the register fields of the encoding (decodetree
+    arguments on AArch64, RISC-V and MIPS; the ModRM/REX/VEX fields on x86)"
+    """
+    text = re.sub(r'(\w+)\(', r'INSN_FACTS_FN_\1(', text)
+    return re.sub(r'@(\w+)', lambda m: f'u.f_{arg}.{m.group(1)}', text)
+
+
+def insn_facts_reg(cell, arg):
+    """The C expression of the register number a cell names."""
+    name = cell.group('name')
+    if name.startswith('@'):
+        return insn_facts_expr(name, arg)
+    return 'INSN_FACTS_REG_' + name
 
 
 def insn_facts_rows(path, width, most=None):
@@ -1630,13 +1741,17 @@ def insn_facts_scope_sites(paths):
 
 
 class InsnFacts:
-    """The two tables of a target and the statements they make."""
+    """The tables of a target and the statements they make."""
 
-    def __init__(self, words, implicit, scope):
+    def __init__(self, words, implicit, lanes, scope):
         self.words_path = words
         self.implicit_path = implicit
+        # PLAN 02a §1: "the element width and lane count of each vector
+        # operand"
+        self.lanes_path = lanes
         self.words = insn_facts_rows(words, 2)
         self.implicit = insn_facts_rows(implicit, 4)
+        self.lanes = insn_facts_rows(lanes, 5, 6) if lanes else None
         self.scope = scope
         self.decisions = self.read_decisions()
 
@@ -1720,11 +1835,18 @@ class InsnFacts:
                 if site not in rows:
                     error_with_file(p.file, p.lineno,
                                     f'{site} has no row in {path}')
-            self.cells(p, 0)
-            self.cells(p, 1)
+            vector = [m for m in self.cells(p, 0) + self.cells(p, 1)
+                      if m.group('role') in ('VEC', 'PRED')]
+            if self.lanes is not None and vector and not self.geometry(p):
+                error_with_file(p.file, p.lineno,
+                                f'{site} names a vector register and has '
+                                f'no row in {self.lanes_path}')
         sites = insn_facts_scope_sites(inputs + self.scope)
-        for path, rows in ((self.words_path, self.words),
-                           (self.implicit_path, self.implicit)):
+        tables = [(self.words_path, self.words),
+                  (self.implicit_path, self.implicit)]
+        if self.lanes is not None:
+            tables.append((self.lanes_path, self.lanes))
+        for path, rows in tables:
             for site, (number, _) in rows.items():
                 if site not in sites:
                     error_with_file(path, number,
@@ -1739,20 +1861,104 @@ class InsnFacts:
         out = []
         for text in fields[column].split(','):
             m = INSN_FACTS_CELL.match(text.strip())
-            if not m or m.group('role') not in INSN_FACTS_ROLES:
+            if not m or m.group('role') not in INSN_FACTS_ROLES + ('IMM',):
                 error_with_file(self.implicit_path, number,
                                 f'malformed cell "{text.strip()}"')
-            for field, _ in insn_facts_tests(m):
+            for field in insn_facts_fields(m):
                 if field not in pat.base.base.fields:
                     error_with_file(self.implicit_path, number,
                                     f'{field} is not a field of {pat.name}')
             # PLAN 04 §2.1: "an architectural dependency the implementation
             # does not exhibit"
-            if m.group('const') and column == 0:
+            if m.group('mark') == 'const' and column == 0:
                 error_with_file(self.implicit_path, number,
                                 f'a read is no constant: "{text.strip()}"')
+            # the immediate is an expression, read; a register feeds no
+            # destination by a mark, and one that forms an address is read
+            imm = m.group('role') == 'IMM'
+            mark = m.group('mark')
+            bad = column or m.group('bytes') or mark == 'const'
+            number_of = INSN_FACTS_ELEMENT.match(m.group('name'))
+            register = re.match(r'@?[A-Za-z_]\w*$', m.group('name'))
+            if imm and (bad or not number_of) \
+               or not imm and (not register or mark == 'dst' or
+                               mark == 'addr' and column):
+                error_with_file(self.implicit_path, number,
+                                f'malformed cell "{text.strip()}"')
             out.append(m)
         return out
+
+    def geometry(self, pat):
+        """The lanes row of `pat`: (source, destination, parallel, own,
+        selected).
+
+        PLAN 02a §1: "the element width and lane count of
+        each vector operand"
+        """
+        site = translate_prefix + '_' + pat.name
+        if not self.lanes or site not in self.lanes:
+            return None
+        number, fields = self.lanes[site]
+        src, dst, par, own = fields[:4]
+        picks = self.picks(pat, number, fields[4]) if len(fields) > 4 else []
+        own = [] if own == 'none' else [o.split('=') for o in own.split(',')]
+        bad = (any(len(o) != 2 for o in own)
+               or not INSN_FACTS_ELEMENT.match(par))
+        for element in [src, dst] + [o[-1] for o in own]:
+            if element != 'x' and not INSN_FACTS_ELEMENT.match(element):
+                bad = True
+        if bad:
+            error_with_file(self.lanes_path, number, 'malformed lanes row')
+        elements = [src, dst] + [o[1] for o in own]
+        named = re.findall(r'@(\w+)', ' '.join(elements))
+        for field in named + [o[0] for o in own]:
+            if field not in pat.base.base.fields:
+                error_with_file(self.lanes_path, number,
+                                f'{field} is not a field of {pat.name}')
+        return src, dst, par, own, picks
+
+    def picks(self, pat, number, text):
+        """The parsed entries of a lanes row's SELECTED field.
+
+        PLAN 02 §1.3: "computed from the active-lane state at this execution
+        (predicate, mask, `vl`); the opcode kind only says where to read them"
+        """
+        out = []
+        for entry in [e.strip() for e in text.split(',')]:
+            m = INSN_FACTS_PICK.match(entry)
+            if not m:
+                error_with_file(self.lanes_path, number,
+                                f'malformed selection "{entry}"')
+            named = [c for c in self.cells(pat, 1 if m.group('write') else 0)
+                     if c.group('role') in ('VEC', 'PRED') and
+                     c.group('name') == '@' + m.group('field')]
+            fields = re.findall(r'@(\w+)', entry)
+            if not named or \
+               any(f not in pat.base.base.fields for f in fields):
+                error_with_file(self.lanes_path, number,
+                                f'"{entry}" selects lanes of no vector '
+                                f'register that {pat.name} names')
+            out.append(m)
+        return out
+
+    def pick(self, cell, m, side, element, arg):
+        """The statement of the lanes one vector cell of a row names, in
+        elements of `element` bytes: those the row selects of it (`m`), or
+        every one.
+
+        PLAN 01 §3.4: "the actual mask is computed from the operand/memop
+        layout"
+        """
+        head = (f'REG_ROLE_{cell.group("role")}, '
+                f'{insn_facts_reg(cell, arg)}, {"true" if side else "false"}, '
+                f'{insn_facts_expr(cell.group("bytes") or "0", arg)}, '
+                f'{element}')
+        if m and m.group('half'):
+            upper = insn_facts_expr(m.group('half'), arg)
+            return f'INSN_FACTS_HALF({head}, {upper});\n'
+        run = [insn_facts_expr(m.group(k), arg)
+               for k in ('per', 'first', 'count')] if m else ['0', '0', '255']
+        return f'INSN_FACTS_PICK({head}, {", ".join(run)});\n'
 
     def output_decl(self, ind, var, cells):
         """The RegRef array `var` for `cells`, and its count n_`var`."""
@@ -1766,10 +1972,8 @@ class InsnFacts:
         PLAN 04 §2.1: "one row per decode site naming the registers the
         class reads or writes implicitly"
         """
-        tests = insn_facts_tests(m)
-        if tests:
-            cond = ' && '.join(f'u.f_{arg}.{field} == {value}'
-                               for field, value in tests)
+        if insn_facts_tests(m):
+            cond = insn_facts_cond(m, arg)
         elif m.group('state'):
             cond = 'INSN_FACTS_HAS_' + m.group('state')
         else:
@@ -1782,9 +1986,9 @@ class InsnFacts:
     def output_regs(self, ind, var, cells, arg):
         """Fill the RegRef array `var` with `cells`; its count in n_`var`."""
         for m in cells:
-            extent = m.group('bytes') or '0'
+            extent = insn_facts_expr(m.group('bytes') or '0', arg)
             fill = (f'{var}[n_{var}++] = (RegRef) {{ .arch_id = '
-                    f'INSN_FACTS_REG_{m.group("name")}, .role = '
+                    f'{insn_facts_reg(m, arg)}, .role = '
                     f'REG_ROLE_{m.group("role")}, .extent = {extent} }};\n')
             self.output_where(ind, m, arg, fill)
 
@@ -1795,22 +1999,109 @@ class InsnFacts:
         not exhibit"
         """
         for m in cells:
-            if m.group('const'):
+            if m.group('mark') == 'const':
                 index = ('insn_facts_index(tcg_ctx->insn_facts, true, '
                          f'REG_ROLE_{m.group("role")}, '
-                         f'INSN_FACTS_REG_{m.group("name")})')
+                         f'{insn_facts_reg(m, arg)})')
                 self.output_where(ind, m, arg,
                                   'insn_facts_dep(tcg_ctx->insn_facts, '
                                   f'{index}, NULL, NULL);\n')
 
+    def output_address(self, ind, cells, arg):
+        """Name the sources of `cells` that only form an address.
+
+        PLAN 02a §1: "each load, which registers its address depends on; for
+        each store, which registers its address"
+        """
+        for m in cells:
+            if m.group('mark') == 'addr':
+                self.output_where(ind, m, arg,
+                                  'INSN_FACTS_ADDRESS('
+                                  f'REG_ROLE_{m.group("role")}, '
+                                  f'{insn_facts_reg(m, arg)});\n')
+
+    def output_imm(self, ind, cells, arg):
+        """State the immediate of `cells` and what it feeds.
+
+        PLAN 03 §P1: "bits index src[], then load positions, then imm"
+        """
+        for m in cells:
+            address = 'true' if m.group('mark') == 'addr' else 'false'
+            self.output_where(ind, m, arg,
+                              'insn_facts_imm(tcg_ctx->insn_facts, '
+                              f'{insn_facts_expr(m.group("name"), arg)}, '
+                              f'NULL, {address}, false);\n')
+            if m.group('mark') == 'dst':
+                self.output_where(ind, m, arg,
+                                  'insn_facts_imm_feeds_all('
+                                  'tcg_ctx->insn_facts);\n')
+
+    def output_lanes(self, ind, pat, arg):
+        """State the lanes row of `pat`, where it has one.
+
+        PLAN 02a §1: "the element width and lane count of
+        each vector operand"
+        """
+        row = self.geometry(pat)
+        if not row:
+            return
+
+        def element(text):
+            return '0' if text == 'x' else insn_facts_expr(text, arg)
+        output(ind, 'INSN_FACTS_LANES(', element(row[0]), ', ',
+               element(row[1]), ', ', insn_facts_expr(row[2], arg), ');\n')
+        for field, text in row[3]:
+            output(ind, 'INSN_FACTS_SRC_EL(u.f_', arg, '.', field, ', ',
+                   element(text), ');\n')
+        # PLAN 02 §1.3: "computed from the active-lane state at this
+        # execution (predicate, mask, `vl`); the opcode kind only says where
+        # to read them"
+        own = dict(row[3])
+        for side in (0, 1):
+            picks = [m for m in row[4]
+                     if bool(m.group('write')) == bool(side)]
+            cells = [c for c in self.cells(pat, side)
+                     if picks and c.group('role') in ('VEC', 'PRED')]
+            for cell in cells:
+                name = cell.group('name').lstrip('@')
+                unit = element(row[1] if side else own.get(name, row[0]))
+                mine = [m for m in picks if m.group('field') == name]
+                for m in mine or [None]:
+                    self.output_where(ind, cell, arg,
+                                      self.pick(cell, m, side, unit, arg))
+
+    def word(self, pat, arg):
+        """The C expression of the word `pat`'s site states: the first of
+        its row's words whose tests hold, the last having none.
+
+        PLAN 04 §2.1: "one row per decode site, naming the generic word that
+        site states"
+        """
+        number, (text,) = self.words[translate_prefix + '_' + pat.name]
+        if '"' in text or '\\' in text:
+            error_with_file(self.words_path, number,
+                            f'word "{text}" cannot be a C string')
+        cells = [INSN_FACTS_WORD.match(w.strip()) for w in text.split(',')]
+        if not all(cells) or cells[-1].group('tests') \
+           or not all(c.group('tests') for c in cells[:-1]):
+            error_with_file(self.words_path, number,
+                            f'malformed word "{text}"')
+        expr = f'"{cells[-1].group("word")}"'
+        for c in reversed(cells[:-1]):
+            for field, _, _ in insn_facts_tests(c):
+                if field not in pat.base.base.fields:
+                    error_with_file(self.words_path, number,
+                                    f'{field} is not a field of {pat.name}')
+            expr = f'{insn_facts_cond(c, arg)} ? "{c.group("word")}" : {expr}'
+        return expr
+
     def output_call(self, ind, pat, arg):
         """The call to `pat`'s trans_* function, with its statements."""
         site = translate_prefix + '_' + pat.name
-        word = self.words[site][1][0]
-        if '"' in word or '\\' in word:
-            error_with_file(self.words_path, self.words[site][0],
-                            f'word "{word}" cannot be a C string')
+        word = self.word(pat, arg)
         reads, writes = self.cells(pat, 0), self.cells(pat, 1)
+        imm = [m for m in reads if m.group('role') == 'IMM']
+        reads = [m for m in reads if m.group('role') != 'IMM']
         i4 = str_indent(4)
         # The row's implicit operands are stated before the call, so the
         # translator's own statements (the vector geometry among them) see
@@ -1820,7 +2111,7 @@ class InsnFacts:
         output(ind, 'insn_facts_site(tcg_ctx->insn_facts, "', site, '");\n')
         # PLAN 04 §2.1: "plus the class's implicit operands from a per-target
         # table (`target/<isa>/insn-facts-implicit.tsv`"
-        if reads or writes:
+        if reads or writes or imm:
             output(ind, '{\n')
             self.output_decl(ind + i4, 'if_src', reads)
             self.output_decl(ind + i4, 'if_dst', writes)
@@ -1830,10 +2121,13 @@ class InsnFacts:
             output(ind, i4, 'insn_facts_operands(tcg_ctx->insn_facts, ',
                    'if_src, n_if_src, if_dst, n_if_dst);\n')
             self.output_const(ind + i4, writes, arg)
+            self.output_address(ind + i4, reads, arg)
+            self.output_imm(ind + i4, imm, arg)
             output(ind, '}\n')
+        self.output_lanes(ind, pat, arg)
         output(ind, 'if (', site, '(ctx, &u.f_', arg, ')) {\n')
-        output(ind, i4, 'insn_facts_word(tcg_ctx->insn_facts, "', word,
-               '");\n')
+        output(ind, i4, 'insn_facts_word(tcg_ctx->insn_facts, ', word,
+               ');\n')
         output(ind, i4, 'return true;\n')
         output(ind, '}\n')
 # end InsnFacts
@@ -1861,13 +2155,13 @@ def main():
     global insn_facts
 
     decode_scope = 'static '
-    facts_words = facts_implicit = None
+    facts_words = facts_implicit = facts_lanes = None
     facts_scope = []
 
     long_opts = ['decode=', 'translate=', 'output=', 'insnwidth=',
                  'static-decode=', 'varinsnwidth=', 'test-for-error',
                  'output-null', 'insn-facts-words=', 'insn-facts-implicit=',
-                 'insn-facts-scope=', 'help']
+                 'insn-facts-lanes=', 'insn-facts-scope=', 'help']
     try:
         (opts, args) = getopt.gnu_getopt(sys.argv[1:], 'o:vw:', long_opts)
     except getopt.GetoptError as err:
@@ -1904,6 +2198,10 @@ def main():
             facts_words = a
         elif o == '--insn-facts-implicit':
             facts_implicit = a
+        elif o == '--insn-facts-lanes':
+            # PLAN 02a §1: "the element width and lane
+            # count of each vector operand"
+            facts_lanes = a
         elif o == '--insn-facts-scope':
             facts_scope.append(a)
         elif o == '--help':
@@ -1934,11 +2232,12 @@ def main():
 
     # PLAN 04 §2.1: "fails the build when a site has no row in either table,
     # or a row names a site that does not exist"
-    if facts_words or facts_implicit or facts_scope:
+    if facts_words or facts_implicit or facts_lanes or facts_scope:
         if not (facts_words and facts_implicit):
             error(0, '--insn-facts-words and --insn-facts-implicit go '
                      'together')
-        insn_facts = InsnFacts(facts_words, facts_implicit, facts_scope)
+        insn_facts = InsnFacts(facts_words, facts_implicit, facts_lanes,
+                               facts_scope)
         insn_facts.check(args)
 
     if variablewidth:

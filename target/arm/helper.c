@@ -76,6 +76,28 @@ uint64_t read_raw_cp_reg(CPUARMState *env, const ARMCPRegInfo *ri)
     }
 }
 
+/* PLAN 04 §2.2: "`dst_values[i]` = the current value of `facts->dst[i]`" */
+bool arm_cp_reg_value(CPUARMState *env, uint32_t encoded_cp, uint64_t *value)
+{
+    const ARMCPRegInfo *ri = get_arm_cp_reginfo(env_archcpu(env)->cp_regs,
+                                                encoded_cp);
+    CPReadFn *readfn;
+
+    if (!ri) {
+        return false;
+    }
+    /* what an access by the name is redirected from is kept beside it */
+    readfn = ri->orig_readfn ? ri->orig_readfn : ri->readfn;
+    if (!readfn && !ri->fieldoffset && !(ri->type & ARM_CP_CONST)) {
+        return false;
+    }
+    if (value) {
+        *value = ri->type & ARM_CP_CONST ? ri->resetvalue :
+                 readfn ? readfn(env, ri) : raw_read(env, ri);
+    }
+    return true;
+}
+
 static void write_raw_cp_reg(CPUARMState *env, const ARMCPRegInfo *ri,
                              uint64_t v)
 {

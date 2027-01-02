@@ -1,0 +1,1125 @@
+# PLAN 02a §1: "the element width and lane count of each vector operand, and which operand each load or store position in the dependency map fills or drains"
+# The bytes of an element of a site's vector sources and of its vector destinations, whether it is lane-parallel (it writes a vector register, and lane k of each one it writes is of lane k of every vector source and of no other lane, each operand's lanes counted in its own elements; an expression of the site's fields where they decide it), and the sources of another element; scripts/decodetree.py --help has the grammar.
+# site	source element	destination element	lane-parallel	sources of their own
+trans_ABS_s	x	x	1	none
+trans_ABS_v	1<<@esz	1<<@esz	1	none
+trans_ADDHN	2<<@esz	1<<@esz	not(@q)	none	rd=0:0:0,>rd=0:@q<<3>>@esz:8>>@esz
+trans_ADDP_s	1<<@esz	x	0	none
+trans_ADDP_v	1<<@esz	1<<@esz	0	none
+trans_ADDV	1<<@esz	x	0	none
+trans_ADD_s	x	x	1	none
+trans_ADD_v	1<<@esz	1<<@esz	1	none
+trans_AESD	16	16	1	none
+trans_AESE	16	16	1	none
+trans_AESIMC	16	16	1	none
+trans_AESMC	16	16	1	none
+trans_AND_v	1<<@esz	1<<@esz	1	none
+trans_BCAX	1<<@esz	1<<@esz	1	none
+trans_BFCVTN_v	4	2	not(@q)	none	rd=0:0:0,>rd=0:@q<<2:4
+trans_BFCVT_s	x	x	1	none
+trans_BFDOT_v	2	4	0	rd=4
+trans_BFDOT_vi	2	4	0	rd=4	rm=0:@idx<<1:2
+trans_BFMLAL_v	2	4	0	rd=4	rn=2:@q:1,rm=2:@q:1
+trans_BFMLAL_vi	2	4	0	rd=4	rn=2:@q:1,rm=0:@idx:1
+trans_BFMMLA	2	4	0	rd=4
+trans_BIC_v	1<<@esz	1<<@esz	1	none
+trans_BIF_v	1<<@esz	1<<@esz	1	none
+trans_BIT_v	1<<@esz	1<<@esz	1	none
+trans_BSL_v	1<<@esz	1<<@esz	1	none
+trans_CLS_v	1<<@esz	1<<@esz	1	none
+trans_CLZ_v	1<<@esz	1<<@esz	1	none
+trans_CMEQ0_s	x	x	1	none
+trans_CMEQ0_v	1<<@esz	1<<@esz	1	none
+trans_CMEQ_s	x	x	1	none
+trans_CMEQ_v	1<<@esz	1<<@esz	1	none
+trans_CMGE0_s	x	x	1	none
+trans_CMGE0_v	1<<@esz	1<<@esz	1	none
+trans_CMGE_s	x	x	1	none
+trans_CMGE_v	1<<@esz	1<<@esz	1	none
+trans_CMGT0_s	x	x	1	none
+trans_CMGT0_v	1<<@esz	1<<@esz	1	none
+trans_CMGT_s	x	x	1	none
+trans_CMGT_v	1<<@esz	1<<@esz	1	none
+trans_CMHI_s	x	x	1	none
+trans_CMHI_v	1<<@esz	1<<@esz	1	none
+trans_CMHS_s	x	x	1	none
+trans_CMHS_v	1<<@esz	1<<@esz	1	none
+trans_CMLE0_s	x	x	1	none
+trans_CMLE0_v	1<<@esz	1<<@esz	1	none
+trans_CMLT0_s	x	x	1	none
+trans_CMLT0_v	1<<@esz	1<<@esz	1	none
+trans_CMTST_s	x	x	1	none
+trans_CMTST_v	1<<@esz	1<<@esz	1	none
+trans_CNT_v	1<<@esz	1<<@esz	1	none
+trans_DUP_element_s	1<<ctz(@imm)	x	0	none
+trans_DUP_element_v	1<<ctz(@imm)	1<<ctz(@imm)	0	none
+trans_DUP_general	x	1<<ctz(@imm)	1	none
+trans_EOR3	1<<@esz	1<<@esz	1	none
+trans_EOR_v	1<<@esz	1<<@esz	1	none
+trans_EXT_d	1	1	0	none	rn=0:@imm:8,rm=0:0:@imm
+trans_EXT_q	1	1	0	none	rn=0:@imm:16,rm=0:0:@imm
+trans_FABD_s	x	x	1	none
+trans_FABD_v	1<<@esz	1<<@esz	1	none
+trans_FABS_s	x	x	1	none
+trans_FABS_v	1<<@esz	1<<@esz	1	none
+trans_FACGE_s	x	x	1	none
+trans_FACGE_v	1<<@esz	1<<@esz	1	none
+trans_FACGT_s	x	x	1	none
+trans_FACGT_v	1<<@esz	1<<@esz	1	none
+trans_FADDP_s	1<<@esz	x	0	none
+trans_FADDP_v	1<<@esz	1<<@esz	0	none
+trans_FADD_s	x	x	1	none
+trans_FADD_v	1<<@esz	1<<@esz	1	none
+trans_FCADD_270	1<<@esz	1<<@esz	0	none
+trans_FCADD_90	1<<@esz	1<<@esz	0	none
+trans_FCCMP	x	x	0	none
+trans_FCMEQ0_s	x	x	1	none
+trans_FCMEQ0_v	1<<@esz	1<<@esz	1	none
+trans_FCMEQ_s	x	x	1	none
+trans_FCMEQ_v	1<<@esz	1<<@esz	1	none
+trans_FCMGE0_s	x	x	1	none
+trans_FCMGE0_v	1<<@esz	1<<@esz	1	none
+trans_FCMGE_s	x	x	1	none
+trans_FCMGE_v	1<<@esz	1<<@esz	1	none
+trans_FCMGT0_s	x	x	1	none
+trans_FCMGT0_v	1<<@esz	1<<@esz	1	none
+trans_FCMGT_s	x	x	1	none
+trans_FCMGT_v	1<<@esz	1<<@esz	1	none
+trans_FCMLA_v	1<<@esz	1<<@esz	0	none	rn=2:odd(@rot):1
+trans_FCMLA_vi	1<<@esz	1<<@esz	0	none	rn=2:odd(@rot):1,rm=0:@idx<<1:2
+trans_FCMLE0_s	x	x	1	none
+trans_FCMLE0_v	1<<@esz	1<<@esz	1	none
+trans_FCMLT0_s	x	x	1	none
+trans_FCMLT0_v	1<<@esz	1<<@esz	1	none
+trans_FCMP	x	x	0	none
+trans_FCSEL	x	x	1	none
+trans_FCVTAS_f	x	x	1	none
+trans_FCVTAS_g	x	x	0	none
+trans_FCVTAS_vi	1<<@esz	1<<@esz	1	none
+trans_FCVTAU_f	x	x	1	none
+trans_FCVTAU_g	x	x	0	none
+trans_FCVTAU_vi	1<<@esz	1<<@esz	1	none
+trans_FCVTL_v	1<<@esz>>1	1<<@esz	not(@q)	none	rn=0:@q<<4>>@esz:16>>@esz
+trans_FCVTMS_f	x	x	1	none
+trans_FCVTMS_g	x	x	0	none
+trans_FCVTMS_vi	1<<@esz	1<<@esz	1	none
+trans_FCVTMU_f	x	x	1	none
+trans_FCVTMU_g	x	x	0	none
+trans_FCVTMU_vi	1<<@esz	1<<@esz	1	none
+trans_FCVTNS_f	x	x	1	none
+trans_FCVTNS_g	x	x	0	none
+trans_FCVTNS_vi	1<<@esz	1<<@esz	1	none
+trans_FCVTNU_f	x	x	1	none
+trans_FCVTNU_g	x	x	0	none
+trans_FCVTNU_vi	1<<@esz	1<<@esz	1	none
+trans_FCVTN_v	2<<@esz	1<<@esz	not(@q)	none	rd=0:0:0,>rd=0:@q<<3>>@esz:8>>@esz
+trans_FCVTPS_f	x	x	1	none
+trans_FCVTPS_g	x	x	0	none
+trans_FCVTPS_vi	1<<@esz	1<<@esz	1	none
+trans_FCVTPU_f	x	x	1	none
+trans_FCVTPU_g	x	x	0	none
+trans_FCVTPU_vi	1<<@esz	1<<@esz	1	none
+trans_FCVTXN_s	x	x	1	none
+trans_FCVTXN_v	2<<@esz	1<<@esz	not(@q)	none	rd=0:0:0,>rd=0:@q<<3>>@esz:8>>@esz
+trans_FCVTZS_f	x	x	1	none
+trans_FCVTZS_g	x	x	0	none
+trans_FCVTZS_vf	1<<@esz	1<<@esz	1	none
+trans_FCVTZS_vi	1<<@esz	1<<@esz	1	none
+trans_FCVTZU_f	x	x	1	none
+trans_FCVTZU_g	x	x	0	none
+trans_FCVTZU_vf	1<<@esz	1<<@esz	1	none
+trans_FCVTZU_vi	1<<@esz	1<<@esz	1	none
+trans_FCVT_s_dh	x	x	1	none
+trans_FCVT_s_ds	x	x	1	none
+trans_FCVT_s_hd	x	x	1	none
+trans_FCVT_s_hs	x	x	1	none
+trans_FCVT_s_sd	x	x	1	none
+trans_FCVT_s_sh	x	x	1	none
+trans_FDIV_s	x	x	1	none
+trans_FDIV_v	1<<@esz	1<<@esz	1	none
+trans_FJCVTZS	x	x	0	none
+trans_FMADD	x	x	1	none
+trans_FMAXNMP_s	1<<@esz	x	0	none
+trans_FMAXNMP_v	1<<@esz	1<<@esz	0	none
+trans_FMAXNMV_h	1<<@esz	x	0	none
+trans_FMAXNMV_s	1<<@esz	x	0	none
+trans_FMAXNM_s	x	x	1	none
+trans_FMAXNM_v	1<<@esz	1<<@esz	1	none
+trans_FMAXP_s	1<<@esz	x	0	none
+trans_FMAXP_v	1<<@esz	1<<@esz	0	none
+trans_FMAXV_h	1<<@esz	x	0	none
+trans_FMAXV_s	1<<@esz	x	0	none
+trans_FMAX_s	x	x	1	none
+trans_FMAX_v	1<<@esz	1<<@esz	1	none
+trans_FMINNMP_s	1<<@esz	x	0	none
+trans_FMINNMP_v	1<<@esz	1<<@esz	0	none
+trans_FMINNMV_h	1<<@esz	x	0	none
+trans_FMINNMV_s	1<<@esz	x	0	none
+trans_FMINNM_s	x	x	1	none
+trans_FMINNM_v	1<<@esz	1<<@esz	1	none
+trans_FMINP_s	1<<@esz	x	0	none
+trans_FMINP_v	1<<@esz	1<<@esz	0	none
+trans_FMINV_h	1<<@esz	x	0	none
+trans_FMINV_s	1<<@esz	x	0	none
+trans_FMIN_s	x	x	1	none
+trans_FMIN_v	1<<@esz	1<<@esz	1	none
+trans_FMLAL2_v	2	4	0	rd=4	rn=half:1,rm=half:1
+trans_FMLAL2_vi	2	4	0	rd=4	rn=half:1,rm=0:@idx:1
+trans_FMLAL_v	2	4	1	rd=4	rn=half:0,rm=half:0
+trans_FMLAL_vi	2	4	0	rd=4	rn=half:0,rm=0:@idx:1
+trans_FMLA_si	x	x	0	rm=1<<@esz	rm=0:@idx:1
+trans_FMLA_v	1<<@esz	1<<@esz	1	none
+trans_FMLA_vi	1<<@esz	1<<@esz	0	none	rm=0:@idx:1
+trans_FMLSL2_v	2	4	0	rd=4	rn=half:1,rm=half:1
+trans_FMLSL2_vi	2	4	0	rd=4	rn=half:1,rm=0:@idx:1
+trans_FMLSL_v	2	4	1	rd=4	rn=half:0,rm=half:0
+trans_FMLSL_vi	2	4	0	rd=4	rn=half:0,rm=0:@idx:1
+trans_FMLS_si	x	x	0	rm=1<<@esz	rm=0:@idx:1
+trans_FMLS_v	1<<@esz	1<<@esz	1	none
+trans_FMLS_vi	1<<@esz	1<<@esz	0	none	rm=0:@idx:1
+trans_FMOVI_s	x	x	1	none
+trans_FMOVI_v_h	2	2	1	none
+trans_FMOV_dx	x	x	1	none
+trans_FMOV_hx	x	x	1	none
+trans_FMOV_s	x	x	1	none
+trans_FMOV_sw	x	x	1	none
+trans_FMOV_ux	8	8	1	none	rd=0:0:1,>rd=0:1:1
+trans_FMOV_ws	x	x	0	none
+trans_FMOV_xd	x	x	0	none
+trans_FMOV_xh	x	x	0	none
+trans_FMOV_xu	8	x	0	none	rn=0:1:1
+trans_FMSUB	x	x	1	none
+trans_FMULX_s	x	x	1	none
+trans_FMULX_si	x	x	0	rm=1<<@esz	rm=0:@idx:1
+trans_FMULX_v	1<<@esz	1<<@esz	1	none
+trans_FMULX_vi	1<<@esz	1<<@esz	0	none	rm=0:@idx:1
+trans_FMUL_s	x	x	1	none
+trans_FMUL_si	x	x	0	rm=1<<@esz	rm=0:@idx:1
+trans_FMUL_v	1<<@esz	1<<@esz	1	none
+trans_FMUL_vi	1<<@esz	1<<@esz	0	none	rm=0:@idx:1
+trans_FNEG_s	x	x	1	none
+trans_FNEG_v	1<<@esz	1<<@esz	1	none
+trans_FNMADD	x	x	1	none
+trans_FNMSUB	x	x	1	none
+trans_FNMUL_s	x	x	1	none
+trans_FRECPE_s	x	x	1	none
+trans_FRECPE_v	1<<@esz	1<<@esz	1	none
+trans_FRECPS_s	x	x	1	none
+trans_FRECPS_v	1<<@esz	1<<@esz	1	none
+trans_FRECPX_s	x	x	1	none
+trans_FRINT32X_s	x	x	1	none
+trans_FRINT32X_v	1<<@esz	1<<@esz	1	none
+trans_FRINT32Z_s	x	x	1	none
+trans_FRINT32Z_v	1<<@esz	1<<@esz	1	none
+trans_FRINT64X_s	x	x	1	none
+trans_FRINT64X_v	1<<@esz	1<<@esz	1	none
+trans_FRINT64Z_s	x	x	1	none
+trans_FRINT64Z_v	1<<@esz	1<<@esz	1	none
+trans_FRINTA_s	x	x	1	none
+trans_FRINTA_v	1<<@esz	1<<@esz	1	none
+trans_FRINTI_s	x	x	1	none
+trans_FRINTI_v	1<<@esz	1<<@esz	1	none
+trans_FRINTM_s	x	x	1	none
+trans_FRINTM_v	1<<@esz	1<<@esz	1	none
+trans_FRINTN_s	x	x	1	none
+trans_FRINTN_v	1<<@esz	1<<@esz	1	none
+trans_FRINTP_s	x	x	1	none
+trans_FRINTP_v	1<<@esz	1<<@esz	1	none
+trans_FRINTX_s	x	x	1	none
+trans_FRINTX_v	1<<@esz	1<<@esz	1	none
+trans_FRINTZ_s	x	x	1	none
+trans_FRINTZ_v	1<<@esz	1<<@esz	1	none
+trans_FRSQRTE_s	x	x	1	none
+trans_FRSQRTE_v	1<<@esz	1<<@esz	1	none
+trans_FRSQRTS_s	x	x	1	none
+trans_FRSQRTS_v	1<<@esz	1<<@esz	1	none
+trans_FSQRT_s	x	x	1	none
+trans_FSQRT_v	1<<@esz	1<<@esz	1	none
+trans_FSUB_s	x	x	1	none
+trans_FSUB_v	1<<@esz	1<<@esz	1	none
+trans_INS_element	1<<ctz(@di)	1<<ctz(@di)	1	none
+trans_INS_general	1<<ctz(@imm)	1<<ctz(@imm)	1	none
+trans_LDP_v	x	x	1	none
+trans_LDR_v	x	x	1	none
+trans_LDR_v_i	x	x	1	none
+trans_LD_lit_v	x	x	1	none
+trans_LD_mult	x	1<<@sz	1	none
+trans_LD_single	1<<@scale	1<<@scale	1	none
+trans_LD_single_repl	x	1<<@scale	1	none
+trans_MLA_v	1<<@esz	1<<@esz	1	none
+trans_MLA_vi	1<<@esz	1<<@esz	0	none	rm=0:@idx:1
+trans_MLS_v	1<<@esz	1<<@esz	1	none
+trans_MLS_vi	1<<@esz	1<<@esz	0	none	rm=0:@idx:1
+trans_MUL_v	1<<@esz	1<<@esz	1	none
+trans_MUL_vi	1<<@esz	1<<@esz	0	none	rm=0:@idx:1
+trans_NEG_s	x	x	1	none
+trans_NEG_v	1<<@esz	1<<@esz	1	none
+trans_NOT_v	1<<@esz	1<<@esz	1	none
+trans_ORN_v	1<<@esz	1<<@esz	1	none
+trans_ORR_v	1<<@esz	1<<@esz	1	none
+trans_PMULL_p64	8	16	not(@q)	none	rn=0:@q:1,rm=0:@q:1
+trans_PMULL_p8	1<<@esz	2<<@esz	not(@q)	none	rn=0:@q<<3>>@esz:8>>@esz,rm=0:@q<<3>>@esz:8>>@esz
+trans_PMUL_v	1<<@esz	1<<@esz	1	none
+trans_RADDHN	2<<@esz	1<<@esz	not(@q)	none	rd=0:0:0,>rd=0:@q<<3>>@esz:8>>@esz
+trans_RAX1	1<<@esz	1<<@esz	1	none
+trans_RBIT_v	1<<@esz	1<<@esz	1	none
+trans_REV16_v	1<<@esz	1<<@esz	0	none
+trans_REV32_v	1<<@esz	1<<@esz	0	none
+trans_REV64_v	1<<@esz	1<<@esz	0	none
+trans_RSHRN_v	2<<@esz	1<<@esz	not(@q)	none	rd=0:0:0,>rd=0:@q<<3>>@esz:8>>@esz
+trans_RSUBHN	2<<@esz	1<<@esz	not(@q)	none	rd=0:0:0,>rd=0:@q<<3>>@esz:8>>@esz
+trans_SABAL_v	1<<@esz	2<<@esz	not(@q)	rd=2<<@esz	rn=0:@q<<3>>@esz:8>>@esz,rm=0:@q<<3>>@esz:8>>@esz
+trans_SABA_v	1<<@esz	1<<@esz	1	none
+trans_SABDL_v	1<<@esz	2<<@esz	not(@q)	none	rn=0:@q<<3>>@esz:8>>@esz,rm=0:@q<<3>>@esz:8>>@esz
+trans_SABD_v	1<<@esz	1<<@esz	1	none
+trans_SADALP_v	1<<@esz	2<<@esz	0	rd=2<<@esz
+trans_SADDLP_v	1<<@esz	2<<@esz	0	none
+trans_SADDLV	1<<@esz	x	0	none
+trans_SADDL_v	1<<@esz	2<<@esz	not(@q)	none	rn=0:@q<<3>>@esz:8>>@esz,rm=0:@q<<3>>@esz:8>>@esz
+trans_SADDW	2<<@esz	2<<@esz	not(@q)	rm=1<<@esz	rm=0:@q<<3>>@esz:8>>@esz
+trans_SCVTF_f	x	x	1	none
+trans_SCVTF_g	x	x	1	none
+trans_SCVTF_vf	1<<@esz	1<<@esz	1	none
+trans_SCVTF_vi	1<<@esz	1<<@esz	1	none
+trans_SDOT_v	1	4	0	rd=4
+trans_SDOT_vi	1	4	0	rd=4	rm=0:@idx<<2:4
+trans_SHA1C	16	16	1	none
+trans_SHA1H	16	16	1	none
+trans_SHA1M	16	16	1	none
+trans_SHA1P	16	16	1	none
+trans_SHA1SU0	4	4	0	none	rn=0:0:2
+trans_SHA1SU1	4	4	0	none	rn=0:1:3
+trans_SHA256H	16	16	1	none
+trans_SHA256H2	16	16	1	none
+trans_SHA256SU0	4	4	0	none	rn=0:0:1
+trans_SHA256SU1	4	4	0	none	rn=0:1:3,rm=0:0:1,rm=0:2:2
+trans_SHA512H	16	16	1	none
+trans_SHA512H2	8	8	0	none	rn=0:0:1
+trans_SHA512SU0	8	8	0	none	rn=0:0:1
+trans_SHA512SU1	8	8	1	none
+trans_SHADD_v	1<<@esz	1<<@esz	1	none
+trans_SHLL_v	1<<@esz	2<<@esz	not(@q)	none	rn=0:@q<<3>>@esz:8>>@esz
+trans_SHL_s	x	x	1	none
+trans_SHL_v	1<<@esz	1<<@esz	1	none
+trans_SHRN_v	2<<@esz	1<<@esz	not(@q)	none	rd=0:0:0,>rd=0:@q<<3>>@esz:8>>@esz
+trans_SHSUB_v	1<<@esz	1<<@esz	1	none
+trans_SLI_s	x	x	1	none
+trans_SLI_v	1<<@esz	1<<@esz	1	none
+trans_SM3PARTW1	4	4	0	none	rm=0:1:3
+trans_SM3PARTW2	4	4	0	none
+trans_SM3SS1	4	4	1	none	rn=0:3:1,rm=0:3:1,ra=0:3:1,>rd=0:3:1
+trans_SM3TT1A	4	4	0	none	rn=0:3:1,rm=0:@imm:1
+trans_SM3TT1B	4	4	0	none	rn=0:3:1,rm=0:@imm:1
+trans_SM3TT2A	4	4	0	none	rn=0:3:1,rm=0:@imm:1
+trans_SM3TT2B	4	4	0	none	rn=0:3:1,rm=0:@imm:1
+trans_SM4E	4	4	0	none
+trans_SM4EKEY	4	4	0	none
+trans_SMAXP_v	1<<@esz	1<<@esz	0	none
+trans_SMAXV	1<<@esz	x	0	none
+trans_SMAX_v	1<<@esz	1<<@esz	1	none
+trans_SMINP_v	1<<@esz	1<<@esz	0	none
+trans_SMINV	1<<@esz	x	0	none
+trans_SMIN_v	1<<@esz	1<<@esz	1	none
+trans_SMLAL_v	1<<@esz	2<<@esz	not(@q)	rd=2<<@esz	rn=0:@q<<3>>@esz:8>>@esz,rm=0:@q<<3>>@esz:8>>@esz
+trans_SMLAL_vi	1<<@esz	2<<@esz	0	rd=2<<@esz	rn=0:@q<<3>>@esz:8>>@esz,rm=0:@idx:1
+trans_SMLSL_v	1<<@esz	2<<@esz	not(@q)	rd=2<<@esz	rn=0:@q<<3>>@esz:8>>@esz,rm=0:@q<<3>>@esz:8>>@esz
+trans_SMLSL_vi	1<<@esz	2<<@esz	0	rd=2<<@esz	rn=0:@q<<3>>@esz:8>>@esz,rm=0:@idx:1
+trans_SMMLA	1	4	0	rd=4
+trans_SMOV	1<<ctz(@imm)	x	0	none
+trans_SMULL_v	1<<@esz	2<<@esz	not(@q)	none	rn=0:@q<<3>>@esz:8>>@esz,rm=0:@q<<3>>@esz:8>>@esz
+trans_SMULL_vi	1<<@esz	2<<@esz	0	none	rn=0:@q<<3>>@esz:8>>@esz,rm=0:@idx:1
+trans_SQABS_s	x	x	1	none
+trans_SQABS_v	1<<@esz	1<<@esz	1	none
+trans_SQADD_s	x	x	1	none
+trans_SQADD_v	1<<@esz	1<<@esz	1	none
+trans_SQDMLAL_si	x	x	0	rm=1<<@esz	rm=0:@idx:1
+trans_SQDMLAL_v	1<<@esz	2<<@esz	not(@q)	rd=2<<@esz	rn=0:@q<<3>>@esz:8>>@esz,rm=0:@q<<3>>@esz:8>>@esz
+trans_SQDMLAL_vi	1<<@esz	2<<@esz	0	rd=2<<@esz	rn=0:@q<<3>>@esz:8>>@esz,rm=0:@idx:1
+trans_SQDMLSL_si	x	x	0	rm=1<<@esz	rm=0:@idx:1
+trans_SQDMLSL_v	1<<@esz	2<<@esz	not(@q)	rd=2<<@esz	rn=0:@q<<3>>@esz:8>>@esz,rm=0:@q<<3>>@esz:8>>@esz
+trans_SQDMLSL_vi	1<<@esz	2<<@esz	0	rd=2<<@esz	rn=0:@q<<3>>@esz:8>>@esz,rm=0:@idx:1
+trans_SQDMULH_s	x	x	1	none
+trans_SQDMULH_si	x	x	0	rm=1<<@esz	rm=0:@idx:1
+trans_SQDMULH_v	1<<@esz	1<<@esz	1	none
+trans_SQDMULH_vi	1<<@esz	1<<@esz	0	none	rm=0:@idx:1
+trans_SQDMULL_si	x	x	0	rm=1<<@esz	rm=0:@idx:1
+trans_SQDMULL_v	1<<@esz	2<<@esz	not(@q)	none	rn=0:@q<<3>>@esz:8>>@esz,rm=0:@q<<3>>@esz:8>>@esz
+trans_SQDMULL_vi	1<<@esz	2<<@esz	0	none	rn=0:@q<<3>>@esz:8>>@esz,rm=0:@idx:1
+trans_SQNEG_s	x	x	1	none
+trans_SQNEG_v	1<<@esz	1<<@esz	1	none
+trans_SQRDMLAH_s	x	x	1	none
+trans_SQRDMLAH_si	x	x	0	rm=1<<@esz	rm=0:@idx:1
+trans_SQRDMLAH_v	1<<@esz	1<<@esz	1	none
+trans_SQRDMLAH_vi	1<<@esz	1<<@esz	0	none	rm=0:@idx:1
+trans_SQRDMLSH_s	x	x	1	none
+trans_SQRDMLSH_si	x	x	0	rm=1<<@esz	rm=0:@idx:1
+trans_SQRDMLSH_v	1<<@esz	1<<@esz	1	none
+trans_SQRDMLSH_vi	1<<@esz	1<<@esz	0	none	rm=0:@idx:1
+trans_SQRDMULH_s	x	x	1	none
+trans_SQRDMULH_si	x	x	0	rm=1<<@esz	rm=0:@idx:1
+trans_SQRDMULH_v	1<<@esz	1<<@esz	1	none
+trans_SQRDMULH_vi	1<<@esz	1<<@esz	0	none	rm=0:@idx:1
+trans_SQRSHL_s	x	x	1	none
+trans_SQRSHL_v	1<<@esz	1<<@esz	1	none
+trans_SQRSHRN_si	x	x	1	none
+trans_SQRSHRN_v	2<<@esz	1<<@esz	not(@q)	none	rd=0:0:0,>rd=0:@q<<3>>@esz:8>>@esz
+trans_SQRSHRUN_si	x	x	1	none
+trans_SQRSHRUN_v	2<<@esz	1<<@esz	not(@q)	none	rd=0:0:0,>rd=0:@q<<3>>@esz:8>>@esz
+trans_SQSHLU_si	x	x	1	none
+trans_SQSHLU_vi	1<<@esz	1<<@esz	1	none
+trans_SQSHL_s	x	x	1	none
+trans_SQSHL_si	x	x	1	none
+trans_SQSHL_v	1<<@esz	1<<@esz	1	none
+trans_SQSHL_vi	1<<@esz	1<<@esz	1	none
+trans_SQSHRN_si	x	x	1	none
+trans_SQSHRN_v	2<<@esz	1<<@esz	not(@q)	none	rd=0:0:0,>rd=0:@q<<3>>@esz:8>>@esz
+trans_SQSHRUN_si	x	x	1	none
+trans_SQSHRUN_v	2<<@esz	1<<@esz	not(@q)	none	rd=0:0:0,>rd=0:@q<<3>>@esz:8>>@esz
+trans_SQSUB_s	x	x	1	none
+trans_SQSUB_v	1<<@esz	1<<@esz	1	none
+trans_SQXTN_s	x	x	1	none
+trans_SQXTN_v	2<<@esz	1<<@esz	not(@q)	none	rd=0:0:0,>rd=0:@q<<3>>@esz:8>>@esz
+trans_SQXTUN_s	x	x	1	none
+trans_SQXTUN_v	2<<@esz	1<<@esz	not(@q)	none	rd=0:0:0,>rd=0:@q<<3>>@esz:8>>@esz
+trans_SRHADD_v	1<<@esz	1<<@esz	1	none
+trans_SRI_s	x	x	1	none
+trans_SRI_v	1<<@esz	1<<@esz	1	none
+trans_SRSHL_s	x	x	1	none
+trans_SRSHL_v	1<<@esz	1<<@esz	1	none
+trans_SRSHR_s	x	x	1	none
+trans_SRSHR_v	1<<@esz	1<<@esz	1	none
+trans_SRSRA_s	x	x	1	none
+trans_SRSRA_v	1<<@esz	1<<@esz	1	none
+trans_SSHLL_v	1<<@esz	2<<@esz	not(@q)	none	rn=0:@q<<3>>@esz:8>>@esz
+trans_SSHL_s	x	x	1	none
+trans_SSHL_v	1<<@esz	1<<@esz	1	none
+trans_SSHR_s	x	x	1	none
+trans_SSHR_v	1<<@esz	1<<@esz	1	none
+trans_SSRA_s	x	x	1	none
+trans_SSRA_v	1<<@esz	1<<@esz	1	none
+trans_SSUBL_v	1<<@esz	2<<@esz	not(@q)	none	rn=0:@q<<3>>@esz:8>>@esz,rm=0:@q<<3>>@esz:8>>@esz
+trans_SSUBW	2<<@esz	2<<@esz	not(@q)	rm=1<<@esz	rm=0:@q<<3>>@esz:8>>@esz
+trans_STP_v	x	x	0	none
+trans_STR_v	x	x	0	none
+trans_STR_v_i	x	x	0	none
+trans_ST_mult	1<<@sz	x	0	none
+trans_ST_single	1<<@scale	x	0	none
+trans_SUBHN	2<<@esz	1<<@esz	not(@q)	none	rd=0:0:0,>rd=0:@q<<3>>@esz:8>>@esz
+trans_SUB_s	x	x	1	none
+trans_SUB_v	1<<@esz	1<<@esz	1	none
+trans_SUDOT_vi	1	4	0	rd=4	rm=0:@idx<<2:4
+trans_SUQADD_s	x	x	1	none
+trans_SUQADD_v	1<<@esz	1<<@esz	1	none
+trans_TBL_TBX	1	1	0	none
+trans_TRN1	1<<@esz	1<<@esz	0	none	rn=2:0:1,rm=2:0:1
+trans_TRN2	1<<@esz	1<<@esz	0	none	rn=2:1:1,rm=2:1:1
+trans_UABAL_v	1<<@esz	2<<@esz	not(@q)	rd=2<<@esz	rn=0:@q<<3>>@esz:8>>@esz,rm=0:@q<<3>>@esz:8>>@esz
+trans_UABA_v	1<<@esz	1<<@esz	1	none
+trans_UABDL_v	1<<@esz	2<<@esz	not(@q)	none	rn=0:@q<<3>>@esz:8>>@esz,rm=0:@q<<3>>@esz:8>>@esz
+trans_UABD_v	1<<@esz	1<<@esz	1	none
+trans_UADALP_v	1<<@esz	2<<@esz	0	rd=2<<@esz
+trans_UADDLP_v	1<<@esz	2<<@esz	0	none
+trans_UADDLV	1<<@esz	x	0	none
+trans_UADDL_v	1<<@esz	2<<@esz	not(@q)	none	rn=0:@q<<3>>@esz:8>>@esz,rm=0:@q<<3>>@esz:8>>@esz
+trans_UADDW	2<<@esz	2<<@esz	not(@q)	rm=1<<@esz	rm=0:@q<<3>>@esz:8>>@esz
+trans_UCVTF_f	x	x	1	none
+trans_UCVTF_g	x	x	1	none
+trans_UCVTF_vf	1<<@esz	1<<@esz	1	none
+trans_UCVTF_vi	1<<@esz	1<<@esz	1	none
+trans_UDOT_v	1	4	0	rd=4
+trans_UDOT_vi	1	4	0	rd=4	rm=0:@idx<<2:4
+trans_UHADD_v	1<<@esz	1<<@esz	1	none
+trans_UHSUB_v	1<<@esz	1<<@esz	1	none
+trans_UMAXP_v	1<<@esz	1<<@esz	0	none
+trans_UMAXV	1<<@esz	x	0	none
+trans_UMAX_v	1<<@esz	1<<@esz	1	none
+trans_UMINP_v	1<<@esz	1<<@esz	0	none
+trans_UMINV	1<<@esz	x	0	none
+trans_UMIN_v	1<<@esz	1<<@esz	1	none
+trans_UMLAL_v	1<<@esz	2<<@esz	not(@q)	rd=2<<@esz	rn=0:@q<<3>>@esz:8>>@esz,rm=0:@q<<3>>@esz:8>>@esz
+trans_UMLAL_vi	1<<@esz	2<<@esz	0	rd=2<<@esz	rn=0:@q<<3>>@esz:8>>@esz,rm=0:@idx:1
+trans_UMLSL_v	1<<@esz	2<<@esz	not(@q)	rd=2<<@esz	rn=0:@q<<3>>@esz:8>>@esz,rm=0:@q<<3>>@esz:8>>@esz
+trans_UMLSL_vi	1<<@esz	2<<@esz	0	rd=2<<@esz	rn=0:@q<<3>>@esz:8>>@esz,rm=0:@idx:1
+trans_UMMLA	1	4	0	rd=4
+trans_UMOV	1<<ctz(@imm)	x	0	none
+trans_UMULL_v	1<<@esz	2<<@esz	not(@q)	none	rn=0:@q<<3>>@esz:8>>@esz,rm=0:@q<<3>>@esz:8>>@esz
+trans_UMULL_vi	1<<@esz	2<<@esz	0	none	rn=0:@q<<3>>@esz:8>>@esz,rm=0:@idx:1
+trans_UQADD_s	x	x	1	none
+trans_UQADD_v	1<<@esz	1<<@esz	1	none
+trans_UQRSHL_s	x	x	1	none
+trans_UQRSHL_v	1<<@esz	1<<@esz	1	none
+trans_UQRSHRN_si	x	x	1	none
+trans_UQRSHRN_v	2<<@esz	1<<@esz	not(@q)	none	rd=0:0:0,>rd=0:@q<<3>>@esz:8>>@esz
+trans_UQSHL_s	x	x	1	none
+trans_UQSHL_si	x	x	1	none
+trans_UQSHL_v	1<<@esz	1<<@esz	1	none
+trans_UQSHL_vi	1<<@esz	1<<@esz	1	none
+trans_UQSHRN_si	x	x	1	none
+trans_UQSHRN_v	2<<@esz	1<<@esz	not(@q)	none	rd=0:0:0,>rd=0:@q<<3>>@esz:8>>@esz
+trans_UQSUB_s	x	x	1	none
+trans_UQSUB_v	1<<@esz	1<<@esz	1	none
+trans_UQXTN_s	x	x	1	none
+trans_UQXTN_v	2<<@esz	1<<@esz	not(@q)	none	rd=0:0:0,>rd=0:@q<<3>>@esz:8>>@esz
+trans_URECPE_v	1<<@esz	1<<@esz	1	none
+trans_URHADD_v	1<<@esz	1<<@esz	1	none
+trans_URSHL_s	x	x	1	none
+trans_URSHL_v	1<<@esz	1<<@esz	1	none
+trans_URSHR_s	x	x	1	none
+trans_URSHR_v	1<<@esz	1<<@esz	1	none
+trans_URSQRTE_v	1<<@esz	1<<@esz	1	none
+trans_URSRA_s	x	x	1	none
+trans_URSRA_v	1<<@esz	1<<@esz	1	none
+trans_USDOT_v	1	4	0	rd=4
+trans_USDOT_vi	1	4	0	rd=4	rm=0:@idx<<2:4
+trans_USHLL_v	1<<@esz	2<<@esz	not(@q)	none	rn=0:@q<<3>>@esz:8>>@esz
+trans_USHL_s	x	x	1	none
+trans_USHL_v	1<<@esz	1<<@esz	1	none
+trans_USHR_s	x	x	1	none
+trans_USHR_v	1<<@esz	1<<@esz	1	none
+trans_USMMLA	1	4	0	rd=4
+trans_USQADD_s	x	x	1	none
+trans_USQADD_v	1<<@esz	1<<@esz	1	none
+trans_USRA_s	x	x	1	none
+trans_USRA_v	1<<@esz	1<<@esz	1	none
+trans_USUBL_v	1<<@esz	2<<@esz	not(@q)	none	rn=0:@q<<3>>@esz:8>>@esz,rm=0:@q<<3>>@esz:8>>@esz
+trans_USUBW	2<<@esz	2<<@esz	not(@q)	rm=1<<@esz	rm=0:@q<<3>>@esz:8>>@esz
+trans_UZP1	1<<@esz	1<<@esz	0	none	rn=2:0:1,rm=2:0:1
+trans_UZP2	1<<@esz	1<<@esz	0	none	rn=2:1:1,rm=2:1:1
+trans_Vimm	8	8	1	none
+trans_Vimm_logic	8	8	1	none
+trans_XAR	8	8	1	none
+trans_XTN	2<<@esz	1<<@esz	not(@q)	none	rd=0:0:0,>rd=0:@q<<3>>@esz:8>>@esz
+trans_ZIP1	1<<@esz	1<<@esz	0	none	rn=half:0,rm=half:0
+trans_ZIP2	1<<@esz	1<<@esz	0	none	rn=half:1,rm=half:1
+trans_ABS	1<<@esz	1<<@esz	1	none
+trans_ADCLB	4<<odd(@esz)	4<<odd(@esz)	0	none	ra=2:0:1,rn=2:0:1,rm=2:1:1
+trans_ADCLT	4<<odd(@esz)	4<<odd(@esz)	0	none	ra=2:0:1,rn=2:1:1,rm=2:1:1
+trans_ADDHNB	1<<@esz	1<<@esz>>1	0	none	>rd=2:0:1
+trans_ADDHNT	1<<@esz	1<<@esz>>1	0	none	rd=0:0:0,>rd=2:1:1
+trans_ADDP	1<<@esz	1<<@esz	0	none
+trans_ADD_zpzz	1<<@esz	1<<@esz	1	none
+trans_ADD_zzi	1<<@esz	1<<@esz	1	none
+trans_ADD_zzz	1<<@esz	1<<@esz	1	none
+trans_ADR_p32	4	4	1	none
+trans_ADR_p64	8	8	1	none
+trans_ADR_s32	8	8	1	none
+trans_ADR_u32	8	8	1	none
+trans_AESD_z	16	16	1	none
+trans_AESE_z	16	16	1	none
+trans_AESIMC_z	16	16	1	none
+trans_AESMC_z	16	16	1	none
+trans_ANDV	1<<@esz	x	0	none
+trans_AND_pppp	1	1	1	none
+trans_AND_zpzz	1<<@esz	1<<@esz	1	none
+trans_AND_zzi	8	8	1	none
+trans_AND_zzz	1<<@esz	1<<@esz	1	none
+trans_ASRD	1<<@esz	1<<@esz	1	none
+trans_ASR_zpzi	1<<@esz	1<<@esz	1	none
+trans_ASR_zpzw	1<<@esz	1<<@esz	0	rm=8
+trans_ASR_zpzz	1<<@esz	1<<@esz	1	none
+trans_ASR_zzi	1<<@esz	1<<@esz	1	none
+trans_ASR_zzw	1<<@esz	1<<@esz	0	rm=8
+trans_BCAX_z	1<<@esz	1<<@esz	1	none
+trans_BDEP	1<<@esz	1<<@esz	1	none
+trans_BEXT	1<<@esz	1<<@esz	1	none
+trans_BFCVT	4	4	1	none
+trans_BFCVTNT	4	4	1	none
+trans_BFDOT_zzxz	2	4	0	ra=4	rm=8:@index<<1:2
+trans_BFDOT_zzzz	2	4	0	ra=4
+trans_BFMLALB_zzxw	2	4	0	ra=4	rn=2:0:1,rm=8:@index:1
+trans_BFMLALB_zzzw	2	4	0	ra=4	rn=2:0:1,rm=2:0:1
+trans_BFMLALT_zzxw	2	4	0	ra=4	rn=2:1:1,rm=8:@index:1
+trans_BFMLALT_zzzw	2	4	0	ra=4	rn=2:1:1,rm=2:1:1
+trans_BFMMLA_z	2	4	0	ra=4
+trans_BGRP	1<<@esz	1<<@esz	1	none
+trans_BIC_pppp	1	1	1	none
+trans_BIC_zpzz	1<<@esz	1<<@esz	1	none
+trans_BIC_zzz	1<<@esz	1<<@esz	1	none
+trans_BRKA_m	1	1	0	none
+trans_BRKA_z	1	1	0	none
+trans_BRKB_m	1	1	0	none
+trans_BRKB_z	1	1	0	none
+trans_BRKN	1	1	0	none
+trans_BRKPA	1	1	0	none
+trans_BRKPB	1	1	0	none
+trans_BSL	1<<@esz	1<<@esz	1	none
+trans_BSL1N	1<<@esz	1<<@esz	1	none
+trans_BSL2N	1<<@esz	1<<@esz	1	none
+trans_CADD_rot270	1<<@esz	1<<@esz	0	none
+trans_CADD_rot90	1<<@esz	1<<@esz	0	none
+trans_CDOT_zzxw_d	2	8	0	ra=8	rm=8:@index<<2:4
+trans_CDOT_zzxw_s	1	4	0	ra=4	rm=16:@index<<2:4
+trans_CDOT_zzzz	1<<@esz>>2	1<<@esz	0	ra=1<<@esz
+trans_CLASTA_r	1<<@esz	1<<@esz	0	none
+trans_CLASTA_v	1<<@esz	x	0	rd=x
+trans_CLASTA_z	1<<@esz	1<<@esz	0	none
+trans_CLASTB_r	1<<@esz	1<<@esz	0	none
+trans_CLASTB_v	1<<@esz	x	0	rd=x
+trans_CLASTB_z	1<<@esz	1<<@esz	0	none
+trans_CLS_z	1<<@esz	1<<@esz	1	none
+trans_CLZ_z	1<<@esz	1<<@esz	1	none
+trans_CMLA_zzxz_h	2	2	0	none	rn=2:odd(@rot):1,rm=8:@index<<1:2
+trans_CMLA_zzxz_s	4	4	0	none	rn=2:odd(@rot):1,rm=4:@index<<1:2
+trans_CMLA_zzzz	1<<@esz	1<<@esz	0	none	rn=2:odd(@rot):1
+trans_CMPEQ_ppzi	1<<@esz	1<<@esz	1	none
+trans_CMPEQ_ppzw	1<<@esz	1<<@esz	0	rm=8
+trans_CMPEQ_ppzz	1<<@esz	1<<@esz	1	none
+trans_CMPGE_ppzi	1<<@esz	1<<@esz	1	none
+trans_CMPGE_ppzw	1<<@esz	1<<@esz	0	rm=8
+trans_CMPGE_ppzz	1<<@esz	1<<@esz	1	none
+trans_CMPGT_ppzi	1<<@esz	1<<@esz	1	none
+trans_CMPGT_ppzw	1<<@esz	1<<@esz	0	rm=8
+trans_CMPGT_ppzz	1<<@esz	1<<@esz	1	none
+trans_CMPHI_ppzi	1<<@esz	1<<@esz	1	none
+trans_CMPHI_ppzw	1<<@esz	1<<@esz	0	rm=8
+trans_CMPHI_ppzz	1<<@esz	1<<@esz	1	none
+trans_CMPHS_ppzi	1<<@esz	1<<@esz	1	none
+trans_CMPHS_ppzw	1<<@esz	1<<@esz	0	rm=8
+trans_CMPHS_ppzz	1<<@esz	1<<@esz	1	none
+trans_CMPLE_ppzi	1<<@esz	1<<@esz	1	none
+trans_CMPLE_ppzw	1<<@esz	1<<@esz	0	rm=8
+trans_CMPLO_ppzi	1<<@esz	1<<@esz	1	none
+trans_CMPLO_ppzw	1<<@esz	1<<@esz	0	rm=8
+trans_CMPLS_ppzi	1<<@esz	1<<@esz	1	none
+trans_CMPLS_ppzw	1<<@esz	1<<@esz	0	rm=8
+trans_CMPLT_ppzi	1<<@esz	1<<@esz	1	none
+trans_CMPLT_ppzw	1<<@esz	1<<@esz	0	rm=8
+trans_CMPNE_ppzi	1<<@esz	1<<@esz	1	none
+trans_CMPNE_ppzw	1<<@esz	1<<@esz	0	rm=8
+trans_CMPNE_ppzz	1<<@esz	1<<@esz	1	none
+trans_CNOT	1<<@esz	1<<@esz	1	none
+trans_CNTP	1<<@esz	1<<@esz	0	none
+trans_CNT_zpz	1<<@esz	1<<@esz	1	none
+trans_COMPACT	1<<@esz	1<<@esz	0	none
+trans_CPY_m_i	1<<@esz	1<<@esz	1	none
+trans_CPY_m_r	1<<@esz	1<<@esz	1	none
+trans_CPY_m_v	1<<@esz	1<<@esz	0	rn=x
+trans_CPY_z_i	1<<@esz	1<<@esz	1	none
+trans_DOT_zzzz	1<<@sz	4<<@sz	0	ra=4<<@sz
+trans_DUPM	8	8	1	none
+trans_DUP_i	1<<@esz	1<<@esz	1	none
+trans_DUP_s	1<<@esz	1<<@esz	1	none
+trans_DUP_x	1<<ctz(@imm)	1<<ctz(@imm)	0	none
+trans_EOR3_z	1<<@esz	1<<@esz	1	none
+trans_EORBT	1<<@esz	1<<@esz	0	none	rd=0:0:0,rn=2:0:1,rm=2:1:1,>rd=2:0:1
+trans_EORTB	1<<@esz	1<<@esz	0	none	rd=0:0:0,rn=2:1:1,rm=2:0:1,>rd=2:1:1
+trans_EORV	1<<@esz	x	0	none
+trans_EOR_pppp	1	1	1	none
+trans_EOR_zpzz	1<<@esz	1<<@esz	1	none
+trans_EOR_zzi	8	8	1	none
+trans_EOR_zzz	1<<@esz	1<<@esz	1	none
+trans_EXT	1	1	0	none
+trans_EXT_sve2	1	1	0	none
+trans_FABD	1<<@esz	1<<@esz	1	none
+trans_FABS	1<<@esz	1<<@esz	1	none
+trans_FACGE_ppzz	1<<@esz	1<<@esz	1	none
+trans_FACGT_ppzz	1<<@esz	1<<@esz	1	none
+trans_FADDA	1<<@esz	x	0	rn=x
+trans_FADDP	1<<@esz	1<<@esz	0	none
+trans_FADDV	1<<@esz	x	0	none
+trans_FADD_zpzi	1<<@esz	1<<@esz	1	none
+trans_FADD_zpzz	1<<@esz	1<<@esz	1	none
+trans_FADD_zzz	1<<@esz	1<<@esz	1	none
+trans_FCADD	1<<@esz	1<<@esz	0	none
+trans_FCMEQ_ppz0	1<<@esz	1<<@esz	1	none
+trans_FCMEQ_ppzz	1<<@esz	1<<@esz	1	none
+trans_FCMGE_ppz0	1<<@esz	1<<@esz	1	none
+trans_FCMGE_ppzz	1<<@esz	1<<@esz	1	none
+trans_FCMGT_ppz0	1<<@esz	1<<@esz	1	none
+trans_FCMGT_ppzz	1<<@esz	1<<@esz	1	none
+trans_FCMLA_zpzzz	1<<@esz	1<<@esz	0	none	rn=2:odd(@rot):1
+trans_FCMLA_zzxz	1<<@esz	1<<@esz	0	none	rn=2:odd(@rot):1,rm=16>>@esz:@index<<1:2
+trans_FCMLE_ppz0	1<<@esz	1<<@esz	1	none
+trans_FCMLT_ppz0	1<<@esz	1<<@esz	1	none
+trans_FCMNE_ppz0	1<<@esz	1<<@esz	1	none
+trans_FCMNE_ppzz	1<<@esz	1<<@esz	1	none
+trans_FCMUO_ppzz	1<<@esz	1<<@esz	1	none
+trans_FCPY	1<<@esz	1<<@esz	1	none
+trans_FCVTLT_hs	4	4	1	none
+trans_FCVTLT_sd	8	8	1	none
+trans_FCVTNT_ds	8	8	1	none
+trans_FCVTNT_sh	4	4	1	none
+trans_FCVTXNT_ds	8	8	1	none
+trans_FCVTX_ds	8	8	1	none
+trans_FCVTZS_dd	8	8	1	none
+trans_FCVTZS_ds	8	8	1	none
+trans_FCVTZS_hd	8	8	1	none
+trans_FCVTZS_hh	2	2	1	none
+trans_FCVTZS_hs	4	4	1	none
+trans_FCVTZS_sd	8	8	1	none
+trans_FCVTZS_ss	4	4	1	none
+trans_FCVTZU_dd	8	8	1	none
+trans_FCVTZU_ds	8	8	1	none
+trans_FCVTZU_hd	8	8	1	none
+trans_FCVTZU_hh	2	2	1	none
+trans_FCVTZU_hs	4	4	1	none
+trans_FCVTZU_sd	8	8	1	none
+trans_FCVTZU_ss	4	4	1	none
+trans_FCVT_dh	8	8	1	none
+trans_FCVT_ds	8	8	1	none
+trans_FCVT_hd	8	8	1	none
+trans_FCVT_hs	4	4	1	none
+trans_FCVT_sd	8	8	1	none
+trans_FCVT_sh	4	4	1	none
+trans_FDIV	1<<@esz	1<<@esz	1	none
+trans_FDUP	1<<@esz	1<<@esz	1	none
+trans_FEXPA	1<<@esz	1<<@esz	1	none
+trans_FLOGB	1<<@esz	1<<@esz	1	none
+trans_FMAXNMP	1<<@esz	1<<@esz	0	none
+trans_FMAXNMV	1<<@esz	x	0	none
+trans_FMAXNM_zpzi	1<<@esz	1<<@esz	1	none
+trans_FMAXNM_zpzz	1<<@esz	1<<@esz	1	none
+trans_FMAXP	1<<@esz	1<<@esz	0	none
+trans_FMAXV	1<<@esz	x	0	none
+trans_FMAX_zpzi	1<<@esz	1<<@esz	1	none
+trans_FMAX_zpzz	1<<@esz	1<<@esz	1	none
+trans_FMINNMP	1<<@esz	1<<@esz	0	none
+trans_FMINNMV	1<<@esz	x	0	none
+trans_FMINNM_zpzi	1<<@esz	1<<@esz	1	none
+trans_FMINNM_zpzz	1<<@esz	1<<@esz	1	none
+trans_FMINP	1<<@esz	1<<@esz	0	none
+trans_FMINV	1<<@esz	x	0	none
+trans_FMIN_zpzi	1<<@esz	1<<@esz	1	none
+trans_FMIN_zpzz	1<<@esz	1<<@esz	1	none
+trans_FMLALB_zzxw	2	4	0	ra=4	rn=2:0:1,rm=8:@index:1
+trans_FMLALB_zzzw	2	4	0	ra=4	rn=2:0:1,rm=2:0:1
+trans_FMLALT_zzxw	2	4	0	ra=4	rn=2:1:1,rm=8:@index:1
+trans_FMLALT_zzzw	2	4	0	ra=4	rn=2:1:1,rm=2:1:1
+trans_FMLA_zpzzz	1<<@esz	1<<@esz	1	none
+trans_FMLA_zzxz	1<<@esz	1<<@esz	0	none	rm=16>>@esz:@index:1
+trans_FMLSLB_zzxw	2	4	0	ra=4	rn=2:0:1,rm=8:@index:1
+trans_FMLSLB_zzzw	2	4	0	ra=4	rn=2:0:1,rm=2:0:1
+trans_FMLSLT_zzxw	2	4	0	ra=4	rn=2:1:1,rm=8:@index:1
+trans_FMLSLT_zzzw	2	4	0	ra=4	rn=2:1:1,rm=2:1:1
+trans_FMLS_zpzzz	1<<@esz	1<<@esz	1	none
+trans_FMLS_zzxz	1<<@esz	1<<@esz	0	none	rm=16>>@esz:@index:1
+trans_FMMLA_d	8	8	0	none
+trans_FMMLA_s	4	4	0	none
+trans_FMULX	1<<@esz	1<<@esz	1	none
+trans_FMUL_zpzi	1<<@esz	1<<@esz	1	none
+trans_FMUL_zpzz	1<<@esz	1<<@esz	1	none
+trans_FMUL_zzx	1<<@esz	1<<@esz	0	none	rm=16>>@esz:@index:1
+trans_FMUL_zzz	1<<@esz	1<<@esz	1	none
+trans_FNEG	1<<@esz	1<<@esz	1	none
+trans_FNMLA_zpzzz	1<<@esz	1<<@esz	1	none
+trans_FNMLS_zpzzz	1<<@esz	1<<@esz	1	none
+trans_FRECPE	1<<@esz	1<<@esz	1	none
+trans_FRECPS	1<<@esz	1<<@esz	1	none
+trans_FRECPX	1<<@esz	1<<@esz	1	none
+trans_FRINTA	1<<@esz	1<<@esz	1	none
+trans_FRINTI	1<<@esz	1<<@esz	1	none
+trans_FRINTM	1<<@esz	1<<@esz	1	none
+trans_FRINTN	1<<@esz	1<<@esz	1	none
+trans_FRINTP	1<<@esz	1<<@esz	1	none
+trans_FRINTX	1<<@esz	1<<@esz	1	none
+trans_FRINTZ	1<<@esz	1<<@esz	1	none
+trans_FRSQRTE	1<<@esz	1<<@esz	1	none
+trans_FRSQRTS	1<<@esz	1<<@esz	1	none
+trans_FSCALE	1<<@esz	1<<@esz	1	none
+trans_FSQRT	1<<@esz	1<<@esz	1	none
+trans_FSUBR_zpzi	1<<@esz	1<<@esz	1	none
+trans_FSUB_zpzi	1<<@esz	1<<@esz	1	none
+trans_FSUB_zpzz	1<<@esz	1<<@esz	1	none
+trans_FSUB_zzz	1<<@esz	1<<@esz	1	none
+trans_FTMAD	1<<@esz	1<<@esz	1	none
+trans_FTSMUL	1<<@esz	1<<@esz	1	none
+trans_FTSSEL	1<<@esz	1<<@esz	1	none
+trans_HISTCNT	1<<@esz	1<<@esz	0	none
+trans_HISTSEG	1<<@esz	1<<@esz	0	none
+trans_INCDECP_r	1<<@esz	1<<@esz	0	none
+trans_INCDECP_z	1<<@esz	1<<@esz	0	none
+trans_INCDEC_v	1<<@esz	1<<@esz	1	none
+trans_INDEX_ii	1<<@esz	1<<@esz	1	none
+trans_INDEX_ir	1<<@esz	1<<@esz	1	none
+trans_INDEX_ri	1<<@esz	1<<@esz	1	none
+trans_INDEX_rr	1<<@esz	1<<@esz	1	none
+trans_INSR_f	1<<@esz	1<<@esz	0	rm=x
+trans_INSR_r	1<<@esz	1<<@esz	0	none
+trans_LASTA_r	1<<@esz	1<<@esz	0	none
+trans_LASTA_v	1<<@esz	x	0	none
+trans_LASTB_r	1<<@esz	1<<@esz	0	none
+trans_LASTB_v	1<<@esz	x	0	none
+trans_LD1RO_zpri	1<<dtype(@dtype)	1<<dtype(@dtype)	0	none
+trans_LD1RO_zprr	1<<dtype(@dtype)	1<<dtype(@dtype)	0	none
+trans_LD1RQ_zpri	1<<dtype(@dtype)	1<<dtype(@dtype)	0	none
+trans_LD1RQ_zprr	1<<dtype(@dtype)	1<<dtype(@dtype)	0	none
+trans_LD1R_zpri	1<<dtype(@dtype)	1<<dtype(@dtype)	1	none
+trans_LD1_zpiz	1<<@esz	1<<@esz	not(@ff)	none
+trans_LD1_zprz	1<<@esz	1<<@esz	not(@ff)	none
+trans_LDFF1_zprr	1<<dtype(@dtype)	1<<dtype(@dtype)	0	none
+trans_LDNF1_zpri	1<<dtype(@dtype)	1<<dtype(@dtype)	0	none
+trans_LDNT1_zprz	1<<@esz	1<<@esz	not(@ff)	none
+trans_LDR_pri	1	1	1	none
+trans_LDR_zri	1	1	1	none
+trans_LD_zpri	1<<dtype(@dtype)	1<<dtype(@dtype)	1	none
+trans_LD_zprr	1<<dtype(@dtype)	1<<dtype(@dtype)	1	none
+trans_LSL_zpzi	1<<@esz	1<<@esz	1	none
+trans_LSL_zpzw	1<<@esz	1<<@esz	0	rm=8
+trans_LSL_zpzz	1<<@esz	1<<@esz	1	none
+trans_LSL_zzi	1<<@esz	1<<@esz	1	none
+trans_LSL_zzw	1<<@esz	1<<@esz	0	rm=8
+trans_LSR_zpzi	1<<@esz	1<<@esz	1	none
+trans_LSR_zpzw	1<<@esz	1<<@esz	0	rm=8
+trans_LSR_zpzz	1<<@esz	1<<@esz	1	none
+trans_LSR_zzi	1<<@esz	1<<@esz	1	none
+trans_LSR_zzw	1<<@esz	1<<@esz	0	rm=8
+trans_MATCH	1<<@esz	1<<@esz	0	none
+trans_MLA	1<<@esz	1<<@esz	1	none
+trans_MLA_zzxz_d	1<<@esz	1<<@esz	0	none	rm=16>>@esz:@index:1
+trans_MLA_zzxz_h	1<<@esz	1<<@esz	0	none	rm=16>>@esz:@index:1
+trans_MLA_zzxz_s	1<<@esz	1<<@esz	0	none	rm=16>>@esz:@index:1
+trans_MLS	1<<@esz	1<<@esz	1	none
+trans_MLS_zzxz_d	1<<@esz	1<<@esz	0	none	rm=16>>@esz:@index:1
+trans_MLS_zzxz_h	1<<@esz	1<<@esz	0	none	rm=16>>@esz:@index:1
+trans_MLS_zzxz_s	1<<@esz	1<<@esz	0	none	rm=16>>@esz:@index:1
+trans_MOVPRFX	8	8	1	none
+trans_MOVPRFX_m	1<<@esz	1<<@esz	1	none
+trans_MOVPRFX_z	1<<@esz	1<<@esz	1	none
+trans_MUL_zpzz	1<<@esz	1<<@esz	1	none
+trans_MUL_zzi	1<<@esz	1<<@esz	1	none
+trans_MUL_zzx_d	1<<@esz	1<<@esz	0	none	rm=16>>@esz:@index:1
+trans_MUL_zzx_h	1<<@esz	1<<@esz	0	none	rm=16>>@esz:@index:1
+trans_MUL_zzx_s	1<<@esz	1<<@esz	0	none	rm=16>>@esz:@index:1
+trans_MUL_zzz	1<<@esz	1<<@esz	1	none
+trans_NAND_pppp	1	1	1	none
+trans_NBSL	1<<@esz	1<<@esz	1	none
+trans_NEG	1<<@esz	1<<@esz	1	none
+trans_NMATCH	1<<@esz	1<<@esz	0	none
+trans_NOR_pppp	1	1	1	none
+trans_NOT_zpz	1<<@esz	1<<@esz	1	none
+trans_ORN_pppp	1	1	1	none
+trans_ORR_pppp	1	1	1	none
+trans_ORR_zpzz	1<<@esz	1<<@esz	1	none
+trans_ORR_zzi	8	8	1	none
+trans_ORR_zzz	1<<@esz	1<<@esz	1	none
+trans_ORV	1<<@esz	x	0	none
+trans_PFALSE	1	1	1	none
+trans_PFIRST	1<<@esz	1<<@esz	0	none
+trans_PMULLB	1<<@esz>>1	1<<@esz	0	none	rn=2:0:1,rm=2:0:1
+trans_PMULLT	1<<@esz>>1	1<<@esz	0	none	rn=2:1:1,rm=2:1:1
+trans_PMUL_zzz	1<<@esz	1<<@esz	1	none
+trans_PNEXT	1<<@esz	1<<@esz	0	none
+trans_PRF	x	x	0	none
+trans_PRF_ns	1<<@esz	x	0	none
+trans_PRF_ns_zi	1<<@esz	x	0	none
+trans_PRF_rr	x	x	0	none
+trans_PSEL	1<<@esz	1<<@esz	0	none
+trans_PTEST	1	1	0	none
+trans_PTRUE	1<<@esz	1<<@esz	1	none
+trans_PUNPKHI	1	1	0	none	rn=half:1
+trans_PUNPKLO	1	1	0	none	rn=half:0
+trans_RADDHNB	1<<@esz	1<<@esz>>1	0	none	>rd=2:0:1
+trans_RADDHNT	1<<@esz	1<<@esz>>1	0	none	rd=0:0:0,>rd=2:1:1
+trans_RAX1_z	8	8	1	none
+trans_RBIT_z	1<<@esz	1<<@esz	1	none
+trans_RDFFR	1	1	1	none
+trans_RDFFR_p	1	1	1	none
+trans_REVB	1<<@esz	1<<@esz	1	none
+trans_REVD	1<<@esz	1<<@esz	1	none
+trans_REVH	1<<@esz	1<<@esz	1	none
+trans_REVW	1<<@esz	1<<@esz	1	none
+trans_REV_p	1<<@esz	1<<@esz	0	none
+trans_REV_v	1<<@esz	1<<@esz	0	none
+trans_RSHRNB	2<<@esz	1<<@esz	0	none	>rd=2:0:1
+trans_RSHRNT	2<<@esz	1<<@esz	0	none	rd=0:0:0,>rd=2:1:1
+trans_RSUBHNB	1<<@esz	1<<@esz>>1	0	none	>rd=2:0:1
+trans_RSUBHNT	1<<@esz	1<<@esz>>1	0	none	rd=0:0:0,>rd=2:1:1
+trans_SABA	1<<@esz	1<<@esz	1	none
+trans_SABALB	1<<@esz>>1	1<<@esz	0	ra=1<<@esz	rn=2:0:1,rm=2:0:1
+trans_SABALT	1<<@esz>>1	1<<@esz	0	ra=1<<@esz	rn=2:1:1,rm=2:1:1
+trans_SABDLB	1<<@esz>>1	1<<@esz	0	none	rn=2:0:1,rm=2:0:1
+trans_SABDLT	1<<@esz>>1	1<<@esz	0	none	rn=2:1:1,rm=2:1:1
+trans_SABD_zpzz	1<<@esz	1<<@esz	1	none
+trans_SADALP_zpzz	1<<@esz>>1	1<<@esz	0	rd=1<<@esz
+trans_SADDLB	1<<@esz>>1	1<<@esz	0	none	rn=2:0:1,rm=2:0:1
+trans_SADDLBT	1<<@esz>>1	1<<@esz	0	none	rn=2:0:1,rm=2:1:1
+trans_SADDLT	1<<@esz>>1	1<<@esz	0	none	rn=2:1:1,rm=2:1:1
+trans_SADDV	1<<@esz	x	0	none
+trans_SADDWB	1<<@esz>>1	1<<@esz	0	rn=1<<@esz	rm=2:0:1
+trans_SADDWT	1<<@esz>>1	1<<@esz	0	rn=1<<@esz	rm=2:1:1
+trans_SCLAMP	1<<@esz	1<<@esz	1	none
+trans_SCVTF_dd	8	8	1	none
+trans_SCVTF_dh	8	8	1	none
+trans_SCVTF_ds	8	8	1	none
+trans_SCVTF_hh	2	2	1	none
+trans_SCVTF_sd	8	8	1	none
+trans_SCVTF_sh	4	4	1	none
+trans_SCVTF_ss	4	4	1	none
+trans_SDIV_zpzz	1<<@esz	1<<@esz	1	none
+trans_SDOT_zzxw_d	2	8	0	ra=8	rm=8:@index<<2:4
+trans_SDOT_zzxw_s	1	4	0	ra=4	rm=16:@index<<2:4
+trans_SEL_pppp	1	1	1	none
+trans_SEL_zpzz	1<<@esz	1<<@esz	1	none
+trans_SHADD	1<<@esz	1<<@esz	1	none
+trans_SHRNB	2<<@esz	1<<@esz	0	none	>rd=2:0:1
+trans_SHRNT	2<<@esz	1<<@esz	0	none	rd=0:0:0,>rd=2:1:1
+trans_SHSUB	1<<@esz	1<<@esz	1	none
+trans_SINCDECP_r_32	1<<@esz	1<<@esz	0	none
+trans_SINCDECP_r_64	1<<@esz	1<<@esz	0	none
+trans_SINCDECP_z	1<<@esz	1<<@esz	0	none
+trans_SINCDEC_v	1<<@esz	1<<@esz	1	none
+trans_SLI	1<<@esz	1<<@esz	1	none
+trans_SM4E_z	16	16	1	none
+trans_SM4EKEY_z	16	16	1	none
+trans_SMAXP	1<<@esz	1<<@esz	0	none
+trans_SMAXV_z	1<<@esz	x	0	none
+trans_SMAX_zpzz	1<<@esz	1<<@esz	1	none
+trans_SMAX_zzi	1<<@esz	1<<@esz	1	none
+trans_SMINP	1<<@esz	1<<@esz	0	none
+trans_SMINV_z	1<<@esz	x	0	none
+trans_SMIN_zpzz	1<<@esz	1<<@esz	1	none
+trans_SMIN_zzi	1<<@esz	1<<@esz	1	none
+trans_SMLALB_zzxw_d	1<<@esz>>1	1<<@esz	0	ra=1<<@esz	rn=2:0:1,rm=32>>@esz:@index:1
+trans_SMLALB_zzxw_s	1<<@esz>>1	1<<@esz	0	ra=1<<@esz	rn=2:0:1,rm=32>>@esz:@index:1
+trans_SMLALB_zzzw	1<<@esz>>1	1<<@esz	0	ra=1<<@esz	rn=2:0:1,rm=2:0:1
+trans_SMLALT_zzxw_d	1<<@esz>>1	1<<@esz	0	ra=1<<@esz	rn=2:1:1,rm=32>>@esz:@index:1
+trans_SMLALT_zzxw_s	1<<@esz>>1	1<<@esz	0	ra=1<<@esz	rn=2:1:1,rm=32>>@esz:@index:1
+trans_SMLALT_zzzw	1<<@esz>>1	1<<@esz	0	ra=1<<@esz	rn=2:1:1,rm=2:1:1
+trans_SMLSLB_zzxw_d	1<<@esz>>1	1<<@esz	0	ra=1<<@esz	rn=2:0:1,rm=32>>@esz:@index:1
+trans_SMLSLB_zzxw_s	1<<@esz>>1	1<<@esz	0	ra=1<<@esz	rn=2:0:1,rm=32>>@esz:@index:1
+trans_SMLSLB_zzzw	1<<@esz>>1	1<<@esz	0	ra=1<<@esz	rn=2:0:1,rm=2:0:1
+trans_SMLSLT_zzxw_d	1<<@esz>>1	1<<@esz	0	ra=1<<@esz	rn=2:1:1,rm=32>>@esz:@index:1
+trans_SMLSLT_zzxw_s	1<<@esz>>1	1<<@esz	0	ra=1<<@esz	rn=2:1:1,rm=32>>@esz:@index:1
+trans_SMLSLT_zzzw	1<<@esz>>1	1<<@esz	0	ra=1<<@esz	rn=2:1:1,rm=2:1:1
+trans_SMMLA_z	1	4	0	ra=4
+trans_SMULH_zpzz	1<<@esz	1<<@esz	1	none
+trans_SMULH_zzz	1<<@esz	1<<@esz	1	none
+trans_SMULLB_zzx_d	1<<@esz>>1	1<<@esz	0	none	rn=2:0:1,rm=32>>@esz:@index:1
+trans_SMULLB_zzx_s	1<<@esz>>1	1<<@esz	0	none	rn=2:0:1,rm=32>>@esz:@index:1
+trans_SMULLB_zzz	1<<@esz>>1	1<<@esz	0	none	rn=2:0:1,rm=2:0:1
+trans_SMULLT_zzx_d	1<<@esz>>1	1<<@esz	0	none	rn=2:1:1,rm=32>>@esz:@index:1
+trans_SMULLT_zzx_s	1<<@esz>>1	1<<@esz	0	none	rn=2:1:1,rm=32>>@esz:@index:1
+trans_SMULLT_zzz	1<<@esz>>1	1<<@esz	0	none	rn=2:1:1,rm=2:1:1
+trans_SPLICE	1<<@esz	1<<@esz	0	none
+trans_SPLICE_sve2	1<<@esz	1<<@esz	0	none
+trans_SQABS	1<<@esz	1<<@esz	1	none
+trans_SQADD_zpzz	1<<@esz	1<<@esz	1	none
+trans_SQADD_zzi	1<<@esz	1<<@esz	1	none
+trans_SQADD_zzz	1<<@esz	1<<@esz	1	none
+trans_SQCADD_rot270	1<<@esz	1<<@esz	0	none
+trans_SQCADD_rot90	1<<@esz	1<<@esz	0	none
+trans_SQDMLALBT	1<<@esz>>1	1<<@esz	0	ra=1<<@esz	rn=2:0:1,rm=2:1:1
+trans_SQDMLALB_zzxw_d	1<<@esz>>1	1<<@esz	0	ra=1<<@esz	rn=2:0:1,rm=32>>@esz:@index:1
+trans_SQDMLALB_zzxw_s	1<<@esz>>1	1<<@esz	0	ra=1<<@esz	rn=2:0:1,rm=32>>@esz:@index:1
+trans_SQDMLALB_zzzw	1<<@esz>>1	1<<@esz	0	ra=1<<@esz	rn=2:0:1,rm=2:0:1
+trans_SQDMLALT_zzxw_d	1<<@esz>>1	1<<@esz	0	ra=1<<@esz	rn=2:1:1,rm=32>>@esz:@index:1
+trans_SQDMLALT_zzxw_s	1<<@esz>>1	1<<@esz	0	ra=1<<@esz	rn=2:1:1,rm=32>>@esz:@index:1
+trans_SQDMLALT_zzzw	1<<@esz>>1	1<<@esz	0	ra=1<<@esz	rn=2:1:1,rm=2:1:1
+trans_SQDMLSLBT	1<<@esz>>1	1<<@esz	0	ra=1<<@esz	rn=2:0:1,rm=2:1:1
+trans_SQDMLSLB_zzxw_d	1<<@esz>>1	1<<@esz	0	ra=1<<@esz	rn=2:0:1,rm=32>>@esz:@index:1
+trans_SQDMLSLB_zzxw_s	1<<@esz>>1	1<<@esz	0	ra=1<<@esz	rn=2:0:1,rm=32>>@esz:@index:1
+trans_SQDMLSLB_zzzw	1<<@esz>>1	1<<@esz	0	ra=1<<@esz	rn=2:0:1,rm=2:0:1
+trans_SQDMLSLT_zzxw_d	1<<@esz>>1	1<<@esz	0	ra=1<<@esz	rn=2:1:1,rm=32>>@esz:@index:1
+trans_SQDMLSLT_zzxw_s	1<<@esz>>1	1<<@esz	0	ra=1<<@esz	rn=2:1:1,rm=32>>@esz:@index:1
+trans_SQDMLSLT_zzzw	1<<@esz>>1	1<<@esz	0	ra=1<<@esz	rn=2:1:1,rm=2:1:1
+trans_SQDMULH_zzx_d	1<<@esz	1<<@esz	0	none	rm=16>>@esz:@index:1
+trans_SQDMULH_zzx_h	1<<@esz	1<<@esz	0	none	rm=16>>@esz:@index:1
+trans_SQDMULH_zzx_s	1<<@esz	1<<@esz	0	none	rm=16>>@esz:@index:1
+trans_SQDMULH_zzz	1<<@esz	1<<@esz	1	none
+trans_SQDMULLB_zzx_d	1<<@esz>>1	1<<@esz	0	none	rn=2:0:1,rm=32>>@esz:@index:1
+trans_SQDMULLB_zzx_s	1<<@esz>>1	1<<@esz	0	none	rn=2:0:1,rm=32>>@esz:@index:1
+trans_SQDMULLB_zzz	1<<@esz>>1	1<<@esz	0	none	rn=2:0:1,rm=2:0:1
+trans_SQDMULLT_zzx_d	1<<@esz>>1	1<<@esz	0	none	rn=2:1:1,rm=32>>@esz:@index:1
+trans_SQDMULLT_zzx_s	1<<@esz>>1	1<<@esz	0	none	rn=2:1:1,rm=32>>@esz:@index:1
+trans_SQDMULLT_zzz	1<<@esz>>1	1<<@esz	0	none	rn=2:1:1,rm=2:1:1
+trans_SQNEG	1<<@esz	1<<@esz	1	none
+trans_SQRDCMLAH_zzxz_h	2	2	0	none	rn=2:odd(@rot):1,rm=8:@index<<1:2
+trans_SQRDCMLAH_zzxz_s	4	4	0	none	rn=2:odd(@rot):1,rm=4:@index<<1:2
+trans_SQRDCMLAH_zzzz	1<<@esz	1<<@esz	0	none	rn=2:odd(@rot):1
+trans_SQRDMLAH_zzxz_d	1<<@esz	1<<@esz	0	none	rm=16>>@esz:@index:1
+trans_SQRDMLAH_zzxz_h	1<<@esz	1<<@esz	0	none	rm=16>>@esz:@index:1
+trans_SQRDMLAH_zzxz_s	1<<@esz	1<<@esz	0	none	rm=16>>@esz:@index:1
+trans_SQRDMLAH_zzzz	1<<@esz	1<<@esz	1	none
+trans_SQRDMLSH_zzxz_d	1<<@esz	1<<@esz	0	none	rm=16>>@esz:@index:1
+trans_SQRDMLSH_zzxz_h	1<<@esz	1<<@esz	0	none	rm=16>>@esz:@index:1
+trans_SQRDMLSH_zzxz_s	1<<@esz	1<<@esz	0	none	rm=16>>@esz:@index:1
+trans_SQRDMLSH_zzzz	1<<@esz	1<<@esz	1	none
+trans_SQRDMULH_zzx_d	1<<@esz	1<<@esz	0	none	rm=16>>@esz:@index:1
+trans_SQRDMULH_zzx_h	1<<@esz	1<<@esz	0	none	rm=16>>@esz:@index:1
+trans_SQRDMULH_zzx_s	1<<@esz	1<<@esz	0	none	rm=16>>@esz:@index:1
+trans_SQRDMULH_zzz	1<<@esz	1<<@esz	1	none
+trans_SQRSHL	1<<@esz	1<<@esz	1	none
+trans_SQRSHRNB	2<<@esz	1<<@esz	0	none	>rd=2:0:1
+trans_SQRSHRNT	2<<@esz	1<<@esz	0	none	rd=0:0:0,>rd=2:1:1
+trans_SQRSHRUNB	2<<@esz	1<<@esz	0	none	>rd=2:0:1
+trans_SQRSHRUNT	2<<@esz	1<<@esz	0	none	rd=0:0:0,>rd=2:1:1
+trans_SQSHL	1<<@esz	1<<@esz	1	none
+trans_SQSHLU	1<<@esz	1<<@esz	1	none
+trans_SQSHL_zpzi	1<<@esz	1<<@esz	1	none
+trans_SQSHRNB	2<<@esz	1<<@esz	0	none	>rd=2:0:1
+trans_SQSHRNT	2<<@esz	1<<@esz	0	none	rd=0:0:0,>rd=2:1:1
+trans_SQSHRUNB	2<<@esz	1<<@esz	0	none	>rd=2:0:1
+trans_SQSHRUNT	2<<@esz	1<<@esz	0	none	rd=0:0:0,>rd=2:1:1
+trans_SQSUB_zpzz	1<<@esz	1<<@esz	1	none
+trans_SQSUB_zzi	1<<@esz	1<<@esz	1	none
+trans_SQSUB_zzz	1<<@esz	1<<@esz	1	none
+trans_SQXTNB	2<<@esz	1<<@esz	0	none	>rd=2:0:1
+trans_SQXTNT	2<<@esz	1<<@esz	0	none	rd=0:0:0,>rd=2:1:1
+trans_SQXTUNB	2<<@esz	1<<@esz	0	none	>rd=2:0:1
+trans_SQXTUNT	2<<@esz	1<<@esz	0	none	rd=0:0:0,>rd=2:1:1
+trans_SRHADD	1<<@esz	1<<@esz	1	none
+trans_SRI	1<<@esz	1<<@esz	1	none
+trans_SRSHL	1<<@esz	1<<@esz	1	none
+trans_SRSHR	1<<@esz	1<<@esz	1	none
+trans_SRSRA	1<<@esz	1<<@esz	1	none
+trans_SSHLLB	1<<@esz	2<<@esz	0	none	rn=2:0:1
+trans_SSHLLT	1<<@esz	2<<@esz	0	none	rn=2:1:1
+trans_SSRA	1<<@esz	1<<@esz	1	none
+trans_SSUBLB	1<<@esz>>1	1<<@esz	0	none	rn=2:0:1,rm=2:0:1
+trans_SSUBLBT	1<<@esz>>1	1<<@esz	0	none	rn=2:0:1,rm=2:1:1
+trans_SSUBLT	1<<@esz>>1	1<<@esz	0	none	rn=2:1:1,rm=2:1:1
+trans_SSUBLTB	1<<@esz>>1	1<<@esz	0	none	rn=2:1:1,rm=2:0:1
+trans_SSUBWB	1<<@esz>>1	1<<@esz	0	rn=1<<@esz	rm=2:0:1
+trans_SSUBWT	1<<@esz>>1	1<<@esz	0	rn=1<<@esz	rm=2:1:1
+trans_ST1_zpiz	1<<@esz	1<<@esz	0	none
+trans_ST1_zprz	1<<@esz	1<<@esz	0	none
+trans_STNT1_zprz	1<<@esz	1<<@esz	0	none
+trans_STR_pri	1	1	0	none
+trans_STR_zri	1	1	0	none
+trans_ST_zpri	1<<@esz	1<<@esz	0	none
+trans_ST_zprr	1<<@esz	1<<@esz	0	none
+trans_SUBHNB	1<<@esz	1<<@esz>>1	0	none	>rd=2:0:1
+trans_SUBHNT	1<<@esz	1<<@esz>>1	0	none	rd=0:0:0,>rd=2:1:1
+trans_SUBR_zzi	1<<@esz	1<<@esz	1	none
+trans_SUB_zpzz	1<<@esz	1<<@esz	1	none
+trans_SUB_zzi	1<<@esz	1<<@esz	1	none
+trans_SUB_zzz	1<<@esz	1<<@esz	1	none
+trans_SUDOT_zzxw_s	1	4	0	ra=4	rm=16:@index<<2:4
+trans_SUQADD	1<<@esz	1<<@esz	1	none
+trans_SXTB	1<<@esz	1<<@esz	1	none
+trans_SXTH	1<<@esz	1<<@esz	1	none
+trans_SXTW	1<<@esz	1<<@esz	1	none
+trans_TBL	1<<@esz	1<<@esz	0	none
+trans_TBL_sve2	1<<@esz	1<<@esz	0	none
+trans_TBX	1<<@esz	1<<@esz	0	none
+trans_TRN1_p	1<<@esz	1<<@esz	0	none	rn=2:0:1,rm=2:0:1
+trans_TRN1_q	16	16	0	none
+trans_TRN1_z	1<<@esz	1<<@esz	0	none	rn=2:0:1,rm=2:0:1
+trans_TRN2_p	1<<@esz	1<<@esz	0	none	rn=2:1:1,rm=2:1:1
+trans_TRN2_q	16	16	0	none
+trans_TRN2_z	1<<@esz	1<<@esz	0	none	rn=2:1:1,rm=2:1:1
+trans_UABA	1<<@esz	1<<@esz	1	none
+trans_UABALB	1<<@esz>>1	1<<@esz	0	ra=1<<@esz	rn=2:0:1,rm=2:0:1
+trans_UABALT	1<<@esz>>1	1<<@esz	0	ra=1<<@esz	rn=2:1:1,rm=2:1:1
+trans_UABDLB	1<<@esz>>1	1<<@esz	0	none	rn=2:0:1,rm=2:0:1
+trans_UABDLT	1<<@esz>>1	1<<@esz	0	none	rn=2:1:1,rm=2:1:1
+trans_UABD_zpzz	1<<@esz	1<<@esz	1	none
+trans_UADALP_zpzz	1<<@esz>>1	1<<@esz	0	rd=1<<@esz
+trans_UADDLB	1<<@esz>>1	1<<@esz	0	none	rn=2:0:1,rm=2:0:1
+trans_UADDLT	1<<@esz>>1	1<<@esz	0	none	rn=2:1:1,rm=2:1:1
+trans_UADDV	1<<@esz	x	0	none
+trans_UADDWB	1<<@esz>>1	1<<@esz	0	rn=1<<@esz	rm=2:0:1
+trans_UADDWT	1<<@esz>>1	1<<@esz	0	rn=1<<@esz	rm=2:1:1
+trans_UCLAMP	1<<@esz	1<<@esz	1	none
+trans_UCVTF_dd	8	8	1	none
+trans_UCVTF_dh	8	8	1	none
+trans_UCVTF_ds	8	8	1	none
+trans_UCVTF_hh	2	2	1	none
+trans_UCVTF_sd	8	8	1	none
+trans_UCVTF_sh	4	4	1	none
+trans_UCVTF_ss	4	4	1	none
+trans_UDIV_zpzz	1<<@esz	1<<@esz	1	none
+trans_UDOT_zzxw_d	2	8	0	ra=8	rm=8:@index<<2:4
+trans_UDOT_zzxw_s	1	4	0	ra=4	rm=16:@index<<2:4
+trans_UHADD	1<<@esz	1<<@esz	1	none
+trans_UHSUB	1<<@esz	1<<@esz	1	none
+trans_UMAXP	1<<@esz	1<<@esz	0	none
+trans_UMAXV_z	1<<@esz	x	0	none
+trans_UMAX_zpzz	1<<@esz	1<<@esz	1	none
+trans_UMAX_zzi	1<<@esz	1<<@esz	1	none
+trans_UMINP	1<<@esz	1<<@esz	0	none
+trans_UMINV_z	1<<@esz	x	0	none
+trans_UMIN_zpzz	1<<@esz	1<<@esz	1	none
+trans_UMIN_zzi	1<<@esz	1<<@esz	1	none
+trans_UMLALB_zzxw_d	1<<@esz>>1	1<<@esz	0	ra=1<<@esz	rn=2:0:1,rm=32>>@esz:@index:1
+trans_UMLALB_zzxw_s	1<<@esz>>1	1<<@esz	0	ra=1<<@esz	rn=2:0:1,rm=32>>@esz:@index:1
+trans_UMLALB_zzzw	1<<@esz>>1	1<<@esz	0	ra=1<<@esz	rn=2:0:1,rm=2:0:1
+trans_UMLALT_zzxw_d	1<<@esz>>1	1<<@esz	0	ra=1<<@esz	rn=2:1:1,rm=32>>@esz:@index:1
+trans_UMLALT_zzxw_s	1<<@esz>>1	1<<@esz	0	ra=1<<@esz	rn=2:1:1,rm=32>>@esz:@index:1
+trans_UMLALT_zzzw	1<<@esz>>1	1<<@esz	0	ra=1<<@esz	rn=2:1:1,rm=2:1:1
+trans_UMLSLB_zzxw_d	1<<@esz>>1	1<<@esz	0	ra=1<<@esz	rn=2:0:1,rm=32>>@esz:@index:1
+trans_UMLSLB_zzxw_s	1<<@esz>>1	1<<@esz	0	ra=1<<@esz	rn=2:0:1,rm=32>>@esz:@index:1
+trans_UMLSLB_zzzw	1<<@esz>>1	1<<@esz	0	ra=1<<@esz	rn=2:0:1,rm=2:0:1
+trans_UMLSLT_zzxw_d	1<<@esz>>1	1<<@esz	0	ra=1<<@esz	rn=2:1:1,rm=32>>@esz:@index:1
+trans_UMLSLT_zzxw_s	1<<@esz>>1	1<<@esz	0	ra=1<<@esz	rn=2:1:1,rm=32>>@esz:@index:1
+trans_UMLSLT_zzzw	1<<@esz>>1	1<<@esz	0	ra=1<<@esz	rn=2:1:1,rm=2:1:1
+trans_UMMLA_z	1	4	0	ra=4
+trans_UMULH_zpzz	1<<@esz	1<<@esz	1	none
+trans_UMULH_zzz	1<<@esz	1<<@esz	1	none
+trans_UMULLB_zzx_d	1<<@esz>>1	1<<@esz	0	none	rn=2:0:1,rm=32>>@esz:@index:1
+trans_UMULLB_zzx_s	1<<@esz>>1	1<<@esz	0	none	rn=2:0:1,rm=32>>@esz:@index:1
+trans_UMULLB_zzz	1<<@esz>>1	1<<@esz	0	none	rn=2:0:1,rm=2:0:1
+trans_UMULLT_zzx_d	1<<@esz>>1	1<<@esz	0	none	rn=2:1:1,rm=32>>@esz:@index:1
+trans_UMULLT_zzx_s	1<<@esz>>1	1<<@esz	0	none	rn=2:1:1,rm=32>>@esz:@index:1
+trans_UMULLT_zzz	1<<@esz>>1	1<<@esz	0	none	rn=2:1:1,rm=2:1:1
+trans_UNPK	1<<@esz>>1	1<<@esz	not(@h)	none	rn=half:@h
+trans_UQADD_zpzz	1<<@esz	1<<@esz	1	none
+trans_UQADD_zzi	1<<@esz	1<<@esz	1	none
+trans_UQADD_zzz	1<<@esz	1<<@esz	1	none
+trans_UQRSHL	1<<@esz	1<<@esz	1	none
+trans_UQRSHRNB	2<<@esz	1<<@esz	0	none	>rd=2:0:1
+trans_UQRSHRNT	2<<@esz	1<<@esz	0	none	rd=0:0:0,>rd=2:1:1
+trans_UQSHL	1<<@esz	1<<@esz	1	none
+trans_UQSHL_zpzi	1<<@esz	1<<@esz	1	none
+trans_UQSHRNB	2<<@esz	1<<@esz	0	none	>rd=2:0:1
+trans_UQSHRNT	2<<@esz	1<<@esz	0	none	rd=0:0:0,>rd=2:1:1
+trans_UQSUB_zpzz	1<<@esz	1<<@esz	1	none
+trans_UQSUB_zzi	1<<@esz	1<<@esz	1	none
+trans_UQSUB_zzz	1<<@esz	1<<@esz	1	none
+trans_UQXTNB	2<<@esz	1<<@esz	0	none	>rd=2:0:1
+trans_UQXTNT	2<<@esz	1<<@esz	0	none	rd=0:0:0,>rd=2:1:1
+trans_URECPE	1<<@esz	1<<@esz	1	none
+trans_URHADD	1<<@esz	1<<@esz	1	none
+trans_URSHL	1<<@esz	1<<@esz	1	none
+trans_URSHR	1<<@esz	1<<@esz	1	none
+trans_URSQRTE	1<<@esz	1<<@esz	1	none
+trans_URSRA	1<<@esz	1<<@esz	1	none
+trans_USDOT_zzxw_s	1	4	0	ra=4	rm=16:@index<<2:4
+trans_USDOT_zzzz	1	4	0	ra=4
+trans_USHLLB	1<<@esz	2<<@esz	0	none	rn=2:0:1
+trans_USHLLT	1<<@esz	2<<@esz	0	none	rn=2:1:1
+trans_USMMLA_z	1	4	0	ra=4
+trans_USQADD	1<<@esz	1<<@esz	1	none
+trans_USRA	1<<@esz	1<<@esz	1	none
+trans_USUBLB	1<<@esz>>1	1<<@esz	0	none	rn=2:0:1,rm=2:0:1
+trans_USUBLT	1<<@esz>>1	1<<@esz	0	none	rn=2:1:1,rm=2:1:1
+trans_USUBWB	1<<@esz>>1	1<<@esz	0	rn=1<<@esz	rm=2:0:1
+trans_USUBWT	1<<@esz>>1	1<<@esz	0	rn=1<<@esz	rm=2:1:1
+trans_UXTB	1<<@esz	1<<@esz	1	none
+trans_UXTH	1<<@esz	1<<@esz	1	none
+trans_UXTW	1<<@esz	1<<@esz	1	none
+trans_UZP1_p	1<<@esz	1<<@esz	0	none	rn=2:0:1,rm=2:0:1
+trans_UZP1_q	16	16	0	none
+trans_UZP1_z	1<<@esz	1<<@esz	0	none	rn=2:0:1,rm=2:0:1
+trans_UZP2_p	1<<@esz	1<<@esz	0	none	rn=2:1:1,rm=2:1:1
+trans_UZP2_q	16	16	0	none
+trans_UZP2_z	1<<@esz	1<<@esz	0	none	rn=2:1:1,rm=2:1:1
+trans_WHILE	1<<@esz	1<<@esz	1	none
+trans_WHILE_ptr	1<<@esz	1<<@esz	1	none
+trans_WRFFR	1	1	0	none
+trans_XAR_z	1<<@esz	1<<@esz	1	none
+trans_ZIP1_p	1<<@esz	1<<@esz	0	none	rn=half:0,rm=half:0
+trans_ZIP1_q	16	16	0	none
+trans_ZIP1_z	1<<@esz	1<<@esz	0	none	rn=half:0,rm=half:0
+trans_ZIP2_p	1<<@esz	1<<@esz	0	none	rn=half:1,rm=half:1
+trans_ZIP2_q	16	16	0	none
+trans_ZIP2_z	1<<@esz	1<<@esz	0	none	rn=half:1,rm=half:1
+trans_ADDHA_d	8	8	0	none
+trans_ADDHA_s	4	4	0	none
+trans_ADDVA_d	8	8	0	none
+trans_ADDVA_s	4	4	0	none
+trans_BFMOPA	2	2	0	none
+trans_FMOPA_d	8	8	0	none
+trans_FMOPA_h	2	2	0	none
+trans_FMOPA_s	4	4	0	none
+trans_LD1_za	1<<@esz	1<<@esz	0	none
+trans_ST1_za	1<<@esz	1<<@esz	0	none
+trans_MOVA	1<<@esz	1<<@esz	0	none
+trans_SMOPA_d	2	2	0	none
+trans_SMOPA_s	1	1	0	none
+trans_SUMOPA_d	2	2	0	none
+trans_SUMOPA_s	1	1	0	none
+trans_UMOPA_d	2	2	0	none
+trans_UMOPA_s	1	1	0	none
+trans_USMOPA_d	2	2	0	none
+trans_USMOPA_s	1	1	0	none

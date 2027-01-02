@@ -164,6 +164,12 @@ typedef struct DisasContext {
     /* True if FPCR.NEP is 1 (FEAT_AFP scalar upper-element result handling) */
     bool fpcr_nep;
     /*
+     * PSTATE.SP: SP is the exception level's own stack pointer, not EL0's
+     * PLAN 02 §1.1: "two architectural registers share one ID exactly when a
+     * consumer ordering one against the other is right"
+     */
+    bool spsel;
+    /*
      * >= 0, a copy of PSTATE.BTYPE, which will be 0 without v8.5-BTI.
      *  < 0, set by the current instruction.
      */
@@ -172,6 +178,14 @@ typedef struct DisasContext {
     uint8_t dcz_blocksize;
     /* A copy of cpu->gm_blocksize. */
     uint8_t gm_blocksize;
+    /*
+     * The bytes the longest vector register this CPU can be given holds,
+     * streaming or not: what a vector load or store moves at most, whatever
+     * length is in force at a translation.
+     * PLAN format §5.2: "because a template is shared by every translation
+     * of the same bytes"
+     */
+    uint16_t facts_max_vl;
     /* True if the current insn_start has been updated. */
     bool insn_start_updated;
     /* Bottom two bits of XScale c15_cpar coprocessor access control reg */

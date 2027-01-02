@@ -23,6 +23,159 @@ TCGv_i64 cpu_reg_sp(DisasContext *s, int reg);
 TCGv_i64 read_cpu_reg(DisasContext *s, int reg, int sf);
 TCGv_i64 read_cpu_reg_sp(DisasContext *s, int reg, int sf);
 void write_fp_dreg(DisasContext *s, int reg, TCGv_i64 v);
+
+#include "exec/insn-facts.h"
+
+/*
+ * The registers the decode statements name beside the numbered ones.  A cell
+ * ROLE:<name> of target/arm/insn-facts-implicit.tsv is the register
+ * INSN_FACTS_REG_<name>: its number within its role.  A system register is
+ * numbered by its encoding (op0, op1, CRn, CRm, op2); the flags, the FP
+ * control registers, the thread pointer, the vector length and the
+ * first-fault register have roles of their own.
+ * PLAN 04 §2.1: "plus the class's implicit operands from a per-target table
+ * (`target/<isa>/insn-facts-implicit.tsv`, new: one row per decode site
+ * naming the registers the class reads or writes implicitly"
+ */
+#define FACTS_SYS_ID(op0, op1, crn, crm, op2) \
+    ((op0) << 14 | (op1) << 11 | (crn) << 7 | (crm) << 3 | (op2))
+
+#define INSN_FACTS_REG_x0       0
+#define INSN_FACTS_REG_x16      16
+#define INSN_FACTS_REG_x17      17
+#define INSN_FACTS_REG_x30      30
+#define INSN_FACTS_REG_sp       0
+#define INSN_FACTS_REG_pc       0
+#define INSN_FACTS_REG_nzcv     0
+#define INSN_FACTS_REG_fpcr     0
+#define INSN_FACTS_REG_fpsr     1
+#define INSN_FACTS_REG_tpidr    0
+#define INSN_FACTS_REG_vl       0
+#define INSN_FACTS_REG_ffr      1
+#define INSN_FACTS_REG_par_el1  FACTS_SYS_ID(3, 0, 7, 4, 0)
+/* the pointer-authentication keys, and what a tag is generated from */
+#define INSN_FACTS_REG_apiakeylo FACTS_SYS_ID(3, 0, 2, 1, 0)
+#define INSN_FACTS_REG_apiakeyhi FACTS_SYS_ID(3, 0, 2, 1, 1)
+#define INSN_FACTS_REG_apibkeylo FACTS_SYS_ID(3, 0, 2, 1, 2)
+#define INSN_FACTS_REG_apibkeyhi FACTS_SYS_ID(3, 0, 2, 1, 3)
+#define INSN_FACTS_REG_apdakeylo FACTS_SYS_ID(3, 0, 2, 2, 0)
+#define INSN_FACTS_REG_apdakeyhi FACTS_SYS_ID(3, 0, 2, 2, 1)
+#define INSN_FACTS_REG_apdbkeylo FACTS_SYS_ID(3, 0, 2, 2, 2)
+#define INSN_FACTS_REG_apdbkeyhi FACTS_SYS_ID(3, 0, 2, 2, 3)
+#define INSN_FACTS_REG_apgakeylo FACTS_SYS_ID(3, 0, 2, 3, 0)
+#define INSN_FACTS_REG_apgakeyhi FACTS_SYS_ID(3, 0, 2, 3, 1)
+#define INSN_FACTS_REG_rgsr_el1 FACTS_SYS_ID(3, 0, 1, 0, 5)
+#define INSN_FACTS_REG_gcr_el1  FACTS_SYS_ID(3, 0, 1, 0, 6)
+/* the fields of PSTATE an MSR (immediate) writes, as the registers they are */
+#define INSN_FACTS_REG_spsel    FACTS_SYS_ID(3, 0, 4, 2, 0)
+#define INSN_FACTS_REG_daif     FACTS_SYS_ID(3, 3, 4, 2, 1)
+#define INSN_FACTS_REG_pan      FACTS_SYS_ID(3, 0, 4, 2, 3)
+#define INSN_FACTS_REG_uao      FACTS_SYS_ID(3, 0, 4, 2, 4)
+#define INSN_FACTS_REG_dit      FACTS_SYS_ID(3, 3, 4, 2, 5)
+#define INSN_FACTS_REG_ssbs     FACTS_SYS_ID(3, 3, 4, 2, 6)
+#define INSN_FACTS_REG_tco      FACTS_SYS_ID(3, 3, 4, 2, 7)
+#define INSN_FACTS_REG_allint   FACTS_SYS_ID(3, 0, 4, 3, 0)
+
+/*
+ * A state a cell of the implicit table is conditional on, named by the C
+ * constant INSN_FACTS_HAS_<name>.  In a user-mode build the OS that services
+ * an SVC is outside the trace, and the register it returns in is the call's
+ * destination.
+ * PLAN 02 §3.2: "the registers it changed (the return value and whatever
+ * else it wrote) are recorded as the syscall's destinations"
+ */
+#ifdef CONFIG_USER_ONLY
+#define INSN_FACTS_HAS_user     1
+#else
+#define INSN_FACTS_HAS_user     0
+#endif
+
+/*
+ * The decode statements the translators make (translate-a64.c).
+ *
+ * A source the implicit table marks =addr is named with INSN_FACTS_ADDRESS:
+ * it only forms the address of the instruction's memory accesses.
+ * PLAN 02a §1: "each load, which registers its address depends on; for each
+ * store, which registers its address and its data depend on"
+ *
+ * A row of target/arm/insn-facts-lanes.tsv is stated through
+ * INSN_FACTS_LANES and INSN_FACTS_SRC_EL: the bytes of an element of the
+ * instruction's vector sources and of its vector destinations (0: an operand
+ * is one element), whether it works lane by lane, and the vector source
+ * @reg whose element is another.  An element or an extent a row gives as
+ * NAME(@field) is INSN_FACTS_FN_NAME of the decoded field: the element size
+ * an immediate encodes by its lowest set bit, and that of an SVE load's data
+ * type; and a form that works lane by lane only on the lower half of a
+ * register is so where the field that selects the upper half is not set.
+ * PLAN 02a §1: "the element width and lane count of each
+ * vector operand, and which operand each load or store position in the
+ * dependency map fills or drains"
+ *
+ * Where the row selects lanes, each vector cell of the side it selects on
+ * is stated through INSN_FACTS_PICK or INSN_FACTS_HALF (facts_pick).
+ * PLAN 02 §1.3: "computed from the active-lane state at this execution
+ * (predicate, mask, `vl`); the opcode kind only says where to read them"
+ */
+#define INSN_FACTS_ADDRESS(ROLE, NUM) facts_address(ROLE, NUM)
+#define INSN_FACTS_LANES(SRC, DST, PARALLEL) facts_lanes(SRC, DST, PARALLEL)
+#define INSN_FACTS_SRC_EL(REG, EL) facts_src_el(REG, EL)
+#define INSN_FACTS_PICK(ROLE, REG, WRITE, BYTES, EL, PER, FIRST, COUNT) \
+    facts_pick(ROLE, REG, WRITE, BYTES, EL, false, PER, FIRST, COUNT)
+#define INSN_FACTS_HALF(ROLE, REG, WRITE, BYTES, EL, UPPER) \
+    facts_pick(ROLE, REG, WRITE, BYTES, EL, true, 0, UPPER, 0)
+#define INSN_FACTS_FN_ctz(X) ctz32(X)
+#define INSN_FACTS_FN_odd(X) ((X) & 1)
+#define INSN_FACTS_FN_not(X) (!(X))
+#define INSN_FACTS_FN_dtype(X) facts_dtype_esz(X)
+/*
+ * The rotation of a complex multiply and of a complex add in degrees, the
+ * option of DSB nXS, and the offset of a structure access, which counts the
+ * vectors of two, three or four registers, as the architecture counts each.
+ * PLAN 03 §P1: "bits index src[], then load positions, then imm"
+ */
+#define INSN_FACTS_FN_x2(X) ((X) * 2)
+#define INSN_FACTS_FN_x3(X) ((X) * 3)
+#define INSN_FACTS_FN_x4(X) ((X) * 4)
+#define INSN_FACTS_FN_rot(X) ((X) * 90)
+#define INSN_FACTS_FN_rotadd(X) ((X) * 180 + 90)
+#define INSN_FACTS_FN_nxs(X) ((X) * 4 + 16)
+int facts_dtype_esz(int dtype);
+void facts_address(RegRole role, int num);
+void facts_lanes(int src_el, int dst_el, bool parallel);
+void facts_src_el(int reg, int el);
+void facts_pick(RegRole role, int reg, bool write, int bytes, int el,
+                bool half, int per, int first, int count);
+/* A register no field of the encoding names; @extent 0 is all of it. */
+void facts_reg(RegRole role, int num, int extent, bool write);
+/* An immediate the translator computes, feeding every destination stated. */
+void facts_imm(int64_t imm);
+/* An offset the translator computes, which every address is formed with. */
+void facts_offset(int64_t offset);
+/* The one position of an operation by address, which moves no datum. */
+void facts_address_only(unsigned int ea_ext);
+/*
+ * The next memory position of the instruction fills, or drains, Vn/Zn @reg
+ * lane for lane; with @held it is one of the @held lanes memory holds for a
+ * register the load repeats them over.
+ */
+void facts_vpos(int reg, bool load, unsigned int held);
+/*
+ * The element accesses of an SVE or SME load, store or prefetch a helper
+ * makes, of @width bytes each (0: by address only): @nreg registers from @zt
+ * (0: none), governed by predicate @pg (negative for none), over @bytes of a
+ * register (0: the whole of it).
+ */
+void facts_zmem(DisasContext *s, int zt, int nreg, int pg, int width,
+                int bytes, bool store);
+/*
+ * The one access of a whole register of @role, number @reg (negative: storage
+ * that is no operand): what QEMU moves in pieces.
+ */
+void facts_whole_access(RegRole role, int reg, bool store);
+/* A source the operations reach through a helper feeds every destination. */
+void facts_feeds(RegRole role, int num);
+/* The load whose datum the operations hand to a helper feeds them too. */
+void facts_load_feeds(void);
 bool logic_imm_decode_wmask(uint64_t *result, unsigned int immn,
                             unsigned int imms, unsigned int immr);
 bool sve_access_check(DisasContext *s);

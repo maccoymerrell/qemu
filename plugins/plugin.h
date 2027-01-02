@@ -135,4 +135,21 @@ void plugin_scoreboard_free(struct qemu_plugin_scoreboard *score);
  */
 void qemu_plugin_fillin_mode_info(qemu_info_t *info);
 
+/*
+ * The vCPU a state-view query names, which is the one asking.
+ * PLAN 02a §4: "On request, for the executing vCPU: the privilege level;
+ * the address-space root (and that it is"
+ */
+CPUState *plugin_asking_cpu(unsigned int vcpu_index);
+
+/*
+ * The tracer's own read of the @len bytes of guest memory at @addr: under
+ * the mappings in force, and under none of the guest's restrictions of its
+ * own accesses.  False where a byte of them is not mapped or, in system
+ * mode, is not RAM or ROM.
+ * PLAN 02a §4: "through the live context as a debugger reads them,
+ * unaffected by the guest's own access"
+ */
+bool plugin_read_guest(CPUState *cpu, vaddr addr, void *buf, size_t len);
+
 #endif /* PLUGIN_H */

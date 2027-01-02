@@ -13,6 +13,16 @@
 #include "qemu/osdep.h"
 #include "qemu/plugin.h"
 #include "exec/log.h"
+/*
+ * PLAN 04 §2.4: "`qemu_plugin_read_memory_vaddr` (upstream):
+ * `cpu_memory_rw_debug`; on Arm, `get_S1prot` skips the"
+ */
+#include "exec/cpu-common.h"
+/*
+ * PLAN 04 §2.4: "P4, returning user-mode constants where the hook is absent
+ * (`priv = PRIV_USER`, `paging = true`,"
+ */
+#include "plugin.h"
 
 /*
  * Virtual Memory queries - these are all NOPs for user-mode which
@@ -54,4 +64,90 @@ const void *qemu_plugin_request_time_control(void)
 void qemu_plugin_update_ns(const void *handle, int64_t new_time)
 {
     qemu_log_mask(LOG_UNIMP, "user-mode can't control time");
+}
+
+/*
+ * The state view (03 P4) in user mode.  No target fills a hook: a guest
+ * thread runs at the least privilege, in the one address space there is,
+ * and what it may fetch and what is mapped are the guest's own map's to
+ * say.
+ * PLAN 04 §2.4: "P4, returning user-mode constants where the hook is absent
+ * (`priv = PRIV_USER`, `paging = true`,"
+ */
+unsigned int plugin_priv_level(CPUState *cpu)
+{
+    return PRIV_USER;
+}
+
+PRIV qemu_plugin_priv_level(unsigned int vcpu_index)
+{
+    return plugin_priv_level(plugin_asking_cpu(vcpu_index));
+}
+
+bool qemu_plugin_addr_space_root(unsigned int vcpu_index, uint64_t *root,
+                                 const char **reason)
+{
+    plugin_asking_cpu(vcpu_index);
+    *root = 0;
+    *reason = NULL;
+    return true;
+}
+
+bool qemu_plugin_paging_enabled(unsigned int vcpu_index)
+{
+    plugin_asking_cpu(vcpu_index);
+    return true;
+}
+
+bool qemu_plugin_vaddr_is_kernel(unsigned int vcpu_index, uint64_t vaddr)
+{
+    plugin_asking_cpu(vcpu_index);
+    return false;
+}
+
+/*
+ * PLAN 04 §2.4: "`page_get_flags(vaddr) & PAGE_EXEC` for `fetchable`; no
+ * `phys_page`."
+ */
+bool qemu_plugin_fetchable(unsigned int vcpu_index, uint64_t vaddr, PRIV priv)
+{
+    return plugin_fetch_page(plugin_asking_cpu(vcpu_index), vaddr, priv,
+                             NULL, NULL);
+}
+
+bool qemu_plugin_phys_page(unsigned int vcpu_index, uint64_t vaddr,
+                           uint64_t *ppage)
+{
+    plugin_asking_cpu(vcpu_index);
+    return false;
+}
+
+bool qemu_plugin_mem_phys_page(unsigned int vcpu_index,
+                               qemu_plugin_meminfo_t info, uint64_t vaddr,
+                               uint64_t *ppage)
+{
+    plugin_asking_cpu(vcpu_index);
+    return false;
+}
+
+/*
+ * PLAN 04 §2.4: "`qemu_plugin_read_memory_vaddr` (upstream):
+ * `cpu_memory_rw_debug`; on Arm, `get_S1prot` skips the"
+ * A user-mode guest's memory is the process's own: no part of it is a
+ * device, and the debug read is of what is mapped.
+ */
+bool plugin_read_guest(CPUState *cpu, vaddr addr, void *buf, size_t len)
+{
+    return cpu_memory_rw_debug(cpu, addr, buf, len, false) == 0;
+}
+
+/*
+ * PLAN 04 §2.4: "calling `cb(vaddr, size, perms, ppage)` per leaf; user
+ * mode: `walk_memory_regions` with page"
+ */
+void qemu_plugin_walk_mappings(unsigned int vcpu_index,
+                               qemu_plugin_mapping_cb_t cb, void *userdata)
+{
+    plugin_asking_cpu(vcpu_index);
+    plugin_walk_user_mappings(cb, userdata);
 }

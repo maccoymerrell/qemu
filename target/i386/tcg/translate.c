@@ -2569,9 +2569,15 @@ static uint64_t advance_pc(CPUX86State *env, DisasContext *s, int num_bytes)
 {
     uint64_t pc = s->pc;
 
-    /* This is a subsequent insn that crosses a page boundary.  */
+    /*
+     * This is a subsequent insn that crosses a page boundary, unless
+     * PLAN 04 §2.7: "checks whether the block's final bytes are a proper
+     * prefix of a pattern and continues through it": the block continues
+     * through a never-split sequence, and the insn lies within it.
+     */
     if (s->base.num_insns > 1 &&
-        !translator_is_same_page(&s->base, s->pc + num_bytes - 1)) {
+        !translator_is_same_page(&s->base, s->pc + num_bytes - 1) &&
+        s->pc + num_bytes - 1 > s->base.nosplit_end) {
         siglongjmp(s->jmpbuf, 2);
     }
 

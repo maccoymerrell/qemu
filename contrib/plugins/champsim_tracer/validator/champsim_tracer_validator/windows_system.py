@@ -11,9 +11,13 @@
 # The program of the user-mode window cells (window_program) is the one marked program of a Linux
 # guest.  A schedule composed onto its START is to cover the user instructions a user-mode run of
 # the program has there, by the BBV plugin's count of that run; so is the budget of a marker
-# window.  A second build of the program runs no END, and its guest never shuts down: the run ends
-# at the stall ceiling or at a dead latch, or it does not end.  OUT must not exist.  Exit status:
-# 0 every cell held; 1 a cell failed; 2 the cells could not run.
+# window.  A second build of the program runs no END: where its guest never shuts down the run
+# ends at the stall ceiling or at a dead latch, or it does not end; where its guest powers off
+# or boots again, or the host asks the emulator to end, the machine ends with the window open.
+# OUT must not exist.  Exit status: 0 every cell held; 1 a cell failed; 2 the cells could not
+# run.
+# PLAN 02 §8.5: "A close that stops a thread where no block boundary is coming (the ceiling, a
+# shutdown or a reset with a window open) is a hard error"
 # PLAN 02 §8.2: "so a system-mode region covers the same user instructions a user-mode run of the
 # program would `[01 §3.7]`."
 # PLAN 04 §7: "SimPoint region identity; every close reason produced by a cell and read back"
@@ -26,6 +30,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import time
 
 from . import build, cells, markers, run
 from .system_isa import TARGETS, console
@@ -40,14 +45,21 @@ from .wrongpath import UNJUDGED, astray, behind, unlinked
 # The kernel hands a word of its command line it does not know, cst_case=..., to its init.
 INIT = ('#!/bin/sh\n/bin/mount -t devtmpfs devtmpfs /dev\n'
         'exec < /dev/console > /dev/console 2>&1\n/window_$cst_case\n'
-        'echo "WINDOW_EXIT=$?"\ncase $cst_case in dies) while :; do :; done;; esac\n'
-        '/bin/busybox poweroff -f\n')
+        'echo "WINDOW_EXIT=$?"\ncase $cst_case in dies) while :; do :; done;;\n'
+        'again) /bin/busybox reboot -f;; esac\n/bin/busybox poweroff -f\n')
+# The guests that run the build with no END: one never ends, one powers off, one boots again.
+# One program has no marker at all.
+UNENDED = {'dies': 'dies', 'off': 'dies', 'again': 'dies'}
+UNMARKED = '#!/bin/sh\nexit 0\n'
+# PLAN 03 §T7: "SHUTDOWN, RESET, CEILING with a window open are the incomplete closes"
+CAUSE = {'CEILING': 'stall_ceiling_any', 'SHUTDOWN': 'shut down', 'RESET': 'was reset'}
 WARMUP, SIMULATION, BUDGET = 900, 1100, 3000
 ENDLESS = 1 << 40                       # a budget no run here meets
 BOUND = 30000000                        # the guest's instructions a stalled run is given
 SHORT, LASTING = 1000000, 3300          # and a running one, whose program makes so many turns
 IMAGE = range(0x400000, 0x600000)       # where the program's code and data are linked
-WRONG = ('manywp', 'budgetwp')          # the boots traced with their wrong paths
+# the boots traced with wrong paths
+WRONG = ('manywp', 'kernelwp', 'sleepwp', 'budgetwp', 'off2wp')
 COUNTED = ('manyic', 'budgetic')        # and those whose time is the count of instructions
 
 # One boot: the program it runs, its processors, the regions' intervals (none: no schedule), the
@@ -111,6 +123,16 @@ def boots(total):
         # capture."
         Boot('all', 'dies', 1, (), 10 * total, ',stall_ceiling_any=%d' % (BOUND // 10),
              'CEILING'),
+        # The guest powers off, or boots again, behind a program that ran no END; or the host
+        # asks the emulator to end while that guest runs on.
+        # PLAN 02 §8.5: "guest shutdown; guest reset (the rebooted world is never recorded into
+        # the old window)"
+        Boot('off', 'off', 1, (), ENDLESS, '', 'SHUTDOWN'),
+        Boot('off2wp', 'off', 2, (), ENDLESS, '', 'SHUTDOWN'),
+        Boot('again', 'again', 1, (), ENDLESS, '', 'RESET'),
+        Boot('killed', 'dies', 1, (), ENDLESS, '', 'SHUTDOWN'),
+        # PLAN 03 §T7: "close; exit non-zero naming the cause. With no window open: nothing."
+        Boot('none', 'none', 1, (), ENDLESS, '', None),
     )
 
 
@@ -128,6 +150,28 @@ def pack(args, programs):
                                ' | gzip -1'], cwd=tree, stdout=f, stderr=subprocess.PIPE)
     must(done, 'the RAM disk')
     return initrd
+
+
+# PLAN 02 §8.5: "A close that stops a thread where no block boundary is coming (the ceiling, a
+# shutdown or a reset with a window open) is a hard error"
+def asked(command, base, timeout):
+    """A boot the host asks to end, as a batch system's signal does, once the guest has said
+    its program exited: the emulator's exit status, or None where it did not end."""
+    until = time.monotonic() + timeout
+    with open(base + '.out', 'wb') as out, open(base + '.err', 'wb') as err:
+        child = subprocess.Popen(command, env={}, stdout=out, stderr=err,
+                                 stdin=subprocess.DEVNULL, preexec_fn=within(BOOT_SPACE))
+        try:
+            while child.poll() is None and time.monotonic() < until:
+                if any('WINDOW_EXIT' in line for line in console(base + '.out')):
+                    child.terminate()
+                    break
+                time.sleep(1)
+            return child.wait(max(1, until - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            child.kill()
+            child.wait()
+            return None
 
 
 # PLAN 01 §3.7: "a SimPoint schedule is *composed onto* a marker (`marker:...+simpoints=...`),
@@ -156,6 +200,9 @@ def started(args, at, target, initrd, case):
     if case.name in COUNTED:
         command += ['-icount', 'shift=1,sleep=off']
     try:
+        if case.name == 'killed':
+            return asked(command, base, args.timeout), \
+                markers.said(base + '.err', 2000).decode(errors='replace').strip()
         with open(base + '.out', 'wb') as out, open(base + '.err', 'wb') as err:
             status = subprocess.run(command, env={}, timeout=args.timeout, stdout=out, stderr=err,
                                     stdin=subprocess.DEVNULL,
@@ -242,7 +289,7 @@ def covered(at, name, program, want, boundary, alone):
 # PLAN 03 §T7: "SHUTDOWN, RESET, CEILING with a window open are the incomplete closes"
 def closed(at, name, close):
     said = stats(os.path.join(at.out, name))
-    whole = 'no' if close == 'CEILING' else 'yes'
+    whole = 'no' if close in CAUSE else 'yes'
     at.report.hold('close', (said.get('close'), said.get('complete')) == (close, whole),
                    'closed by %s, complete: %s; it is to close by %s, complete: %s'
                    % (said.get('close'), said.get('complete'), close, whole))
@@ -320,18 +367,23 @@ def judged(at, case, program, status, said):
     at.report.program = case.name
     # PLAN 02 §8.5: "is a hard error: the segment is finalised by the entry rule (§0), marked
     # incomplete, and the run exits with an error naming the cause."
-    ceiling = case.close == 'CEILING'
     # A guest that outlives the window's program says how that ended: behind a close at a budget
     # or an END it does not run so far.
     outlived = any('WINDOW_EXIT' in line
                    for line in console(os.path.join(at.out, case.name + '.out')))
-    at.report.hold('ended', status is not None and (status > 0) == ceiling and
-                   ('stall_ceiling_any' in said) == ceiling and
-                   outlived == (case.program == 'dies'),
+    named = all((word in said) == (case.close == close) for close, word in CAUSE.items())
+    at.report.hold('ended', status is not None and (status > 0) == (case.close in CAUSE) and
+                   named and outlived == (case.program in UNENDED or case.close is None),
                    'exit %s; the guest went on behind the program: %s; the run said %r'
                    % (status, outlived, said[:300]))
     if case.regions:
         composed(at, case, program, said)
+        return
+    # PLAN 03 §T7: "close; exit non-zero naming the cause. With no window open: nothing."
+    if case.close is None:
+        left = sorted(name for name in os.listdir(at.out) if name.startswith(case.name + '.c'))
+        at.report.hold('no trace', not left and 'incomplete' not in said,
+                       'the run left %s and said %r' % (left, said[:300]))
         return
     closed(at, case.name, case.close)
     if program is None:
@@ -377,6 +429,10 @@ def main():
                     for name in ('ends', 'dies', 'calls', 'sleeps')}
         paths = {name: program.elf for name, program in programs.items()}
         paths['lasts'] = os.path.join(args.out, 'window_lasts')
+        for name, built in UNENDED.items():
+            programs[name], paths[name] = programs[built], paths[built]
+        paths['none'] = os.path.join(args.out, 'window_none')
+        write(paths['none'], UNMARKED, stat.S_IRWXU | stat.S_IRGRP | stat.S_IXGRP)
         link(cfg.isa, at.macros + assembly(cfg.isa, True, LASTING), paths['lasts'])
         initrd = pack(args, paths)
         for case in boots(len(programs['ends'].steps)):

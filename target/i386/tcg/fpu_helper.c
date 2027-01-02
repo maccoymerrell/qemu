@@ -545,17 +545,20 @@ void helper_fucom_ST0_FT0(CPUX86State *env)
     merge_exception_flags(env, old_flags);
 }
 
+/*
+ * OF, SF and AF are written too: the processor clears them, as it does for
+ * COMISS.
+ * PLAN 02 §1.1: "Every architectural write is a destination."
+ */
 static const int fcomi_ccval[4] = {CC_C, CC_Z, 0, CC_Z | CC_P | CC_C};
 
 void helper_fcomi_ST0_FT0(CPUX86State *env)
 {
     uint8_t old_flags = save_exception_flags(env);
-    int eflags;
     FloatRelation ret;
 
     ret = floatx80_compare(ST0, FT0, &env->fp_status);
-    eflags = cpu_cc_compute_all(env) & ~(CC_Z | CC_P | CC_C);
-    CC_SRC = eflags | fcomi_ccval[ret + 1];
+    CC_SRC = fcomi_ccval[ret + 1];
     CC_OP = CC_OP_EFLAGS;
     merge_exception_flags(env, old_flags);
 }
@@ -563,12 +566,10 @@ void helper_fcomi_ST0_FT0(CPUX86State *env)
 void helper_fucomi_ST0_FT0(CPUX86State *env)
 {
     uint8_t old_flags = save_exception_flags(env);
-    int eflags;
     FloatRelation ret;
 
     ret = floatx80_compare_quiet(ST0, FT0, &env->fp_status);
-    eflags = cpu_cc_compute_all(env) & ~(CC_Z | CC_P | CC_C);
-    CC_SRC = eflags | fcomi_ccval[ret + 1];
+    CC_SRC = fcomi_ccval[ret + 1];
     CC_OP = CC_OP_EFLAGS;
     merge_exception_flags(env, old_flags);
 }
@@ -3305,7 +3306,12 @@ void helper_enter_mmx(CPUX86State *env)
 
 void helper_emms(CPUX86State *env)
 {
-    /* set to empty state */
+    /*
+     * Set to empty state, the stack top at zero as by any other instruction
+     * of the MMX set.
+     * PLAN 02 §1.1: "Every architectural write is a destination."
+     */
+    env->fpstt = 0;
     *(uint32_t *)(env->fptags) = 0x01010101;
     *(uint32_t *)(env->fptags + 4) = 0x01010101;
 }

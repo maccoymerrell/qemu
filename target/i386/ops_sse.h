@@ -2343,21 +2343,38 @@ void glue(helper_vpmaskmovq_st, SUFFIX)(CPUX86State *env,
     }
 }
 
-void glue(helper_vpmaskmovd, SUFFIX)(CPUX86State *env, Reg *d, Reg *v, Reg *s)
+/*
+ * A masked load reads the elements its mask selects and no other, so an
+ * element the mask clears cannot fault; the destination is written once
+ * every read is done, for it may be the mask.
+ * PLAN 02 §1.2: "One access per architectural access, with its true
+ * address and size"
+ */
+void glue(helper_vpmaskmovd, SUFFIX)(CPUX86State *env, Reg *d, Reg *v,
+                                     target_ulong a0)
 {
+    uint32_t r[2 << SHIFT];
     int i;
 
     for (i = 0; i < (2 << SHIFT); i++) {
-        d->L(i) = (v->L(i) >> 31) ? s->L(i) : 0;
+        r[i] = (v->L(i) >> 31) ? cpu_ldl_data_ra(env, a0 + i * 4, GETPC()) : 0;
+    }
+    for (i = 0; i < (2 << SHIFT); i++) {
+        d->L(i) = r[i];
     }
 }
 
-void glue(helper_vpmaskmovq, SUFFIX)(CPUX86State *env, Reg *d, Reg *v, Reg *s)
+void glue(helper_vpmaskmovq, SUFFIX)(CPUX86State *env, Reg *d, Reg *v,
+                                     target_ulong a0)
 {
+    uint64_t r[1 << SHIFT];
     int i;
 
     for (i = 0; i < (1 << SHIFT); i++) {
-        d->Q(i) = (v->Q(i) >> 63) ? s->Q(i) : 0;
+        r[i] = (v->Q(i) >> 63) ? cpu_ldq_data_ra(env, a0 + i * 8, GETPC()) : 0;
+    }
+    for (i = 0; i < (1 << SHIFT); i++) {
+        d->Q(i) = r[i];
     }
 }
 

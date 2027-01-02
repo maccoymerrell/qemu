@@ -234,8 +234,13 @@ def split_labels(line):
         line = line[match.end():]
 
 
+# PLAN 04 §2.1: "parse the table macros and the `case` labels"
+# An arm is found with the line of its first label: the x86 statements are bound to their
+# arms by line (x86_facts_gen.py).
 def switch_arms(lines):
-    """Every case arm of `lines` in source order: (function, enclosing arms, labels).
+    """Every case arm of `lines` in source order: (function, enclosing arms, labels, line).
+
+    The line is that of the arm's first label, counted from 1.
 
     An arm is a run of case labels with no statement between them; an enclosing arm is given
     as its own list of labels.  Function and nesting are found by the tree's own layout: a
@@ -246,7 +251,7 @@ def switch_arms(lines):
     stack = []          # (indent, labels) of the arms whose switch is still open
     function = pending = None
     reading = False     # the newest arm is still collecting labels
-    for line in lines:
+    for number, line in enumerate(lines, 1):
         indent = len(line) - len(line.lstrip())
         labels, rest = split_labels(line)
         if FUNCTION.match(line):
@@ -261,7 +266,8 @@ def switch_arms(lines):
             while stack and stack[-1][0] >= indent:
                 stack.pop()
             stack.append((indent, []))
-            arms.append((function, [outer for _, outer in stack[:-1]], stack[-1][1]))
+            arms.append((function, [outer for _, outer in stack[:-1]], stack[-1][1],
+                         number))
         if labels:
             stack[-1][1].extend(labels)
         if rest.strip():
@@ -271,20 +277,26 @@ def switch_arms(lines):
     return arms
 
 
-def arm_sites(rel, lines, wanted, functions=None):
-    """One site per case arm with a label `wanted` accepts.
+def arm_site_lines(rel, lines, wanted, functions=None):
+    """One site per case arm with a label `wanted` accepts: (site, line of its first label).
 
     A site is named by its file, its function and its labels, behind the first label of each
     arm that encloses it.  `functions`, when given, limits the search to those functions.
     """
     sites = []
-    for function, enclosing, labels in switch_arms(lines):
+    for function, enclosing, labels, number in switch_arms(lines):
         if functions is not None and function not in functions:
             continue
         if any(wanted(label) for label in labels):
             path = [outer[0] for outer in enclosing] + [','.join(labels)]
-            sites.append(f'{os.path.basename(rel)}:{function}:' + '/'.join(path))
+            name = f'{os.path.basename(rel)}:{function}:' + '/'.join(path)
+            sites.append((name, number))
     return sites
+
+
+def arm_sites(rel, lines, wanted, functions=None):
+    """The sites of `arm_site_lines`, without their lines."""
+    return [site for site, _ in arm_site_lines(rel, lines, wanted, functions)]
 
 
 # ---- decodetree sources ----
@@ -343,15 +355,17 @@ X86_EVENT = re.compile(
 
 
 def x86_rows(lines):
-    """One site per row of the decode tables.
+    """One site per row of the decode tables: (site, line of the row's macro).
 
     A row is named by the table it sits in (behind the function, for a table local to one),
     its position in that table, and the name the row gives.
+    PLAN 04 §2.1: "the rows of `decode-new.c.inc` (`X86_OP_ENTRY*`, `X86_OP_GROUP*`)"
     """
     sites = []
     counts = {}
     function = pending = table = None
-    for match in X86_EVENT.finditer('\n'.join(lines)):
+    text = '\n'.join(lines)
+    for match in X86_EVENT.finditer(text):
         if match.group('function'):
             pending = match.group('function')
         elif match.group('open'):
@@ -365,7 +379,8 @@ def x86_rows(lines):
             if not where:
                 raise Failure(f'decode-new.c.inc: row {match.group("row")} is in no table')
             counts[where] = counts.get(where, 0) + 1
-            sites.append(f'{where}#{counts[where] - 1}:{match.group("row")}')
+            sites.append((f'{where}#{counts[where] - 1}:{match.group("row")}',
+                          text.count('\n', 0, match.start()) + 1))
     return sites
 
 
@@ -375,19 +390,33 @@ X86_LEGACY = ('gen_x87', 'gen_multi0F')
 
 # PLAN 04 §2.1: "the rows of `decode-new.c.inc` (`X86_OP_ENTRY*`, `X86_OP_GROUP*`) plus the
 # legacy `disas_insn` opcode cases still in `translate.c`"
-def sites_x86_64(root):
+def x86_site_lines(root):
+    """Every x86 site, in the order that numbers them: (site, file, line).
+
+    The line is where the site stands in its file: a table row's macro, a switch arm's
+    first label.  The x86 statements are found from it (x86_facts_gen.py), so no line holds
+    two rows.
+    """
     macros = {'TARGET_X86_64': True}
     table = 'target/i386/tcg/decode-new.c.inc'
     rows = x86_rows(code_lines(active_lines(read(root, table), macros)))
     if not rows:
         raise Failure(f'{table}: no table row')
+    if len({line for _, line in rows}) != len(rows):
+        raise Failure(f'{table}: two table rows on one line')
     legacy = 'target/i386/tcg/translate.c'
     lines = code_lines(active_lines(read(root, legacy), macros))
-    arms = arm_sites(legacy, lines, lambda label: label != 'default', X86_LEGACY)
+    arms = arm_site_lines(legacy, lines, lambda label: label != 'default', X86_LEGACY)
     for name in X86_LEGACY:
-        if not any(site.startswith(f'translate.c:{name}:') for site in arms):
+        if not any(site.startswith(f'translate.c:{name}:') for site, _ in arms):
             raise Failure(f'{legacy}: no case arm in {name}')
-    return set(unique(rows + arms))
+    names = unique([site for site, _ in rows + arms])
+    files = [table] * len(rows) + [legacy] * len(arms)
+    return [(name, rel, line) for name, rel, (_, line) in zip(names, files, rows + arms)]
+
+
+def sites_x86_64(root):
+    return {site for site, _, _ in x86_site_lines(root)}
 
 
 def mips_compiled(root):

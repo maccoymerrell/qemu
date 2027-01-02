@@ -376,6 +376,14 @@ def judged(at, case, program, status, said):
                    named and outlived == (case.program in UNENDED or case.close is None),
                    'exit %s; the guest went on behind the program: %s; the run said %r'
                    % (status, outlived, said[:300]))
+    # PLAN 02 §5.2: "each live thread's stack is its own memory, so no two live threads of one
+    # address space enter or leave the kernel at the same stack pointer"
+    # The kernel switches its tasks by loading the stack pointer, which tells the window's
+    # program from every other: nothing meets an alert's condition.  What the guest's other
+    # programs do behind a window still open (a shell that starts another program) is nothing
+    # the trace holds, and no alert of the trace's.
+    raised = [line.strip() for line in said.splitlines() if 'ALERT' in line]
+    at.report.hold('quiet', not raised, '%d alerts %s' % (len(raised), raised[:2]))
     if case.regions:
         composed(at, case, program, said)
         return

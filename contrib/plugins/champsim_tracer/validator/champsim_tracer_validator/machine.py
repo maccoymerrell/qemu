@@ -35,9 +35,28 @@ Effect = collections.namedtuple('Effect', 'dsts loads stores outcome exits')
 # names the bytes that executed"
 Step =collections.namedtuple('Step', 'pc raw dsts loads stores outcome exits')
 
-# One instruction of a program: its assembly text, its size in bytes and what it does:
-# run(machine, thread) returns its Effect.
-Inst = collections.namedtuple('Inst', 'asm size run')
+# One instruction of a program: its assembly text and what it does: run(machine, thread)
+# returns its Effect.  Where it lies and how long it is are the linked program's to say.
+# PLAN 02 §1.7: "bytes that return to an earlier form are that earlier revision again; a record
+# names the bytes that executed"
+Inst = collections.namedtuple('Inst', 'asm run')
+
+
+# An ISA defines some of what an instruction leaves behind and not all of it: a flag it
+# calls undefined is a bit the model does not know, beside the bits it does.
+# PLAN 04 §4.2: "REP/MOPS one entry per iteration (02 §1.4), metaflags reconstruction"
+class Partial:
+    """A value the model knows in part: `known` masks the bits it knows, and it is equal to
+    any recorded value that has them."""
+
+    def __init__(self, value, known):
+        self.value, self.known = value & known, known
+
+    def __eq__(self, other):
+        return isinstance(other, int) and other & self.known == self.value
+
+    def __repr__(self):
+        return 'Partial(0x%x of 0x%x)' % (self.value, self.known)
 
 
 def effect(dsts=(), loads=(), stores=(), outcome=None, exits=False):
@@ -53,6 +72,7 @@ class Thread:
 
     def __init__(self, pc, regs):
         self.pc = pc
+        self.next = pc                  # the address behind the instruction being run
         self.regs = dict(regs)
         self.start_pc, self.start_regs = pc, dict(regs)
         self.steps = []
@@ -67,7 +87,8 @@ class Machine:
         self.mem = dict(image)
         self.code = dict(code)
         self.symbols = symbols
-        self.patches = patches          # a patched PC -> {the bytes written there: Inst}
+        self.patches = patches          # a patched PC -> {the bytes of a form: what
+        #                                 it does and its size, as `code` has them}
         self.pid = pid                  # the id of the process; its threads count on from it
         self.threads = []
         self.output = bytearray()       # what the program wrote to its standard output
@@ -94,27 +115,37 @@ class Machine:
         data = [None] * size if value is None else list((value & MASK).to_bytes(8, 'little'))
         for k in range(size):
             self.mem[addr + k] = data[k]
-        if addr in self.patches:
-            written = self.raw(addr, size)
-            if written not in self.patches[addr]:
-                raise Unmodelled('0x%x is patched with bytes of no variant' % addr)
-            self.code[addr] = self.patches[addr][written]
+        for site, forms in self.patches.items():
+            width = len(next(iter(forms)))
+            if site < addr + size and addr < site + width:
+                self.repatch(site, forms, self.span(site, width))
+
+    def repatch(self, site, forms, written):
+        """The instruction at a patched site after a write that reached it: the form whose
+        bytes it now holds, and none while it holds part of one and part of another."""
+        form = None if None in written else forms.get(bytes(written))
+        if form:
+            self.code[site] = form
+        else:
+            self.code.pop(site, None)
 
     def spawn(self, pc, regs):
         thread = Thread(pc, regs)
         self.threads.append(thread)
         return thread
 
+    # PLAN 02 §0: "Entries are recorded in commit order within each thread"
     def step(self, thread):
-        inst = self.code.get(thread.pc)
-        if inst is None:
+        if thread.pc not in self.code:
             raise Unmodelled('the program reaches 0x%x, which holds no instruction of it'
                              % thread.pc)
-        pc, raw = thread.pc, self.raw(thread.pc, inst.size)
-        did = inst.run(self, thread)
+        run, size = self.code[thread.pc]
+        pc, raw = thread.pc, self.raw(thread.pc, size)
+        thread.next = pc + size
+        did = run(self, thread)
         thread.steps.append(Step(pc, raw, *did))
         thread.done = did.exits
-        thread.pc = did.outcome[1] if did.outcome else pc + inst.size
+        thread.pc = did.outcome[1] if did.outcome else thread.next
 
     # A thread is run to its exit before the next one starts: the generator gives each thread
     # memory of its own, so the order the threads really ran in changes nothing a thread sees.

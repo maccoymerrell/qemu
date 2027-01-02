@@ -13,6 +13,7 @@
 import collections
 import itertools
 
+from .machine import Partial
 from .trace import accesses, outcome, overcounted, rows
 
 # What the cells read of one program: the ISA module, the model machine after its run, the
@@ -279,20 +280,66 @@ def regfiles(ctx, report):
 # none, so no byte."
 def metaflags(ctx, report):
     families = ctx.traces[0].families
-    if ctx.isa.HAS_FLAGS:
-        ctx.isa.metaflags(ctx, report)
-    else:
+    if not ctx.isa.HAS_FLAGS:
         report.hold('metaflags', families['DST_REG'] and not families['METAFLAGS'],
                     '%s has no integer flags register: %d METAFLAGS cells'
                     % (ctx.isa.NAME, families['METAFLAGS']))
+        return
+    names = ctx.traces[0].maps['metaflags']
+    told = judged(ctx, lambda step, x: same_flags(ctx.isa, names, step, x),
+                  lambda step, x: 'REG_FLAGS' in dict(step.dsts))
+    for thread, (_, bad, where, (count,)) in told.items():
+        report.hold('metaflags', count and not bad,
+                    'thread %d: %d instructions write the flags, %d with another canonical '
+                    'byte than theirs or with one and no flags written %s'
+                    % (thread, count, bad, where))
+
+
+# PLAN 02 §9.3: "Carry is the unsigned carry or borrow; parity exists on x86 only and reads 0
+# on AArch64."
+def canonical(isa, names, flags):
+    """The canonical byte of a flags-register value, as far as the model knows the value: a
+    flag under the trace's own name for its bit, and nothing in a bit the ISA has no flag
+    for."""
+    known = flags if isinstance(flags, Partial) else Partial(flags, -1)
+    bits = [(names[name], bit) for name, bit in isa.CANONICAL.items()]
+    return Partial(sum(to for to, bit in bits if known.value & bit),
+                   ~sum(to for to, bit in bits if not known.known & bit))
+
+
+def same_flags(isa, names, step, x):
+    """An instruction that writes the flags carries their canonical byte, and no other
+    instruction carries one."""
+    have, written = x.fields.get(('METAFLAGS', 0)), dict(step.dsts)
+    if 'REG_FLAGS' not in written:
+        return have is None
+    flags = written['REG_FLAGS']
+    return have is not None and (flags is None or canonical(isa, names, flags) == have)
 
 
 # PLAN 02 §1.4: "One body entry per iteration, everywhere: correct path and wrong path alike"
 def selfloop(ctx, report):
-    if ctx.isa.HAS_SELFLOOP:
-        ctx.isa.selfloop(ctx, report)
-    else:
+    if not ctx.isa.HAS_SELFLOOP:
         report.none('selfloop', '%s has no REP string and no MOPS instruction' % ctx.isa.NAME)
+        return
+    further, bad, before = collections.Counter(), collections.Counter(), {}
+    blocks = collections.defaultdict(set)
+    for thread, step, x in aligned(ctx):
+        was = before.get(thread)
+        before[thread] = step
+        if was is None or was.pc != step.pc or was.outcome != (True, step.pc):
+            continue                    # not an iteration behind another of its instruction
+        further[thread] += 1
+        alone = (x.entry.start, x.entry.stop, x.entry.size) == (0, 1, 1)
+        bad[thread] += not alone or x.branch != 'BRANCH_REP'
+        blocks[thread, step.pc, step.raw].add(x.entry.template)
+    for (thread, _, _), named in blocks.items():
+        bad[thread] += len(named) != 1
+    for thread in range(len(ctx.model.threads)):
+        report.hold('selfloop', further[thread] and not bad[thread],
+                    'thread %d: %d iterations behind the first of their instruction, each an '
+                    'entry of its one-instruction block; %d are not, or name more blocks than '
+                    'one' % (thread, further[thread], bad[thread]))
 
 
 # The header's datetime is the wall clock of the run and the one field two runs may differ

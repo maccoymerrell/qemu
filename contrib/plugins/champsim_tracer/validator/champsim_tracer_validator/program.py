@@ -50,11 +50,14 @@ class Builder:
     def bind(self, label):
         self.sections[self.current].append('%s:' % label)
 
-    # Every instruction has a symbol of its own, so its PC is read from the linked program
-    # and the model needs no encoder.
+    # Every instruction has a symbol of its own and one behind it, so its PC and its size are
+    # read from the linked program and the model needs no encoder.
+    # PLAN 02 §1.7: "bytes that return to an earlier form are that earlier revision again; a
+    # record names the bytes that executed"
     def emit(self, insts):
         for inst in insts:
-            self.sections[self.current].append('cv_i%d: %s' % (len(self.insts), inst.asm))
+            n = len(self.insts)
+            self.sections[self.current].append('cv_i%d: %s\ncv_e%d:' % (n, inst.asm, n))
             self.insts.append(inst)
 
     def into(self, section):
@@ -130,7 +133,7 @@ def call(b):
 # PLAN 02 §2: "**Indirect jump, indirect call:** taken, and the target the instruction used."
 def table_jump(b):
     targets, join, table = [b.label() for _ in range(3)], b.label(), b.label('T')
-    b.data += ['%s:' % table] + ['    .dword %s' % target for target in targets]
+    b.data += ['%s:' % table] + ['    .quad %s' % target for target in targets]
     b.emit(b.isa.address(b.isa.POINTER, table, 8 * b.rng.randrange(3)))
     b.emit(b.isa.load_pointer(b.isa.POINTER, b.isa.POINTER, 0))
     b.emit(b.isa.jump_reg(b.isa.POINTER))
@@ -146,6 +149,13 @@ def table_jump(b):
 def atomic(b):
     b.emit(b.isa.offset(b.isa.POINTER, b.isa.BASE, 8 * b.rng.randrange(SLOTS)))
     b.emit(b.isa.atomics(b.rng, b.isa.POINTER, b.isa.SCRATCH))
+
+
+# PLAN 02 §1.4: "One body entry per iteration, everywhere: correct path and wrong path alike"
+def bulk(b):
+    """Bulk-memory instructions on the thread's window, on an ISA that has them."""
+    if b.isa.HAS_SELFLOOP:
+        b.emit(b.isa.bulk(b.rng, b.isa.BASE, WINDOW))
 
 
 # PLAN 02 §3.2: "In user mode the OS services the call outside the trace"
@@ -189,7 +199,7 @@ def spawn(b):
     b.emit(b.isa.jump(over))
     b.bind(child)
     b.emit(b.isa.address(b.isa.BASE, 'cv_arena', WINDOW))
-    for region in (straight, memory, loop, diamond, memory):
+    for region in (straight, memory, loop, diamond, memory, bulk):
         region(b)
     b.emit(b.isa.exit_thread())
     b.bind(over)
@@ -215,10 +225,12 @@ def generate(isa, seed, threads):
     rng = random.Random(seed)
     b = Builder(isa, rng)
     b.bind('_start')
+    b.emit(isa.stack('cv_top'))
     b.emit(isa.address(isa.BASE, 'cv_arena'))
     for reg in isa.SCRATCH:
         b.emit(isa.small(reg, rng.choice(isa.SMALL)))
-    order = list(REGIONS) + [rng.choice(REGIONS) for _ in REGIONS]
+    kinds = REGIONS + ((bulk,) if isa.HAS_SELFLOOP else ())
+    order = list(kinds) + [rng.choice(kinds) for _ in kinds]
     rng.shuffle(order)
     starts = rng.randrange(1, len(order))
     for k, region in enumerate(order):
@@ -242,8 +254,9 @@ def assembly(b):
         lines += b.sections[name]
     lines += ['    .section .cv_patched, "awx", @progbits'] + b.sections['patched']
     lines += ['    .data', '    .balign 8', 'cv_arena:']
-    lines += ['    .dword 0x%016x' % b.rng.getrandbits(64) for _ in range(2 * SLOTS)]
-    lines += ['cv_tid:', '    .dword 0', '    .zero 4096', 'cv_stack:', '    .dword 0'] + b.data
+    lines += ['    .quad 0x%016x' % b.rng.getrandbits(64) for _ in range(2 * SLOTS)]
+    lines += ['cv_tid:', '    .quad 0', '    .zero 4096', 'cv_stack:', '    .quad 0',
+              '    .zero 4096', 'cv_top:', '    .quad 0'] + b.data
     return '\n'.join(lines) + '\n'
 
 
@@ -251,12 +264,15 @@ def assembly(b):
 # to 02"
 def model(b, symbols, image):
     """Run the linked program on the model machine: the Machine, each thread run to its exit."""
-    code = {symbols['cv_i%d' % k]: inst for k, inst in enumerate(b.insts)}
-    patches = {}
-    for site, numbers in b.patches:
-        patches[symbols[site]] = {
-            bytes(image[symbols['cv_i%d' % k] + j] for j in range(b.insts[k].size)): b.insts[k]
-            for k in numbers}
+    def placed(k):
+        """What instruction k does and its size, as the link placed it."""
+        return (b.insts[k].run, symbols['cv_e%d' % k] - symbols['cv_i%d' % k])
+
+    def form(k):
+        return bytes(image[symbols['cv_i%d' % k] + j] for j in range(placed(k)[1]))
+    code = {symbols['cv_i%d' % k]: placed(k) for k in range(len(b.insts))}
+    patches = {symbols[site]: {form(k): placed(k) for k in numbers}
+               for site, numbers in b.patches}
     machine = Machine(image, code, symbols, patches, PID)
     machine.spawn(symbols['_start'], b.isa.initial_registers())
     machine.run(LIMIT)

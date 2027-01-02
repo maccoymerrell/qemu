@@ -25,7 +25,7 @@ from . import build, cells, program, run
 from .machine import Unmodelled
 from .trace import Trace
 
-ISAS = ('riscv64',)
+ISAS = ('riscv64', 'x86_64')
 
 # The programs of a seed: its name, whether it starts a second thread, and how often it is
 # traced.  The one-thread program is traced twice, by the same command line to the letter.

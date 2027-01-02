@@ -27,9 +27,9 @@ ENDS = 4
 Entry = collections.namedtuple('Entry', 'seq template thread start stop flags size')
 
 # One instruction of an entry: its PC, its bytes in hex, the names of its destinations, its
-# fields as {(FAMILY, slot): value}, the entry it is of, and the load and store positions its
-# template states.
-Executed = collections.namedtuple('Executed', 'pc raw dsts fields entry stated')
+# fields as {(FAMILY, slot): value}, the entry it is of, its branch type by name, and the
+# load and store positions its template states.
+Executed = collections.namedtuple('Executed', 'pc raw dsts fields entry branch stated')
 
 
 def rows(path):
@@ -45,6 +45,7 @@ class Trace:
     def __init__(self, path):
         self.path = path
         self.header = {}
+        self.maps = collections.defaultdict(dict)   # an encoding map -> {name: value}
         self.sizes, self.insns = {}, {}             # the dictionary: lengths, instructions
         self.entries = 0                            # the entries of the body
         # thread -> [its instructions, the PC of the last of them, the entry that one is of]
@@ -67,7 +68,7 @@ class Trace:
         elif kind == 'insn':
             self.insns[(row[1], int(row[2]))] = (int(row[3], 16), row[14],
                                                  [name for name in row[9].split(',') if name],
-                                                 (int(row[10]), int(row[11])))
+                                                 row[5], (int(row[10]), int(row[11])))
         elif kind == 'regfile':
             # PLAN 02 §9.4: "each thread's full register file at its first appearance in a
             # segment and wherever its registers change with no instruction to show it"
@@ -81,6 +82,8 @@ class Trace:
             self.count(self.entry(row))
         elif kind == 'cell' and row[2] == '-1':
             self.families[row[5]] += 1
+        elif kind == 'map':
+            self.maps[row[1]][row[3]] = int(row[2])
         elif kind == 'end':
             self.end = int(row[1])
 
@@ -115,8 +118,9 @@ class Trace:
 
     def stream(self, entry, cells):
         for index in range(entry.start, entry.stop) if entry else ():
-            pc, raw, dsts, stated = self.insns.get((entry.template, index), (None, '', [], (0, 0)))
-            yield Executed(pc, raw, dsts, cells.get(index, {}), entry, stated)
+            pc, raw, dsts, branch, stated = self.insns.get((entry.template, index),
+                                                           (None, '', [], '', (0, 0)))
+            yield Executed(pc, raw, dsts, cells.get(index, {}), entry, branch, stated)
 
 
 def accesses(x, side):

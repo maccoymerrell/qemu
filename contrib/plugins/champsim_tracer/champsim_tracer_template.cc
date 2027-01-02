@@ -297,7 +297,13 @@ bool TemplateStore::is_block(Template &tmpl, const std::vector<const Insn *> &bl
 {
     const size_t held = tmpl.insns.size();
 
-    if (held > block.size() || (held < block.size() && tmpl.complete())) {
+    // A template handed to the encoder before its end was decoded is on the wire at the length
+    // it had then, and keeps it: the block of a wrong path that a fetch which would fault cut.
+    // Once the block is known further, it is longer than that template, and the whole block is
+    // another template at this start PC.
+    // PLAN format §6: "is a block whose continuation was never translated, which leaves what was
+    // translated as a template of its own"
+    if (held > block.size() || (held < block.size() && (tmpl.complete() || tmpl.written))) {
         return false;
     }
     if (tmpl.insns.back()->undefined && !tmpl.written) {

@@ -287,6 +287,41 @@ def x86_64_plain(raw):
     return Plain(code[0] < 0x8a, X86_REGISTERS[rm | (rex & 1) << 3], offset, 1)
 
 
+# ---- MIPS ----
+
+MIPS_REGISTERS = names({0: 'REG_ZERO', 29: 'REG_SP', 30: 'REG_FP_REG', 31: 'REG_LR'})
+
+
+def mipsel_privileged(pc):
+    """kseg0 and above: every address useg does not hold."""
+    return pc >= 0x80000000
+
+
+# PLAN 03 §1: "an exception or interrupt vector, an exception return's target"
+def mipsel_vector(kernel, pc, _was):
+    """The offsets the architecture adds to EBase, which is a page's start in kseg0: a TLB
+    refill, any other exception, and with Cause.IV an interrupt, from 0x200 on, each line's
+    IntCtl.VS bytes after the last's, which is a multiple of 0x20.  The kernel puts its vectors
+    in a page no symbol names, and outside its own text."""
+    if not 0x80000000 <= pc < 0xa0000000 or \
+            kernel.at['_stext'][0] <= pc < kernel.at['_etext'][0]:
+        return None
+    if pc & 0xfff in (0, 0x180):
+        return SYNC
+    return ASYNC if pc & 0xfff >= 0x200 and not pc & 0x1f else None
+
+
+def mipsel_plain(raw):
+    """LB to LHU and SB to SW, of an aligned word or less, and the FPU's own."""
+    word = int.from_bytes(raw, 'little')
+    op, base, offset = word >> 26, MIPS_REGISTERS[word >> 21 & 31], signed(word & 0xffff, 16)
+    if op in (0x20, 0x21, 0x23, 0x24, 0x25, 0x31, 0x35):
+        return Plain(False, base, offset, 1)
+    if op in (0x28, 0x29, 0x2b, 0x39, 0x3d):
+        return Plain(True, base, offset, 1)
+    return None
+
+
 # Where each kernel is once for an interrupt taken.  RISC-V's and MIPS's have one function every
 # interrupt goes to; AArch64's table has entries of an interrupt's alone, and x86-64's kernel a
 # function for the device interrupts and a gate for each other.
@@ -352,4 +387,24 @@ TARGETS = {
         bank('REG_VEC', 16) + bank('REG_FPR', 8) + bank('REG_SEG', 6) + ('REG_FLAGS', 'REG_FCSR'),
         ('REG_VEC15', (1 << 128) - 1, KEPT), 'stack', x86_64_taken,
         (0xffffffffff600000,)),                         # the vsyscall page
+    # The P5600 has the hardware page walker; its FPU keeps the 2008 NaN encoding alone, so the
+    # kernel is told to run the root's programs, built for the legacy one.  It is the one 32-bit
+    # core before Release 6 with the walker, it has one virtual processor, and the machine's
+    # coherence manager says it is the only core (GCR_CONFIG.PCORES is 0): whatever -smp says, a
+    # guest finds one processor.
+    'mipsel': Target(
+        'qemu-system-mipsel', ['-M', 'malta', '-cpu', 'P5600', '-m', '256M'], 'ttyS0',
+        'ieee754=relaxed', 'mipsel-linux-gnu-', '$8', ('plat_irq_dispatch',), 13,
+        mipsel_privileged, mipsel_vector, MIPS_REGISTERS, mipsel_plain,
+        ('0c000000', (('REG_SYS', MASK, lambda pc: pc),
+                      ('REG_SYS', 0x1f << 2, lambda pc: 8 << 2))),
+        (), (), None, None, 1,
+        # the core has the vector extension, whose register of a number is the FPU's and more
+        # PLAN 01 §3.4: "two architectural registers share one generic ID **exactly when a consumer
+        # ordering one against the other is right"
+        bank('REG_VEC', 32) + ('REG_ACC0', 'REG_ACCHI0', 'REG_FCSR', 'REG_TLS'),
+        # the low word of the pair, whichever way the unit lays doubles out
+        ('REG_VEC30', 0xffffffff, KEPT & 0xffffffff),
+        'insn:40007000:ffe0ffff:16', function_taken('plat_irq_dispatch'),       # mfc0 $N, $14
+        unmapped=(0x80000000, 0xc0000000)),                                     # kseg0 and kseg1
 }

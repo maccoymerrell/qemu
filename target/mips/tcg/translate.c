@@ -7678,7 +7678,19 @@ static void gen_mtc0(DisasContext *ctx, TCGv arg, int reg, int sel)
             break;
         case CP0_REG05__PWBASE:
             check_pw(ctx);
-            gen_mtc0_store32(arg, offsetof(CPUMIPSState, CP0_PWBase));
+            /*
+             * PLAN 04 §2.3: "MIPS `PWBase` write while the walker is on and
+             * `PWCtl.PWEn` rising"
+             */
+            if (ctx->base.plugin_enabled) {
+                TCGv was = tcg_temp_new();
+
+                tcg_gen_ld_tl(was, tcg_env, offsetof(CPUMIPSState, CP0_PWBase));
+                gen_mtc0_store32(arg, offsetof(CPUMIPSState, CP0_PWBase));
+                gen_helper_plugin_pwbase_written(tcg_env, was);
+            } else {
+                gen_mtc0_store32(arg, offsetof(CPUMIPSState, CP0_PWBase));
+            }
             register_name = "PWBase";
             break;
         case CP0_REG05__PWFIELD:

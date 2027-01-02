@@ -25,6 +25,11 @@
 #include "exec/exec-all.h"
 #include "exec/translation-block.h"
 #include "internal.h"
+/*
+ * PLAN 04 §2.3: "`helper_sret`/`helper_mret`, `helper_eret`) after the new
+ * state is in place"
+ */
+#include "qemu/plugin.h"
 
 /* Specials */
 target_ulong helper_di(CPUMIPSState *env)
@@ -114,6 +119,11 @@ static inline void exception_return(CPUMIPSState *env)
     }
     compute_hflags(env);
     debug_post_eret(env);
+    /*
+     * PLAN 04 §2.3: "`helper_sret`/`helper_mret`, `helper_eret`) after the new
+     * state is in place"
+     */
+    plugin_exc_return(env_cpu(env), env->active_tc.PC);
 }
 
 void helper_eret(CPUMIPSState *env)
@@ -138,6 +148,12 @@ void helper_deret(CPUMIPSState *env)
     mips_env_set_pc(env, env->CP0_DEPC);
 
     debug_post_eret(env);
+    /*
+     * PLAN 04 §2.3: "`helper_sret`/`helper_mret`, `helper_eret`) after the new
+     * state is in place"
+     * DERET returns from a debug exception as ERET returns from the rest.
+     */
+    plugin_exc_return(env_cpu(env), env->active_tc.PC);
 }
 
 void helper_cache(CPUMIPSState *env, target_ulong addr, uint32_t op)

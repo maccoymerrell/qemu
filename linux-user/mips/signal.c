@@ -17,9 +17,14 @@
  *  along with this program; if not, see <http://www.gnu.org/licenses/>.
  */
 #include "qemu/osdep.h"
+/*
+ * PLAN 04 §2.3: "`do_sigreturn`/`do_rt_sigreturn` after the restore"
+ */
+#include "qemu/plugin.h"
 #include "qemu.h"
 #include "user-internals.h"
 #include "signal-common.h"
+#include "fpu_helper.h"
 #include "linux-user/trace.h"
 
 # if defined(TARGET_ABI_MIPSO32)
@@ -134,11 +139,27 @@ static inline void setup_sigcontext(CPUMIPSState *regs,
     for (i = 0; i < 32; ++i) {
         __put_user(regs->active_fpu.fpr[i].d, &sc->sc_fpregs[i]);
     }
+    /*
+     * PLAN 02 §3.4: "`sigreturn` restores the interrupted state. Both are the
+     * OS's doing."
+     * Linux saves the FP control and status register beside the FP
+     * registers, and the return restores it from here.
+     */
+    __put_user(regs->active_fpu.fcr31, &sc->sc_fpc_csr);
 }
 
-static inline void
+/*
+ * PLAN 02 §3.4: "`sigreturn` restores the interrupted state. Both are the
+ * OS's doing."
+ * As Linux restores it, the FP control and status register included: a
+ * cause the handler left whose exception is enabled (an unimplemented
+ * operation's always is) is cleared, and the return answers it with
+ * SIGFPE, the signal this returns.
+ */
+static inline int
 restore_sigcontext(CPUMIPSState *regs, struct target_sigcontext *sc)
 {
+    uint32_t fcsr, pending;
     int i;
 
     __get_user(regs->CP0_EPC, &sc->sc_pc);
@@ -165,6 +186,14 @@ restore_sigcontext(CPUMIPSState *regs, struct target_sigcontext *sc)
     for (i = 0; i < 32; ++i) {
         __get_user(regs->active_fpu.fpr[i].d, &sc->sc_fpregs[i]);
     }
+
+    __get_user(fcsr, &sc->sc_fpc_csr);
+    pending = GET_FP_CAUSE(fcsr) & (GET_FP_ENABLE(fcsr) | 0x20);
+    SET_FP_CAUSE(fcsr, GET_FP_CAUSE(fcsr) & ~pending);
+    regs->active_fpu.fcr31 = (fcsr & regs->active_fpu.fcr31_rw_bitmask) |
+        (regs->active_fpu.fcr31 & ~regs->active_fpu.fcr31_rw_bitmask);
+    restore_fp_status(regs);
+    return pending ? TARGET_SIGFPE : 0;
 }
 
 /*
@@ -242,13 +271,26 @@ give_sigsegv:
     force_sigsegv(sig);
 }
 
+/*
+ * PLAN 04 §2.3: "`do_sigreturn`/`do_rt_sigreturn` after the restore"
+ * The call retired where it was made, and is delivered so before the
+ * registers it leaves are replaced: what the OS then changes is the
+ * event's, for the instruction the thread returns to.  A frame that cannot
+ * be read restores nothing, and the call is delivered where any is.  The
+ * SIGFPE a restored FP control register answers with is delivered behind
+ * the return.
+ * PLAN 02 §3.4: "Each is recorded as a register-file update of every
+ * register the OS changed, plus the redirect to its target."
+ */
 long do_sigreturn(CPUMIPSState *regs)
 {
+    CPUState *cs = env_cpu(regs);
     struct sigframe *frame;
     abi_ulong frame_addr;
     sigset_t blocked;
     target_sigset_t target_set;
-    int i;
+    GByteArray *before;
+    int i, sig;
 
     frame_addr = regs->active_tc.gpr[29];
     trace_user_do_sigreturn(regs, frame_addr);
@@ -262,7 +304,9 @@ long do_sigreturn(CPUMIPSState *regs)
     target_to_host_sigset_internal(&blocked, &target_set);
     set_sigmask(&blocked);
 
-    restore_sigcontext(regs, &frame->sf_sc);
+    plugin_syscall_completed(cs);
+    before = plugin_regfile_snapshot(cs);
+    sig = restore_sigcontext(regs, &frame->sf_sc);
 
 #if 0
     /*
@@ -281,6 +325,11 @@ long do_sigreturn(CPUMIPSState *regs)
     /* I am not sure this is right, but it seems to work
     * maybe a problem with nested signals ? */
     regs->CP0_EPC = 0;
+    unlock_user_struct(frame, frame_addr, 0);
+    plugin_os_transfer(cs, EVENT_SIGRETURN, regs->active_tc.PC, before);
+    if (sig) {
+        force_sig(sig);
+    }
     return -QEMU_ESIGRETURN;
 
 badframe:
@@ -348,11 +397,18 @@ give_sigsegv:
     force_sigsegv(sig);
 }
 
+/*
+ * PLAN 04 §2.3: "`do_sigreturn`/`do_rt_sigreturn` after the restore"
+ * As do_sigreturn, for the frame of a handler with SA_SIGINFO.
+ */
 long do_rt_sigreturn(CPUMIPSState *env)
 {
+    CPUState *cs = env_cpu(env);
     struct target_rt_sigframe *frame;
     abi_ulong frame_addr;
     sigset_t blocked;
+    GByteArray *before;
+    int sig;
 
     frame_addr = env->active_tc.gpr[29];
     trace_user_do_rt_sigreturn(env, frame_addr);
@@ -363,7 +419,9 @@ long do_rt_sigreturn(CPUMIPSState *env)
     target_to_host_sigset(&blocked, &frame->rs_uc.tuc_sigmask);
     set_sigmask(&blocked);
 
-    restore_sigcontext(env, &frame->rs_uc.tuc_mcontext);
+    plugin_syscall_completed(cs);
+    before = plugin_regfile_snapshot(cs);
+    sig = restore_sigcontext(env, &frame->rs_uc.tuc_mcontext);
     target_restore_altstack(&frame->rs_uc.tuc_stack, env);
 
     env->active_tc.PC = env->CP0_EPC;
@@ -371,6 +429,11 @@ long do_rt_sigreturn(CPUMIPSState *env)
     /* I am not sure this is right, but it seems to work
     * maybe a problem with nested signals ? */
     env->CP0_EPC = 0;
+    unlock_user_struct(frame, frame_addr, 0);
+    plugin_os_transfer(cs, EVENT_SIGRETURN, env->active_tc.PC, before);
+    if (sig) {
+        force_sig(sig);
+    }
     return -QEMU_ESIGRETURN;
 
 badframe:

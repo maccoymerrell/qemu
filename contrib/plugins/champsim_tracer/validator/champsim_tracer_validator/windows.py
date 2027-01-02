@@ -35,6 +35,11 @@ INTERVAL = 700                          # of the schedules: not a multiple of a 
 # How much more of the host's memory a run may come to hold for having closed MANY regions than
 # for having closed FEW of the same length, in KiB: about three for each region more.
 FEW, MANY, GROWTH = 100, 1400, 4096
+# The turns of the program a failing compressor is run under: its body is more than the writer's
+# queue holds on every target, so the program cannot reach its end before a failed write is found.
+# PLAN 04 §3.11: "a bounded SPSC queue of buffers; `write(member, buf)` blocks when full"
+LASTING = 40000
+STOPS = '/usr/bin/head -c 4096'         # what a compressor takes that stops reading its member
 
 Setup = collections.namedtuple('Setup', 'cfg out macros report')
 
@@ -390,6 +395,47 @@ def closed_and_gone(at, *_):
                    % (peak[FEW], FEW, peak[MANY], MANY, whole))
 
 
+# PLAN 04 §3.11: "a non-zero status or a short write closes the segment with the write error as
+# its reason and the run exits non-zero"
+# PLAN 02 §8.6: "a write that fails (a full filesystem, a compressor that exits) is reported, and a
+# trace that lost bytes never presents as complete"
+def failing(out, name, takes):
+    """A compressor that fails, in OUT: it reads what `takes` does of a member and exits with a
+    status of its own.  The tracer starts no compressor but one of the names it knows, so it is
+    the zstd of a directory of its own."""
+    os.makedirs(os.path.join(out, name + '.d'))
+    tool = os.path.join(out, name + '.d', 'zstd')
+    with open(tool, 'w') as f:
+        f.write('#!/bin/sh\n%s > /dev/null\nexit 3\n' % takes)
+    os.chmod(tool, 0o755)
+    return tool
+
+
+# PLAN 03 §T9: "a write error is reported and closes the segment with that error as its reason"
+def lost(at, elf, _):
+    """A compressor that fails.  One that stops reading ends the run where the write fails, long
+    before the program's end: the program prints nothing.  One that reads every member whole and
+    then fails is found at the close, behind the program's end.  Either way the segment is closed
+    by the write error and is incomplete, and the run fails and says why."""
+    lasting = os.path.join(at.out, 'lasting')
+    link(at.cfg.isa, at.macros + assembly(at.cfg.isa, turns=LASTING), lasting)
+    for name, takes, program, printed in (('stops', STOPS, lasting, ''),
+                                          ('fails', '/usr/bin/cat', elf, LINE)):
+        at.report.program = 'a compressor that ' + name
+        tool = failing(at.out, name, takes)
+        base = os.path.join(at.out, name)
+        status, _, said, wrong = emulate(
+            at, '%s,outfile=%s,memdata=1,regdata=1,compress=%s' % (at.cfg.plugin, base, tool),
+            program, base)
+        closed = stats(base)
+        at.report.hold('ended', status == 1 and said == printed and 'write error' in wrong,
+                       'exit %d; the program printed %r, the run %r' % (status, said, wrong[-300:]))
+        at.report.hold('close', (closed.get('close'), closed.get('complete')) ==
+                       ('WRITE_ERROR', 'no') and 'write_error' in closed,
+                       'closed by %s, complete: %s, write error: %s'
+                       % (closed.get('close'), closed.get('complete'), closed.get('write_error')))
+
+
 # ---- the marker window's budget, and two threads ----
 
 # PLAN 02 §8.4: "START latches the marker's virtual address and opens the window there for the
@@ -504,7 +550,7 @@ def judge(at):
                    '%d of them inside one of the program\'s'
                    % (oracle.total, sum(lines[0]), len(lines[0]), oracle.split))
     for cell in (icount, cut_short, symbol, simpoint, warm_in_a_loop, unopened, closed_and_gone,
-                 marker):
+                 lost, marker):
         cell(at, elf, oracle)
     threads(at)
 

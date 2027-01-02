@@ -38,8 +38,8 @@ from .system_marks import BOOT_SPACE, must, within, write
 from .trace import Trace, accesses
 from .window_oracle import Oracle, stats
 from .window_program import CALLS, assembly, link
-from .windows import (INTERVAL, Region, Setup, counted, file_of, read, schedule, speculated,
-                      traced)
+from .windows import (INTERVAL, STOPS, Region, Setup, counted, failing, file_of, read, schedule,
+                      speculated, traced)
 from .wrongpath import UNJUDGED, astray, behind, unlinked
 
 # The kernel hands a word of its command line it does not know, cst_case=..., to its init.
@@ -52,7 +52,9 @@ INIT = ('#!/bin/sh\n/bin/mount -t devtmpfs devtmpfs /dev\n'
 UNENDED = {'dies': 'dies', 'off': 'dies', 'again': 'dies'}
 UNMARKED = '#!/bin/sh\nexit 0\n'
 # PLAN 03 §T7: "SHUTDOWN, RESET, CEILING with a window open are the incomplete closes"
-CAUSE = {'CEILING': 'stall_ceiling_any', 'SHUTDOWN': 'shut down', 'RESET': 'was reset'}
+# PLAN 02 §8.6: "a trace that lost bytes never presents as complete"
+CAUSE = {'CEILING': 'stall_ceiling_any', 'SHUTDOWN': 'shut down', 'RESET': 'was reset',
+         'WRITE_ERROR': 'short write'}
 WARMUP, SIMULATION, BUDGET = 900, 1100, 3000
 ENDLESS = 1 << 40                       # a budget no run here meets
 BOUND = 30000000                        # the guest's instructions a stalled run is given
@@ -133,6 +135,11 @@ def boots(total):
         Boot('killed', 'dies', 1, (), ENDLESS, '', 'SHUTDOWN'),
         # PLAN 03 §T7: "close; exit non-zero naming the cause. With no window open: nothing."
         Boot('none', 'none', 1, (), ENDLESS, '', None),
+        # The compressor stops reading: the run ends where the write fails, long before the
+        # program's END.
+        # PLAN 03 §T9: "a write error is reported and closes the segment with that error as its
+        # reason"
+        Boot('lost', 'lasts', 1, (), ENDLESS, '', 'WRITE_ERROR'),
     )
 
 
@@ -190,7 +197,9 @@ def started(args, at, target, initrd, case):
         window += '+simpoints=%s.simpoints+interval=%d+warmup=%d' % (base, INTERVAL, warmup)
     option = '%s,outfile=%s,trace_window=%s,wp=%d,memdata=0,regdata=1%s' % (
         at.cfg.plugin, base, window, case.name in WRONG, case.options)
-    if run.CODECS[at.cfg.compress][0]:
+    if case.close == 'WRITE_ERROR':
+        option += ',compress=' + failing(args.out, case.name, STOPS)
+    elif run.CODECS[at.cfg.compress][0]:
         option += ',compress=' + run.CODECS[at.cfg.compress][0]
     line = ' '.join(['console=%s rdinit=/cstinit panic=-1' % target.console, target.append,
                      'cst_case=' + case.program])

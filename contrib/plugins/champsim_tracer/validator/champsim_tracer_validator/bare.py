@@ -18,6 +18,16 @@
 # PLAN 02 §5.6: "Firmware or hypervisor work entered synchronously from a traced thread (SBI
 # calls, `hvc`/`smc`) is that thread's work one level deeper."
 #
+# AArch64's machine steps a program an instruction at a time: each step's exception is taken
+# behind an instruction that retired.
+# PLAN 02 §3.2: "The instruction retires and the handler runs one level deeper; control returns
+# after the instruction."
+# It then takes two faults, an undefined encoding's and that of a load-exclusive whose doubleword
+# lies across a 16-byte line; its kernel counts the second once more where the syndrome reports
+# the access as the read it is.
+# PLAN 02a §2: "An instruction that raises reports the attempt it made (the faulting access) and
+# that it did not retire"
+#
 # Each runs under the build's qemu-system bare, traced with every handler recorded, and traced
 # with those of faults and of interrupts left out.  The cells judge
 # the build's own decode against the machine's symbols, whose names say what the architecture
@@ -68,6 +78,12 @@ MACHINES = {
                       # a multiboot loader takes the image as a 32-bit one
                       'elf32-i386', '-debugcon', '000007ff', 1, (0xa0000, 0xc0000), HOSTS,
                       '00000003', '00000800'),
+    'aarch64': Machine('qemu-system-aarch64',
+                       ['-M', 'virt', '-cpu', 'max', '-m', '128M', '-display', 'none', '-monitor',
+                        'none', '-semihosting-config', 'enable=on,target=native'],
+                       'aarch64-linux-gnu-',
+                       ['-nostdlib', '-static', '-Wl,--build-id=none', '-Wl,-Ttext=0x40080000',
+                        '-Wl,-N'], None, '-serial', '0000007f', 1, None, (), None, None),
 }
 
 # The machine that switches tasks: the selectors of its tasks' state segments, of the task gate

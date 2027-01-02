@@ -301,6 +301,13 @@ std::string stats_text(const Counters &counters, Close close, const std::string 
     line("unopened_regions", std::to_string(counters.unopened_regions));
     line("static_skips", std::to_string(counters.static_skips));
     line("rerun_sessions", std::to_string(counters.rerun_sessions));
+    // PLAN 02 §8.6: "The memory limit on wrong-path-minted templates frees their state rather
+    // than letting it grow"
+    line("templates_wp_bytes", std::to_string(counters.templates_wp_bytes));
+    line("templates_wp_freed", std::to_string(counters.templates_wp_freed));
+    line("templates_wp_restored", std::to_string(counters.templates_wp_restored));
+    line("decoded_insns", std::to_string(counters.decoded_insns));
+    line("decoded_insns_freed", std::to_string(counters.decoded_insns_freed));
     // PLAN 02 §5.5: "an owner is never guessed from stream position"
     line("devio_requests", std::to_string(counters.devio_requests));
     line("devio_unowned", std::to_string(counters.devio_unowned));

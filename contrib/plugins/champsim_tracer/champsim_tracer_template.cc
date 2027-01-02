@@ -146,12 +146,45 @@ Insn decoded_insn(const RegMap &regs, const InsnFacts &facts, const char *symbol
     return insn;
 }
 
-bool same_regs(const std::vector<RegRef> &a, const std::vector<RegRef> &b)
+// What the decode of an instruction stated, a word at a time and in one order.
+// PLAN 02a §1: "the emulator states, from its own decode rule, the facts that do not change
+// between executions"
+template <typename Word> void stated(const Insn &insn, Word &&word)
 {
-    return std::equal(a.begin(), a.end(), b.begin(), b.end(),
-                      [](const RegRef &x, const RegRef &y) {
-                          return x.id == y.id && x.width == y.width && x.extent == y.extent;
-                      });
+    const auto each = [&word](const auto &list) {
+        word(list.size());
+        for (const auto &value : list) {
+            word(value);
+        }
+    };
+    const auto regs = [&word](const std::vector<RegRef> &list) {
+        word(list.size());
+        for (const RegRef &reg : list) {
+            word(reg.id);
+            word(reg.width);
+            word(reg.extent);
+        }
+    };
+
+    each(insn.bytes);
+    for (uint64_t fact : { uint64_t(insn.opcode), uint64_t(insn.undefined), uint64_t(insn.atomic),
+                           uint64_t(insn.kind), uint64_t(insn.flags),
+                           uint64_t(insn.has_static_target), insn.static_target,
+                           uint64_t(insn.delay_slot), uint64_t(insn.slot_follows),
+                           uint64_t(insn.has_imm), uint64_t(insn.imm), uint64_t(insn.n_loads),
+                           uint64_t(insn.n_stores), uint64_t(insn.dep.limbs),
+                           uint64_t(insn.has_vec), uint64_t(insn.vec.elem_width),
+                           uint64_t(insn.vec.lane_parallel) }) {
+        word(fact);
+    }
+    regs(insn.src);
+    regs(insn.dst);
+    each(insn.dep.dst_dep);
+    each(insn.dep.store_data_dep);
+    each(insn.dep.load_addr_dep);
+    each(insn.dep.store_addr_dep);
+    each(insn.vec.lanes_per_operand);
+    each(insn.vec.pos_operand);
 }
 
 // Whether two decodes at one PC are one instruction: the same bytes, and the same stated of
@@ -162,34 +195,44 @@ bool same_regs(const std::vector<RegRef> &a, const std::vector<RegRef> &b)
 // PLAN 02 §1.7: "revision again; a record names the bytes that executed"
 bool same_decode(const Insn &a, const Insn &b)
 {
-    return a.bytes == b.bytes && a.opcode == b.opcode && a.undefined == b.undefined &&
-           a.atomic == b.atomic && a.kind == b.kind && a.flags == b.flags &&
-           a.has_static_target == b.has_static_target && a.static_target == b.static_target &&
-           a.delay_slot == b.delay_slot && a.slot_follows == b.slot_follows &&
-           same_regs(a.src, b.src) && same_regs(a.dst, b.dst) &&
-           a.has_imm == b.has_imm && a.imm == b.imm &&
-           a.n_loads == b.n_loads && a.n_stores == b.n_stores &&
-           a.dep.limbs == b.dep.limbs && a.dep.dst_dep == b.dep.dst_dep &&
-           a.dep.store_data_dep == b.dep.store_data_dep &&
-           a.dep.load_addr_dep == b.dep.load_addr_dep &&
-           a.dep.store_addr_dep == b.dep.store_addr_dep &&
-           a.has_vec == b.has_vec && a.vec.elem_width == b.vec.elem_width &&
-           a.vec.lane_parallel == b.vec.lane_parallel &&
-           a.vec.lanes_per_operand == b.vec.lanes_per_operand &&
-           a.vec.pos_operand == b.vec.pos_operand;
+    std::vector<uint64_t> of_a;
+    std::vector<uint64_t> of_b;
+
+    stated(a, [&of_a](uint64_t fact) { of_a.push_back(fact); });
+    stated(b, [&of_b](uint64_t fact) { of_b.push_back(fact); });
+    return of_a == of_b;
 }
 
+// What a template that gave its content up is known by: of what the decodes of the block's
+// instructions stated, so that a block is that template exactly where its instructions would
+// have been the template's own.
 // PLAN 03 §T2: "of insns' bytes; survives when insns are dropped (memory limit)"
-uint64_t hash_of(const Template &tmpl)
+uint64_t hash_of(const std::vector<const Insn *> &block)
 {
-    uint64_t hash = 0xcbf29ce484222325ull;      // FNV-1a, 64 bits
+    uint64_t hash = 0xcbf29ce484222325ull;      // FNV-1a, 64 bits, a byte at a time
 
-    for (const Insn *insn : tmpl.insns) {
-        for (uint8_t byte : insn->bytes) {
-            hash = (hash ^ byte) * 0x100000001b3ull;
-        }
+    for (const Insn *insn : block) {
+        stated(*insn, [&hash](uint64_t fact) {
+            for (int byte = 0; byte < 8; byte++) {
+                hash = (hash ^ (fact >> (8 * byte) & 0xff)) * 0x100000001b3ull;
+            }
+        });
     }
     return hash;
+}
+
+// The host memory one instruction of the log takes.
+// PLAN 03 §T2: "if `origin == WP`, add the template's size to `wp_bytes`"
+uint64_t size_of(const Insn &insn)
+{
+    const Dep &dep = insn.dep;
+    const size_t masks = dep.dst_dep.capacity() + dep.store_data_dep.capacity() +
+                         dep.load_addr_dep.capacity() + dep.store_addr_dep.capacity();
+
+    return sizeof(Insn) + insn.bytes.capacity() +
+           (insn.src.capacity() + insn.dst.capacity()) * sizeof(RegRef) +
+           masks * sizeof(uint64_t) + insn.vec.lanes_per_operand.capacity() +
+           insn.vec.pos_operand.capacity() * sizeof(uint16_t);
 }
 
 // The target's registers under their generic ids, made once the target's name is known.
@@ -202,55 +245,87 @@ const RegMap &reg_map()
 
 } // namespace
 
-const Insn *Decoded::put(Insn &&insn)
+// The log holds at a PC what the correct path has there, most recent first, and behind that
+// what only a session decoded.  A session's decode takes no place among the correct path's:
+// the blocks the log is asked for are the correct path's (`newest`), so that neither a wrong
+// path nor the freeing of what one decoded reaches a name the correct path gives.
+// PLAN 02 §9.5: "turning the wrong path on, `wpdepth`, host code size and host load change
+// nothing on the correct path"
+const Insn *Decoded::put(Insn &&insn, bool committed)
 {
-    std::vector<Insn *> &list = at[insn.pc];
-    auto same = std::find_if(list.begin(), list.end(), [&insn](const Insn *known) {
-        return same_decode(*known, insn);
-    });
+    std::vector<std::unique_ptr<Insn>> &list = at[insn.pc];
+    auto same = std::find_if(list.begin(), list.end(),
+                             [&insn](const std::unique_ptr<Insn> &known) {
+                                 return same_decode(*known, insn);
+                             });
 
-    // Where another decode was the most recent here, a block that runs through this PC may run
-    // on to where nothing was decoded yet.
-    // PLAN 02 §1.7: "Changed bytes under a block's start PC mint a new revision of that block"
-    if (!list.empty() && same != list.begin()) {
-        changes++;
-    }
-    if (same != list.end()) {
+    if (same == list.end()) {
+        same = list.insert(list.end(), std::make_unique<Insn>(std::move(insn)));
+        insns++;
+    } else if ((*same)->symbol == nullptr) {
         // the instruction may have been decoded first for a block that runs into it
-        if ((*same)->symbol == nullptr) {
-            (*same)->symbol = insn.symbol;
-        }
-        std::rotate(list.begin(), same, same + 1);
-    } else {
-        insns.push_back(std::move(insn));
-        list.insert(list.begin(), &insns.back());
+        (*same)->symbol = insn.symbol;
     }
-    return list.front();
+    const Insn *held = same->get();
+
+    if (committed) {
+        renew(held);
+    }
+    return held;
 }
 
+// Where another decode was the correct path's most recent here, a block that runs through
+// this PC may run on to where nothing was decoded yet.
+// PLAN 02 §1.7: "Changed bytes under a block's start PC mint a new revision of that block"
 void Decoded::renew(const Insn *insn)
 {
-    std::vector<Insn *> &list = at[insn->pc];
-    auto held = std::find(list.begin(), list.end(), insn);
+    // it is the most recent already, and no decode has taken another's place since
+    if (insn->newest_at == changes) {
+        return;
+    }
+    std::vector<std::unique_ptr<Insn>> &list = at[insn->pc];
+    auto held = std::find_if(list.begin(), list.end(),
+                             [insn](const std::unique_ptr<Insn> &known) {
+                                 return known.get() == insn;
+                             });
 
-    if (held != list.begin() && held != list.end()) {
-        std::rotate(list.begin(), held, held + 1);
+    if (held == list.end()) {
+        return;
+    }
+    if (held != list.begin() && list.front()->committed) {
         changes++;
     }
+    insn->committed = true;
+    std::rotate(list.begin(), held, held + 1);
+    insn->newest_at = changes;
 }
 
-std::vector<const Insn *> Decoded::block(uint64_t start_pc, bool slot) const
+// PLAN 02 §0: "its extent follows from its bytes, it is never minted at another length"
+void Decoded::block(uint64_t start_pc, bool slot, std::vector<const Insn *> &into) const
 {
-    std::vector<const Insn *> insns;
-
-    for (const Insn *insn = newest(start_pc, slot); insn != nullptr;
-         insn = newest(insn->next_pc(), insn->slot_follows)) {
-        insns.push_back(insn);
+    into.clear();
+    for (const Insn *insn = newest(start_pc, slot); insn != nullptr; insn = behind(insn)) {
+        into.push_back(insn);
         if (insn->ends_block()) {
             break;
         }
     }
-    return insns;
+}
+
+// The correct path's decodes at a PC come to the front one at a time, and each that takes
+// another's place there is counted: what was found most recent behind an instruction is so
+// still while the count stands.  Where nothing was found, something may be by now.
+// PLAN 03 §4: "The hot path is `T3.after`; everything else runs per block, per event or per
+// excursion."
+const Insn *Decoded::behind(const Insn *insn) const
+{
+    const uint32_t now = changes;
+
+    if (insn->behind_at != now) {
+        insn->behind = newest(insn->next_pc(), insn->slot_follows);
+        insn->behind_at = insn->behind != nullptr ? now : 0;
+    }
+    return insn->behind;
 }
 
 const Insn *Decoded::newest(uint64_t pc, bool slot) const
@@ -261,8 +336,32 @@ const Insn *Decoded::newest(uint64_t pc, bool slot) const
         return nullptr;
     }
     auto held = std::find_if(found->second.begin(), found->second.end(),
-                             [slot](const Insn *insn) { return insn->delay_slot == slot; });
-    return held != found->second.end() ? *held : nullptr;
+                             [slot](const std::unique_ptr<Insn> &insn) {
+                                 return insn->committed && insn->delay_slot == slot;
+                             });
+    return held != found->second.end() ? held->get() : nullptr;
+}
+
+// PLAN 02 §8.6: "a block whose state was freed is the same template when seen again, and nothing
+// on the correct path changes"
+void Decoded::sweep()
+{
+    for (auto held = at.begin(); held != at.end();) {
+        std::vector<std::unique_ptr<Insn>> &list = held->second;
+        const size_t had = list.size();
+
+        list.erase(std::remove_if(list.begin(), list.end(),
+                                  [](const std::unique_ptr<Insn> &insn) {
+                                      return !insn->committed && !insn->kept;
+                                  }),
+                   list.end());
+        freed += had - list.size();
+        insns -= had - list.size();
+        for (const std::unique_ptr<Insn> &insn : list) {
+            insn->kept = false;
+        }
+        held = list.empty() ? at.erase(held) : std::next(held);
+    }
 }
 
 bool Template::complete() const
@@ -317,6 +416,23 @@ bool TemplateStore::is_block(Template &tmpl, const std::vector<const Insn *> &bl
     return std::equal(tmpl.insns.begin(), tmpl.insns.end(), block.begin());
 }
 
+// The template has the block's instructions, and a wrong-path-minted one its size among the
+// store's.
+// PLAN 03 §T2: "if `origin == WP`, add the template's size to `wp_bytes`"
+void TemplateStore::hold(Template &tmpl, const std::vector<const Insn *> &block)
+{
+    tmpl.insns.assign(block.begin(), block.end());
+    if (tmpl.origin != Origin::WP) {
+        return;
+    }
+    wp_bytes -= tmpl.bytes;
+    tmpl.bytes = sizeof(Template) + tmpl.insns.capacity() * sizeof(const Insn *);
+    for (const Insn *insn : tmpl.insns) {
+        tmpl.bytes += size_of(*insn);
+    }
+    wp_bytes += tmpl.bytes;
+}
+
 // 03 T2.4 and T2.5: a template whose end was not decoded takes the rest of its block, up to its
 // terminator and the terminator's slot, or as far as the block is decoded now.
 // PLAN 03 §T2: "the template is complete; compute `hash`; `by_terminator[terminator pc] +=
@@ -326,11 +442,10 @@ void TemplateStore::complete_with(Template &tmpl, const std::vector<const Insn *
     if (tmpl.insns.size() == block.size()) {
         return;
     }
-    tmpl.insns.assign(block.begin(), block.end());
+    hold(tmpl, block);
     if (!tmpl.complete()) {
         return;
     }
-    tmpl.hash = hash_of(tmpl);
     if (const Insn *terminator = tmpl.terminator()) {
         by_terminator[terminator->pc].push_back(&tmpl);
     }
@@ -351,11 +466,22 @@ Template *TemplateStore::find_or_create(uint64_t start_pc, const std::vector<con
     // PLAN 02 §9.2: "Nothing is executed: a minted template is exactly a block that never ran,
     // with no entry and no flag."
     for (Template *known : revisions) {
-        if (known->origin != Origin::STATIC && known->system == system &&
-            is_block(*known, block)) {
-            complete_with(*known, block);
-            return known;
+        if (known->origin == Origin::STATIC || known->system != system) {
+            continue;
         }
+        // PLAN 04 §3.3: "compare `bytes` against each revision's `insns` bytes (or `hash` when the
+        // content was dropped)"
+        if (known->insns.empty() && known->length == block.size() &&
+            known->hash == hash_of(block)) {
+            hold(*known, block);
+            restored++;
+        } else if (!known->insns.empty() && is_block(*known, block)) {
+            complete_with(*known, block);
+        } else {
+            continue;
+        }
+        known->flying++;
+        return known;
     }
 
     auto made = std::make_unique<Template>();
@@ -371,6 +497,9 @@ Template *TemplateStore::find_or_create(uint64_t start_pc, const std::vector<con
     by_id[tmpl->id] = std::move(made);
     revisions.insert(revisions.begin(), tmpl);
     complete_with(*tmpl, block);
+    // A minted template is named by no entry.
+    // PLAN 03 §T2: "drop `insns` of written WP templates (keep `start_pc`, `hash`, `id`)"
+    tmpl->flying = origin == Origin::STATIC ? 0 : 1;
     return tmpl;
 }
 
@@ -405,6 +534,69 @@ bool TemplateStore::shadowed(const Template &tmpl) const
            std::any_of(revisions.begin(), revisions.end(), [](const Template *revision) {
                return revision->origin != Origin::STATIC;
            });
+}
+
+// PLAN 03 §T2: "drop `insns` of written WP templates (keep `start_pc`, `hash`, `id`)"
+bool TemplateStore::drop()
+{
+    const uint64_t before = freed;
+
+    if (wp_limit == 0 || wp_bytes <= wp_limit) {
+        return false;
+    }
+    for (const auto &held : by_id) {
+        Template &tmpl = *held.second;
+
+        // PLAN 03 §T2: "so dropping content afterwards loses nothing on the wire"
+        if (tmpl.origin != Origin::WP || !tmpl.written || tmpl.flying != 0 ||
+            tmpl.insns.empty()) {
+            continue;
+        }
+        tmpl.hash = hash_of(tmpl.insns);
+        tmpl.length = static_cast<uint32_t>(tmpl.insns.size());
+        std::vector<const Insn *>().swap(tmpl.insns);
+        wp_bytes -= tmpl.bytes;
+        tmpl.bytes = 0;
+        freed++;
+    }
+    return freed != before;
+}
+
+void TemplateStore::keep() const
+{
+    for (const auto &held : by_id) {
+        for (const Insn *insn : held.second->insns) {
+            insn->kept = true;
+        }
+    }
+}
+
+thread_local bool session_translates = false;
+
+// PLAN 02 §10: "a host-memory backstop for executable data pages (MIPS kseg0, NX off); it must
+// change nothing on the wire"
+void reclaim(qemu_plugin_id_t)
+{
+    Tracer &state = tracer();
+    std::lock_guard<std::mutex> hold(state.lock);
+    bool dropped = false;
+
+    for (const auto *segments : { &state.segments, &state.awaited }) {
+        for (const std::unique_ptr<Segment> &segment : *segments) {
+            dropped |= segment->store.drop();
+        }
+    }
+    if (!dropped) {
+        return;
+    }
+    // What a template of any segment still has is kept, a block's that another shares too;
+    // the rest of what only sessions decoded goes.
+    for (const auto *segments : { &state.segments, &state.awaited }) {
+        for (const std::unique_ptr<Segment> &segment : *segments) {
+            segment->store.keep();
+        }
+    }
+    state.decoded.sweep();
 }
 
 namespace {
@@ -532,7 +724,8 @@ void translate(qemu_plugin_id_t, struct qemu_plugin_tb *tb)
         // PLAN 03 §T2: "Append `f` as an `Insn` (`opcode = Vocab[f.word]`) to the template"
         const Insn *logged = state.decoded.put(decoded_insn(reg_map(),
                                                             *qemu_plugin_insn_facts(insn),
-                                                            qemu_plugin_insn_symbol(insn)));
+                                                            qemu_plugin_insn_symbol(insn)),
+                                               !session_translates);
 
         decoded.push_back(logged);
         // The callbacks are keyed by the log's instruction, which never moves.  The block and
@@ -577,7 +770,7 @@ void translate(qemu_plugin_id_t, struct qemu_plugin_tb *tb)
 void decoded_at(const InsnFacts *facts, size_t n)
 {
     for (size_t i = 0; i < n; i++) {
-        tracer().decoded.put(decoded_insn(reg_map(), facts[i], nullptr));
+        tracer().decoded.put(decoded_insn(reg_map(), facts[i], nullptr), true);
     }
 }
 

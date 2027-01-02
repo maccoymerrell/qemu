@@ -95,6 +95,14 @@ void write_entry(Segment &segment, const Entry &entry)
     if (rate != 0 && ++state.observations[entry.tmpl->id] % rate == 0) {
         segment.encoder->iframe(entry);
     }
+    // Written, the entry reads its templates no more.
+    // PLAN 03 §T2: "drop `insns` of written WP templates (keep `start_pc`, `hash`, `id`)"
+    entry.tmpl->flying--;
+    if (entry.wrong_path) {
+        for (const Entry &block : entry.wrong_path->blocks) {
+            block.tmpl->flying--;
+        }
+    }
 }
 
 // A register file names its thread itself; only one that opens the body needs the context

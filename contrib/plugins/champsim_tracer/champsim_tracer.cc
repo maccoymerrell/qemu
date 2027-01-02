@@ -324,6 +324,7 @@ const FlagField FLAG_FIELDS[] = {
 const CountField COUNT_FIELDS[] = {
     { "wpdepth", &Options::wpdepth },
     { "histogram", &Options::histogram },
+    { "wp_template_limit", &Options::wp_template_limit },
     { "iframe_rate", &Options::iframe_rate },
     { "latch_timeout", &Options::latch_timeout },
     { "latch_idle_insns", &Options::latch_idle_insns },
@@ -665,6 +666,8 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_install(qemu_plugin_id_t id, const qemu_info_
     // Every other part's registration is added by the part's own commit.
     qemu_plugin_register_vcpu_init_cb(id, vcpu_init);
     qemu_plugin_register_vcpu_tb_trans_cb(id, translate);
+    // PLAN 03 §6: "the memory limit drops written WP template content; no TB flush"
+    qemu_plugin_register_flush_cb(id, reclaim);
     // PLAN 03 §P3: "The queue never drops. The plugin drains at the start of every `after`"
     qemu_plugin_register_vcpu_events_waiting_cb(id, waiting);
     // PLAN 04 §3.1: "`atexit`/`vm_shutdown`/`vm_reset` (T7 closes)"

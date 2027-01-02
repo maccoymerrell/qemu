@@ -168,6 +168,10 @@ struct Options {
     bool wp_memdata = false;                // memdata's value unless given
     bool wp_regdata = false;                // regdata's value unless given
     uint64_t histogram = 0;                 // buckets; 0: none
+    // The bytes of wrong-path-minted templates a segment holds before those on the wire give
+    // their content up; 0: no limit.  A named option: nothing reaches the tracer unnamed.
+    // PLAN 04 §0.4: "No environment variable changes behaviour (02 §8.6, 02a §10)."
+    uint64_t wp_template_limit = 256ull << 20;
     bool faults = true;
     bool interrupts = false;
     bool devio = true;

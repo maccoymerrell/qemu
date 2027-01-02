@@ -225,6 +225,7 @@ void decode_block(std::unique_lock<std::mutex> &hold, unsigned int vcpu, uint64_
                   bool slot, bool again)
 {
     Decoded &log = tracer().decoded;
+    std::vector<const Insn *> &block = vcpu_of(vcpu).build.block;
     InsnFacts facts[32];
 
     if (again && !slot) {
@@ -234,8 +235,8 @@ void decode_block(std::unique_lock<std::mutex> &hold, unsigned int vcpu, uint64_
         hold.lock();
         decoded_at(facts, n > 0 ? static_cast<size_t>(n) : 0);
     }
-    for (std::vector<const Insn *> block = log.block(start, slot);
-         !block.empty() && !block.back()->ends_block(); block = log.block(start, slot)) {
+    for (log.block(start, slot, block); !block.empty() && !block.back()->ends_block();
+         log.block(start, slot, block)) {
         const Insn *last = block.back();
         const int after = last->slot_follows ? 1 : 0;
 
@@ -275,13 +276,13 @@ void name_block(std::unique_lock<std::mutex> &hold, unsigned int vcpu, const Ins
     log.renew(insn);
     decode_block(hold, vcpu, build.start_pc, slot, insn->whole_at != log.changes);
     log.renew(insn);
-    build.block = log.block(build.start_pc, slot);
+    log.block(build.start_pc, slot, build.block);
     if (build.block.size() <= build.index || build.block[build.index] != insn) {
         build.start_pc = insn->pc;
         build.index = 0;
         build.system = build.tb_system;
         decode_block(hold, vcpu, insn->pc, insn->delay_slot, false);
-        build.block = log.block(insn->pc, insn->delay_slot);
+        log.block(insn->pc, insn->delay_slot, build.block);
     }
     insn->whole_at = log.changes.load();
 }
@@ -645,7 +646,7 @@ void decode_whole(unsigned int vcpu)
     std::lock_guard<std::mutex> hold(tracer().lock);
 
     for (size_t i = again; i < rest.size(); i++) {
-        block.push_back(tracer().decoded.put(std::move(rest[i])));
+        block.push_back(tracer().decoded.put(std::move(rest[i]), false));
     }
 }
 

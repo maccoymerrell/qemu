@@ -135,12 +135,16 @@ void leave(Vcpu &self, Session session)
 }
 
 // One more session that ended by RERUN, counted in the segment its excursion is recorded in.
+// Nothing of it is written, so its blocks read their templates no more (`Template::flying`).
 // PLAN 04 §3.12: "(overflowed access slots, excluded handlers, alerts, unopened regions,
 // static-template skips, rerun sessions, …)"
-void count_rerun(const Vcpu &self)
+void count_rerun(const Vcpu &self, const Entry::WrongPath &wp)
 {
     std::lock_guard<std::mutex> hold(tracer().lock);
 
+    for (const Entry &block : wp.blocks) {
+        block.tmpl->flying--;
+    }
     if (Segment *segment = taking(self.build.recorded)) {
         segment->counters.rerun_sessions++;
     }
@@ -242,7 +246,12 @@ bool excursion(unsigned int vcpu, Entry &entry, uint64_t start)
     self.build.session = session;
     self.build.wrong_path = &wp;
     for (size_t had = 0;; had = wp.blocks.size()) {
+        // A session translates here and nowhere else, and what it decodes is not the correct
+        // path's.
+        // PLAN 03 §T6: "templates first seen here are created with `origin = WP`"
+        session_translates = true;
         result = qemu_plugin_spec_exec_block(session, left(used));
+        session_translates = false;
         used += result.insns_executed;
         if (result.ended_by == SPEC_END_RERUN ||
             !goes_on(vcpu, session, wp, result, used, had, priv)) {
@@ -251,7 +260,7 @@ bool excursion(unsigned int vcpu, Entry &entry, uint64_t start)
     }
     leave(self, session);
     if (result.ended_by == SPEC_END_RERUN) {
-        count_rerun(self);
+        count_rerun(self, wp);
         return false;
     }
     entry.wrong_path = std::move(wp);

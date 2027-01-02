@@ -125,6 +125,24 @@ struct Insn {
     // Decoded::changes when an entry last opened at this instruction with the log holding the
     // block of the context that ran it: no decode has taken another's place since.
     mutable Count whole_at;
+    // What the log last found of this one, each with Decoded::changes then: the correct path's
+    // most recent decode behind it in its block, and that it is itself the most recent at its
+    // PC.  Both stand while no decode has taken another's place since.  The log's, read and
+    // written as the log is.
+    // PLAN 03 §4: "The hot path is `T3.after`; everything else runs per block, per event or per
+    // excursion."
+    mutable const Insn *behind = nullptr;
+    mutable uint32_t behind_at = 0;
+    mutable uint32_t newest_at = 0;
+    // Whether the correct path has it: a translation outside a session made it, the correct
+    // path decoded it for a block of its own, or it executed there.  Such an instruction is
+    // the program's code and is never freed: the emulator's pending callback, a vCPU's open
+    // block and a cut hold it by address across a flush of the translations.  `kept`
+    // stands, during a reclaim, on one a template still has.
+    // PLAN 02 §8.6: "The memory limit on wrong-path-minted templates frees their state rather
+    // than letting it grow"
+    mutable bool committed = false;
+    mutable bool kept = false;
 
     uint64_t next_pc() const { return pc + bytes.size(); }
     // PLAN 03 §T2: "If `f.kind != NONE` and no delay slot follows it (MIPS branches and jumps
@@ -134,7 +152,8 @@ struct Insn {
 };
 
 // Every decode of the run, by PC.  The list at a PC holds one instruction per distinct decode
-// of the bytes there, the most recent first.
+// of the bytes there: the correct path's, the most recent first, and behind them what only a
+// session decoded, which the log's blocks never hold.
 // PLAN 02 §1.7: "bytes that return to an earlier form are that earlier revision again"
 //
 // The log is one for every address space, and two programs may have other code at one address:
@@ -152,24 +171,37 @@ struct Insn {
 // The same bytes at one PC are two decodes as well where the CPU ran them in two modes, and
 // the decode rule states other registers or positions of them in each.
 struct Decoded {
-    std::deque<Insn> insns;                 // a deque: an Insn never moves once it is in
-    std::unordered_map<uint64_t, std::vector<Insn *>> at;
+    // Each instruction is held singly: one never moves once it is in, and one can be freed.
+    std::unordered_map<uint64_t, std::vector<std::unique_ptr<Insn>>> at;
     Count changes = 1;                      // how often a decode took another's place at its PC
+    uint64_t insns = 0;                     // the instructions held
+    uint64_t freed = 0;                     // the instructions sweeps freed, over the run
 
     // The log's instruction for this decode: the one already held where the bytes at its PC
-    // decoded to the same before, a new one otherwise; either way the most recent at its PC.
-    const Insn *put(Insn &&insn);
-    // `insn` executes: the bytes at its PC are its own, and it is the most recent decode there.
+    // decoded to the same before, a new one otherwise.  Where `committed` it is the correct
+    // path's from here on and the most recent of the correct path's at its PC (`renew`); a
+    // session's decode is the most recent of nothing.
+    const Insn *put(Insn &&insn, bool committed);
+    // Free what only sessions decoded and no template still has (`kept`).  What the correct
+    // path has stays as it is, so the log answers the same before and after.
+    // PLAN 02 §8.6: "a block whose state was freed is the same template when seen again, and
+    // nothing on the correct path changes"
+    void sweep();
+    // `insn` executes on the correct path: the bytes at its PC are its own, and it is the
+    // correct path's most recent decode there.
     // PLAN 02 §1.7: "revision again; a record names the bytes that executed"
     void renew(const Insn *insn);
-    // The most recent decode at `pc` as a delay slot (`slot`) or as none; null where nothing
-    // was decoded so.
+    // The correct path's most recent decode at `pc` as a delay slot (`slot`) or as none; null
+    // where it has none.
     const Insn *newest(uint64_t pc, bool slot) const;
     // The block that starts at `start_pc`, its first instruction a delay slot or not as `slot`
     // says: the most recent decodes in order, to the one that ends the block, or as far as
     // anything was decoded.  Empty where nothing was decoded at `start_pc`.
     // PLAN 02 §0: "its extent follows from its bytes, it is never minted at another length"
-    std::vector<const Insn *> block(uint64_t start_pc, bool slot) const;
+    void block(uint64_t start_pc, bool slot, std::vector<const Insn *> &into) const;
+    // The correct path's most recent decode where a block goes on behind `insn`; null where it
+    // has none.
+    const Insn *behind(const Insn *insn) const;
 };
 
 enum class Origin : uint8_t { CP, WP, STATIC };
@@ -196,10 +228,21 @@ struct Template {
     // PLAN 02 §6.2: "the target this branch PC has gone to most often on the correct path other
     // than *t*; a tie goes to the earliest observed"
     std::vector<uint64_t> met;
+    // Of what the decodes of its instructions stated, their bytes among it (the bytes alone do
+    // not say which instruction a decode is): made where the template gives its content up,
+    // and with `length`, the number of its instructions then, what its block is known by until
+    // the content is back.
     // PLAN 03 §T2: "of insns' bytes; survives when insns are dropped (memory limit)"
     uint64_t hash = 0;
+    uint32_t length = 0;
+    uint64_t bytes = 0;                     // what it adds to the store's `wp_bytes`
+    // The entries that name it and are not written yet: its content is theirs to read.
+    uint32_t flying = 0;
     Origin origin = Origin::CP;
     bool written = false;                   // handed to the encoder (T9)
+
+    // The number of its instructions, whether it holds their content or gave it up.
+    size_t size() const { return insns.empty() ? length : insns.size(); }
 
     // PLAN 03 §T2: "complete when the last insn's kind != NONE (and its slot, if any, is in)"
     bool complete() const;
@@ -234,8 +277,11 @@ struct TemplateStore {
     uint32_t next_id = 1;                   // executed templates: 1, 2, 3, ...
     // PLAN 03 §T2: "STATIC templates: from a high base, written at close (02 §9.2)"
     uint32_t next_static_id = STATIC_ID_BASE;
+    // PLAN 03 §T2: "if `origin == WP`, add the template's size to `wp_bytes`"
     uint64_t wp_bytes = 0;                  // size of the wrong-path-minted templates held
-    uint64_t wp_limit = 0;                  // the memory limit on them (02 §8.6)
+    uint64_t wp_limit = 0;                  // the memory limit on them (02 §8.6); 0: none
+    uint64_t freed = 0;                     // templates that gave their content up
+    uint64_t restored = 0;                  // those of them a block was seen again as
     // The instructions of the blocks that never executed.  A decode made for one enters no log
     // of the run's, so what the run decodes, and what it records, is the same with or without.
     // PLAN 02 §9.2: "Its id comes from above the executed blocks', so the body is byte-identical
@@ -259,6 +305,11 @@ struct TemplateStore {
     // PLAN 03 §T2: "a revision whose bytes match the bytes at `f.pc` exists and is complete,
     // select it"
     // PLAN 02 §3.1: "completed under the same id when the rest is fetched"
+    // A revision that gave its content up is the block where it had as many instructions and
+    // their decodes stated the same (`hash`): it takes the block's instructions back, under
+    // its id.  The caller's entry names the template from here until it is written (`flying`).
+    // PLAN 04 §3.3: "compare `bytes` against each revision's `insns` bytes (or `hash` when the
+    // content was dropped)"
     // PLAN 03 §T2: "`by_terminator[terminator pc] += template`; `system`, `symbol` from P4"
     Template *find_or_create(uint64_t start_pc, const std::vector<const Insn *> &block,
                              Origin origin, bool system);
@@ -278,9 +329,20 @@ struct TemplateStore {
     // PLAN 03 §T8: "STATIC templates are written at finalize; an executed template at the same
     // `start_pc` is written in its place."
     bool shadowed(const Template &tmpl) const;
+    // 03 T2.7, at a flush of the emulator's translations, the one moment no translated code
+    // holds an instruction: where the wrong-path-minted templates are past the limit, each of
+    // them that is on the wire, and that no entry still to be written names, gives its content
+    // up.  It keeps what names it (find_or_create) and what the trailer sums.  Whether any
+    // did.
+    // PLAN 03 §T2: "drop `insns` of written WP templates (keep `start_pc`, `hash`, `id`)"
+    // PLAN 03 §6: "the memory limit drops written WP template content; no TB flush"
+    bool drop();
+    // Every instruction of a template that holds its content is `kept`.
+    void keep() const;
 
 private:
     bool is_block(Template &tmpl, const std::vector<const Insn *> &block) const;
+    void hold(Template &tmpl, const std::vector<const Insn *> &block);
     void complete_with(Template &tmpl, const std::vector<const Insn *> &block);
 };
 
@@ -298,6 +360,20 @@ void translate(qemu_plugin_id_t id, struct qemu_plugin_tb *tb);
 // PLAN 04 §2.1: "runs the same translator in decode-only mode (`CF_NO_GOTO_TB`, no code
 // generation retained, no execution)"
 void decoded_at(const InsnFacts *facts, size_t n);
+
+// Whether the translation this thread makes is a session's: set by T6 around the session's
+// execution, the only place a session translates.  An instruction any other translation
+// decodes is the correct path's (Insn::committed).
+// PLAN 03 §T6: "templates first seen here are created with `origin = WP`"
+extern thread_local bool session_translates;
+
+// The emulator flushed its translations: 03 T2.7 in every segment that takes entries, then the
+// log's sweep.  No flush is asked for.  The emulator makes its own where its code buffer is
+// full, so what was decoded since the last one is no more than that buffer held; and with
+// nothing asked of the emulator the limit changes nothing the guest executes.
+// PLAN 02 §10: "a host-memory backstop for executable data pages (MIPS kseg0, NX off); it must
+// change nothing on the wire"
+void reclaim(qemu_plugin_id_t id);
 
 // One instruction of a decode made for a block that never executed, as the plugin keeps it.  It
 // enters no log: the caller gives the whole block to a store (TemplateStore::mint).

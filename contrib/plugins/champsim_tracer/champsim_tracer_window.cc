@@ -169,6 +169,8 @@ Segment *open_segment(const Window &window)
         histogram_open(segment->counters.histogram, state.options.histogram,
                        window.stop == NO_STOP ? 0 : window.stop - window.start);
     }
+    // PLAN 03 §T2: "if `wp_bytes > wp_limit`, drop `insns` of written WP templates"
+    segment->store.wp_limit = state.options.wp_template_limit;
     segment->ordinal = ++state.opened;
     segment->writer = std::make_unique<Writer>(segment->name, state.options.compress);
     // PLAN format §4.1b: "tag names appear in the map only when the disk-I/O hook is active (the"
@@ -269,6 +271,13 @@ void finalize(Segment &segment)
     // The segment's is what the clock was held over its life, this close included.
     times.time_shift_ns = qemu_plugin_time_shift_ns() - segment.shift_since;
     segment.counters.closes[static_cast<unsigned int>(*segment.close)]++;
+    // PLAN 02 §8.6: "The memory limit on wrong-path-minted templates frees their state rather
+    // than letting it grow"
+    segment.counters.templates_wp_bytes = segment.store.wp_bytes;
+    segment.counters.templates_wp_freed = segment.store.freed;
+    segment.counters.templates_wp_restored = segment.store.restored;
+    segment.counters.decoded_insns = state.decoded.insns;
+    segment.counters.decoded_insns_freed = state.decoded.freed;
     write_stats(segment.name, segment.counters, *segment.close, segment.writer->error(), times);
 }
 

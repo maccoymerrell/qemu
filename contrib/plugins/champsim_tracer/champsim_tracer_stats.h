@@ -124,6 +124,20 @@ struct Counters {
     // PLAN 02 §9.2: "an address that would fault is skipped and counted"
     Counter static_skips{0};
     Counter rerun_sessions{0};              // sessions ended by RERUN and run again (03 T6.run)
+    // The wrong-path-minted templates at the close: the bytes of host memory those with content
+    // take, how many gave their content up to the memory limit over the segment, and how many
+    // of those a block was seen again as.
+    // PLAN 02 §8.6: "a block whose state was freed is the same template when seen again, and
+    // nothing on the correct path changes"
+    uint64_t templates_wp_bytes = 0;
+    uint64_t templates_wp_freed = 0;
+    uint64_t templates_wp_restored = 0;
+    // The run's decodes at the close, which every segment's templates are made of: the
+    // instructions held, and those freed once no template had them.
+    // PLAN 02 §8.6: "The memory limit on wrong-path-minted templates frees their state rather
+    // than letting it grow"
+    uint64_t decoded_insns = 0;
+    uint64_t decoded_insns_freed = 0;
     // The device requests started in the segment, and those of them with no owner.
     // PLAN 02 §5.5: "A request whose publishing store was not observed (a device path that
     // bypasses the vCPU) has an absent owner"

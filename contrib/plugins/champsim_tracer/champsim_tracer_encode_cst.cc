@@ -1415,7 +1415,8 @@ struct CstEncoder::Impl {
                 out.uleb(k == 0 ? of.taken_wp : 0);
                 out.uleb(k == 0 ? of.nottaken_wp : 0);
             }
-            for (size_t i = 0; i < t->insns.size(); i++) {
+            // PLAN 03 §T2: "so dropping content afterwards loses nothing on the wire"
+            for (size_t i = 0; i < t->size(); i++) {
                 static const InsnSums idle{};
                 const InsnSums &s = i < of.insns.size() ? of.insns[i] : idle;
 

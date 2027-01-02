@@ -87,10 +87,33 @@ GADGETS = {
         (UNBOUNDED, ('u6_run',), (13,)),
         (ANSWERED, ('u7_ld',), (14,)),
     ), {UNBOUNDED: ('u6_far',)}, {'u7_ld': 0xb2}),
+    # PLAN 04 §5: "helper accesses | `FXSAVE`/`XSAVE` family, locked RMW under `CF_PARALLEL`,
+    # string ops | MOPS steps, `DC ZVA`, LSE atomics | `CBO.ZERO`, AMOs | `LL/SC`, unaligned
+    # families"
+    'aarch64': Gadgets('wrongpath_aarch64.S', ['-march=armv8.8-a'], ['-cpu', 'max'], (
+        ('a wrong-path store reaches guest memory', ('u1_str', 'u1_stb'), (1, 2)),
+        ('a wrong-path atomic mutates memory',
+         ('u2_add', 'u2_stx', 'u2_swp', 'u2_cas', 'u2_csp'), (3, 4, 5)),
+        ('a bulk helper writes through a host pointer',
+         ('u3_zva', 'u3_zok', 'u3_stp', 'u3_stm', 'u3_ste', 'u3_sok', 'u3_cpp', 'u3_cpm',
+          'u3_cpe', 'u3_cok', 'u3_rvp', 'u3_rvm', 'u3_rve', 'u3_rok', 'u3_st1', 'u3_stg',
+          'u3_s2g', 'u3_szg', 'u3_gva', 'u3_sgp', 'u3_sgm', 'u3_sge', 'u3_gok'),
+         (6, 7, 8, 9, 10, 11, 12, 13, 14)),
+        ('a wrong-path fault reaches the guest as a signal', ('u4_ld', 'u4_str', 'u4_ill'),
+         (15,)),
+        ('a wrong-path syscall is performed', ('u5_svc',), (16,)),
+        ('a device read changes the device', ('u6_rnd', 'u6_irg'), (16,)),
+        (UNBOUNDED, ('u7_run',), (17,)),
+        (ANSWERED, ('u8_ld',), (18,)),
+    ), {UNBOUNDED: ('u7_far',)}, {'u8_ld': 0xb2}),
 }
 
 FAULT = 'a wrong-path fault reaches the guest as a signal or handler'
 SURVIVES = 'a TLB entry survives the session'
+HELPER = 'a bulk helper writes through a host pointer'
+DEVICE = 'a device register is written'
+READ = 'a device read changes the device'
+PAST = 'a register past the snapshot marker is written'
 
 # A target's gadget machine: its source and its linker script beside this file, what its build
 # needs, the emulator and the board, and its guests: a name, the macros it is built with, what
@@ -117,7 +140,6 @@ FAULTED = 'nowhere: the first fetch would fault'
 
 REGIME = 'privilege or the translation regime changes'
 PERFORMED = 'a wrong-path syscall is performed'
-READ = 'a device read changes the device'
 WORLDS = 'a switch of worlds writes the host\'s memory'
 
 # The rows RISC-V's gadget machine drives on one hart, under either clock.
@@ -212,6 +234,53 @@ MACHINES = {
         # PLAN 02 §6.2: "fired: the fall-through; not fired: the handler from kernel code,
         # none from user code"
         behind={'s22_into': At('into_gate')}),
+    # PLAN 04 §5: "session gates | port I/O, `cr8`, APIC MSRs, MTRR/MCE, `SYSCALL/SYSENTER`
+    # redirect, `raise_interrupt2` report | `ARM_CP_IO`, PMSA/SAU, `wfi`, `svc/hvc/smc`
+    # redirect"
+    # The registers past the snapshot marker an AArch64 guest reaches are the interrupt
+    # controller's CPU interface, where it is system registers.
+    'aarch64': Machine(
+        'wrongpath_system_aarch64.S', 'wrongpath_system_aarch64.ld', ['-march=armv8.8-a'],
+        'qemu-system-aarch64',
+        ['-M', 'virt', '-cpu', 'max', '-m', '128M', '-semihosting-config',
+         'enable=on,target=native'], (
+            ('one core', [], ['-smp', '1'], (
+                ('an inline TLB-hit store bypasses the helpers', ('s1_str', 's1_stb'), (1, 2)),
+                (FAULT, ('s2_ld', 's2_str', 's2_ill'), (3,)),
+                ('a wrong-path syscall is performed',
+                 ('s3_svc', 's3_vec', 's3_ert', 's3_good', 's3_smh', 's3_snx'), (4, 5)),
+                ('the halt state persists', ('s3_wfi', 's3_wnx', 's3_wft', 's3_wtn'), (6, 7)),
+                (DEVICE, ('s4_dis', 's4_far', 's4_msk', 's4_ena', 's4_pmi', 's4_pmo'),
+                 (8, 9, 10, 11, 12)),
+                (READ, ('s5_iar',), (13,)),
+                ('page-table accessed/dirty bits written', ('s6_ld', 's6_str'),
+                 (14, 15, 16, 17)),
+                (SURVIVES, ('s7_pg', 's7_rg', 's7_l1', 's7_l2', 's7_l3', 's7_l4', 's7_l5'),
+                 (18, 19, 20, 21)),
+                (HELPER, ('s9_zva', 's9_zok', 's9_stp', 's9_stm', 's9_ste', 's9_sok',
+                          's9_cpp', 's9_cpm', 's9_cpe', 's9_cok'), (22, 23, 24, 25, 26)),
+                (PAST, ('sE_bcr', 'sE_wcr'), (35, 36)),
+                (REGIME, ('p_ft', 'k_ft'), (0,)),
+            )),
+            ('one core, system registers of a GICv3 and tags', ['-DGICV3=1'],
+             ['-smp', '1', '-machine', 'gic-version=3,mte=on'], (
+                (PAST, ('sA_pmr',), (27,)),
+                (READ, ('sB_iar',), (28,)),
+                (DEVICE, ('sB_eoi', 'sC_sgi'), (28, 29)),
+                (HELPER, ('sD_stg', 'sD_szg', 'sD_gm', 'sD_gva'), (30, 31)),
+            )),
+            ('two cores', ['-DSMP2=1'], ['-smp', '2'], (
+                ('an interrupt asserted during the session is lost', ('s8_str',),
+                 (32, 33, 34)),
+            )),
+            ('one core under a hypervisor', ['-DEL2=1'],
+             ['-smp', '1', '-machine', 'virtualization=on'], (
+                (PAST, ('sF_hcr', 'sF_nx', 'sG_esb', 'sG_nx'), (37, 38)),
+            )),
+        ),
+        ('s3_vec',), ('s2_ld', 's2_str', 's2_ill'),
+        {'s7_l1': 0xa1, 's7_l2': 0xb2, 's7_l3': 0xb2, 's7_l4': 0xb2, 's7_l5': 0xb2},
+        behind={'p_svc': THERE, 'k_ert': THERE}),
 }
 
 
@@ -473,15 +542,22 @@ def gadget_cells(cfg, out, gadgets):
     if done.returncode != 0:
         raise build.Failure('the gadget program does not build: %s'
                             % done.stderr.decode(errors='replace')[-600:])
-    # A run that leaves no trace to read, or one no tool reads, is a leak of every row.
+    # A run that leaves no trace to read, or one no tool reads, is a leak of every row.  The
+    # program is run with no wrong path too, by a command line of the same length: what it
+    # read of a source no check of its own can know (the entropy source) it says, and says
+    # the same in both runs.
     try:
-        status = traced(cfg, base + '.elf', base, 1, DEPTHS[0], gadgets.cpu)
+        plain = traced(cfg, base + '.elf', base + '.w0', 0, DEPTHS[0], gadgets.cpu)
+        status = traced(cfg, base + '.elf', base + '.w1', 1, DEPTHS[0], gadgets.cpu)
     except build.Failure as problem:
         return [(leak, False, str(problem)) for leak, _, _ in gadgets.rows]
-    labels = build.symbols(cfg.isa, base + '.elf')
+    base += '.w1'
+    labels = build.symbols(cfg.isa, os.path.join(out, 'gadgets.elf'))
     ends, wrong, executed = chains(base + '.tsv', DEPTHS[0])
     refused = 'wrong-path session and refused' in said(base + '.stderr', 1 << 20)
-    also = {}
+    same = (plain, said(os.path.join(out, 'gadgets.w0.stdout'))) == (status,
+                                                                    said(base + '.stdout'))
+    also = {READ: '' if same else '; the program says another thing than with no wrong path'}
     for leak, beyond in gadgets.past.items():
         ran = [label for label in beyond if labels[label] in executed]
         also[leak] = (('; a wrong path ran on to %s' % ', '.join(ran) if ran else '') +

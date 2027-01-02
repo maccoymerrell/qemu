@@ -106,11 +106,13 @@ def expand(regs):
 #                Capstone's modes, the registers only this set's encodings witness, and what
 #                of the fields above the set has its own of.  A trace does not say which its
 #                CPU had, so the command line does (--variant).
+#   fatal        the encodings, as bytes in hexadecimal, that end the process Capstone decodes
+#                them in: it is not asked about them, and a row records that it says nothing
 # PLAN validation §1: "`regs_read`/`regs_write`, operand access, memory operands, branch
 # classification; a second decoder beside LLVM"
 Isa = collections.namedtuple('Isa', 'llvm mnemonic registers implicit prefixes capstone '
                              'operand address generic stated opcode atomic kind choices '
-                             'workarounds variants', defaults=({},))
+                             'workarounds variants fatal', defaults=({}, None))
 Variant = collections.namedtuple('Variant', 'options modes registers rules',
                                  defaults=((), {}))
 
@@ -1966,7 +1968,495 @@ A64 = Isa(
     kind=a64_kind, choices=A64_CHOICES, workarounds=A64_WORKAROUNDS)
 
 
-RULES = {'riscv64': RISCV, 'x86_64': X86, 'aarch64': A64}
+# --- mipsel: registers ---------------------------------------------------------------------------
+
+# The rows are those of a MIPS32 Release 2 processor with the DSP ASE and an FPU of 64-bit
+# registers.  The general registers go by the names Capstone prints, in register-number order;
+# the witnesses give LLVM's the same.  $30 is the frame pointer, as x8 is RISC-V's.
+# PLAN 04 §3.2: "`GPR n → REG_GPR{n}` (RISC-V `x0`, MIPS `$zero`, AArch64 `xzr` → `REG_ZERO`; the
+# architected `SP`, `LR`, frame pointer → their singletons)"
+MIPS_ABI = ('zero at v0 v1 a0 a1 a2 a3 t0 t1 t2 t3 t4 t5 t6 t7 s0 s1 s2 s3 s4 s5 s6 s7 t8 t9 '
+            'k0 k1 gp sp fp ra').split()
+MIPS_NAMED = {'zero': 'REG_ZERO', 'sp': 'REG_SP', 'fp': 'REG_FP_REG', 'ra': 'REG_LR'}
+
+# A control register of the FPU and a hardware register are carried by both decoders as a
+# number alone: which register that is, the encoding says (mips_stated).
+MIPS_BY_NUMBER = 'a register named by its number'
+
+# An FP register is the low half of the MSA register of its number, so the two are one; a
+# condition code of the FCSR is a predicate; an accumulator is its two halves; a field of
+# DSPControl is DSPControl.
+# PLAN 04 §3.2: "The rule deciding a new register's home is 01 §3.4 (shared id exactly when
+# ordering one against the other"
+# PLAN 04 §3.2: "x86 segments → `REG_SEG{n}`, MIPS `HI/LO n → REG_ACCHI{n}/REG_ACC{n}`"
+MIPS_BANKS = [(re.compile(pattern), bank) for pattern, bank in [
+    (r'f(\d+)', 'REG_VEC{0}'), (r'fcc(\d)', 'REG_PRED{0}'), (r'hi(\d)', 'REG_ACCHI{0}'),
+    (r'lo(\d)', 'REG_ACC{0}'), (r'ac(\d)', 'REG_ACC{0}+REG_ACCHI{0}'),
+    (r'w(\d+)', 'REG_VEC{0}'), (r'DSP\w+', 'REG_DSPCTRL'), (r'[cp]?\d+', MIPS_BY_NUMBER)]]
+
+
+def mips_generic(name):
+    """The generic register of a name such as a0, f12, fcc1, ac2, hi0 or DSPPos."""
+    if name in MIPS_ABI:
+        return MIPS_NAMED.get(name, 'REG_GPR%d' % MIPS_ABI.index(name))
+    if re.fullmatch(r'd\d+', name):     # a double of FR=0: an even register and the one after
+        return 'REG_VEC%d+REG_VEC%d' % (int(name[1:]), int(name[1:]) + 1)
+    for pattern, bank in MIPS_BANKS:
+        match = pattern.fullmatch(name)
+        if match:
+            return bank.format(*match.groups())
+    raise Failure('the referee has no generic register for `%s`' % name)
+
+
+def mips_witnesses():
+    """[(register name, an encoding, the operand that is the register where it is not the
+    first)].  LLVM numbers an FP register once as a single and once as a double, and an
+    accumulator once whole and once for each half."""
+    words = [('29', 0x7c00e83b, 1)]                             # rdhwr $zero, $29
+    for n in range(32):
+        words += [(MIPS_ABI[n], 0x24000000 | n << 16),          # addiu $n, $zero, 0
+                  ('f%d' % n, 0x46000006 | n << 6),             # mov.s $fn, $f0
+                  ('f%d' % n, 0x46200006 | n << 6),             # mov.d $fn, $f0
+                  ('%d' % n, 0x44c00000 | n << 11)]             # ctc1 $zero, $n
+        words += [('f%d' % n, 0x78be0019 | n << 6),             # move.v $wn, $w0
+                  ('p%d' % n, 0x40000000 | n << 11, 1)]         # mfc0 $zero, $n
+    for n in range(8):
+        words += [('fcc%d' % n, 0x46200032 | n << 8),           # c.eq.d $fccn, $f0, $f0
+                  ('c%d' % n, 0x787e0019 | n << 11, 1)]         # cfcmsa $zero, $n
+    for n in range(1, 4):       # accumulator 0 has encodings of its own, with no operand for it
+        words += [('ac%d' % n, 0x00000018 | n << 11),           # mult $acn, $zero, $zero
+                  ('hi%d' % n, 0x00000011 | n << 11),           # mthi $zero, $acn
+                  ('lo%d' % n, 0x00000013 | n << 11)]           # mtlo $zero, $acn
+    return [(name, word.to_bytes(4, 'little').hex(), *at) for name, word, *at in words]
+
+
+# The registers no operand names: accumulator 0 and its halves, and the fields of DSPControl.
+MIPS_IMPLICIT = [('MFHI', 'uses', ['ac0']), ('MULT', 'defs', ['hi0', 'lo0']),
+                 ('PICK_PH', 'uses', ['DSPCCond']), ('ADDWC', 'uses', ['DSPCarry']),
+                 ('EXTP', 'uses', ['DSPPos']), ('EXTP', 'defs', ['DSPEFI']),
+                 ('INSV', 'uses', ['DSPSCount']), ('ADDQ_PH', 'defs', ['DSPOutFlag20']),
+                 ('MULQ_RS_PH', 'defs', ['DSPOutFlag21']), ('SHLL_QB', 'defs', ['DSPOutFlag22']),
+                 ('EXTR_W', 'defs', ['DSPOutFlag23']),
+                 ('DPAQ_S_W_PH', 'defs', ['DSPOutFlag16_19'])]
+
+
+# --- mipsel: classes, kinds ----------------------------------------------------------------------
+
+MIPS_LLVM_NAMES = {'sdiv': 'div', 'udiv': 'divu'}
+
+
+# PLAN validation §1: "instruction descriptions, implicit uses and defs, `mayLoad`/`mayStore`,
+# operand classes"
+def mips_mnemonic(who, name, text):
+    """Capstone's own name of the instruction, which no alias hides; of LLVM's opcode name,
+    what is left without the marks of its instruction set and of its operands' register
+    classes (FADD_D64 is add_d, LDC164 ldc1, MOVN_I_D64 movn_d, MADD_DSP madd, FMOV_D_MMR6
+    mov_d where FMOV_D is the MSA's): llvm-mc prints MIPS with its aliases."""
+    if who == 'capstone':
+        return name
+    name, micro = re.subn(r'_mm(r[26])?$', '', name.lower())
+    name = re.sub(r'(?<=c1)(_d32|_d64|64)$|_dsp$|(?<=^mov[nzft])(_i)+', '', name)
+    name = re.sub(r'^f(?=(add|sub|mul|div|sqrt|abs|neg|mov)_(s|(d|ps)\d\d%s)$)|'
+                  r'(?<=_d)(32|64)|(?<=_ps)64' % ('|d' if micro else ''), '', name)
+    return MIPS_LLVM_NAMES.get(name, name)
+
+
+# The branches, release 6's compact ones and then microMIPS's own after the others; those to a
+# register; those that link; and those whose number is no offset from the branch.
+MIPS_INDIRECT = r'jr(_hb)?|jalr(_hb)?|jic|jialc|jrc?16|jrc|jalrs?(16)?|jalrc(16|_hb)?|jrc?addiusp'
+MIPS_BRANCHES = (r'j|jal|b(eq|ne)l?|b[gl][et]zl?|b(ge|lt)zall?|bc1[ft]l?|bposge32|bal|'
+                 r'bc|balc|b(eq|ne|[gl][et])zc|b(eq|ne|[gl][et]u?|ov|nv)c|b(eq|ne|[gl][et])zalc|'
+                 r'bc[12](eq|ne)zc?|bn?z_[bhwdv]|jal[sx]|b(ge|lt)zals|bc?16|b(eq|ne)zc?16|'
+                 + MIPS_INDIRECT)
+MIPS_LINKS = r'jal[sx]?|b(ge|lt)zal(l|s)?|bal|balc|b(eq|ne|[gl][et])zalc'
+MIPS_ABSOLUTE = ('j', 'jal', 'jals', 'jalx', 'jic', 'jialc', 'jraddiusp', 'jrcaddiusp')
+MIPS_TRAPS = r't(eq|ne|lt|ge)(i|u|iu)?'
+
+# The opcode class of a mnemonic, where reference.rst (Generic opcodes) states one.  A trap on
+# a condition is there "a ``GEN_OP_CMP`` that may except", and a jump through $ra a branch as
+# any other; a NOP is the shift it is encoded as.
+# PLAN 04 §4.2: "scoring opcode class, register sets and access rows against the trace (01
+# §3.11)"
+MIPS_CLASSES = [(re.compile(pattern), opcode) for pattern, opcode in [
+    (r'addi?u?', 'GEN_OP_INT_ADD'), (r'subu?', 'GEN_OP_INT_SUB'),
+    (r'mul|multu?', 'GEN_OP_INT_MUL'), (r'divu?', 'GEN_OP_INT_DIV'),
+    (r'andi?', 'GEN_OP_AND'), (r'ori?', 'GEN_OP_OR'), (r'xori?', 'GEN_OP_XOR'),
+    (r'sllv?', 'GEN_OP_SHL'), (r'sr[la]v?', 'GEN_OP_SHR'), (r'rotrv?', 'GEN_OP_ROR'),
+    (r'cl[oz]|ext|ins', 'GEN_OP_BITMANIP'), (r'se[bh]', 'GEN_OP_MOVSX'),
+    (r'l[bh]u?|lw|lw[lr]|ll|l[wd]c1|l[wdu]xc1|lbux|lhx|lwx', 'GEN_OP_LOAD'),
+    (r's[bhw]|sw[lr]|sc|s[wd]c1|s[wdu]xc1', 'GEN_OP_STORE'),
+    (MIPS_BRANCHES, 'GEN_OP_BRANCH'), (r'syscall|break', 'GEN_OP_SYSCALL'),
+    (MIPS_TRAPS, 'GEN_OP_CMP'), (r'sync|ehb', 'GEN_OP_FENCE'), (r'pause', 'GEN_OP_NOP'),
+    (r'pref', 'GEN_OP_PREFETCH'),
+    (r'slt(i|u|iu)?', 'GEN_OP_SETCC'), (r'mov[nzft](_[sd])?', 'GEN_OP_CMOV'),
+    (r'maddu?', 'GEN_OP_INT_MADD'), (r'msubu?', 'GEN_OP_INT_MSUB'),
+    (r'add_[sd]', 'GEN_OP_FP_ADD'), (r'sub_[sd]', 'GEN_OP_FP_SUB'),
+    (r'mul_[sd]', 'GEN_OP_FP_MUL'), (r'div_[sd]', 'GEN_OP_FP_DIV'),
+    (r'sqrt_[sd]', 'GEN_OP_FP_SQRT'), (r'madd_[sd]', 'GEN_OP_FP_MADD'),
+    (r'msub_[sd]', 'GEN_OP_FP_MSUB'), (r'mov_[sd]', 'GEN_OP_FP_MOV'),
+    (r'(cvt|trunc|round|ceil|floor)_[sdwl]_[sdwl]', 'GEN_OP_FP_CVT'),
+    (r'c_[a-z]+_[sd]', 'GEN_OP_FP_CMP'),
+]]
+
+
+def mips_opcode(name):
+    """A microMIPS instruction of 16 bits (ADDU16) is of the class of the one of 32."""
+    for pattern, opcode in MIPS_CLASSES:
+        if pattern.fullmatch(name) or pattern.fullmatch(re.sub(r'16$', '', name)):
+            return opcode
+    return None
+
+
+def mips_atomic(name):
+    """The exclusive-monitor pair (reference.rst, the atomic flag)."""
+    return name in ('ll', 'sc')
+
+
+# PLAN 04 §2.1: "`J`, `B*` (incl. likely) | `JAL`, `BAL`, `B*AL` | `JR rs≠$31`, `JALR rd=$0` |
+# `JALR rd≠$0` | `JR $31`"
+# PLAN 02 §2: "its family) ends its block like a conditional branch: taken when it fires"
+def mips_kind(what):
+    """(branch type, flags) of 02 §2 for what a decoder says the instruction is."""
+    name = what.name
+    read = [reg for reg, access in what.regs if 'r' in access]
+    written = [reg for reg, access in what.regs if 'w' in access]
+    if re.fullmatch(MIPS_INDIRECT, name):
+        # JIC and release 6's only JR, the JALR of $zero, return as JR does; JRADDIUSP goes
+        # through $ra, which it has no field for.
+        links = name == 'jialc' or name.startswith('jalr') and 'REG_ZERO' not in written
+        back = {'CST_INSN_FLAG_RETURN'} if read == ['REG_LR'] or 'addiusp' in name else set()
+        return 'BRANCH_INDIRECT', {'CST_INSN_FLAG_CALL'} if links else back
+    if re.fullmatch(MIPS_BRANCHES, name):
+        # The architecture names two unconditional forms: B, the BEQ of $zero and $zero, and
+        # BAL, the BGEZAL of $zero; microMIPS names BC and BALS so too, the BEQZC and the BGEZALS
+        # of it, and release 6 adds BC and BALC.  Any other branch is one on a condition,
+        # whatever its own operands decide of it.
+        always = name in ('j', 'jal', 'jals', 'jalx', 'bal', 'bc', 'balc', 'b16', 'bc16') or (
+            name in ('beq', 'beqzc', 'bgezal', 'bgezals') and set(read) == {'REG_ZERO'})
+        flags = set() if always else {'CST_INSN_FLAG_BRANCH_COND'}
+        return 'BRANCH_DIRECT', flags | (
+            {'CST_INSN_FLAG_CALL'} if re.fullmatch(MIPS_LINKS, name) else set())
+    if re.fullmatch(r'syscall|(break|sdbbp)(16)?', name):
+        return 'BRANCH_SYSCALL', set()
+    if re.fullmatch(MIPS_TRAPS, name):
+        return 'BRANCH_SYSCALL', {'CST_INSN_FLAG_BRANCH_COND'}
+    if name in ('eret', 'deret'):
+        return 'BRANCH_ERET', set()
+    return 'BRANCH_NONE', set()
+
+
+# --- mipsel: what the architecture adds to a decoder's statement ---------------------------------
+
+# The FCSR and its three views (FCCR, FEXR, FENR) are the FP control register, and hardware
+# register 29 is UserLocal, the thread pointer.  FIR identifies the FPU and is no source.
+# PLAN 02 §1.1: "a rounding-mode register is; a read-only identification register such as"
+MIPS_FCRS = {25: 'REG_FCSR', 26: 'REG_FCSR', 28: 'REG_FCSR', 31: 'REG_FCSR'}
+# A CFC1 of a number no FPU has is unpredictable, and the emulated one answers with the FCSR.
+# The MSA's control register 1 is the MSACSR; 0 identifies the unit.
+MIPS_NUMBERED = {'cfc1': {n: 'REG_FCSR' for n in range(2, 32) if n != 5}, 'ctc1': MIPS_FCRS,
+                 'cfcmsa': {1: 'REG_VCSR'}, 'ctcmsa': {1: 'REG_VCSR'},
+                 'rdhwr': {29: 'REG_TLS'}}
+
+
+def mips_stated(raw, what):
+    word = int.from_bytes(bytes.fromhex(raw), 'little')
+    return mips_meaning(what, 4, word >> (6 if what.name == 'ctcmsa' else 11) & 31)
+
+
+def mips_meaning(what, size, number):
+    """An accumulator is its two halves, and a register the decoders carry as a number is the
+    one the encoding's field names, `number`.  The immediate of LUI is the 16 bits in their
+    place, and a branch's its offset from the instruction after it; Capstone gives the target,
+    of the branch at address zero.  Whatever writes DSPControl writes some of its fields and
+    keeps the others (PLAN 02a §1: "A read-modify-write that keeps part of a register (a merge)
+    names the old value as a read")."""
+    if what.name in ('lui', 'aui', 'auipc', 'aluipc'):
+        what = counted(what, lambda n: n << 16)
+    elif re.fullmatch(r'ldi_[bhwd]', what.name):    # signed, and Capstone gives its field
+        what = counted(what, lambda n: (n & 1023 ^ 512) - 512)
+    elif re.fullmatch(MIPS_BRANCHES, what.name) and what.name not in MIPS_ABSOLUTE:
+        # of a 16-bit one both decoders give the offset itself
+        what = counted(what, lambda n: n - 4) if size == 4 else what
+    named = MIPS_NUMBERED.get(what.name, {}).get(number)
+
+    def registers(regs):
+        regs = expand(regs)
+        return regs - {MIPS_BY_NUMBER} | ({named} if named and MIPS_BY_NUMBER in regs else set())
+    # A JALR links the register it names, where the decoders list $ra beside it.
+    writes = registers([reg for reg, access in what.regs if 'w' in access]
+                       if what.name in ('jalr', 'jalr_hb') else what.writes)
+    return what._replace(reads=registers(what.reads) | only('REG_DSPCTRL') & writes,
+                         writes=writes)
+
+
+def micromips_branch(what, word):
+    """A 32-bit branch of microMIPS, as the opcode table of MIPS's own binutils has it
+    (mips_rel/2_25/r6-micromips): a target is a number of halfwords from the instruction after
+    the branch.  Of release 6's compact branches LLVM and Capstone count words for those of two
+    operands or of one, nothing from the next instruction for BC and BALC, and have JIC and
+    JIALC one for the other."""
+    if what.name in ('jic', 'jialc'):
+        links = what.name == 'jic'
+        return what._replace(name='jialc' if links else 'jic',
+                             writes=only('REG_LR') if links else only())
+    if what.name in ('bc', 'balc'):
+        return counted(what, lambda n: n + 4)
+    if re.fullmatch(r'b(eqz?|nez?|[gl][et](u|z)?)c', what.name) and word >> 26 != 0x10:
+        # BGEUC's and BLTUC's Capstone gives as a number with no sign
+        return counted(what, lambda n: ((n & 0xffffffff ^ 1 << 31) - (1 << 31) - 4) // 2 + 4)
+    return what
+
+
+def micromips_stated(raw, what):
+    """microMIPS has its major half first and its fields elsewhere.  LWP, SWP, LWM and SWM move
+    the registers of a list, which the decoders name before the address: LLVM and Capstone give
+    the first alone as what a load writes, and of a pair, which is a register and the next,
+    Capstone names the first and LLVM the one that follows it in its own numbers."""
+    code = bytes.fromhex(raw)
+    word = int.from_bytes(code[1::-1] + code[:1:-1], 'big')
+    if re.fullmatch(r'[ls]w(p|m16|m32)', what.name):
+        listed, loads = [reg for reg, _ in what.regs], what.name[0] == 'l'
+        address = set()
+        if what.base != frozenset():        # Capstone has lost it: the row on LWM says where
+            address = {listed.pop()}
+        if what.name[-1] == 'p':
+            every = [mips_generic(name) for name in MIPS_ABI]
+            listed = [listed[0], every[(every.index(listed[0]) + 1) % 32]]
+        what = what._replace(
+            reads=frozenset(address if loads else address | set(listed)),
+            writes=frozenset(listed if loads else ()), load=loads, store=not loads,
+            base=what.base or None, numbers=what.numbers if address else ())
+    elif len(code) == 2 and code[1] >> 2 == 0x19:
+        what = what._replace(name='lwgp')   # which Capstone calls LW, as it does two more
+    elif what.name == 'lui' and word >> 26 == 4:        # release 6's: AUI with $zero
+        what = what._replace(reads=what.reads | only('REG_ZERO'))
+    elif len(code) == 4:
+        what = micromips_branch(what, word)
+    return mips_meaning(what, len(code), word >> 16 & 31)
+
+
+def mips_pairs(cs, op):
+    """The `operand` of an FPU with FR=0, whose doubles are a register and the one after it:
+    Capstone, which has no mode for it, names the first."""
+    beside, more = plain_operand(cs, op)
+    at = op.reg - cs.mips.MIPS_REG_D0_64 if op.type == cs.CS_OP_REG else -1
+    if at in range(0, 32, 2):
+        beside = [(cs.mips.MIPS_REG_F0 + at + 1, None)]
+    return beside, more
+
+
+def paired_stated(raw, what):
+    """With FR=0 an LDC1 or SDC1 moves a register and the one after it.  LLVM has one number
+    for the register of these and of an LWC1, so the pair is the instruction's to say."""
+    if what.name in ('ldc1', 'sdc1'):
+        pair = only('REG_VEC%d' % (int.from_bytes(bytes.fromhex(raw), 'little') >> 16 & 31 | 1))
+        loads = what.name == 'ldc1'
+        what = what._replace(reads=what.reads if loads else what.reads | pair,
+                             writes=what.writes | pair if loads else what.writes)
+    return mips_stated(raw, what)
+
+
+# --- mipsel: the two tables ----------------------------------------------------------------------
+
+# The registers and the mnemonics the rows are over, and the reasons several of them share.
+# PLAN validation §1: "in the referee's workaround table for a Capstone or LLVM defect"
+MIPS_GPRS = frozenset(mips_generic(name) for name in MIPS_ABI)
+MIPS_VECS = frozenset('REG_VEC%d' % n for n in range(32))
+MIPS_PREDS = frozenset('REG_PRED%d' % n for n in range(8))
+MIPS_HIS = frozenset('REG_ACCHI%d' % n for n in range(4))
+MIPS_LOS = frozenset('REG_ACC%d' % n for n in range(4))
+MIPS_FP_ROUNDS = (r'(addr?|sub|mulr?|div|r?sqrt|recip|n?maddf?|n?msubf?|rint)_([sd]|ps)|'
+                  r'cvt_([swl]_[sdwl]|d_l|pw_ps|ps_pw)')
+MIPS_MSA_ROUNDS = (r'f(m?add|m?sub|mul|div|r?sqrt|rcp|exp2|log2|rint|exdo|tq|tint_[su]|'
+                   r'fint_[su])_[hwd]')
+# The instructions that add to an accumulator, shift it, or move one half of it over the other
+MIPS_ACCUMULATES = r'm(add|sub)u?|dp[a-z]+_\w+|maq_\w+|mulsaq?_\w+|shilov?|mthlip'
+MIPS_TIED = (r'ins|insv|append|prepend|balign|precr_sra(_r)?_ph_w|mov[nzft](_[sd])?|mthc1|'
+             r'(sel|m(add|sub)f)_[sd]|(bins[lr]i?|f?m(add|sub)v?|sldi?|vshf|insert|insve)_[bhwd]|'
+             r'm(add|sub)r?_q_[hw]|b(mn?z|sel)i?_[bv]|dp(add|sub)_[su]_[hwd]|'
+             + MIPS_ACCUMULATES)
+MIPS_DSP_INTRINSICS = (r'absq_s_\w+|cmp(g?d?u)?_\w+_(qb|ph)|(add|sub)(q_s_w|u(_s)?_ph)|add[sw]c|'
+                       r'mul(e[qu]_s_\w+|(_s)?_ph|q_r?s_(ph|w))|precr(_qb_ph|qu_s_qb_ph|q_rs_ph_w)|'
+                       r'shllv?(_s)?_(qb|ph|w)|pick_\w+|insv|rddsp|wrdsp')
+MIPS_WHOLE = ('the decoder names the accumulator whole where the instruction moves one half of '
+              'it: the other half is no operand')
+MIPS_NO_SP = 'the decoders do not list the stack pointer, which the instruction has no field for'
+MIPS_SRLV = ('LLVM and Capstone decode microMIPS release 6\'s SRLV as CLZ, whose minor opcode '
+             'they have from the classic encoding')
+MIPS_SHORT_LIST = ('Capstone takes the address of a list of two registers from the wrong '
+                   'operands, and names neither the base nor the offset')
+MICROMIPS_RDHWR = r'[13579bdf]d0[0-3]3c6b'                          # rdhwr $rt, $29
+MIPS_NO_MEMORY = ('LLVM describes a DSP instruction it selects from an intrinsic with the memory '
+                  'effects it assumes of the intrinsic; the instruction accesses no memory')
+
+# PLAN validation §3: "each such difference is written down once (the adjudication list below)
+# and then expected"
+MIPS_CHOICES = [
+    Row('llvm', 'immediate', r'rdhwr', only('none'), only('a number'),
+        'the field that names the hardware register is no immediate'),
+    Row('*', 'reads', MIPS_LINKS + r'|jalr|jialc|(add|al|a)uipc|addiupc|lwu?pc', only('REG_PC'),
+        only(), 'a call computes its link value, and an address relative to the PC is computed, '
+        'from the instruction\'s own address, a read of the PC; the decoders name encoded '
+        'operands only'),
+    # PLAN 02 §1.1: "the zero register (`x0`, `$zero`, `xzr`) is a real register the
+    # architecture names, so a read or write of it is recorded"
+    Row('*', 'store_addr', r'.*', only('REG_ZERO'), only(),
+        'an instruction that states the zero register as a source names it in every row of '
+        'the map it writes, the address of a store of $zero among them: which rows it feeds is '
+        'not told apart, and naming it is always right (maintainer, 2026-11-25)'),
+    Row('*', 'writes', r'syscall', only('REG_GPR2', 'REG_GPR7'), only(),
+        'in user mode the registers the OS changed are the syscall\'s destinations (02 §3.2): '
+        'the result in $v0 and the error flag in $a3'),
+    # PLAN 02 §1.1: "Every architectural write is a destination."
+    Row('*', 'reads', r'syscall|break|' + MIPS_TRAPS, only('REG_PC', 'REG_SYS'), only(),
+        'with a kernel traced, an exception saves its own address and keeps part of Status and '
+        'Cause; the decoders name no register of CP0'),
+    Row('*', 'writes', r'syscall|break|' + MIPS_TRAPS, only('REG_SYS'), only(),
+        'the same for what the exception leaves in Status, Cause and EPC'),
+    Row('*', 'reads', r'mfc0|d?eret|[de]i|tlb(p|w[ir])', only('REG_SYS', 'REG_TLS'), only(),
+        'the register of CP0 a move names is stated as one, and so are those DI, EI, an '
+        'exception return and the TLB instructions act on, which no field names'),
+    Row('*', 'writes', r'mtc0|d?eret|[de]i|tlb[pr]', only('REG_SYS', 'REG_TLS'), only(),
+        'the same for those of them that write one'),
+    Row('*', 'immediate', r'm[ft]c0', only('none'), only('a number'),
+        'the select field names the register with the other, and is no immediate'),
+    # PLAN 02 §1.2: "A software prefetch, a cache operation by address and a TLB maintenance
+    # operation by address carry a synthesized effective address"
+    Row('*', 'load', r'cachee?', only(True), only(False),
+        'an operation by address names the address it acts on as a position that moves no '
+        'datum (02 §1.2)'),
+    # PLAN 02 §1.3: "every AArch64 FP form, x86 MXCSR.RC, MIPS FCSR.RM) reads the FP control
+    # register as a source"
+    Row('*', 'reads', MIPS_FP_ROUNDS, only('REG_FCSR'), only(),
+        'FP arithmetic that rounds by the FCSR\'s rounding mode reads the FP control register '
+        '(02 §1.3)'),
+    Row('*', 'reads', MIPS_MSA_ROUNDS, only('REG_VCSR'), only(),
+        'MSA arithmetic rounds by the MSA\'s own control register, and reads it (02 §1.3)'),
+    Row('*', 'reads', r'cfc1', MIPS_PREDS, only(),
+        'the FCSR holds the eight condition codes, which are registers of their own that a '
+        'compare writes and a branch reads: a move from it reads them'),
+    Row('*', 'writes', r'ctc1', MIPS_PREDS, only(),
+        'the FCSR holds the eight condition codes, which are registers of their own that a '
+        'compare writes and a branch reads: a move to it writes them'),
+    Row('*', 'reads', r'lw[lr]', MIPS_GPRS, only(),
+        'an unaligned load keeps the bytes of its register that it does not load, a read of '
+        'that register; the decoders list it as written alone'),
+    Row('*', 'load', r'pref', only(True), only(False),
+        'an operation by address names the address it acts on as a position that moves no '
+        'datum (02 §1.2)'),
+    Row('*', 'writes', r'mul', only(), only('REG_ACC0', 'REG_ACCHI0'),
+        'MUL leaves HI and LO unpredictable (MIPS32, MUL), so nothing may depend on them '
+        'through it: the one register it defines is its destination; the decoders list both'),
+    Row('*', 'reads', r'mthlip', only('REG_DSPCTRL'), MIPS_HIS,
+        'MTHLIP adds 32 to DSPControl.pos, which it reads, and moves LO over HI, whose old '
+        'value it does not read; the decoders list the accumulator whole and no pos'),
+]
+
+# PLAN validation §1: "in the referee's workaround table for a Capstone or LLVM defect"
+MIPS_WORKAROUNDS = [
+    Row('*', 'writes', MIPS_BRANCHES, only(), only('REG_GPR1'),
+        'both decoders list $at as defined by a branch, the register the assembler may use '
+        'where it expands one; the instruction writes no register'),
+    Row('*', 'reads', r'mfhi(16)?', only(), MIPS_LOS, MIPS_WHOLE),
+    Row('*', 'reads', r'mflo(16)?', only(), MIPS_HIS, MIPS_WHOLE),
+    Row('*', 'reads', r'addiusp|addiur1sp', only('REG_SP'), only(), MIPS_NO_SP),
+    Row('*', 'writes', r'addiusp', only('REG_SP'), only(), MIPS_NO_SP),
+    Row('*', 'writes', r'lwgp', only('REG_GPR16', 'REG_GPR17'), only('REG_ZERO', 'REG_GPR1'),
+        'the three bits of LWGP\'s register name $16 and $17 by 0 and 1, as those of every '
+        '16-bit instruction do; both decoders take them for the register\'s number'),
+    Row('llvm', 'writes', r'cl[oz]', MIPS_GPRS, MIPS_GPRS,
+        'software puts CLZ\'s destination in both rt and rd before release 6; where the two '
+        'differ the result is UNPREDICTABLE: LLVM names rt, and the machine writes rd'),
+    Row('*', 'opcode', r'clz', only('GEN_OP_SHR'), only('GEN_OP_BITMANIP'), MIPS_SRLV),
+    Row('*', 'reads', r'clz', MIPS_GPRS, only(), MIPS_SRLV),
+    Row('*', 'reads', r'rddsp|wrdsp|bposge32', only('REG_DSPCTRL'), only(),
+        'RDDSP reads DSPControl, WRDSP the fields its mask leaves and BPOSGE32 the pos field; '
+        'neither decoder lists it'),
+    Row('*', 'writes', r'wrdsp', only('REG_DSPCTRL'), only(),
+        'WRDSP writes DSPControl; neither decoder lists it'),
+    Row('llvm', 'store', r'suxc1', only(True), only(False), 'LLVM marks no store on SUXC1'),
+    Row('llvm', 'load', r'luxc1|lwxs', only(True), only(False),
+        'LLVM marks no load on microMIPS\'s LUXC1 and LWXS'),
+    Row('llvm', 'load', MIPS_DSP_INTRINSICS, only(False), only(True), MIPS_NO_MEMORY),
+    Row('llvm', 'store', MIPS_DSP_INTRINSICS, only(False), only(True), MIPS_NO_MEMORY),
+    Row('capstone', 'reads', MIPS_TIED, MIPS_GPRS | MIPS_VECS | MIPS_LOS | MIPS_HIS, only(),
+        'Capstone marks a destination that is tied to a source as written only'),
+    Row('capstone', 'writes', r'sce?', MIPS_GPRS, only(),
+        'Capstone marks the register a store-conditional writes its status to as read only'),
+    Row('capstone', 'writes', r'lwc1', only(), MIPS_VECS,
+        'Capstone gives LWC1 the register of a double, a pair with FR=0'),
+    Row('capstone', 'reads', r'swc1', only(), MIPS_VECS,
+        'Capstone gives SWC1 the register of a double, a pair with FR=0'),
+    Row('*', 'reads', r'ctcmsa', only(), only('REG_VCSR'),
+        'the decoders give the operands of CTCMSA each other\'s access'),
+    Row('*', 'writes', r'ctcmsa', only('REG_VCSR'), only(),
+        'the decoders give the operands of CTCMSA each other\'s access'),
+    Row('*', 'reads', r'fork', MIPS_GPRS, only(),
+        'the decoders mark the address FORK starts the thread at as written'),
+    Row('*', 'writes', r'fork', only(), MIPS_GPRS,
+        'the decoders mark the address FORK starts the thread at as written, and the register '
+        'FORK writes is the new thread\'s'),
+    Row('capstone', 'writes', r'cl[oz]', MIPS_GPRS, MIPS_GPRS,
+        'the two fields that name the destination of CLO or CLZ must hold one number; where they '
+        'do not, Capstone names the one and the emulated processor writes the other'),
+    Row('capstone', 'writes', r'mthi', only(), MIPS_LOS, MIPS_WHOLE),
+    Row('capstone', 'writes', r'mtlo', only(), MIPS_HIS, MIPS_WHOLE),
+    Row('capstone', 'writes', r'divu?', only(), only('REG_ZERO'),
+        'Capstone decodes the three-operand form the assembler expands, whose first operand '
+        'is no operand of the instruction'),
+    Row('capstone', 'reads', r'[ls]wm(16|32)', MIPS_GPRS, only(), MIPS_SHORT_LIST),
+    Row('capstone', 'immediate', r'[ls]wm(16|32)', only('a number'), only('none'),
+        MIPS_SHORT_LIST),
+    Row('capstone', 'writes', r'(and|or|xor)16|addius5', MIPS_GPRS, only(),
+        'Capstone marks the one register of a 16-bit operation that is both as read only'),
+    Row('capstone', 'load', r'lw[lr]|l(bu|h|w)xs?|l[wdu]xc1|ld_[bhwd]', only(True), only(False),
+        'Capstone gives an unaligned load or an MSA one a memory operand it does not mark as '
+        'read, and an indexed load none'),
+    Row('capstone', 'store', r'sw[lr]|s[wdu]xc1|st_[bhwd]', only(True), only(False),
+        'Capstone gives an unaligned store or an MSA one a memory operand it does not mark as '
+        'written, and an indexed store none'),
+    Row('capstone', 'reads', r'[ls][wdu]xc1|lwxs', MIPS_GPRS, only(),
+        'Capstone gives the base and the index of an indexed FP access or of LWXS no access'),
+    Row('capstone', 'decode', r'GEN_OP_\w+ ' + MICROMIPS_RDHWR, only('decoded'),
+        only('undecoded'), 'Capstone has no name for hardware register 29 in microMIPS, and '
+        'writing the instruction down ends its process'),
+]
+
+# The releases, and the sets that give an encoding another length or meaning.  FR=0 has its
+# doubles in pairs of registers, which mov.d $dn, $d0 names.  LLVM does not decode nanoMIPS.
+# MIPS16 and the MXU are not here: LLVM decodes neither, and Capstone has no MXU, none of
+# MIPS16's extended encodings, and wrong registers in some of its short ones.
+MIPS_R5 = '+dsp,+dspr2,+msa,+fp64,+mt,+virt,+eva,+crc,+ginv'
+MIPS_LE = 'CS_MODE_LITTLE_ENDIAN'
+MIPS_VARIANTS = {
+    'fr0': (['-mattr=+mips32r2,+dsp,+dspr2'], ('CS_MODE_MIPS32R2', MIPS_LE),
+            [('d%d' % n, (0x46200006 | n << 6).to_bytes(4, 'little').hex())
+             for n in range(0, 32, 2)], {'operand': mips_pairs, 'stated': paired_stated}),
+    'r5': (['-mattr=+mips32r5,' + MIPS_R5], ('CS_MODE_MIPS32R5', MIPS_LE)),
+    'r6': (['-mattr=+mips32r6,+dspr3,' + MIPS_R5], ('CS_MODE_MIPS32R6', MIPS_LE)),
+    'mm': (['-mattr=+micromips,+mips32r5,' + MIPS_R5],
+           ('CS_MODE_MIPS32R5', 'CS_MODE_MICRO', MIPS_LE), [],
+           {'stated': micromips_stated, 'fatal': MICROMIPS_RDHWR}),
+    # LLVM has FR=0's pairs for the doubles of some of release 6's conversions, which the source
+    # of floor.w.d $f0, $fn witnesses: FR is 1 there, and the register the one the field names.
+    'mm6': (['-mattr=+micromips,+mips32r6,+dspr3,' + MIPS_R5],
+            ('CS_MODE_MIPS32R6', 'CS_MODE_MICRO', MIPS_LE),
+            [('f%d' % n, '%02x543b4b' % n, 1) for n in range(0, 32, 2)],
+            {'stated': micromips_stated}),
+    'nm': (None, ('CS_MODE_NANOMIPS', MIPS_LE)),
+}
+
+# PLAN 04 §4.2: "LLVM MC and Capstone, through their Python bindings, over a trace's recorded
+# bytes"
+MIPS = Isa(
+    llvm=('Mips', 'mipsel', ['-mattr=+mips32r2,+dsp,+dspr2,+fp64,+msa']), mnemonic=mips_mnemonic,
+    registers=mips_witnesses(), implicit=MIPS_IMPLICIT, prefixes=(),
+    capstone=('CS_ARCH_MIPS', ('CS_MODE_MIPS32R2', 'CS_MODE_LITTLE_ENDIAN'), None),
+    operand=plain_operand, address=None, generic=mips_generic, stated=mips_stated,
+    opcode=mips_opcode, atomic=mips_atomic, kind=mips_kind, choices=MIPS_CHOICES,
+    workarounds=MIPS_WORKAROUNDS, variants=MIPS_VARIANTS)
+
+RULES = {'riscv64': RISCV, 'x86_64': X86, 'aarch64': A64, 'mipsel': MIPS}
 
 
 # --- LLVM ----------------------------------------------------------------------------------------
@@ -2155,6 +2645,8 @@ class Capstone:
         self.md.option(capstone.CS_OPT_DETAIL, capstone.CS_OPT_DETAIL_REAL | capstone.CS_OPT_ON)
 
     def one(self, raw):
+        if self.isa.fatal and re.fullmatch(self.isa.fatal, raw):
+            return None
         decoded = list(self.md.disasm(bytes.fromhex(raw), 0))
         if len(decoded) != 1 or decoded[0].size != len(raw) // 2:
             return None

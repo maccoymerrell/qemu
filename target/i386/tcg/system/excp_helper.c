@@ -29,6 +29,26 @@
  */
 #include "qemu/plugin.h"
 
+/*
+ * Whose walk of the paging structures it is.
+ * PLAN 04 §2.4: "forbids accessed/dirty writeback and TLB install (the
+ * `in_debug`-style flag each already has or"
+ * The processor's own access is checked as the architecture checks it, sets
+ * the accessed and dirty bits and finds its tables through the TLB.  A
+ * debugger's look is at what is mapped, whatever the guest may do with it:
+ * no check of privilege, of permission or of a protection key stops it.  A
+ * query answers what an access would meet, and is checked as the access is.
+ * Neither of the two sets a bit, and both find their tables through no TLB
+ * and read them only where they are RAM.
+ * PLAN 02a §4: "through the live context as a debugger reads them,
+ * unaffected by the guest's own access"
+ */
+typedef enum X86Walk {
+    X86_WALK_ACCESS,
+    X86_WALK_DEBUG,
+    X86_WALK_QUERY,
+} X86Walk;
+
 typedef struct TranslateParams {
     target_ulong addr;
     target_ulong cr3;
@@ -36,6 +56,7 @@ typedef struct TranslateParams {
     int mmu_idx;
     int ptw_idx;
     MMUAccessType access_type;
+    X86Walk walk;
 } TranslateParams;
 
 typedef struct TranslateResult {
@@ -61,15 +82,54 @@ typedef struct PTETranslate {
     CPUX86State *env;
     TranslateFault *err;
     int ptw_idx;
+    X86Walk walk;
     void *haddr;
     hwaddr gaddr;
 } PTETranslate;
+
+static bool get_physical_address(CPUX86State *env, vaddr addr,
+                                 MMUAccessType access_type, int mmu_idx,
+                                 X86Walk walk, TranslateResult *out,
+                                 TranslateFault *err, uint64_t ra);
+
+/*
+ * PLAN 04 §2.4: "forbids accessed/dirty writeback and TLB install (the
+ * `in_debug`-style flag each already has or"
+ *
+ * The host memory of the @len bytes of a paging structure at @addr, for a
+ * walk that is not the processor's own.  @addr is an address of the stage
+ * the walk reads its tables in, physical or the guest's under nested paging,
+ * and is translated by a walk of the same kind: a query's as the store the
+ * processor's access to the structure is, a debugger's look unchecked.  NULL
+ * where the bytes are not RAM: a table is not read through a device.
+ */
+static void *ptw_ram(CPUX86State *env, hwaddr addr, hwaddr len, int ptw_idx,
+                     X86Walk walk)
+{
+    TranslateResult at;
+    TranslateFault err;
+
+    if (!get_physical_address(env, addr, MMU_DATA_STORE, ptw_idx, walk, &at,
+                              &err, 0)) {
+        return NULL;
+    }
+    return cpu_ram_ptr(env_cpu(env), at.paddr, cpu_get_mem_attrs(env), len,
+                       NULL);
+}
 
 static bool ptw_translate(PTETranslate *inout, hwaddr addr)
 {
     int flags;
 
     inout->gaddr = addr;
+    if (inout->walk != X86_WALK_ACCESS) {
+        inout->haddr = ptw_ram(inout->env, addr, 1, inout->ptw_idx,
+                               inout->walk);
+        if (!inout->haddr) {
+            *inout->err = (TranslateFault){ .cr2 = addr, .stage2 = S2_GPT };
+        }
+        return inout->haddr != NULL;
+    }
     flags = probe_access_full_mmu(inout->env, addr, 0, MMU_DATA_STORE,
                                   inout->ptw_idx, &inout->haddr, NULL);
 
@@ -127,9 +187,13 @@ static bool ptw_setl_slow(const PTETranslate *in, uint32_t old, uint32_t new)
     return cmp == old;
 }
 
+/*
+ * PLAN 04 §2.4: "forbids accessed/dirty writeback and TLB install (the
+ * `in_debug`-style flag each already has or"
+ */
 static inline bool ptw_setl(const PTETranslate *in, uint32_t old, uint32_t set)
 {
-    if (set & ~old) {
+    if ((set & ~old) && in->walk == X86_WALK_ACCESS) {
         uint32_t new = old | set;
         if (likely(in->haddr)) {
             old = cpu_to_le32(old);
@@ -154,6 +218,7 @@ static bool mmu_translate(CPUX86State *env, const TranslateParams *in,
         .env = env,
         .err = err,
         .ptw_idx = in->ptw_idx,
+        .walk = in->walk,
     };
     hwaddr pte_addr, paddr;
     uint32_t pkr;
@@ -372,6 +437,17 @@ do_check_protect_pse36:
     }
     ptep ^= PG_NX_MASK;
 
+    /*
+     * PLAN 02a §4: "through the live context as a debugger reads them,
+     * unaffected by the guest's own access"
+     * A debugger's look ends at the entry: what the guest may do with the
+     * page is not asked, and no accessed or dirty bit is set for it.
+     */
+    if (in->walk == X86_WALK_DEBUG) {
+        prot = PAGE_READ | PAGE_WRITE | PAGE_EXEC;
+        goto mapped;
+    }
+
     /* can the page can be put in the TLB?  prot will tell us */
     if (is_user && !(ptep & PG_USER_MASK)) {
         goto do_fault_protect;
@@ -437,6 +513,12 @@ do_check_protect_pse36:
         }
     }
 
+    /*
+     * PLAN 04 §2.4: "forbids accessed/dirty writeback and TLB install (the
+     * `in_debug`-style flag each already has or"
+     * A debugger's look joins the walk again here, past the checks.
+     */
+ mapped:
     /* merge offset within page */
     paddr = (pte & PG_ADDRESS_MASK & ~(page_size - 1)) | (addr & (page_size - 1));
  stage2:
@@ -445,7 +527,25 @@ do_check_protect_pse36:
      * Note that NPT is walked (for both paging structures and final guest
      * addresses) using the address with the A20 bit set.
      */
-    if (in->ptw_idx == MMU_NESTED_IDX) {
+    if (in->ptw_idx == MMU_NESTED_IDX && in->walk != X86_WALK_ACCESS) {
+        TranslateResult nested;
+
+        /*
+         * PLAN 04 §2.4: "forbids accessed/dirty writeback and TLB install
+         * (the `in_debug`-style flag each already has or"
+         * The second stage of the address itself, walked the same way.
+         */
+        if (!get_physical_address(env, paddr, access_type, MMU_NESTED_IDX,
+                                  in->walk, &nested, err, 0)) {
+            return false;
+        }
+        prot &= nested.prot;
+        if ((prot & (1 << access_type)) == 0) {
+            goto do_fault_protect;
+        }
+        paddr = nested.paddr;
+        page_size = MAX(page_size, nested.page_size);
+    } else if (in->ptw_idx == MMU_NESTED_IDX) {
         CPUTLBEntryFull *full;
         int flags, nested_page_size;
 
@@ -545,16 +645,21 @@ static G_NORETURN void raise_stage2(CPUX86State *env, TranslateFault *err,
     cpu_vmexit(env, SVM_EXIT_NPF, exit_info_1, retaddr);
 }
 
+/*
+ * PLAN 04 §2.4: "(`get_physical_address` on x86/RISC-V/MIPS, `get_phys_addr`
+ * on Arm) called with a flag that"
+ */
 static bool get_physical_address(CPUX86State *env, vaddr addr,
                                  MMUAccessType access_type, int mmu_idx,
-                                 TranslateResult *out, TranslateFault *err,
-                                 uint64_t ra)
+                                 X86Walk walk, TranslateResult *out,
+                                 TranslateFault *err, uint64_t ra)
 {
     TranslateParams in;
     bool use_stage2 = env->hflags2 & HF2_NPT_MASK;
 
     in.addr = addr;
     in.access_type = access_type;
+    in.walk = walk;
 
     switch (mmu_idx) {
     case MMU_PHYS_IDX:
@@ -620,8 +725,13 @@ bool x86_cpu_tlb_fill(CPUState *cs, vaddr addr, int size,
     TranslateResult out;
     TranslateFault err;
 
-    if (get_physical_address(env, addr, access_type, mmu_idx, &out, &err,
-                             retaddr)) {
+    /*
+     * PLAN 04 §2.4: "(`get_physical_address` on x86/RISC-V/MIPS,
+     * `get_phys_addr` on Arm) called with a flag that"
+     * The fill is the processor's own access.
+     */
+    if (get_physical_address(env, addr, access_type, mmu_idx,
+                             X86_WALK_ACCESS, &out, &err, retaddr)) {
         /*
          * Even if 4MB pages, we map only one 4KB page in the cache to
          * avoid filling it too fast.
@@ -672,4 +782,201 @@ G_NORETURN void x86_cpu_do_unaligned_access(CPUState *cs, vaddr vaddr,
      */
     plugin_attempt(cs, vaddr, access_type == MMU_DATA_STORE);
     handle_unaligned_access(&cpu->env, vaddr, access_type, retaddr);
+}
+
+/*
+ * PLAN 04 §2.4: "`probe_translate(cpu, vaddr, access ∈ {FETCH, DATA}, priv,
+ * &paddr, &prot)`: one side-effect-free"
+ * PLAN 04 §2.4: "walk of the real page tables at the `mmu_idx` of `priv` —
+ * each target's own translate function"
+ *
+ * The walk x86_cpu_tlb_fill() makes, the nested tables with it, made as a
+ * query.  A PRIV counts up from user and a privilege level down to it.  The
+ * MMU index is the one the level's accesses are made at, so SMAP and
+ * EFLAGS.AC count as they do for the access asked about.  The attributes
+ * are the processor's: in system-management mode its memory is another.
+ */
+bool x86_probe_translate(CPUState *cs, vaddr addr, MMUAccessType access,
+                         unsigned int priv, hwaddr *paddr, int *prot,
+                         MemTxAttrs *attrs)
+{
+    return x86_probe_translate_idx(cs, addr, access,
+                                   x86_mmu_index_pl(cpu_env(cs), 3 - priv),
+                                   paddr, prot, attrs);
+}
+
+/*
+ * The same walk at the MMU index an access was made at: a descriptor table
+ * or a task-state segment is read as the supervisor's by code of any
+ * privilege level.
+ * PLAN 02 §1: "in system mode with
+ * `physaddr=1` the physical page it touched"
+ */
+bool x86_probe_translate_idx(CPUState *cs, vaddr addr, MMUAccessType access,
+                             int mmu_idx, hwaddr *paddr, int *prot,
+                             MemTxAttrs *attrs)
+{
+    CPUX86State *env = cpu_env(cs);
+    TranslateResult out;
+    TranslateFault err;
+
+    if (!get_physical_address(env, addr, access, mmu_idx, X86_WALK_QUERY,
+                              &out, &err, 0)) {
+        return false;
+    }
+    *paddr = out.paddr;
+    *prot = out.prot;
+    *attrs = cpu_get_mem_attrs(env);
+    return true;
+}
+
+/*
+ * PLAN 04 §2.4: "`qemu_plugin_read_memory_vaddr` (upstream):
+ * `cpu_memory_rw_debug`; on Arm, `get_S1prot` skips the"
+ *
+ * The debug read's translation of a page: a debugger's look through the
+ * walk above, the nested tables with it.  A linear address is as wide as
+ * the paging mode makes it, whatever code segment is executing.
+ */
+hwaddr x86_tcg_get_phys_page_debug(CPUState *cs, vaddr addr)
+{
+    CPUX86State *env = cpu_env(cs);
+    int mmu_idx = env->hflags & HF_LMA_MASK ? MMU_KNOSMAP64_IDX
+                                            : MMU_KNOSMAP32_IDX;
+    TranslateResult out;
+    TranslateFault err;
+
+    if (!get_physical_address(env, addr, MMU_DATA_LOAD, mmu_idx,
+                              X86_WALK_DEBUG, &out, &err, 0)) {
+        return -1;
+    }
+    return out.paddr & TARGET_PAGE_MASK;
+}
+
+/*
+ * PLAN 04 §2.4: "`walk_page_tables(cpu, root, cb)`: per target, a leaf walk
+ * of the tables at `root` (x86 4/5"
+ *
+ * The tables as the paging mode in force lays them out: five or four levels
+ * in long mode, and outside it the three of PAE and the two of 32-bit
+ * paging.  A leaf is an entry a translation ends at.  An entry a translation
+ * faults on, not present or with a reserved bit set, is none, and nothing
+ * under it is walked.  A leaf's permissions are those of every level above
+ * it together, as a translation combines them; what the processor's state
+ * adds to them (CR0.WP, SMEP, SMAP, the protection keys) is no part of the
+ * mapping.  A table is read where it is RAM.  Under nested paging a table's
+ * address is the guest's and is translated first, and a leaf's frame, the
+ * guest's too, is not given as a physical one.
+ */
+typedef struct X86LeafWalk {
+    CPUX86State *env;
+    void (*leaf)(uint64_t vaddr, uint64_t size,
+                 unsigned int perms, bool has_ppage,
+                 uint64_t ppage, void *opaque);
+    void *opaque;
+    int pg_mode;
+    int ptw_idx;
+    uint64_t rsvd;              /* the bits no entry of these tables may set */
+} X86LeafWalk;
+
+static void x86_walk_table(const X86LeafWalk *w, hwaddr table, int level,
+                           uint64_t base, uint64_t ptep);
+
+/*
+ * One entry of a table of @level (1 is a page table), mapping from @vaddr.
+ * @ptep is what the levels above leave of the write, user and execute
+ * permissions, a set bit for one still there.
+ */
+static void x86_walk_entry(const X86LeafWalk *w, uint64_t pte, int level,
+                           uint64_t vaddr, uint64_t ptep)
+{
+    bool wide = w->pg_mode & PG_MODE_PAE, lma = w->pg_mode & PG_MODE_LMA;
+    bool pdpte = wide && !lma && level == 3;
+    uint64_t size = 1ULL << (12 + (level - 1) * (wide ? 9 : 10));
+    uint64_t rsvd = w->rsvd | (pdpte ? PG_NX_MASK : 0);
+    unsigned int perms = QEMU_PLUGIN_PERM_R;
+    bool leaf = level == 1;
+
+    if (pte & PG_PSE_MASK) {
+        leaf |= wide ? level == 2 || (level == 3 && lma)
+                     : level == 2 && (w->pg_mode & PG_MODE_PSE);
+        rsvd |= level > 3 ? PG_PSE_MASK : 0;
+    }
+    if (leaf && wide) {
+        rsvd |= (size - 1) & PG_ADDRESS_MASK & ~PG_PSE_PAT_MASK;
+    } else if (leaf && level == 2) {
+        /* a 4 MiB page: its bits 20-13 are bits 39-32 of the frame */
+        pte = (uint32_t)pte | ((pte & 0x1fe000LL) << (32 - 13));
+        rsvd = 0x200000;
+    }
+    if (!(pte & PG_PRESENT_MASK) || (pte & rsvd)) {
+        return;
+    }
+    if (!pdpte) {
+        /* a PAE page-directory pointer carries no permission */
+        ptep &= wide ? pte ^ PG_NX_MASK : pte | PG_NX_MASK;
+    }
+    if (!leaf) {
+        x86_walk_table(w, pte & PG_ADDRESS_MASK, level - 1, vaddr, ptep);
+        return;
+    }
+    perms |= ptep & PG_RW_MASK ? QEMU_PLUGIN_PERM_W : 0;
+    perms |= ptep & PG_NX_MASK ? QEMU_PLUGIN_PERM_X : 0;
+    perms |= ptep & PG_USER_MASK ? QEMU_PLUGIN_PERM_U : 0;
+    if (lma) {
+        vaddr = sextract64(vaddr, 0, w->pg_mode & PG_MODE_LA57 ? 57 : 48);
+    }
+    w->leaf(vaddr, size, perms, w->ptw_idx == MMU_PHYS_IDX,
+            pte & PG_ADDRESS_MASK & ~(size - 1) & x86_get_a20_mask(w->env),
+            w->opaque);
+}
+
+static void x86_walk_table(const X86LeafWalk *w, hwaddr table, int level,
+                           uint64_t base, uint64_t ptep)
+{
+    bool wide = w->pg_mode & PG_MODE_PAE, lma = w->pg_mode & PG_MODE_LMA;
+    int bits = wide ? 9 : 10, shift = 12 + (level - 1) * bits;
+    int count = wide && !lma && level == 3 ? 4 : 1 << bits;
+    /*
+     * PLAN 04 §2.4: "`walk_page_tables(cpu, root, cb)`: per target, a leaf
+     * walk of the tables at `root` (x86 4/5"
+     * A table is reached as a translation's own walk reaches it.
+     */
+    const uint8_t *host = ptw_ram(w->env, table, count << (wide ? 3 : 2),
+                                  w->ptw_idx, X86_WALK_QUERY);
+
+    for (int i = 0; host && i < count; i++) {
+        uint64_t pte = wide ? ldq_le_p(host + 8 * i) : ldl_le_p(host + 4 * i);
+
+        x86_walk_entry(w, pte, level, base | (uint64_t)i << shift, ptep);
+    }
+}
+
+void x86_walk_page_tables(CPUState *cs, uint64_t root,
+                          void (*leaf)(uint64_t vaddr, uint64_t size,
+                                       unsigned int perms, bool has_ppage,
+                                       uint64_t ppage, void *opaque),
+                          void *opaque)
+{
+    CPUX86State *env = cpu_env(cs);
+    X86LeafWalk w = {
+        .env = env, .leaf = leaf, .opaque = opaque,
+        .pg_mode = get_pg_mode(env),
+        .ptw_idx = env->hflags2 & HF2_NPT_MASK ? MMU_NESTED_IDX : MMU_PHYS_IDX,
+    };
+    uint64_t all = PG_NX_MASK | PG_USER_MASK | PG_RW_MASK;
+
+    if (!(w.pg_mode & PG_MODE_PAE)) {
+        x86_walk_table(&w, root & 0xfffff000ULL, 2, 0, all);
+        return;
+    }
+    w.rsvd = ~MAKE_64BIT_MASK(0, env_archcpu(env)->phys_bits) & PG_ADDRESS_MASK;
+    w.rsvd |= w.pg_mode & PG_MODE_NXE ? 0 : PG_NX_MASK;
+    if (!(w.pg_mode & PG_MODE_LMA)) {
+        w.rsvd |= PG_HI_USER_MASK;
+        x86_walk_table(&w, root & 0xffffffe0ULL, 3, 0, all);
+        return;
+    }
+    x86_walk_table(&w, root & PG_ADDRESS_MASK,
+                   w.pg_mode & PG_MODE_LA57 ? 5 : 4, 0, all);
 }

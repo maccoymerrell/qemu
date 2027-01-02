@@ -94,6 +94,24 @@ bool x86_cpu_tlb_fill(CPUState *cs, vaddr address, int size,
 G_NORETURN void x86_cpu_do_unaligned_access(CPUState *cs, vaddr vaddr,
                                             MMUAccessType access_type,
                                             int mmu_idx, uintptr_t retaddr);
+/*
+ * PLAN 04 §2.4: "walk of the real page tables at the `mmu_idx` of `priv` —
+ * each target's own translate function"
+ * PLAN 04 §2.4: "`walk_page_tables(cpu, root, cb)`: per target, a leaf walk
+ * of the tables at `root` (x86 4/5"
+ */
+bool x86_probe_translate(CPUState *cs, vaddr addr, MMUAccessType access,
+                         unsigned int priv, hwaddr *paddr, int *prot,
+                         MemTxAttrs *attrs);
+bool x86_probe_translate_idx(CPUState *cs, vaddr addr, MMUAccessType access,
+                             int mmu_idx, hwaddr *paddr, int *prot,
+                             MemTxAttrs *attrs);
+hwaddr x86_tcg_get_phys_page_debug(CPUState *cs, vaddr addr);
+void x86_walk_page_tables(CPUState *cs, uint64_t root,
+                          void (*leaf)(uint64_t vaddr, uint64_t size,
+                                       unsigned int perms, bool has_ppage,
+                                       uint64_t ppage, void *opaque),
+                          void *opaque);
 #endif
 
 /* cc_helper.c */

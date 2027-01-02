@@ -31,6 +31,11 @@
 #include "qemu/log.h"
 #ifdef CONFIG_TCG
 #include "tcg/insn-start-words.h"
+/*
+ * PLAN 04 §2.4: "`qemu_plugin_read_memory_vaddr` (upstream):
+ * `cpu_memory_rw_debug`; on Arm, `get_S1prot` skips the"
+ */
+#include "tcg/helper-tcg.h"
 #endif
 
 void cpu_sync_avx_hflag(CPUX86State *env)
@@ -168,6 +173,25 @@ void cpu_x86_update_cr0(CPUX86State *env, uint32_t new_cr0)
         ((new_cr0 << (HF_MP_SHIFT - 1)) & (HF_MP_MASK | HF_EM_MASK | HF_TS_MASK));
 }
 
+/*
+ * PLAN 02 §5.4: "An address space is a set of page tables. The ASID tags its
+ * TLB entries"
+ * The root is the base of the tables the walk reads (mmu_translate()): CR3's
+ * address bits in long mode, its bits 31:5 under PAE, and its bits 31:12
+ * otherwise.  The bits below are the PCID, or the cache controls, which tag
+ * or attribute the tables and are no part of the root.
+ */
+uint64_t x86_cr3_root(CPUX86State *env)
+{
+    if (env->hflags & HF_LMA_MASK) {
+        return env->cr[3] & PG_ADDRESS_MASK;
+    }
+    if (env->cr[4] & CR4_PAE_MASK) {
+        return env->cr[3] & 0xffffffe0;
+    }
+    return env->cr[3] & 0xfffff000;
+}
+
 /* XXX: in legacy PAE mode, generate a GPF if reserved bits are set in
    the PDPT */
 void cpu_x86_update_cr3(CPUX86State *env, target_ulong new_cr3)
@@ -248,6 +272,19 @@ hwaddr x86_cpu_get_phys_page_attrs_debug(CPUState *cs, vaddr addr,
     int page_size;
 
     *attrs = cpu_get_mem_attrs(env);
+
+#ifdef CONFIG_TCG
+    /*
+     * PLAN 04 §2.4: "`qemu_plugin_read_memory_vaddr` (upstream):
+     * `cpu_memory_rw_debug`; on Arm, `get_S1prot` skips the"
+     * Under TCG the debug read is made through the walk the processor's own
+     * accesses make: it knows the nested tables and an entry's reserved
+     * bits, and the walk below knows neither.
+     */
+    if (tcg_enabled()) {
+        return x86_tcg_get_phys_page_debug(cs, addr);
+    }
+#endif
 
     a20_mask = x86_get_a20_mask(env);
     if (!(env->cr[0] & CR0_PG_MASK)) {
